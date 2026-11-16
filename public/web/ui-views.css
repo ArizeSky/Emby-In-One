@@ -683,6 +683,16 @@
   border-color: rgba(248, 113, 113, .42);
 }
 
+.eio-player .eio-btn-ghost {
+  color: #f8fafc;
+  background: rgba(255, 255, 255, .14);
+  border-color: rgba(255, 255, 255, .26);
+}
+
+.eio-player .eio-btn-ghost:hover:not(:disabled) {
+  background: rgba(255, 255, 255, .24);
+}
+
 .eio-play-overlay {
   margin: auto;
   display: flex;

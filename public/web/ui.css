@@ -365,8 +365,7 @@ body.eio-web :focus-visible {
 @media (max-width: 767px) {
   .eio-topbar-menu-btn { display: inline-grid; }
   .eio-nav { display: none; }
-  .eio-logout { display: none; }
-  .eio-topbar-right .eio-appearance { display: none; }
+  .eio-topbar-right { display: none; }
 }
 
 /* ---- buttons & inputs ---- */
