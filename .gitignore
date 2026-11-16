@@ -54,3 +54,6 @@ coverage.out
 .eio-*
 /backups/
 *.credential.xml
+
+# Personal note: user-owned, never committed (AGENTS.md)
+docs/web-dual-cache-rate-style-verification.md
