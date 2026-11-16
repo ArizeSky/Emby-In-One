@@ -7,10 +7,10 @@
 <script src="/web/web/theme-boot.js?v=v1.4.4-rc5"></script>
 <link rel="stylesheet" href="/web/vendor/inter.css?v=v1.4.4-rc5">
 <link rel="stylesheet" href="/web/vendor/tailwind.css?v=v1.4.4-rc5">
-<link rel="stylesheet" href="/web/web/ui.css?v=v1.4.4-rc5-cinema4">
-<link rel="stylesheet" href="/web/web/ui-views.css?v=v1.4.4-rc5-cinema4">
-<link rel="stylesheet" href="/web/web/home-library-rows.css?v=v1.4.4-rc5-cinema4">
-<link rel="stylesheet" href="/web/web/player-progress.css?v=v1.4.4-rc5-cinema4">
+<link rel="stylesheet" href="/web/web/ui.css?v=v1.4.4-rc5-cinema5">
+<link rel="stylesheet" href="/web/web/ui-views.css?v=v1.4.4-rc5-cinema5">
+<link rel="stylesheet" href="/web/web/home-library-rows.css?v=v1.4.4-rc5-cinema5">
+<link rel="stylesheet" href="/web/web/player-progress.css?v=v1.4.4-rc5-cinema5">
 </head>
 <body class="eio-web font-sans">
 <div id="app" v-cloak>
@@ -151,11 +151,11 @@
           </div>
           <div v-else-if="home.resumeError" class="eio-inline-error"><span>{{ home.resumeError }}</span><button class="eio-btn eio-btn-sm" @click="home.retryResume()">重试</button></div>
           <div v-else-if="!home.resumeItems.length" class="eio-state"><div class="eio-state-msg">还没有观看记录。</div></div>
-          <div v-else class="eio-grid eio-row-scroll">
+          <eio-scroll-row v-else :watch-key="home.resumeItems.length">
             <eio-poster-card v-for="it in home.resumeItems" :key="it.Id" :item="it" :image-src="imageUrl(it,300)"
                              :detail-href="resumeCard(it).href" :title="resumeCard(it).title"
                              :show-progress="true" :sub="resumeCard(it).subtitle" @play="playItem(it)"></eio-poster-card>
-          </div>
+          </eio-scroll-row>
           <div v-if="home.resumeSlow && home.resumeLoading" class="eio-hint" style="margin-top:10px">加载较慢，请稍候…</div>
         </section>
 
@@ -608,7 +608,7 @@
 <script src="/web/web/player-ui.js?v=v1.4.4-rc5"></script>
 <script src="/web/web/library-state.js?v=v1.4.4-rc5"></script>
 <script src="/web/web/resume-card.js?v=v1.4.4-rc5"></script>
-<script src="/web/web/ui-components.js?v=v1.4.4-rc5"></script>
+<script src="/web/web/ui-components.js?v=v1.4.4-rc5-cinema5"></script>
 <script src="/web/web/home-library-row.js?v=v1.4.4-rc5"></script>
 <script src="/web/web/theme-player-controls.js?v=player-v2"></script>
 <script src="/web/web/theme.js?v=v1.4.4-rc5"></script>

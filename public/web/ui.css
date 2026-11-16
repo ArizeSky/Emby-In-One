@@ -731,6 +731,48 @@ html[data-eio-theme="light"] body.eio-web .eio-topbar {
   .eio-grid.eio-row-scroll .eio-skeleton {
     flex-basis: 112px;
   }
+  .eio-scroll-nav {
+    display: none;
+  }
+}
+
+.eio-scroll-viewport {
+  position: relative;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.eio-scroll-nav {
+  position: absolute;
+  top: 44%;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: 1px solid var(--line-2);
+  border-radius: 50%;
+  background: var(--surface-menu);
+  color: var(--t1);
+  cursor: pointer;
+  transform: translateY(-50%);
+  box-shadow: var(--shadow-card);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  transition: opacity var(--dur-base) var(--ease), background var(--dur-micro) var(--ease);
+}
+
+.eio-scroll-nav-left { left: 8px; }
+.eio-scroll-nav-right { right: 8px; }
+.eio-scroll-nav:hover:not(:disabled) {
+  background: var(--ac);
+  border-color: transparent;
+  color: var(--ac-on);
+}
+.eio-scroll-nav:disabled {
+  opacity: 0;
+  pointer-events: none;
 }
 
 @container (max-width: 560px) {

@@ -131,6 +131,83 @@
       </div>`,
   };
 
+  const EioScrollRow = {
+    name: 'EioScrollRow',
+    props: {
+      watchKey: { type: [Number, String], default: 0 },
+    },
+    data() {
+      return { canLeft: false, canRight: false, hasOverflow: false, rafId: 0 };
+    },
+    watch: {
+      watchKey() { this.scheduleMeasure(); },
+    },
+    mounted() {
+      this.scrollerEl = this.$refs.scroller || null;
+      if (this.scrollerEl) this.scrollerEl.addEventListener('scroll', this.onScroll, { passive: true });
+      if (typeof window !== 'undefined') window.addEventListener('resize', this.scheduleMeasure, { passive: true });
+      if (typeof window !== 'undefined' && typeof window.ResizeObserver === 'function' && this.scrollerEl) {
+        this.resizeObserver = new window.ResizeObserver(() => this.scheduleMeasure());
+        this.resizeObserver.observe(this.scrollerEl);
+      }
+      this.$nextTick(() => this.measure());
+    },
+    beforeUnmount() {
+      if (this.rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.rafId);
+      if (this.resizeObserver) { this.resizeObserver.disconnect(); this.resizeObserver = null; }
+      if (this.scrollerEl) {
+        this.scrollerEl.removeEventListener('scroll', this.onScroll);
+        this.scrollerEl = null;
+      }
+      if (typeof window !== 'undefined') window.removeEventListener('resize', this.scheduleMeasure);
+    },
+    methods: {
+      scheduleMeasure() {
+        if (this.rafId || typeof requestAnimationFrame !== 'function') { this.measure(); return; }
+        this.rafId = requestAnimationFrame(() => { this.rafId = 0; this.measure(); });
+      },
+      onScroll() { this.scheduleMeasure(); },
+      measure() {
+        const el = this.$refs.scroller;
+        if (!el) { this.canLeft = false; this.canRight = false; this.hasOverflow = false; return; }
+        const max = Math.max(0, (Number(el.scrollWidth) || 0) - (Number(el.clientWidth) || 0));
+        const left = Math.max(0, Number(el.scrollLeft) || 0);
+        this.hasOverflow = max > 4;
+        this.canLeft = left > 4;
+        this.canRight = max - left > 4;
+      },
+      pageBy(dir) {
+        const el = this.$refs.scroller;
+        if (!el) return;
+        const amount = Math.max(200, Math.round((Number(el.clientWidth) || 0) * 0.9));
+        const reduced = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+          && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        const delta = dir < 0 ? -amount : amount;
+        if (typeof el.scrollBy === 'function') el.scrollBy({ left: delta, behavior: reduced ? 'auto' : 'smooth' });
+        else el.scrollLeft = (Number(el.scrollLeft) || 0) + delta;
+        this.scheduleMeasure();
+      },
+    },
+    template: `
+      <div class="eio-scroll-viewport">
+        <button v-show="hasOverflow" type="button" class="eio-scroll-nav eio-scroll-nav-left"
+                :disabled="!canLeft" aria-label="向左滚动" @click="pageBy(-1)">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+               stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="15 18 9 12 15 6"/>
+          </svg>
+        </button>
+        <div ref="scroller" class="eio-grid eio-row-scroll"><slot></slot></div>
+        <button v-show="hasOverflow" type="button" class="eio-scroll-nav eio-scroll-nav-right"
+                :disabled="!canRight" aria-label="向右滚动" @click="pageBy(1)">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+               stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="9 18 15 12 9 6"/>
+          </svg>
+        </button>
+      </div>`,
+  };
+
   window.EIOComponents = {
     register(app) {
       if (!app || typeof app.component !== 'function') return;
@@ -138,6 +215,7 @@
       app.component('EioStateBlock', EioStateBlock);
       app.component('EioToastStack', EioToastStack);
       app.component('EioTrackMenu', EioTrackMenu);
+      app.component('EioScrollRow', EioScrollRow);
     },
   };
 })();
