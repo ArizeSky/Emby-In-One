@@ -757,10 +757,18 @@
 .eio-appearance-trigger:hover { color: var(--t1); }
 .eio-appearance.is-login { position: fixed; top: 18px; right: 18px; z-index: 1100; }
 .eio-appearance.is-topbar .eio-appearance-trigger {
-  background: var(--surface-2);
-  border-color: var(--line);
-  padding: 6px 12px;
-  min-height: 34px;
+  background: transparent;
+  border-color: transparent;
+  color: var(--t2);
+  padding: 0 11px;
+  height: 32px;
+  min-height: 32px;
+  font-size: 13px;
+  font-weight: 500;
+}
+.eio-appearance.is-topbar .eio-appearance-trigger:hover {
+  background: var(--hover-overlay);
+  color: var(--t1);
 }
 .eio-appearance.is-mobile { margin-top: auto; }
 .eio-appearance-panel {
