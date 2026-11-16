@@ -148,21 +148,15 @@ body.eio-web :focus-visible {
   padding: 0 clamp(14px, 3vw, 32px);
   display: flex;
   align-items: center;
-  background: linear-gradient(180deg, rgba(6, 8, 13, .72) 0%, rgba(6, 8, 13, 0) 100%);
+  background: transparent;
   border-bottom: 1px solid transparent;
-  transition: background var(--dur-base) var(--ease), border-color var(--dur-base) var(--ease),
-    backdrop-filter var(--dur-base) var(--ease);
+  pointer-events: none;
 }
 
-html[data-eio-theme="light"] body.eio-web .eio-topbar {
-  background: linear-gradient(180deg, rgba(244, 246, 251, .84) 0%, rgba(244, 246, 251, 0) 100%);
-}
-
-.eio-topbar.scrolled {
-  background: var(--surface-1);
-  border-bottom-color: var(--line);
-  backdrop-filter: blur(20px) saturate(165%);
-  -webkit-backdrop-filter: blur(20px) saturate(165%);
+.eio-topbar-left,
+.eio-nav,
+.eio-topbar-right {
+  pointer-events: auto;
 }
 
 .eio-topbar-inner {
@@ -210,10 +204,17 @@ html[data-eio-theme="light"] body.eio-web .eio-topbar {
 .eio-brand {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
+  height: 40px;
+  padding: 4px 14px 4px 5px;
+  border-radius: var(--r-pill);
+  background: var(--surface-1);
+  border: 1px solid var(--line-2);
+  backdrop-filter: blur(16px) saturate(150%);
+  -webkit-backdrop-filter: blur(16px) saturate(150%);
   color: var(--t1);
   font-weight: 700;
-  font-size: 16px;
+  font-size: 15px;
   letter-spacing: -.015em;
   text-decoration: none;
   white-space: nowrap;
