@@ -7,10 +7,10 @@
 <script src="/web/web/theme-boot.js?v=v1.4.4-rc5"></script>
 <link rel="stylesheet" href="/web/vendor/inter.css?v=v1.4.4-rc5">
 <link rel="stylesheet" href="/web/vendor/tailwind.css?v=v1.4.4-rc5">
-<link rel="stylesheet" href="/web/web/ui.css?v=v1.4.4-rc5-cinema11">
-<link rel="stylesheet" href="/web/web/ui-views.css?v=v1.4.4-rc5-cinema11">
-<link rel="stylesheet" href="/web/web/home-library-rows.css?v=v1.4.4-rc5-cinema11">
-<link rel="stylesheet" href="/web/web/player-progress.css?v=v1.4.4-rc5-cinema11">
+<link rel="stylesheet" href="/web/web/ui.css?v=v1.4.4-rc5-cinema13">
+<link rel="stylesheet" href="/web/web/ui-views.css?v=v1.4.4-rc5-cinema13">
+<link rel="stylesheet" href="/web/web/home-library-rows.css?v=v1.4.4-rc5-cinema13">
+<link rel="stylesheet" href="/web/web/player-progress.css?v=v1.4.4-rc5-cinema13">
 </head>
 <body class="eio-web font-sans">
 <div id="app" v-cloak>
@@ -134,13 +134,17 @@
               <a class="eio-btn eio-btn-ghost" :href="'#/item/' + hero.item.Id">详情</a>
             </div>
           </div>
+          <button v-if="hero.candidates && hero.candidates.length > 1" type="button" class="eio-hero-nav eio-hero-nav-prev"
+                  aria-label="上一个推荐" @click="hero.select((hero.index - 1 + hero.candidates.length) % hero.candidates.length)">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+          </button>
+          <button v-if="hero.candidates && hero.candidates.length > 1" type="button" class="eio-hero-nav eio-hero-nav-next"
+                  aria-label="下一个推荐" @click="hero.select((hero.index + 1) % hero.candidates.length)">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+          </button>
           <div v-if="hero.candidates && hero.candidates.length > 1" class="eio-hero-dots">
             <button v-for="(c, i) in hero.candidates" :key="c.Id" class="eio-hero-dot" :class="{ active: hero.index===i }"
                     :aria-label="'推荐 ' + (i + 1)" @click="hero.select(i)"></button>
-            <button class="eio-play-btn" :title="hero.paused ? '继续轮播' : '暂停轮播'" :aria-label="hero.paused ? '继续自动轮播' : '暂停自动轮播'" @click="hero.setAuto(hero.paused)">
-              <svg v-if="hero.paused" viewBox="0 0 24 24" class="w-4 h-4" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
-              <svg v-else viewBox="0 0 24 24" class="w-4 h-4" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
-            </button>
           </div>
         </div>
         <div v-else-if="home.viewsLoading || home.resumeLoading" class="eio-hero eio-hero-skeleton" aria-hidden="true">

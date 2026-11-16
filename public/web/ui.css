@@ -514,7 +514,7 @@ body.eio-web :focus-visible {
   position: relative;
   z-index: 2;
   max-width: 680px;
-  padding: calc(var(--topbar-h) + 28px) clamp(18px, 4vw, 48px) 38px;
+  padding: calc(var(--topbar-h) + 28px) clamp(18px, 4vw, 48px) 38px clamp(56px, 5.5vw, 72px);
   color: #f8fafc;
 }
 
@@ -609,14 +609,44 @@ body.eio-web :focus-visible {
   background: #fff;
 }
 
-.eio-hero-dots .eio-play-btn {
-  width: 26px;
-  height: 26px;
-  background: rgba(255, 255, 255, .16);
+.eio-hero-nav {
+  position: absolute;
+  top: 48%;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, .18);
+  background: rgba(6, 8, 13, .44);
+  color: #fff;
+  cursor: pointer;
+  transform: translateY(-50%);
+  opacity: .55;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  transition: opacity var(--dur-base) var(--ease), background var(--dur-micro) var(--ease),
+    transform var(--dur-micro) var(--ease);
 }
 
-.eio-hero-dots .eio-play-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, .28);
+.eio-hero-nav-prev { left: 14px; }
+.eio-hero-nav-next { right: 14px; }
+
+.eio-hero:hover .eio-hero-nav,
+.eio-hero:focus-within .eio-hero-nav {
+  opacity: 1;
+}
+
+.eio-hero-nav:hover {
+  background: var(--ac);
+  border-color: transparent;
+}
+
+@media (max-width: 639px) {
+  .eio-hero-body { padding-left: 18px; }
+  .eio-hero-nav { display: none; }
 }
 
 /* ---- library quick chips ---- */
