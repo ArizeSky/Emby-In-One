@@ -1,9 +1,9 @@
-/* Emby-in-One Web client — home library horizontal rows (V1.4.4-rc2).
+/* Emby-in-One Web client — home library horizontal rows (V1.4.4-rc5+).
  *
  * Presentation-only layer for EioHomeLibraryRow. Every rule is scoped under
  * body.eio-web and an .eio-home-lib-* class; no bare element/global rules and
  * no new theme tokens. Colours, radii, spacing and motion come from ui.css
- * custom properties. ui.css is intentionally not extended by this feature.
+ * custom properties.
  */
 
 body.eio-web .eio-home-lib-row {
@@ -12,12 +12,13 @@ body.eio-web .eio-home-lib-row {
 }
 
 body.eio-web .eio-home-lib-head {
-  margin-bottom: 6px;
+  margin-bottom: 8px;
 }
 
 body.eio-web .eio-home-lib-title {
   color: var(--t1);
   text-decoration: none;
+  transition: color var(--dur-micro) var(--ease);
 }
 
 body.eio-web .eio-home-lib-title:hover {
@@ -39,17 +40,20 @@ body.eio-web .eio-home-lib-track {
   box-sizing: border-box;
   overflow-x: auto;
   overflow-y: hidden;
-  /* 12px top / 18px bottom keep the existing .eio-card translateY(-6px)
-   * hover lift and its focus ring inside the scroll box instead of clipping
-   * them; horizontal padding creates the same breathing room as the grid. */
-  padding: 12px 4px 18px;
+  padding: 10px 4px 18px;
   scroll-behavior: smooth;
-  scrollbar-width: thin;
+  scroll-snap-type: x proximity;
+  scrollbar-width: none;
+}
+
+body.eio-web .eio-home-lib-track::-webkit-scrollbar {
+  display: none;
 }
 
 body.eio-web .eio-home-lib-track .eio-card {
   flex: 0 0 150px;
   min-width: 0;
+  scroll-snap-align: start;
 }
 
 body.eio-web .eio-home-lib-skeletons {
@@ -75,16 +79,18 @@ body.eio-web .eio-home-lib-enter {
   padding: 16px 12px;
   border: 1px solid var(--line-2);
   border-radius: var(--r-card);
-  background: var(--bg-2);
+  background: var(--surface-2);
   color: var(--t1);
   text-align: center;
   text-decoration: none;
-  transition: background var(--dur-base) var(--ease), border-color var(--dur-base) var(--ease),
-    color var(--dur-base) var(--ease);
+  scroll-snap-align: start;
+  transition: transform var(--dur-base) var(--ease), background var(--dur-base) var(--ease),
+    border-color var(--dur-base) var(--ease), color var(--dur-base) var(--ease);
 }
 
 body.eio-web .eio-home-lib-enter:hover,
 body.eio-web .eio-home-lib-enter:focus-visible {
+  transform: translate3d(0, -4px, 0);
   background: var(--bg-3);
   border-color: var(--ac-text);
   color: var(--ac-text);
@@ -102,38 +108,42 @@ body.eio-web .eio-home-lib-enter-name {
 
 body.eio-web .eio-home-lib-nav {
   position: absolute;
-  top: 50%;
+  top: 44%;
   z-index: 3;
   display: grid;
   place-items: center;
-  width: 36px;
-  height: 36px;
+  width: 38px;
+  height: 38px;
   padding: 0;
   border: 1px solid var(--line-2);
-  border-radius: var(--r-btn);
+  border-radius: 50%;
   background: var(--surface-2);
   color: var(--t1);
   cursor: pointer;
   transform: translateY(-50%);
-  backdrop-filter: blur(8px);
-  transition: opacity var(--dur-base) var(--ease), background var(--dur-micro) var(--ease);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  transition: opacity var(--dur-base) var(--ease), background var(--dur-micro) var(--ease),
+    transform var(--dur-micro) var(--ease);
 }
 
 body.eio-web .eio-home-lib-nav-left {
-  left: 6px;
+  left: 8px;
 }
 
 body.eio-web .eio-home-lib-nav-right {
-  right: 6px;
+  right: 8px;
 }
 
 body.eio-web .eio-home-lib-nav:hover:not(:disabled) {
-  background: var(--bg-3);
+  background: var(--ac);
+  border-color: transparent;
+  color: var(--ac-on);
 }
 
 body.eio-web .eio-home-lib-nav:disabled {
-  opacity: .35;
-  cursor: default;
+  opacity: 0;
+  pointer-events: none;
 }
 
 body.eio-web .eio-home-lib-state {
@@ -142,9 +152,10 @@ body.eio-web .eio-home-lib-state {
   gap: 12px;
   flex-wrap: wrap;
   margin: 4px 4px 0;
-  padding: 10px 12px;
+  padding: 10px 14px;
   border-radius: var(--r-btn);
   background: var(--surface-2);
+  border: 1px solid var(--line-2);
   color: var(--t2);
   font-size: 13px;
 }
@@ -154,14 +165,12 @@ body.eio-web .eio-home-lib-state:empty {
 }
 
 body.eio-web .eio-home-lib-error {
-  border: 1px solid var(--danger);
-  background: var(--surface-2);
+  border-color: rgba(248, 113, 113, .45);
   color: var(--t1);
 }
 
 body.eio-web .eio-home-lib-partial {
-  border: 1px solid var(--gold);
-  background: var(--surface-2);
+  border-color: rgba(245, 181, 68, .45);
   color: var(--t1);
 }
 
@@ -200,7 +209,6 @@ body.eio-web .eio-home-lib-partial {
     min-height: 227px;
   }
 
-  /* Mobile keeps native touch scrolling; the desktop arrows are hidden. */
   body.eio-web .eio-home-lib-nav {
     display: none;
   }

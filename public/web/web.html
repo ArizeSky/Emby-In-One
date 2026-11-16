@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="/web/vendor/inter.css?v=v1.4.4-rc5">
 <link rel="stylesheet" href="/web/vendor/tailwind.css?v=v1.4.4-rc5">
 <link rel="stylesheet" href="/web/web/ui.css?v=v1.4.4-rc5">
+<link rel="stylesheet" href="/web/web/ui-views.css?v=v1.4.4-rc5">
 <link rel="stylesheet" href="/web/web/home-library-rows.css?v=v1.4.4-rc5">
 <link rel="stylesheet" href="/web/web/player-progress.css?v=v1.4.4-rc5">
 </head>
@@ -52,44 +53,63 @@
 
   <!-- ===== MAIN APP ===== -->
   <div v-if="page!=='login'" class="eio-shell">
-    <aside class="eio-sidebar">
-      <div class="eio-brand">
-        <span class="eio-brand-mark"><i data-lucide="play-circle" class="w-5 h-5"></i></span>
-        <span>Emby-in-One</span>
-      </div>
-      <div class="eio-user">已登录：<strong>{{ currentUser?.Name }}</strong></div>
-      <nav class="eio-nav">
-        <a v-for="p in sidebarPages" :key="p.id" href="#" class="eio-nav-link" :class="{ active: navPage===p.id }"
-           @click.prevent="navigateTo(p.id)">
-          <i :data-lucide="p.icon" class="w-4 h-4"></i><span>{{ p.label }}</span>
-        </a>
-      </nav>
-      <div class="eio-nav-foot">
-        <eio-appearance v-if="appearance" :controller="appearance" surface="sidebar"></eio-appearance>
-        <button class="eio-logout" @click="doLogout"><i data-lucide="log-out" class="w-4 h-4"></i><span>退出登录</span></button>
-      </div>
-    </aside>
+    <header class="eio-topbar" :class="{ scrolled: libraryScrolled }">
+      <div class="eio-topbar-inner">
+        <div class="eio-topbar-left">
+          <button class="eio-play-btn eio-topbar-menu-btn" aria-label="菜单" @click="mobileMenu=!mobileMenu">
+            <i data-lucide="menu" class="w-5 h-5"></i>
+          </button>
+          <a href="#/home" class="eio-brand" @click.prevent="navigateTo('home')">
+            <span class="eio-brand-mark"><i data-lucide="play-circle" class="w-4 h-4"></i></span>
+            <span class="eio-brand-name">Emby-in-One</span>
+          </a>
+        </div>
 
-    <div class="eio-mobile-head">
-      <button class="eio-play-btn" aria-label="菜单" @click="mobileMenu=!mobileMenu"><i data-lucide="menu" class="w-6 h-6"></i></button>
-      <span class="eio-brand-mark"><i data-lucide="play-circle" class="w-4 h-4"></i></span>
-      <strong>Emby-in-One</strong>
-    </div>
+        <nav class="eio-nav" aria-label="主导航">
+          <a v-for="p in sidebarPages" :key="p.id" href="#" class="eio-nav-link" :class="{ active: navPage===p.id }"
+             @click.prevent="navigateTo(p.id)">
+            <i :data-lucide="p.icon" class="w-4 h-4"></i><span>{{ p.label }}</span>
+          </a>
+        </nav>
+
+        <div class="eio-topbar-right">
+          <div class="eio-user" :title="currentUser?.Name">
+            <span class="eio-user-dot" aria-hidden="true"></span>
+            <strong>{{ currentUser?.Name }}</strong>
+          </div>
+          <eio-appearance v-if="appearance" :controller="appearance" surface="topbar"></eio-appearance>
+          <button class="eio-logout" aria-label="退出登录" title="退出登录" @click="doLogout">
+            <i data-lucide="log-out" class="w-4 h-4"></i>
+            <span class="eio-logout-text">退出</span>
+          </button>
+        </div>
+      </div>
+    </header>
 
     <div v-if="mobileMenu" class="eio-mobile-menu" @click="mobileMenu=false">
       <div class="eio-mobile-menu-inner" @click.stop>
-        <nav class="eio-nav" style="flex:none">
+        <div class="eio-mobile-menu-head">
+          <div class="eio-brand">
+            <span class="eio-brand-mark"><i data-lucide="play-circle" class="w-4 h-4"></i></span>
+            <span>Emby-in-One</span>
+          </div>
+          <button class="eio-play-btn" aria-label="关闭菜单" @click="mobileMenu=false">
+            <i data-lucide="x" class="w-5 h-5"></i>
+          </button>
+        </div>
+        <div class="eio-user eio-mobile-user">已登录：<strong>{{ currentUser?.Name }}</strong></div>
+        <nav class="eio-mobile-nav">
           <a v-for="p in pages" :key="p.id" href="#" class="eio-nav-link" :class="{ active: navPage===p.id }"
              @click.prevent="navigateTo(p.id); mobileMenu=false">
             <i :data-lucide="p.icon" class="w-4 h-4"></i><span>{{ p.label }}</span>
           </a>
-          <button class="eio-logout" @click="doLogout"><i data-lucide="log-out" class="w-4 h-4"></i><span>退出登录</span></button>
+          <button class="eio-logout eio-mobile-logout" @click="doLogout"><i data-lucide="log-out" class="w-4 h-4"></i><span>退出登录</span></button>
         </nav>
         <eio-appearance v-if="appearance" :controller="appearance" surface="mobile"></eio-appearance>
       </div>
     </div>
 
-    <main class="eio-main">
+    <main class="eio-main" :class="{ 'is-home': navPage==='home', 'is-item': navPage==='item' }">
       <!-- ===== HOME ===== -->
       <div v-if="navPage==='home'" class="eio-page">
         <div v-if="hero.item" class="eio-hero" @mouseenter="hero.hold" @mouseleave="hero.release" @focusin="hero.hold" @focusout="hero.release">
@@ -144,10 +164,10 @@
           <div v-if="home.viewsLoading" class="eio-hint">正在加载媒体库…</div>
           <div v-else-if="home.viewsError" class="eio-inline-error"><span>{{ home.viewsError }}</span><button class="eio-btn eio-btn-sm" @click="loadHome()">重试</button></div>
           <div v-else-if="!libraries.length" class="eio-state"><div class="eio-state-msg">没有可用的媒体库</div></div>
-          <div v-else class="eio-grid" style="grid-template-columns:repeat(auto-fill,minmax(170px,1fr))">
-            <button v-for="lib in libraries" :key="lib.Id" class="eio-btn eio-btn-ghost" style="justify-content:flex-start" @click="openLibrary(lib.Id)">
-              <i :data-lucide="libraryIcon(lib)" class="w-5 h-5"></i>
-              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ lib.Name }}</span>
+          <div v-else class="eio-lib-chips">
+            <button v-for="lib in libraries" :key="lib.Id" class="eio-lib-chip" @click="openLibrary(lib.Id)">
+              <span class="eio-lib-chip-icon"><i :data-lucide="libraryIcon(lib)" class="w-4 h-4"></i></span>
+              <span class="eio-lib-chip-name">{{ lib.Name }}</span>
             </button>
           </div>
         </section>
