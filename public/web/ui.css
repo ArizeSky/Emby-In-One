@@ -11,10 +11,10 @@
 html {
   color-scheme: dark;
   background: #06080d;
-  --bg-0: #05070c;
-  --bg-1: #101624;
-  --bg-2: #182136;
-  --bg-3: #222d47;
+  --bg-0: #090a0d;
+  --bg-1: #14161b;
+  --bg-2: #1c1f26;
+  --bg-3: #252932;
   --t1: #f4f6fb;
   --t2: #9ba7be;
   --t3: #64728c;
@@ -58,11 +58,11 @@ html {
 
 html[data-eio-theme="light"] {
   color-scheme: light;
-  background: #e5eaf3;
-  --bg-0: #e5eaf3;
+  background: #f0f2f5;
+  --bg-0: #f0f2f5;
   --bg-1: #ffffff;
-  --bg-2: #edf1f8;
-  --bg-3: #dfe6f2;
+  --bg-2: #e6e9ef;
+  --bg-3: #dce0e8;
   --t1: #0b1220;
   --t2: #475569;
   --t3: #64748b;
@@ -134,13 +134,18 @@ body.eio-web :focus-visible {
   background-image:
     linear-gradient(var(--eio-theme-bg-scrim), var(--eio-theme-bg-scrim)),
     var(--eio-theme-bg-image),
-    radial-gradient(68% 58% at 16% 24%, color-mix(in oklch, var(--ac) 18%, transparent), transparent 72%),
-    radial-gradient(58% 54% at 86% 62%, rgba(139, 92, 246, .13), transparent 70%),
-    radial-gradient(64% 50% at 48% 100%, color-mix(in oklch, var(--ac) 11%, transparent), transparent 74%);
-  background-position: center, center, top left, right center, bottom center;
-  background-size: cover, cover, 100% 100%, 100% 100%, 100% 100%;
+    radial-gradient(85% 460px at 50% 0%, rgba(255, 255, 255, .045), transparent 72%);
+  background-position: center, center, top center;
+  background-size: cover, cover, 100% 100%;
   background-repeat: no-repeat;
   background-attachment: fixed;
+}
+
+html[data-eio-theme="light"] body.eio-web .eio-shell {
+  background-image:
+    linear-gradient(var(--eio-theme-bg-scrim), var(--eio-theme-bg-scrim)),
+    var(--eio-theme-bg-image),
+    radial-gradient(85% 460px at 50% 0%, rgba(255, 255, 255, .65), transparent 72%);
 }
 
 .eio-topbar {
