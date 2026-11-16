@@ -45,8 +45,8 @@ html {
   --surface-3: rgba(255, 255, 255, .11);
   --surface-menu: rgba(12, 16, 26, .92);
   --surface-toast: rgba(16, 21, 34, .94);
-  --ring-specular: inset 0 0 0 1px rgba(255, 255, 255, .09);
-  --shadow-card: 0 14px 34px rgba(0, 0, 0, .42);
+  --ring-specular: inset 0 1px 0 rgba(255, 255, 255, .10), inset 0 0 0 1px rgba(255, 255, 255, .07);
+  --shadow-card: 0 10px 28px rgba(0, 0, 0, .38);
   --shadow-float: 0 22px 54px rgba(0, 0, 0, .58);
   --track: rgba(255, 255, 255, .16);
   --hover-overlay: rgba(255, 255, 255, .08);
@@ -58,16 +58,16 @@ html {
 
 html[data-eio-theme="light"] {
   color-scheme: light;
-  background: #f4f6fb;
-  --bg-0: #f4f6fb;
+  background: #edf1f8;
+  --bg-0: #edf1f8;
   --bg-1: #ffffff;
-  --bg-2: #eaeef6;
-  --bg-3: #dfe6f2;
+  --bg-2: #e5ebf5;
+  --bg-3: #d9e2f0;
   --t1: #0b1220;
   --t2: #475569;
   --t3: #64748b;
   --line: rgba(15, 23, 42, .08);
-  --line-2: rgba(15, 23, 42, .16);
+  --line-2: rgba(15, 23, 42, .15);
   --ac: #2563eb;
   --ac2: #1d4ed8;
   --ac-text: #1d4ed8;
@@ -78,15 +78,15 @@ html[data-eio-theme="light"] {
   --dv: #6d28d9;
   --atmos: #047857;
   --danger: #dc2626;
-  --surface-1: rgba(255, 255, 255, .78);
-  --surface-2: rgba(15, 23, 42, .045);
-  --surface-3: rgba(15, 23, 42, .085);
+  --surface-1: rgba(255, 255, 255, .82);
+  --surface-2: rgba(255, 255, 255, .72);
+  --surface-3: rgba(255, 255, 255, .94);
   --surface-menu: rgba(255, 255, 255, .94);
   --surface-toast: rgba(255, 255, 255, .96);
-  --ring-specular: inset 0 0 0 1px rgba(15, 23, 42, .08);
-  --shadow-card: 0 10px 26px rgba(15, 23, 42, .10);
-  --shadow-float: 0 20px 44px rgba(15, 23, 42, .16);
-  --track: rgba(15, 23, 42, .16);
+  --ring-specular: inset 0 1px 0 rgba(255, 255, 255, .90), inset 0 0 0 1px rgba(15, 23, 42, .07);
+  --shadow-card: 0 4px 14px rgba(15, 23, 42, .06), 0 12px 28px rgba(15, 23, 42, .07);
+  --shadow-float: 0 20px 44px rgba(15, 23, 42, .15);
+  --track: rgba(15, 23, 42, .14);
   --hover-overlay: rgba(15, 23, 42, .06);
 }
 
@@ -131,9 +131,14 @@ body.eio-web :focus-visible {
   flex-direction: column;
   min-height: 100dvh;
   background-color: var(--bg-0);
-  background-image: linear-gradient(var(--eio-theme-bg-scrim), var(--eio-theme-bg-scrim)), var(--eio-theme-bg-image);
-  background-position: center;
-  background-size: cover;
+  background-image:
+    linear-gradient(var(--eio-theme-bg-scrim), var(--eio-theme-bg-scrim)),
+    var(--eio-theme-bg-image),
+    radial-gradient(72% 480px at 15% 0%, color-mix(in oklch, var(--ac) 13%, transparent), transparent 72%),
+    radial-gradient(56% 420px at 88% 12%, rgba(139, 92, 246, .08), transparent 70%),
+    radial-gradient(60% 520px at 50% 100%, color-mix(in oklch, var(--ac) 7%, transparent), transparent 74%);
+  background-position: center, center, top left, top right, bottom center;
+  background-size: cover, cover, 100% 100%, 100% 100%, 100% 100%;
   background-repeat: no-repeat;
   background-attachment: fixed;
 }
@@ -669,19 +674,21 @@ body.eio-web :focus-visible {
   border-radius: var(--r-card);
   background: var(--surface-2);
   border: 1px solid var(--line);
+  box-shadow: var(--ring-specular);
   color: var(--t1);
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
   text-align: left;
   transition: transform var(--dur-micro) var(--ease), background var(--dur-micro) var(--ease),
-    border-color var(--dur-micro) var(--ease);
+    border-color var(--dur-micro) var(--ease), box-shadow var(--dur-micro) var(--ease);
 }
 
 .eio-lib-chip:hover {
   transform: translateY(-2px);
   background: var(--surface-3);
   border-color: var(--line-2);
+  box-shadow: var(--ring-specular), var(--shadow-card);
 }
 
 .eio-lib-chip-icon {
