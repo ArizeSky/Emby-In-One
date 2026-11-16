@@ -492,6 +492,16 @@ body.eio-web :focus-visible {
   background: radial-gradient(circle at 70% 30%, var(--ac-soft), var(--bg-1) 68%);
 }
 
+.eio-hero-skeleton .eio-hero-fallback {
+  background: linear-gradient(110deg, var(--bg-1) 30%, var(--bg-2) 50%, var(--bg-1) 70%);
+  background-size: 200% 100%;
+  animation: eio-shimmer 1.4s ease-in-out infinite;
+}
+
+.eio-hero-spacer {
+  height: calc(var(--topbar-h) + 16px);
+}
+
 .eio-hero-shade {
   position: absolute;
   inset: 0;
@@ -615,6 +625,11 @@ body.eio-web :focus-visible {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
   gap: 10px;
+}
+
+.eio-lib-chip-skeleton {
+  height: 54px;
+  border-radius: var(--r-card);
 }
 
 .eio-lib-chip {
