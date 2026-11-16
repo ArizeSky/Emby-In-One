@@ -7,7 +7,7 @@
  * Presentation state: ui.js / page-state.js / player-ui.js / ui-components.js.
  */
 (function () {
-  const { createApp, ref, reactive, computed, onMounted, onBeforeUnmount, nextTick } = Vue;
+  const { createApp, ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } = Vue;
 
   const API = ''; // same origin
   const { query, all: allItems, episodeOrder, defaultAudio, defaultSubtitle } = EIOData;
@@ -684,6 +684,9 @@
       function refreshIcons() {
         nextTick(() => { try { lucide.createIcons(); } catch (e) {} });
       }
+      watch([libServerFilter, libExpanded], () => {
+        try { lucide.createIcons(); } catch (e) {}
+      }, { flush: 'post' });
 
       function leavePagesToLogin() {
         home.cancel(); search.cancel();
