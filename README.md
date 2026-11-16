@@ -1,6 +1,6 @@
 # Emby-In-One
 
-> **当前候选版：[V1.4.4-rc5（Pre-release）](https://github.com/ArizeSky/Emby-In-One/releases/tag/V1.4.4-rc5) · 当前稳定版：V1.4.3**
+> **当前候选版：[V1.4.4-rc6（Pre-release）](https://github.com/ArizeSky/Emby-In-One/releases/tag/V1.4.4-rc6) · 当前稳定版：V1.4.3**
 
 [![License: GPL v3](https://img.shields.io/github/license/ArizeSky/Emby-In-One?color=blue)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.23+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
@@ -78,7 +78,7 @@
 | **方式三：Docker 源码构建** | 修改源码或自行构建镜像 | 是 |
 | **方式四：Go 源码运行** | 开发与调试 | 是 |
 
-> **版本选择：**稳定版为 **V1.4.3**，候选版为 **V1.4.4-rc5**。二进制安装默认选择最新稳定 Release，候选版需显式指定。年龄分级限制见[更新日志](Update.md)。
+> **版本选择：**稳定版为 **V1.4.3**，候选版为 **V1.4.4-rc6**。二进制安装默认选择最新稳定 Release，候选版需显式指定。年龄分级限制见[更新日志](Update.md)。
 
 ### 方式一：Release 二进制一键安装（首推）
 
@@ -89,10 +89,10 @@ curl -fsSL -o release-install.sh https://raw.githubusercontent.com/ArizeSky/Emby
 sudo bash release-install.sh
 ```
 
-安装或升级到 rc5，请显式指定候选版：
+安装或升级到 rc6，请显式指定候选版：
 
 ```bash
-sudo bash release-install.sh V1.4.4-rc5
+sudo bash release-install.sh V1.4.4-rc6
 ```
 
 安装脚本会初始化 `/opt/emby-in-one/{config,data,log}`、生成随机管理员密码，并安装 systemd 服务。安装完成后，按终端提示保存初始密码并访问管理面板；后续可运行 `emby-in-one` 打开 SSH 管理菜单。
@@ -101,7 +101,7 @@ sudo bash release-install.sh V1.4.4-rc5
 
 ### 方式二：Docker 预构建镜像（无需本机编译）
 
-当前已发布 **`ghcr.io/arizesky/emby-in-one:v1.4.4-rc5`**，支持 **linux/amd64、linux/arm64**，Docker 会自动选择对应架构。
+当前已发布 **`ghcr.io/arizesky/emby-in-one:v1.4.4-rc6`**，支持 **linux/amd64、linux/arm64**，Docker 会自动选择对应架构。
 
 获取当前仓库中的安装工具，然后明确选择镜像安装模式：
 
@@ -111,7 +111,7 @@ cd Emby-In-One
 
 sudo bash install.sh \
   --mode image \
-  --image ghcr.io/arizesky/emby-in-one:v1.4.4-rc5
+  --image ghcr.io/arizesky/emby-in-one:v1.4.4-rc6
 ```
 
 此方式只拉取预构建镜像，**不会编译项目源码**；安装器会将所选镜像解析并锁定为 digest，后续更新也保持镜像部署路线。
@@ -562,7 +562,7 @@ V1.4 新增多用户支持，允许管理员创建多个普通用户，每个用
 >
 > 严格 Web 播放始终由代理获取（即使 native 配置为 `redirect`），以保留上游身份与授权边界；native/legacy 路径仍保持原模式。已注册资源使用不透明 URL，原始签名查询不改写；无法证明归属或必须破坏签名才能去除私有凭据时明确失败。停止与转码清理各自等待上游确认；开始清理即停止接纳新播放操作，失败后只允许有界清理重试。关闭聚合不阻止仍有实例授权的清理；页面卸载仅尽力发送，不保证送达，服务端以容量/TTL 回收兜底。
 
-> **Emby 客户端字幕选源**：PlaybackInfo 返回的字幕地址按路径段改写，并携带该字幕所属的虚拟 MediaSourceId，避免 `mediasource_<条目ID>` 被整体替换后丢失来源。客户端自行构造地址时可使用媒体源或播放会话选源；有多个可用副本却没有可识别来源时返回明确错误，不再猜测主上游。更新后应重新打开播放以刷新缓存地址。
+> **Emby 客户端版本与字幕**：视频、字幕及会话事件绑定所选实际条目，支持同一服务器的多份版本；继续观看与 NextUp 合并已验证的历史别名，季、集请求保留慢源超时前的可用结果。来源冲突时明确拒绝，升级后请重新打开播放以刷新缓存地址。
 
 #### Passthrough 模式工作原理
 

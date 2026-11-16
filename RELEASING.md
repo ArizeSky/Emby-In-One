@@ -4,11 +4,11 @@
 
 本文说明维护者如何校验发行身份、发布镜像与提升稳定标签。源码合并、工作流验证、镜像发布和实例部署是不同操作；只有实际发布并核验的镜像引用才能提供给用户。
 
-## V1.4.4-rc4 发布约定
+## V1.4.4-rc6 发布约定
 
-- rc4 准确源码提交为 `59677bb884855e57f0edd0adde1ce7600f6ce07f`。
-- 镜像 `ghcr.io/arizesky/emby-in-one:v1.4.4-rc4` 的多架构 digest 为 `sha256:9ec1107f451a226cb0b5f6b46771765b9e7b7637f8a989ac69e79ab0c3e13b0c`；已核验 amd64/arm64 与匿名访问，rc3 镜像和 `latest` 保持原状。
-- 发布 tag 为 `V1.4.4-rc4`，程序和镜像版本为 `v1.4.4-rc4`；标记为 Pre-release，稳定 Latest 保持 V1.4.3，Docker 不提升 `latest`。
+- rc6 的准确源码提交在打 tag 时确定（tag 解析到的 commit 即发布身份），不要用默认分支的某个提交冒充。
+- 镜像 `ghcr.io/arizesky/emby-in-one:v1.4.4-rc6` 的多架构 digest 在 publish job 完成后记录到本节与 `DOCKER.md`/`DOCKER_EN.md`；在镜像未发布前，文档只引用已核验的 rc4 digest（`sha256:9ec1107f451a226cb0b5f6b46771765b9e7b7637f8a989ac69e79ab0c3e13b0c`）。
+- 发布 tag 为 `V1.4.4-rc6`，程序和镜像版本为 `v1.4.4-rc6`；标记为 Pre-release，稳定 Latest 保持 V1.4.3，Docker 不提升 `latest`。
 - 发布任务核验同一提交的公开 CI 成功后才公开 Release。Go 普通回归与 6 组后端 race 独立运行，汇总核对完整清单，不删除竞态门禁。
 - Docker 采用准确 tag/SHA、原生 amd64/arm64 验收和独立 publish job；发布后记录实际多架构 digest，再更新中英文镜像示例。
 
@@ -26,8 +26,8 @@ Release tag 含 `-` 被视为预发布。重跑现有 Release 可能覆盖资产
 
 | 身份 | 示例 |
 | --- | --- |
-| Git tag | `V1.4.4`、`V1.4.4-rc4`；工作流也接受合规小写 v |
-| 程序 / 镜像版本标签 | `v1.4.4`、`v1.4.4-rc4` |
+| Git tag | `V1.4.4`、`V1.4.4-rc6`；工作流也接受合规小写 v |
+| 程序 / 镜像版本标签 | `v1.4.4`、`v1.4.4-rc6` |
 | 源码提交 | 完整 40 位 commit SHA；annotated tag 必须解析到 commit |
 | 构建配方 | 工作流所在受审提交；旧 tag 的应用源码可用新版受审 Dockerfile 构建，二者须分别记录 |
 | 镜像 | 多架构 index digest、各平台 manifest digest、本地 image ID 是不同身份 |
@@ -59,7 +59,7 @@ Release tag 含 `-` 被视为预发布。重跑现有 Release 可能覆盖资产
 ```bash
 # 工作流定义来自受审默认分支，应用源码来自 release_tag 指定的准确 tag。
 gh workflow run docker.yml --repo ArizeSky/Emby-In-One --ref main \
-  -f mode=validate -f release_tag=V1.4.4-rc4 \
+  -f mode=validate -f release_tag=V1.4.4-rc6 \
   -f expected_sha=REPLACE_WITH_VERIFIED_FULL_COMMIT_SHA
 ```
 

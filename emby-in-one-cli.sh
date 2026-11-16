@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 
 # ╔══════════════════════════════════════╗
-# ║   Emby In One 管理菜单 V1.4.4-rc5    ║
+# ║   Emby In One 管理菜单 V1.4.4-rc6    ║
 # ╚══════════════════════════════════════╝
 
 PROJECT_DIR="${EIO_PROJECT_DIR:-/opt/emby-in-one}"
-VERSION="1.4.4-rc5"
+VERSION="1.4.4-rc6"
 SERVICE_NAME="emby-in-one"
 GITHUB_REPO="ArizeSky/Emby-In-One"
 

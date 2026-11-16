@@ -1,6 +1,6 @@
 # Emby-In-One
 
-> **Current candidate: [V1.4.4-rc5 (Pre-release)](https://github.com/ArizeSky/Emby-In-One/releases/tag/V1.4.4-rc5) · Stable: V1.4.3**
+> **Current candidate: [V1.4.4-rc6 (Pre-release)](https://github.com/ArizeSky/Emby-In-One/releases/tag/V1.4.4-rc6) · Stable: V1.4.3**
 
 [![License: GPL v3](https://img.shields.io/github/license/ArizeSky/Emby-In-One?color=blue)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.23+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
@@ -78,7 +78,7 @@ Choose one route. For an existing deployment, check its directory and ports firs
 | **Method 3: Docker source build** | Code changes or custom image builds | Yes |
 | **Method 4: Run Go source** | Development and debugging | Yes |
 
-> **Version selection:** Stable: **V1.4.3**; candidate: **V1.4.4-rc5**. The binary installer defaults to the latest stable Release; select prereleases explicitly. See the [changelog](Update.md) for parental-control limitations.
+> **Version selection:** Stable: **V1.4.3**; candidate: **V1.4.4-rc6**. The binary installer defaults to the latest stable Release; select prereleases explicitly. See the [changelog](Update.md) for parental-control limitations.
 
 ### Method 1: Release Binary One-Click Install (Primary Recommendation)
 
@@ -89,10 +89,10 @@ curl -fsSL -o release-install.sh https://raw.githubusercontent.com/ArizeSky/Emby
 sudo bash release-install.sh
 ```
 
-To install or upgrade to rc5, select the candidate explicitly:
+To install or upgrade to rc6, select the candidate explicitly:
 
 ```bash
-sudo bash release-install.sh V1.4.4-rc5
+sudo bash release-install.sh V1.4.4-rc6
 ```
 
 The script initializes `/opt/emby-in-one/{config,data,log}`, generates a random administrator password, and installs a systemd service. Save the initial password shown in the terminal and follow the installation output to access the admin panel. Run `emby-in-one` to open the SSH management menu later.
@@ -101,7 +101,7 @@ The script initializes `/opt/emby-in-one/{config,data,log}`, generates a random 
 
 ### Method 2: Prebuilt Docker Image (No Local Compilation)
 
-**`ghcr.io/arizesky/emby-in-one:v1.4.4-rc5`** is published for **linux/amd64 and linux/arm64**. Docker selects the matching architecture automatically.
+**`ghcr.io/arizesky/emby-in-one:v1.4.4-rc6`** is published for **linux/amd64 and linux/arm64**. Docker selects the matching architecture automatically.
 
 Get the current repository's installation tools and explicitly select image mode:
 
@@ -111,7 +111,7 @@ cd Emby-In-One
 
 sudo bash install.sh \
   --mode image \
-  --image ghcr.io/arizesky/emby-in-one:v1.4.4-rc5
+  --image ghcr.io/arizesky/emby-in-one:v1.4.4-rc6
 ```
 
 This route only pulls the prebuilt image and **does not compile the project source**. The installer resolves and pins the image digest; subsequent updates stay on the image route.
@@ -562,7 +562,7 @@ An upstream can configure **multiple streaming lines** (`streamingUrls`, an orde
 >
 > Strict Web playback always remains proxied, even when native playback is configured as `redirect`, to preserve upstream identity and authorization boundaries; native/legacy modes are unchanged. Registered resources use opaque URLs and retain original signed query bytes. Unknown ownership, or private credentials that cannot be removed without breaking a signature, fails explicitly. Stop and encoding cleanup each require their own upstream confirmation. Beginning cleanup closes admission to new playback operations; failures allow only bounded cleanup retries. Disabling aggregation still permits cleanup with a live server grant. Page unload is best-effort, not guaranteed delivery; bounded server capacity and TTL provide reclamation.
 
-> **Emby client subtitle routing**: PlaybackInfo rewrites subtitle paths by segment and includes the owning virtual MediaSourceId, preventing `mediasource_<item ID>` from losing its source during replacement. Client-constructed URLs can select a source through MediaSourceId or PlaySessionId. Requests with multiple usable replicas and no identifiable source return an explicit error instead of guessing the primary upstream. Reopen playback after updating to refresh cached URLs.
+> **Emby client versions and subtitles**: Video, subtitles and session events stay bound to the selected physical item, including multiple versions on the same server. Verified historical aliases are folded in Continue Watching / Next Up; season and episode reads retain available results when a copy times out. Conflicting source IDs are rejected. Reopen playback after updating to refresh cached URLs.
 
 #### Passthrough Mode Principles
 
