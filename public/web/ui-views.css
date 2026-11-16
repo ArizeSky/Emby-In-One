@@ -664,10 +664,23 @@
 
 .eio-play-text-btn {
   width: auto;
-  padding: 0 12px;
+  height: 34px;
+  padding: 0 14px;
   border-radius: var(--r-pill);
-  font-size: 12px;
-  font-weight: 600;
+  border: 1px solid rgba(255, 255, 255, .14);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.eio-player .eio-play-title .eio-muted {
+  color: rgba(241, 245, 249, .72);
+}
+
+.eio-player .eio-inline-error {
+  color: #f8fafc;
+  background: rgba(248, 113, 113, .18);
+  border-color: rgba(248, 113, 113, .42);
 }
 
 .eio-play-overlay {

@@ -113,7 +113,7 @@
     emits: ['toggle', 'select', 'close'],
     template: `
       <div class="eio-menu-btn">
-        <button type="button" class="eio-play-btn" :aria-label="label"
+        <button type="button" class="eio-play-btn eio-play-text-btn" :aria-label="label"
                 :aria-expanded="open ? 'true' : 'false'" :aria-controls="menuId"
                 :disabled="disabled" @click="$emit('toggle')">
           <slot name="trigger">{{ label }}</slot>
