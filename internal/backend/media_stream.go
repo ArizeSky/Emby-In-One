@@ -184,7 +184,10 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 	// last-success fallback change cannot rename the client mid-stream; only the
 	// credential is re-read per hop from the current auth snapshot.
 	snapshot := client.resolveIdentitySnapshot(reqCtx, a.Identity, nil)
-	resp, err := client.StreamWithIdentity(r.Context(), reqCtx, upstreamPath, query, snapshot, reqHeaders)
+	// A HEAD probe is forwarded as HEAD (review B-2): the mux "GET" pattern also
+	// serves HEAD, and asking the upstream for GET made it stream the whole item
+	// only for net/http to discard the body.
+	resp, err := client.StreamMethodWithIdentity(r.Context(), reqCtx, r.Method, upstreamPath, query, snapshot, reqHeaders)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return // client disconnected or timed out — not a server error
@@ -309,6 +312,17 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 				return
 			}
 		}
+	}
+
+	// A HEAD probe asks only for the headers its GET would return, so it must not
+	// read the body: nothing is written to a HEAD response anyway (review B-2).
+	// The upstream already answered without a body; pass its headers through and
+	// stop before the manifest/segment rewriting below, which would treat the
+	// empty body as the media itself.
+	if r.Method == http.MethodHead {
+		copyStreamResponseHeaders(w, resp)
+		w.WriteHeader(resp.StatusCode)
+		return
 	}
 
 	contentType := resp.Header.Get("Content-Type")

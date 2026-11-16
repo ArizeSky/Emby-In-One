@@ -759,13 +759,27 @@ func (c *UpstreamClient) Stream(ctx context.Context, reqCtx *RequestContext, ide
 // the response, so the upstream sees one client identity for the whole fetch
 // instead of a captured value that may have moved in between.
 func (c *UpstreamClient) StreamWithIdentity(ctx context.Context, reqCtx *RequestContext, path string, params url.Values, snapshot identitySnapshot, extraHeaders ...http.Header) (*http.Response, error) {
+	return c.StreamMethodWithIdentity(ctx, reqCtx, http.MethodGet, path, params, snapshot, extraHeaders...)
+}
+
+// StreamMethodWithIdentity is StreamWithIdentity with the upstream method made
+// explicit, for the one inbound method that must not be rewritten: a client HEAD
+// probe. Go's ServeMux serves "GET /Videos/{itemId}/..." for HEAD too, and
+// proxying that probe as a GET made the upstream stream the whole item for a
+// response body net/http then discards. Only GET and HEAD reach this helper —
+// the stream routes are GET patterns — and every other method keeps the
+// historical GET behaviour.
+func (c *UpstreamClient) StreamMethodWithIdentity(ctx context.Context, reqCtx *RequestContext, method, path string, params url.Values, snapshot identitySnapshot, extraHeaders ...http.Header) (*http.Response, error) {
 	headers := cloneHeader(snapshot.Headers)
 	// Transport headers are merged through the public allow-list: a Range or
 	// Accept header may never replace the identity fields of the snapshot.
 	for _, extra := range extraHeaders {
 		mergePublicOutboundHeaders(headers, extra)
 	}
-	return c.doRequest(ctx, reqCtx, http.MethodGet, path, params, nil, headers, true)
+	if method != http.MethodHead {
+		method = http.MethodGet
+	}
+	return c.doRequest(ctx, reqCtx, method, path, params, nil, headers, true)
 }
 
 // resolveStreamRedirectTarget classifies a 3xx the upstream answered on a stream

@@ -192,6 +192,12 @@ func (a *App) parentalResponseReady(w http.ResponseWriter, r *http.Request, payl
 	allowed, unconfirmed := s.allowed, s.unconfirmed
 	s.mu.Unlock()
 	if unconfirmed == 0 {
+		// A payload whose total could not be confirmed already carries the
+		// body-level mark (see parentalFilterServerPayloadItems). Promote it to
+		// the full shared contract, header included, instead of dropping it.
+		if m, ok := payload.(map[string]any); ok && m["EioIncompleteResults"] == true {
+			markIncompleteResults(w, m)
+		}
 		return true
 	}
 	if allowed == 0 {
@@ -215,21 +221,57 @@ func (a *App) writeParentalItemsResponse(w http.ResponseWriter, r *http.Request,
 	}
 }
 
+// parentalFilterServerPayloadItems filters every item list a single-upstream
+// payload carries (Similar, ThemeMedia) and marks the response when a total it
+// reports could not be confirmed.
 func (a *App) parentalFilterServerPayloadItems(r *http.Request, client *UpstreamClient, payload map[string]any) {
+	if a.filterServerPayloadItems(r, client, payload) {
+		// The shared incomplete-results contract lives on a map body plus its
+		// header. The header needs the ResponseWriter the caller owns, so only
+		// the body mark can be set here; parentalResponseReady promotes it to
+		// the header before the body is written.
+		payload["EioIncompleteResults"] = true
+	}
+}
+
+// filterServerPayloadItems filters the item lists of one payload and reports
+// whether any total it reports is unconfirmed.
+func (a *App) filterServerPayloadItems(r *http.Request, client *UpstreamClient, payload map[string]any) bool {
+	partial := false
 	for _, key := range []string{"Items", "SearchHints"} {
-		if raw, ok := payload[key].([]any); ok {
-			kept := a.parentalFilterServerItems(r, client, asItems(map[string]any{"Items": raw}))
-			payload[key] = toAnySlice(kept)
-			if a.parentalSessionFor(r).restricted() {
-				payload["TotalRecordCount"] = len(kept)
-			}
+		raw, ok := payload[key].([]any)
+		if !ok {
+			continue
 		}
+		kept := a.parentalFilterServerItems(r, client, asItems(map[string]any{"Items": raw}))
+		payload[key] = toAnySlice(kept)
+		if !a.parentalSessionFor(r).restricted() {
+			continue
+		}
+		upstreamTotal, hasTotal := numericInt(payload["TotalRecordCount"])
+		if hasTotal && upstreamTotal <= len(raw) {
+			// The page carried the whole candidate set, so the number of kept
+			// items is exactly what this user may see.
+			payload["TotalRecordCount"] = len(kept)
+			continue
+		}
+		// One page of a larger candidate set, or a page that carried no total at
+		// all. Writing len(kept) here presented the page length as the library
+		// total (review C-3), which is exactly the partial-candidate-set-to-
+		// exact-total conversion AGENTS.md forbids. The page cannot tell how
+		// many of the remaining candidates are visible, so the upstream's own
+		// value — never one derived from this page — is kept (an absent total
+		// stays absent), and the total is reported as unconfirmed.
+		partial = true
 	}
 	for _, key := range []string{"ThemeVideosResult", "ThemeSongsResult", "SoundtrackSongsResult"} {
 		if nested, ok := payload[key].(map[string]any); ok {
-			a.parentalFilterServerPayloadItems(r, client, nested)
+			if a.filterServerPayloadItems(r, client, nested) {
+				partial = true
+			}
 		}
 	}
+	return partial
 }
 
 func (a *App) parentalDetailAllowed(w http.ResponseWriter, r *http.Request, client *UpstreamClient, originalID string) bool {

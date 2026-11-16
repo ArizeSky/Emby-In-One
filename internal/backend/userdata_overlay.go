@@ -181,6 +181,15 @@ func rebuildUserDataBlock(block map[string]any, userID string, record *WatchProg
 		rebuilt["PlayCount"] = int64(0)
 	}
 	rebuilt["PlayedPercentage"] = durationPercentage(positionTicks, runtimeTicks, played)
+	// UnplayedItemCount is a recursive count: for a Series it is the number of
+	// episodes this viewer has not watched. The proxy cannot answer it. The local
+	// watch store records only the items the user touched, so it holds no episode
+	// inventory to subtract from; the two other sources are upstream's
+	// RecursiveUnplayedItemCount (the shared account's watch state, which this
+	// rebuild exists to strip) and one upstream query per Series (an N+1 read on
+	// every list). Until a real inventory exists the clean default is the honest
+	// value, so an unwatched episode count stays 0 rather than becoming a guess
+	// (review C-2).
 	rebuilt["UnplayedItemCount"] = int64(0)
 	if stamp := lastPlayedUTC(lastPlayed); !stamp.IsZero() {
 		rebuilt["LastPlayedDate"] = stamp.Format(embyDateTimeLayout)

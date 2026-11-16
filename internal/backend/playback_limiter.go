@@ -293,23 +293,42 @@ func (l *PlaybackLimiter) TryReserve(userID, serverID, itemID string, maxConcurr
 }
 
 // TryStart is the legacy stream-path entry point. It keeps the historical
-// bool-only contract for per-resource stream requests: like EnsureStreamSlot it
-// never bumps the version of an existing unit, so repeated segments cannot
-// invalidate the Started claim.
+// bool-only contract: like EnsureStreamSlot it never bumps the version of an
+// existing unit, so repeated requests cannot invalidate a Started claim.
+//
+// No production path calls it any more (review B-3): per-resource stream
+// requests reach the limiter through switchPlaybackSlot — on a cross-server
+// switch, and when a strict request activates a pending candidate — never
+// through this helper. It is kept together with its test coverage as the
+// historical bool-only contract, not as the live entry point.
 func (l *PlaybackLimiter) TryStart(userID string, serverID string, itemID string, maxConcurrent int) bool {
 	_, ok := l.EnsureStreamSlot(userID, serverID, itemID, maxConcurrent, playbackSessionIdentity{})
 	return ok
 }
 
-// EnsureStreamSlot registers or touches the unit used by a per-resource stream
-// request. It returns the unit's version before this request (0 when no unit
-// existed) and whether the request is allowed. It must be idempotent: HLS and
-// direct streams call it for every segment, range request and subtitle fetch.
+// EnsureStreamSlot registers or touches the unit of the server a request is
+// about to stream from. It returns the unit's version before this request (0
+// when no unit existed) and whether the request is allowed.
 //
-// A request for a different item than the unit currently holds starts a new
-// playback attempt and therefore bumps the version and drops the old claim;
-// otherwise the version and claim are kept so a Started claim survives
-// repeated segment requests.
+// Real call sites (review B-3): a stream request that switches to another
+// upstream server (media_stream.go switchPlaybackSlot) and the first strict
+// request that activates a pending candidate (playback_candidate.go). A request
+// served by the same server as the current unit — every HLS segment, range
+// request and subtitle fetch — does not call it at all, so those requests
+// neither refresh nor release the unit.
+//
+// The heartbeat therefore comes from the Sessions events
+// (ClaimStarted/TouchProgress/StoppedRelease) and from the PlaybackInfo
+// reservation. A client that sends no Progress event keeps its slot for
+// playbackHeartbeatTimeout (3 minutes) after its last event and then loses it;
+// that is the documented boundary of this design, not a refresh this function
+// performs.
+//
+// It must be idempotent: a cross-server switch can repeat for every request of
+// that source. A request for a different item than the unit currently holds
+// starts a new playback attempt and therefore bumps the version and drops the
+// old claim; otherwise the version and claim are kept so a Started claim
+// survives.
 func (l *PlaybackLimiter) EnsureStreamSlot(userID string, serverID string, itemID string, maxConcurrent int, identity playbackSessionIdentity) (previousVersion uint64, ok bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

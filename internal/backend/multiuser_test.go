@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -350,6 +351,72 @@ func TestMultiUserDuplicateUsernameRejected(t *testing.T) {
 			map[string]any{"username": "admin", "password": "x1234567"}, adminToken)
 		if rr.Code != http.StatusConflict {
 			t.Fatalf("admin-name create: status=%d, want 409", rr.Code)
+		}
+	})
+}
+
+// TestMultiUserLoginBoundsSubmittedCredentials covers review S-4: the password
+// ceiling was only enforced where a password is set, while the unauthenticated
+// login handler handed whatever the body carried to scrypt. An oversized
+// credential must be refused exactly like a wrong password, and a credential at
+// the ceiling must keep working.
+func TestMultiUserLoginBoundsSubmittedCredentials(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok-a", "User": map[string]any{"Id": "user-a"}})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	withTempAppConfig(t, singleUpstreamConfig(srv.URL), func(app *App, handler http.Handler) {
+		if app.UserStore == nil {
+			t.Fatal("user store unavailable")
+		}
+		// The store accepts any password (the admin API is what enforces the
+		// ceiling), so this account proves the login path itself refuses it.
+		oversized := strings.Repeat("p", maxPasswordLength+1)
+		if _, err := app.UserStore.Create("longpw", oversized, nil); err != nil {
+			t.Fatalf("create user with an oversized password: %v", err)
+		}
+		boundary := strings.Repeat("q", maxPasswordLength)
+		if _, err := app.UserStore.Create("boundary", boundary, nil); err != nil {
+			t.Fatalf("create user at the password ceiling: %v", err)
+		}
+
+		oversizedAnswer := doAuthJSON(t, handler, http.MethodPost, "/Users/AuthenticateByName",
+			map[string]any{"Username": "longpw", "Pw": oversized}, "")
+		if oversizedAnswer.Code != http.StatusUnauthorized {
+			t.Fatalf("oversized password status = %d, want 401; body=%s",
+				oversizedAnswer.Code, oversizedAnswer.Body.String())
+		}
+		wrongAnswer := doAuthJSON(t, handler, http.MethodPost, "/Users/AuthenticateByName",
+			map[string]any{"Username": "longpw", "Pw": "definitely-wrong"}, "")
+		if wrongAnswer.Code != http.StatusUnauthorized {
+			t.Fatalf("wrong password status = %d, want 401", wrongAnswer.Code)
+		}
+		if oversizedAnswer.Body.String() != wrongAnswer.Body.String() {
+			t.Fatalf("oversized password answered %q, wrong password answered %q; the length policy must not be disclosed",
+				oversizedAnswer.Body.String(), wrongAnswer.Body.String())
+		}
+		if strings.Contains(strings.ToLower(oversizedAnswer.Body.String()), "length") ||
+			strings.Contains(oversizedAnswer.Body.String(), "长度") {
+			t.Fatalf("rejection mentions a length policy: %s", oversizedAnswer.Body.String())
+		}
+
+		// The ceiling itself is an ordinary credential.
+		if token := loginTokenAs(t, handler, "boundary", boundary); token == "" {
+			t.Fatal("a password at the ceiling must still log in")
+		}
+
+		// The account name has its own ceiling and the same indistinguishable answer.
+		oversizedUsername := strings.Repeat("u", maxLoginUsernameLength+1)
+		nameAnswer := doAuthJSON(t, handler, http.MethodPost, "/Users/AuthenticateByName",
+			map[string]any{"Username": oversizedUsername, "Pw": "whatever-password"}, "")
+		if nameAnswer.Code != http.StatusUnauthorized || nameAnswer.Body.String() != wrongAnswer.Body.String() {
+			t.Fatalf("oversized username status=%d body=%q, want the wrong-password answer",
+				nameAnswer.Code, nameAnswer.Body.String())
 		}
 	})
 }

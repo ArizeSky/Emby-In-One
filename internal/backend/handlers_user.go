@@ -179,6 +179,14 @@ func (a *App) uaLibraryDiagnosticState() (int, uint64) {
 	return len(snapshot.Resident), revision
 }
 
+// maxLoginUsernameLength bounds the account name one unauthenticated login may
+// submit. The administrator name is limited to 50 characters where it is set
+// (handlers_admin.go) and the panel creates every other account by hand, so this
+// ceiling is far above any stored name. It exists only so the login path has no
+// unbounded input next to the password ceiling below, not as a new account-name
+// policy.
+const maxLoginUsernameLength = 256
+
 func (a *App) handleAuthenticateByName(w http.ResponseWriter, r *http.Request) {
 	ip := clientIP(r, a.ConfigStore.Snapshot().Server.TrustProxy)
 	source := loginIdentitySourceFor(r)
@@ -211,6 +219,20 @@ func (a *App) handleAuthenticateByName(w http.ResponseWriter, r *http.Request) {
 	password := body.Pw
 	if password == "" {
 		password = body.Password
+	}
+	// The password ceiling is enforced where a password is set (maxPasswordLength
+	// in admin_validation.go), but this handler is unauthenticated and used to
+	// hand the raw body value straight to scrypt: with a 2 MB body limit one
+	// request could ask for far more hashing work than any stored credential.
+	// Apply the same ceiling here, before any hashing, plus the account-name
+	// ceiling above. Both only reject values no stored credential can have, so
+	// every normal login path is unchanged. The rejection is deliberately
+	// indistinguishable from a wrong password — same status, same body, same
+	// limiter accounting — so the length policy itself is not disclosed, and the
+	// submitted password is never logged.
+	if len(password) > maxPasswordLength || len(body.Username) > maxLoginUsernameLength {
+		a.rejectInvalidLogin(w, source, ip)
+		return
 	}
 	a.logLoginEvent("info", "Login attempt", source, loginTargetLocalProxy, ip, "")
 	if a.Logger != nil {
@@ -274,6 +296,13 @@ func (a *App) handleAuthenticateByName(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 3. No match
+	a.rejectInvalidLogin(w, source, ip)
+}
+
+// rejectInvalidLogin answers an attempt that must look like a wrong password:
+// the identical 401 body, the same failure accounting and the same log line. It
+// never receives the submitted password, so nothing here can log it.
+func (a *App) rejectInvalidLogin(w http.ResponseWriter, source loginIdentitySource, ip string) {
 	a.loginLimiter.recordFailure(ip)
 	a.logLoginEvent("warn", "Login failed", source, loginTargetLocalProxy, ip, loginCodeInvalidCredentials)
 	writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "Invalid username or password"})
