@@ -90,6 +90,9 @@ createApp({
     navigateTo(id) { this.currentPage = id; this.showSidebar = false; },
     async api(path, opts = {}) {
       const t = localStorage.getItem('eio_admin_token');
+      // skipAuthLogout：登出接口自身返回 401（令牌已失效/已被吊销）时不能再走一遍
+      // 登出流程，否则 logout() → api() → logout() 会无限递归。
+      const { skipAuthLogout, ...init } = opts;
       // 合并调用方 headers（主题上传的 application/zip 与 If-Match 需要它们）：
       // 默认仍是 JSON，但 Content-Type 可由调用方指定；X-Emby-Token 始终使用
       // localStorage 中的管理令牌，绝不能被 opts 覆盖或遗漏。
@@ -101,15 +104,17 @@ createApp({
       }
       if (!Object.keys(h).some(key => key.toLowerCase() === 'content-type')) h['Content-Type'] = 'application/json';
       if(t) h['X-Emby-Token'] = t;
-      const r = await fetch(path, { ...opts, headers: h });
+      const r = await fetch(path, { ...init, headers: h });
       if (!r.ok) {
         let data = {};
         try { data = await r.json(); } catch(e) {}
         // 401 只有在“发出请求的令牌仍是当前令牌、且请求没有被取消”时才登出：
         // 旧令牌的延迟 401 不能把刚登录的新会话踢下线（主题模块的 generation
         // 守卫管不到这一层）。无论是否登出，401 错误照旧抛给调用者，不吞掉。
-        if (r.status === 401 && t && localStorage.getItem('eio_admin_token') === t
-            && !(opts.signal && opts.signal.aborted)) this.logout();
+        // 走 forceLogout 而不是 logout：令牌已被服务端拒绝，再调登出接口必然又
+        // 401，本地清理加提示就够了。
+        if (r.status === 401 && !skipAuthLogout && t && localStorage.getItem('eio_admin_token') === t
+            && !(opts.signal && opts.signal.aborted)) this.forceLogout('登录已过期，请重新登录');
         const message = data && (data.error || data.message);
         const err = new Error(message || ('HTTP ' + r.status));
         err.status = r.status; err.data = data;
@@ -133,7 +138,25 @@ createApp({
       try { await this.api('/admin/api/status'); } catch(e) { localStorage.removeItem('eio_admin_token'); this.loginError = '需要管理员权限'; return; }
       this.isLoggedIn = true; this.refresh(); this.refreshClientInfo();
     } catch(e) { this.loginError = '用户名或密码错误'; } },
-    logout() { this.stopUAReconnectPoll(); this.closeActivity(); this.themeReset(); this.uaRequestID++; this.uaLoadedOnce = false; this.uaLoading = false; this.uaError = ''; this.uaRecent = []; this.uaResident = []; this.uaServers = []; this.isLoggedIn = false; localStorage.removeItem('eio_admin_token'); },
+    // 只做本地清理：退出登录、401 过期、改密后强制重登都汇到这里，保证下一次
+    // 会话拿不到上一个管理员的任何状态。
+    clearSession() { this.stopUAReconnectPoll(); this.closeActivity(); this.themeReset(); this.uaRequestID++; this.uaLoadedOnce = false; this.uaLoading = false; this.uaError = ''; this.uaRecent = []; this.uaResident = []; this.uaServers = []; this.isLoggedIn = false; this.saveSuccess = false; this.loginError = ''; localStorage.removeItem('eio_admin_token'); },
+    // 会话已经不可用（401）或已被服务端吊销（改密）：不碰登出接口，只清本地
+    // 并回到登录页，用面板现有的 alert 告知原因。
+    forceLogout(message) { this.clearSession(); if (message) alert(message); },
+    // 主动退出登录：令牌永不过期，只能靠这个接口吊销。必须先发出吊销请求
+    // （此时 localStorage 里还有令牌，请求头才带得上它）再清本地会话：
+    // 界面不等网络，吊销慢或挂起也不会把人卡在“已登录”界面上，而吊销失败
+    // （离线、令牌已失效）也不影响退出结果。_logoutInFlight 挡重复点击，
+    // skipAuthLogout 挡登出请求自身 401 引起的递归。
+    async logout() {
+      if (this._logoutInFlight) return;
+      this._logoutInFlight = true;
+      const revoke = localStorage.getItem('eio_admin_token') ? this.api('/admin/api/logout', { method: 'POST', skipAuthLogout: true }) : null;
+      this.clearSession();
+      this._logoutInFlight = false;
+      try { if (revoke) await revoke; } catch (e) { /* 吊销失败只影响服务端令牌，本地会话已清理 */ }
+    },
     async copyClientUA() {
       if (!this.clientInfo || !this.clientInfo.userAgent) return;
       try { await navigator.clipboard.writeText(this.clientInfo.userAgent); alert('UA 已复制到剪贴板'); } catch(e) {}
@@ -188,9 +211,12 @@ createApp({
       if (passwordChanged && (this.settings.adminPassword.length < 8 || this.settings.adminPassword.length > 128)) { alert('密码长度必须介于 8 和 128 之间'); return; }
       try {
         const res = await this.api('/admin/api/settings', { method:'PUT', body:JSON.stringify(this.settings) });
-        this.saveSuccess = true;
         this.adminUsernameOriginal = this.settings.adminUsername || this.adminUsernameOriginal;
         this.settings.adminPassword = ''; this.settings.currentPassword = '';
+        // 改密会吊销包括本次会话在内的全部令牌，下一个请求必然 401：保存成功
+        // 后立刻回登录页，而不是先显示“保存成功”再静默失效。
+        if (passwordChanged) { this.forceLogout('密码已修改，请使用新密码重新登录'); return; }
+        this.saveSuccess = true;
         setTimeout(()=>this.saveSuccess=false,3000);
       } catch(e) { alert('保存失败：' + (e.message || '未知错误')); }
     },

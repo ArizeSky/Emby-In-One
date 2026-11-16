@@ -15,19 +15,25 @@ const { makeStorage } = require('./web-ui-harness.cjs');
 
 function adminHarness(options = {}) {
   const seen = [];
+  // Session tests need the user-facing prompts, the scheduled resets (so the
+  // test process is not kept alive by the "保存成功" badge) and the raw fetch
+  // init (an internal api() option must never reach the network layer).
+  const alerts = [];
+  const timers = [];
   const reply = options.reply || (() => ({}));
   let appOptions;
 
   const context = {
     console, Math, JSON, Promise, URL, AbortController, DOMException,
-    setTimeout, clearTimeout, setInterval, clearInterval,
+    setTimeout: (fn, ms) => { const id = setTimeout(fn, ms); timers.push(id); return id; },
+    clearTimeout, setInterval, clearInterval,
     localStorage: makeStorage({ eio_admin_token: 'admin-token' }),
     lucide: { createIcons() {} },
-    alert() {}, confirm() { return true; },
+    alert(message) { alerts.push(String(message)); }, confirm() { return true; },
     navigator: {},
     document: { createElement: () => ({ click() {}, style: {} }) },
     fetch: (url, opts) => new Promise((resolve, reject) => {
-      seen.push({ url: String(url), signal: opts && opts.signal, method: opts && opts.method, body: opts && opts.body, headers: opts && opts.headers });
+      seen.push({ url: String(url), init: opts, signal: opts && opts.signal, method: opts && opts.method, body: opts && opts.body, headers: opts && opts.headers });
       const signal = opts && opts.signal;
       // Mirror the browser: an aborted signal rejects the request with an
       // AbortError, before or after it was issued.
@@ -37,6 +43,7 @@ function adminHarness(options = {}) {
         signal.addEventListener('abort', onAbort);
       }
       const result = reply(String(url), opts);
+      if (result && result.__networkError) { reject(new TypeError('Failed to fetch')); return; }
       if (result && result.__delay) return; // only an abort settles a delayed reply
       const status = result && result.__status ? result.__status : 200;
       const payload = result && Object.prototype.hasOwnProperty.call(result, '__body') ? result.__body : result;
@@ -72,7 +79,7 @@ function adminHarness(options = {}) {
   }
   vm2.$nextTick = fn => Promise.resolve().then(() => fn && fn());
   vm2.$refs = {};
-  return { vm: vm2, options: appOptions, seen, context };
+  return { vm: vm2, options: appOptions, seen, alerts, timers, context };
 }
 
 test('page switch aborts the in-flight refresh', async () => {
@@ -699,6 +706,172 @@ test('a 401 on the current token still ends the session and clears theme and act
   assert.strictEqual(vm.activityDialog.open, false);
   assert.strictEqual(vm.activityDialog.dto, null);
 });
+
+// --- Session termination: revoke on logout, forced re-login ----------------
+// The admin token never expires by itself: only POST /admin/api/logout (or a
+// password change, which revokes every token) makes it unusable. Logout must
+// therefore call that endpoint, while an already-rejected token (401) and a
+// password change must only drop the local session and return to the login view.
+
+test('logout revokes the stored token exactly once and leaves the panel immediately', async () => {
+  const h = adminHarness({ reply: () => ({ success: true }) });
+  const vm = h.vm;
+  vm.isLoggedIn = true;
+  vm.themeAdmin.themes = [{ id: 'aurora', name: 'Aurora' }];
+  vm.themeAdmin.loaded = true;
+
+  const pending = vm.logout();
+  // The login view must not wait on the network round-trip.
+  assert.strictEqual(vm.isLoggedIn, false, 'logout did not return to the login view');
+  assert.strictEqual(h.context.localStorage.getItem('eio_admin_token'), null, 'the local token survived logout');
+  await pending;
+
+  const revokes = h.seen.filter(call => call.url === '/admin/api/logout');
+  assert.strictEqual(revokes.length, 1, 'logout must revoke the token exactly once');
+  assert.strictEqual(revokes[0].method, 'POST');
+  assert.strictEqual(revokes[0].headers['X-Emby-Token'], 'admin-token',
+    'the revoke request must carry the session token');
+  assert.ok(!('skipAuthLogout' in (revokes[0].init || {})),
+    'the internal skipAuthLogout option leaked into the fetch init');
+  assert.deepStrictEqual(h.alerts, [], 'an explicit logout must not raise a prompt');
+  assert.strictEqual(vm.themeAdmin.themes.length, 0, 'the previous admin theme list must not survive logout');
+});
+
+test('a failed revoke still logs out and reports nothing', async () => {
+  const h = adminHarness({ reply: () => ({ __status: 500, __body: { error: 'boom' } }) });
+  const vm = h.vm;
+  vm.isLoggedIn = true;
+
+  await vm.logout();
+
+  assert.strictEqual(vm.isLoggedIn, false, 'a failed revoke must not keep the panel logged in');
+  assert.strictEqual(h.context.localStorage.getItem('eio_admin_token'), null);
+  assert.strictEqual(h.seen.filter(call => call.url === '/admin/api/logout').length, 1);
+  assert.deepStrictEqual(h.alerts, [], 'a failed revoke is not a user-facing error');
+});
+
+test('a network error on the revoke still logs out', async () => {
+  const h = adminHarness({ reply: () => ({ __networkError: true }) });
+  const vm = h.vm;
+  vm.isLoggedIn = true;
+
+  await assert.doesNotReject(vm.logout(), 'an offline revoke must not break the logout flow');
+  assert.strictEqual(vm.isLoggedIn, false, 'an offline logout must still leave the panel');
+  assert.strictEqual(h.context.localStorage.getItem('eio_admin_token'), null);
+  assert.deepStrictEqual(h.alerts, []);
+});
+
+test('a 401 from the revoke request must not re-enter logout', async () => {
+  const h = adminHarness({ reply: () => ({ __status: 401, __body: { error: 'unauthorized' } }) });
+  const vm = h.vm;
+  vm.isLoggedIn = true;
+
+  await vm.logout();
+  await new Promise(resolve => setTimeout(resolve, 0));
+
+  assert.strictEqual(h.seen.filter(call => call.url === '/admin/api/logout').length, 1,
+    'the revoke 401 re-entered the logout path (recursion)');
+  assert.deepStrictEqual(h.alerts, [], 'the revoke 401 must not be reported as an expired session');
+  assert.strictEqual(vm.isLoggedIn, false);
+  assert.strictEqual(h.context.localStorage.getItem('eio_admin_token'), null);
+});
+
+test('a 401 on a normal request force-logs-out without calling the revoke API', async () => {
+  const h = adminHarness({ reply: () => ({ __status: 401, __body: { error: 'unauthorized' } }) });
+  const vm = h.vm;
+  vm.isLoggedIn = true;
+
+  await assert.rejects(vm.api('/admin/api/themes'), error => error.status === 401);
+
+  assert.strictEqual(vm.isLoggedIn, false, 'a 401 must return to the login view');
+  assert.strictEqual(h.context.localStorage.getItem('eio_admin_token'), null);
+  assert.deepStrictEqual(h.alerts, ['登录已过期，请重新登录']);
+  assert.strictEqual(h.seen.filter(call => call.url === '/admin/api/logout').length, 0,
+    'an already rejected token must not be sent to the revoke endpoint');
+});
+
+test('concurrent 401s raise the expiry prompt once', async () => {
+  const h = adminHarness({ reply: () => ({ __status: 401, __body: { error: 'unauthorized' } }) });
+  const vm = h.vm;
+  vm.isLoggedIn = true;
+
+  const settled = await Promise.allSettled([
+    vm.api('/admin/api/status'),
+    vm.api('/admin/api/upstream'),
+    vm.api('/admin/api/logs'),
+  ]);
+
+  assert.ok(settled.every(result => result.status === 'rejected' && result.reason.status === 401),
+    'every 401 must still reach its caller');
+  assert.deepStrictEqual(h.alerts, ['登录已过期，请重新登录'], 'the expiry prompt must not repeat per request');
+});
+
+test('changing the admin password forces a new login instead of a save badge', async () => {
+  const h = adminHarness({ reply: url => url.includes('/admin/api/settings') ? { success: true } : {} });
+  const vm = h.vm;
+  vm.settingsLoadedOnce = true;
+  vm.settingsLoadState = 'loaded';
+  vm.isLoggedIn = true;
+  vm.settings.adminPassword = 'newpassword123';
+  vm.settings.currentPassword = 'currentpass';
+
+  await vm.saveSettings();
+
+  assert.ok(h.seen.some(call => call.method === 'PUT' && call.url === '/admin/api/settings'),
+    'the save was never issued');
+  assert.strictEqual(h.context.localStorage.getItem('eio_admin_token'), null,
+    'a password change revokes every token, so the local one must go too');
+  assert.strictEqual(vm.isLoggedIn, false, 'a password change must return to the login view');
+  assert.strictEqual(vm.saveSuccess, false, 'the save badge must not appear for an already dead session');
+  assert.deepStrictEqual(h.alerts, ['密码已修改，请使用新密码重新登录']);
+  assert.strictEqual(vm.settings.adminPassword, '', 'the new password must not linger in the form');
+  assert.strictEqual(h.seen.filter(call => call.url === '/admin/api/logout').length, 0,
+    'the server already revoked every token: no second revoke round-trip');
+});
+
+test('saving settings without a new password keeps the session and shows the badge', async () => {
+  const h = adminHarness({ reply: url => url.includes('/admin/api/settings') ? { success: true } : {} });
+  const vm = h.vm;
+  vm.settingsLoadedOnce = true;
+  vm.settingsLoadState = 'loaded';
+  vm.isLoggedIn = true;
+  vm.settings.serverName = 'Renamed';
+
+  try {
+    await vm.saveSettings();
+
+    assert.strictEqual(h.context.localStorage.getItem('eio_admin_token'), 'admin-token',
+      'a plain save must keep the session token');
+    assert.strictEqual(vm.isLoggedIn, true);
+    assert.strictEqual(vm.saveSuccess, true, 'a plain save still reports success');
+    assert.deepStrictEqual(h.alerts, []);
+  } finally {
+    // The badge schedules a 3 s reset; drop it so the runner is not kept alive.
+    for (const id of h.timers) clearTimeout(id);
+  }
+});
+
+const rejectedPasswordChange = { 403: '当前密码不正确', 400: '密码长度必须介于 8 和 128 之间' };
+for (const status of [403, 400]) {
+  test(`a rejected password change (HTTP ${status}) keeps the session and reports the save error`, async () => {
+    const h = adminHarness({ reply: url => url.includes('/admin/api/settings')
+      ? { __status: status, __body: { error: rejectedPasswordChange[status] } } : {} });
+    const vm = h.vm;
+    vm.settingsLoadedOnce = true;
+    vm.settingsLoadState = 'loaded';
+    vm.isLoggedIn = true;
+    vm.settings.adminPassword = 'newpassword123';
+    vm.settings.currentPassword = 'wrong';
+
+    await vm.saveSettings();
+
+    assert.strictEqual(h.context.localStorage.getItem('eio_admin_token'), 'admin-token',
+      'a rejected save must not end the session');
+    assert.strictEqual(vm.isLoggedIn, true);
+    assert.deepStrictEqual(h.alerts, ['保存失败：' + rejectedPasswordChange[status]]);
+    assert.strictEqual(h.seen.filter(call => call.url === '/admin/api/logout').length, 0);
+  });
+}
 
 test('leaving the themes page aborts its refresh and closes dialog/preview', async () => {
   const h = adminHarness({ reply: () => ({ __delay: true }) });
