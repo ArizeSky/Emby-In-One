@@ -671,6 +671,112 @@ body.eio-web :focus-visible {
   white-space: nowrap;
 }
 
+.eio-lib-head {
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.eio-lib-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.eio-row-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 6px;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--t2);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  vertical-align: middle;
+}
+
+.eio-lib-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.eio-lib-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  max-width: 100%;
+  scrollbar-width: none;
+}
+
+.eio-lib-tabs::-webkit-scrollbar { display: none; }
+
+.eio-lib-tab {
+  flex: none;
+  padding: 5px 12px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--t2);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--dur-micro) var(--ease), color var(--dur-micro) var(--ease),
+    border-color var(--dur-micro) var(--ease);
+}
+
+.eio-lib-tab:hover {
+  color: var(--t1);
+  background: var(--surface-3);
+}
+
+.eio-lib-tab.active {
+  background: var(--ac);
+  border-color: transparent;
+  color: var(--ac-on);
+}
+
+.eio-row-toggle {
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  flex: none;
+}
+
+.eio-lib-scroll-track {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 4px 2px 8px;
+  scroll-behavior: smooth;
+  scroll-snap-type: x proximity;
+  scrollbar-width: none;
+}
+
+.eio-lib-scroll-track::-webkit-scrollbar { display: none; }
+
+.eio-lib-scroll-track .eio-lib-chip {
+  flex: 0 0 auto;
+  max-width: 230px;
+  scroll-snap-align: start;
+}
+
+.eio-lib-scroll-wrap .eio-scroll-nav {
+  top: 50%;
+  width: 32px;
+  height: 32px;
+}
+
 /* ---- rows & grids ---- */
 .eio-row-head {
   display: flex;
@@ -1147,7 +1253,8 @@ body.eio-web :focus-visible {
   .eio-card:focus-within {
     transform: none;
   }
-  .eio-grid.eio-row-scroll {
+  .eio-grid.eio-row-scroll,
+  .eio-lib-scroll-track {
     scroll-behavior: auto;
   }
 }

@@ -7,10 +7,10 @@
 <script src="/web/web/theme-boot.js?v=v1.4.4-rc5"></script>
 <link rel="stylesheet" href="/web/vendor/inter.css?v=v1.4.4-rc5">
 <link rel="stylesheet" href="/web/vendor/tailwind.css?v=v1.4.4-rc5">
-<link rel="stylesheet" href="/web/web/ui.css?v=v1.4.4-rc5-cinema10">
-<link rel="stylesheet" href="/web/web/ui-views.css?v=v1.4.4-rc5-cinema10">
-<link rel="stylesheet" href="/web/web/home-library-rows.css?v=v1.4.4-rc5-cinema10">
-<link rel="stylesheet" href="/web/web/player-progress.css?v=v1.4.4-rc5-cinema10">
+<link rel="stylesheet" href="/web/web/ui.css?v=v1.4.4-rc5-cinema11">
+<link rel="stylesheet" href="/web/web/ui-views.css?v=v1.4.4-rc5-cinema11">
+<link rel="stylesheet" href="/web/web/home-library-rows.css?v=v1.4.4-rc5-cinema11">
+<link rel="stylesheet" href="/web/web/player-progress.css?v=v1.4.4-rc5-cinema11">
 </head>
 <body class="eio-web font-sans">
 <div id="app" v-cloak>
@@ -165,18 +165,36 @@
         </section>
 
         <section class="eio-section">
-          <div class="eio-row-head"><h2 class="eio-row-title">媒体库</h2></div>
+          <div class="eio-row-head eio-lib-head">
+            <div class="eio-lib-title-wrap">
+              <h2 class="eio-row-title">媒体库</h2>
+              <span v-if="libraries.length" class="eio-row-count">{{ filteredLibraries.length }}</span>
+            </div>
+            <div v-if="libraries.length" class="eio-lib-controls">
+              <div v-if="libraryServers.length > 1" class="eio-lib-tabs" role="tablist" aria-label="按服务器筛选媒体库">
+                <button type="button" class="eio-lib-tab" :class="{ active: libServerFilter==='' }" @click="libServerFilter=''">全部</button>
+                <button v-for="srv in libraryServers" :key="srv" type="button" class="eio-lib-tab" :class="{ active: libServerFilter===srv }" @click="libServerFilter=srv">{{ srv }}</button>
+              </div>
+              <button type="button" class="eio-row-more eio-row-toggle" @click="libExpanded=!libExpanded">{{ libExpanded ? '收起' : '展开全部' }}</button>
+            </div>
+          </div>
           <div v-if="home.viewsLoading" class="eio-lib-chips" aria-hidden="true">
             <div v-for="n in 8" :key="n" class="eio-skeleton eio-lib-chip-skeleton"></div>
           </div>
           <div v-else-if="home.viewsError" class="eio-inline-error"><span>{{ home.viewsError }}</span><button class="eio-btn eio-btn-sm" @click="loadHome()">重试</button></div>
           <div v-else-if="!libraries.length" class="eio-state"><div class="eio-state-msg">没有可用的媒体库</div></div>
-          <div v-else class="eio-lib-chips">
-            <button v-for="lib in libraries" :key="lib.Id" class="eio-lib-chip" @click="openLibrary(lib.Id)">
+          <div v-else-if="libExpanded" class="eio-lib-chips">
+            <button v-for="lib in filteredLibraries" :key="lib.Id" class="eio-lib-chip" @click="openLibrary(lib.Id)">
               <span class="eio-lib-chip-icon"><i :data-lucide="libraryIcon(lib)" class="w-4 h-4"></i></span>
-              <span class="eio-lib-chip-name">{{ lib.Name }}</span>
+              <span class="eio-lib-chip-name">{{ libraryDisplayName(lib) }}</span>
             </button>
           </div>
+          <eio-scroll-row v-else :watch-key="filteredLibraries.length + ':' + libServerFilter" row-class="eio-lib-scroll-track" class="eio-lib-scroll-wrap">
+            <button v-for="lib in filteredLibraries" :key="lib.Id" class="eio-lib-chip" @click="openLibrary(lib.Id)">
+              <span class="eio-lib-chip-icon"><i :data-lucide="libraryIcon(lib)" class="w-4 h-4"></i></span>
+              <span class="eio-lib-chip-name">{{ libraryDisplayName(lib) }}</span>
+            </button>
+          </eio-scroll-row>
         </section>
 
         <section v-for="row in home.libraryRows.rows" :key="row.key" class="eio-section">
@@ -615,7 +633,7 @@
 <script src="/web/web/player-ui.js?v=v1.4.4-rc5"></script>
 <script src="/web/web/library-state.js?v=v1.4.4-rc5"></script>
 <script src="/web/web/resume-card.js?v=v1.4.4-rc5"></script>
-<script src="/web/web/ui-components.js?v=v1.4.4-rc5-cinema8"></script>
+<script src="/web/web/ui-components.js?v=v1.4.4-rc5-cinema11"></script>
 <script src="/web/web/home-library-row.js?v=v1.4.4-rc5"></script>
 <script src="/web/web/theme-player-controls.js?v=player-v2"></script>
 <script src="/web/web/theme.js?v=v1.4.4-rc5"></script>
@@ -625,6 +643,6 @@
 <script src="/web/web/playback-identity.js?v=v1.4.4-rc5"></script>
 <script src="/web/web/playback-reporting.js?v=eio-playback-reporting-1"></script>
 <script src="/web/web/playback-session.js?v=eio-playback-identity-1"></script>
-<script src="/web/web/app.js?v=v1.4.4-rc5"></script>
+<script src="/web/web/app.js?v=v1.4.4-rc5-cinema11"></script>
 </body>
 </html>

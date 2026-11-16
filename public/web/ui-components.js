@@ -135,6 +135,7 @@
     name: 'EioScrollRow',
     props: {
       watchKey: { type: [Number, String], default: 0 },
+      rowClass: { type: String, default: 'eio-grid eio-row-scroll' },
     },
     data() {
       return { canLeft: false, canRight: false, hasOverflow: false, rafId: 0 };
@@ -197,7 +198,7 @@
             <polyline points="15 18 9 12 15 6"/>
           </svg>
         </button>
-        <div ref="scroller" class="eio-grid eio-row-scroll"><slot></slot></div>
+        <div ref="scroller" :class="rowClass"><slot></slot></div>
         <button v-show="hasOverflow" type="button" class="eio-scroll-nav eio-scroll-nav-right"
                 :disabled="!canRight" aria-label="向右滚动" @click="pageBy(1)">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"

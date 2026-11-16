@@ -294,6 +294,31 @@
 
       /* ---- home ---- */
       const libraries = ref([]);
+      const libServerFilter = ref('');
+      const libExpanded = ref(false);
+      function libraryServerName(lib) {
+        if (lib && lib.ServerName) return String(lib.ServerName).trim();
+        const m = String(lib?.Name || '').match(/[（(]([^()（）]+)[)）]\s*$/);
+        return m ? m[1].trim() : '';
+      }
+      function libraryDisplayName(lib) {
+        const name = String(lib?.Name || '');
+        if (!libServerFilter.value) return name;
+        return name.replace(/\s*[（(][^()（）]+[)）]\s*$/, '').trim() || name;
+      }
+      const libraryServers = computed(() => {
+        const seen = new Set();
+        const list = [];
+        for (const lib of libraries.value) {
+          const s = libraryServerName(lib);
+          if (s && !seen.has(s)) { seen.add(s); list.push(s); }
+        }
+        return list;
+      });
+      const filteredLibraries = computed(() => {
+        if (!libServerFilter.value) return libraries.value;
+        return libraries.value.filter(l => libraryServerName(l) === libServerFilter.value);
+      });
       const latestSections = ref([]);
       const home = reactive(EIOPages.createHome({
         api, query,
@@ -751,7 +776,7 @@
         page, navPage, loginForm, loginError, loginLoading, loginShake, passwordVisible, currentUser, passWrap,
         appearance,
         mobileMenu, pages, sidebarPages, togglePassword, navigateTo, doLogin, doLogout, focusPass, libraryIcon, openItem, openLibrary,
-        toasts, home, hero, libraries, latestSections, loadHome,
+        toasts, home, hero, libraries, libServerFilter, libExpanded, libraryServers, filteredLibraries, libraryDisplayName, latestSections, loadHome,
         collectionItems, collectionLoading, collectionError, collectionNotice, loadCollection, resumeCard: resumeCardView,
         libraryName: library.name, libraryItems: library.items, libraryLoading: library.loading,
         libraryPageLoading: library.pageLoading, libraryTotal: library.total, libraryRetryAppend: library.retryAppend,
