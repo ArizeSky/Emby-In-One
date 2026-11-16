@@ -103,7 +103,7 @@
         <button v-if="currentPage === 'servers'" @click="openAddServer" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">添加服务器</span></button>
         <button v-if="currentPage === 'proxies'" @click="openAddProxy" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">添加代理</span></button>
         <button v-if="currentPage === 'users'" @click="openAddUser" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">添加用户</span></button>
-        <button v-if="currentPage === 'logs'" @click="refreshLogs" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="refresh-cw" class="w-4 h-4"></i><span class="hidden sm:inline">刷新</span></button>
+        <button v-if="currentPage === 'logs'" @click="refreshLogs()" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="refresh-cw" class="w-4 h-4"></i><span class="hidden sm:inline">刷新</span></button>
         <button v-if="currentPage === 'logs'" @click="downloadLogs" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="download" class="w-4 h-4"></i><span class="hidden sm:inline">下载日志</span></button>
         <button v-if="currentPage === 'logs'" @click="clearLogs" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2 text-red-600 hover:bg-red-50"><i data-lucide="trash-2" class="w-4 h-4"></i><span class="hidden sm:inline">清空日志</span></button>
       </div>
@@ -132,8 +132,8 @@
     </div>
 
     <!-- Servers -->
-    <div v-if="currentPage === 'servers' && listErrors.upstream" role="alert" class="card p-4 text-amber-700 bg-amber-50 border border-amber-200">服务器列表加载失败：{{ listErrors.upstream }} <button @click="refreshServers" class="ml-2 text-blue-600 hover:underline">重试</button></div>
-    <div v-if="currentPage === 'servers' && listErrors.proxies" role="alert" class="card p-4 text-amber-700 bg-amber-50 border border-amber-200">代理列表加载失败：{{ listErrors.proxies }} <button @click="refreshServers" class="ml-2 text-blue-600 hover:underline">重试</button></div>
+    <div v-if="currentPage === 'servers' && listErrors.upstream" role="alert" class="card p-4 text-amber-700 bg-amber-50 border border-amber-200">服务器列表加载失败：{{ listErrors.upstream }} <button @click="refreshServers()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
+    <div v-if="currentPage === 'servers' && listErrors.proxies" role="alert" class="card p-4 text-amber-700 bg-amber-50 border border-amber-200">代理列表加载失败：{{ listErrors.proxies }} <button @click="refreshServers()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
     <div v-if="currentPage === 'servers'" class="card p-4 flex flex-wrap items-center gap-2 text-sm">
       <span class="text-slate-500">筛选</span>
       <select v-model="activityFilter" class="px-2 py-1 border rounded-lg outline-none">
@@ -240,7 +240,7 @@
 
     <!-- Proxies -->
     <div v-if="currentPage === 'proxies'" class="space-y-6">
-      <div v-if="listErrors.proxies" role="alert" class="card p-4 text-amber-700 bg-amber-50 border border-amber-200">代理列表加载失败：{{ listErrors.proxies }} <button @click="refreshProxies" class="ml-2 text-blue-600 hover:underline">重试</button></div>
+      <div v-if="listErrors.proxies" role="alert" class="card p-4 text-amber-700 bg-amber-50 border border-amber-200">代理列表加载失败：{{ listErrors.proxies }} <button @click="refreshProxies()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
       <div v-else-if="proxyList.length === 0" class="card p-12 text-center text-slate-400 italic">暂未添加网络代理</div>
       <div v-else class="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6">
         <div v-for="p in proxyList" :key="p.id" class="card p-4 md:p-6 flex justify-between items-center">
@@ -367,8 +367,8 @@
 
     <!-- Users -->
     <div v-if="currentPage === 'users'" class="space-y-6">
-      <div v-if="listErrors.users" role="alert" class="card p-4 text-amber-700 bg-amber-50 border border-amber-200">用户列表加载失败：{{ listErrors.users }} <button @click="refreshUsers" class="ml-2 text-blue-600 hover:underline">重试</button></div>
-      <div v-if="listErrors.upstream" role="alert" class="card p-4 text-amber-700 bg-amber-50 border border-amber-200">服务器列表加载失败：{{ listErrors.upstream }} <button @click="refreshUsers" class="ml-2 text-blue-600 hover:underline">重试</button></div>
+      <div v-if="listErrors.users" role="alert" class="card p-4 text-amber-700 bg-amber-50 border border-amber-200">用户列表加载失败：{{ listErrors.users }} <button @click="refreshUsers()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
+      <div v-if="listErrors.upstream" role="alert" class="card p-4 text-amber-700 bg-amber-50 border border-amber-200">服务器列表加载失败：{{ listErrors.upstream }} <button @click="refreshUsers()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
       <div class="card p-4 md:p-6 flex flex-wrap justify-between items-center gap-3">
         <div>
           <h4 class="font-bold">管理员（我）</h4>
@@ -402,7 +402,7 @@
 
     <!-- Logs -->
     <div v-if="currentPage === 'logs'" class="space-y-4">
-      <div v-if="listErrors.logs" role="alert" class="text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-3">日志加载失败：{{ listErrors.logs }} <button @click="refreshLogs" class="ml-2 text-blue-600 hover:underline">重试</button></div>
+      <div v-if="listErrors.logs" role="alert" class="text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-3">日志加载失败：{{ listErrors.logs }} <button @click="refreshLogs()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
       <div class="flex flex-wrap items-center gap-2">
         <div class="flex space-x-1 bg-white border rounded-lg p-1">
           <button v-for="lv in ['ALL','ERROR','WARN','INFO','DEBUG']" :key="lv" @click="logLevelFilter = lv"
@@ -579,6 +579,7 @@
       <div class="space-y-4">
         <p class="text-xs text-slate-400">勾选 = 从自己的首页隐藏。隐藏仅影响首页库入口；搜索、最新添加、继续观看不受影响。</p>
         <div v-if="libraryGroupsLoading" class="text-sm text-slate-400 italic py-2">正在加载库列表...</div>
+        <div v-else-if="adminHomeError" role="alert" class="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-700 text-sm">加载上游库失败：{{ adminHomeError }} <button type="button" @click="openAdminHome()" class="text-blue-600 hover:underline">重试</button></div>
         <div v-else-if="adminLibraryGroups.length === 0" class="text-sm text-slate-400 italic py-2">暂无已配置的上游服务器</div>
         <div v-else class="space-y-2 max-h-[60vh] overflow-y-auto">
           <div v-for="g in adminLibraryGroups" :key="g.serverId" class="border border-slate-200 rounded-lg overflow-hidden">

@@ -32,7 +32,7 @@ createApp({
       showProxyModal: false, proxyForm: { name: '', url: '' },
       proxyTestState: { loading: false, result: null },
       userList: [], showUserModal: false, editUserId: null, userForm: { username: '', password: '', enabled: true, allowedServers: [], maxParentalRating: 0, blockUnratedItems: false },
-      userLibraryGroups: [], adminHomeOpen: false, adminLibraryGroups: [], libraryGroupsLoading: false,
+      userLibraryGroups: [], adminHomeOpen: false, adminLibraryGroups: [], libraryGroupsLoading: false, adminHomeError: '',
       uaTab: 'resident', uaRecent: [], uaResident: [], uaServers: [],
       uaLoading: false, uaLoadedOnce: false, uaRequestID: 0, uaError: '', uaDetail: null,
       uaSaveDialog: null, uaReplaceDialog: null, uaAssignmentDialog: null, uaPending: {},
@@ -92,7 +92,9 @@ createApp({
       const t = localStorage.getItem('eio_admin_token');
       // skipAuthLogout：登出接口自身返回 401（令牌已失效/已被吊销）时不能再走一遍
       // 登出流程，否则 logout() → api() → logout() 会无限递归。
-      const { skipAuthLogout, ...init } = opts;
+      // raw：只要原始 Response（日志下载是纯文本/附件，不能按 JSON 解析），
+      // 但仍先经过下面的 401/错误统一处理。
+      const { skipAuthLogout, raw, ...init } = opts;
       // 合并调用方 headers（主题上传的 application/zip 与 If-Match 需要它们）：
       // 默认仍是 JSON，但 Content-Type 可由调用方指定；X-Emby-Token 始终使用
       // localStorage 中的管理令牌，绝不能被 opts 覆盖或遗漏。
@@ -120,6 +122,7 @@ createApp({
         err.status = r.status; err.data = data;
         throw err;
       }
+      if (raw) return r;
       if (r.status === 204) return { success: true };
       let body;
       try { body = await r.text(); } catch(e) {
@@ -139,8 +142,18 @@ createApp({
       this.isLoggedIn = true; this.refresh(); this.refreshClientInfo();
     } catch(e) { this.loginError = '用户名或密码错误'; } },
     // 只做本地清理：退出登录、401 过期、改密后强制重登都汇到这里，保证下一次
-    // 会话拿不到上一个管理员的任何状态。
-    clearSession() { this.stopUAReconnectPoll(); this.closeActivity(); this.themeReset(); this.uaRequestID++; this.uaLoadedOnce = false; this.uaLoading = false; this.uaError = ''; this.uaRecent = []; this.uaResident = []; this.uaServers = []; this.isLoggedIn = false; this.saveSuccess = false; this.loginError = ''; localStorage.removeItem('eio_admin_token'); },
+    // 会话拿不到上一个管理员的任何状态（列表、统计、客户端 UA/设备名、错误横幅）。
+    clearSession() {
+      this.stopUAReconnectPoll(); this.closeActivity(); this.themeReset();
+      this.uaRequestID++; this.uaLoadedOnce = false; this.uaLoading = false; this.uaError = ''; this.uaRecent = []; this.uaResident = []; this.uaServers = [];
+      this.upstreamList = []; this.proxyList = []; this.userList = []; this.logs = [];
+      this.stats = { upstreamCount: 0, upstreamOnline: 0, idMappings: { mappingCount: 0, persistent: true }, upstream: [] };
+      this.clientInfo = null;
+      this.listErrors = { upstream: '', proxies: '', users: '', logs: '' };
+      this.userLibraryGroups = []; this.adminLibraryGroups = []; this.adminHomeError = '';
+      this.isLoggedIn = false; this.saveSuccess = false; this.loginError = '';
+      localStorage.removeItem('eio_admin_token');
+    },
     // 会话已经不可用（401）或已被服务端吊销（改密）：不碰登出接口，只清本地
     // 并回到登录页，用面板现有的 alert 告知原因。
     forceLogout(message) { this.clearSession(); if (message) alert(message); },
@@ -202,6 +215,17 @@ createApp({
         this.settingsError = e.message || '加载设置失败';
       }
     },
+    // 清空超时输入框时 v-model.number 得到 ''（或 NaN）。原样发送会被服务端的
+    // parseTimeoutInteger 判为“非整数”并整次 400，连同一批其它修改一起丢失；
+    // 这里剔除这些字段，服务端对该键保持现有配置。
+    settingsPayload() {
+      const payload = { ...this.settings, timeouts: { ...this.settings.timeouts } };
+      for (const key of Object.keys(payload.timeouts)) {
+        const value = payload.timeouts[key];
+        if (value === '' || value === null || value === undefined || (typeof value === 'number' && !Number.isFinite(value))) delete payload.timeouts[key];
+      }
+      return payload;
+    },
     async saveSettings() {
       if (!this.settingsLoadedOnce || this.settingsLoadState === 'loading') { alert('设置尚未成功加载，无法保存'); return; }
       const nextUsername = (this.settings.adminUsername || '').trim();
@@ -210,7 +234,7 @@ createApp({
       if ((usernameChanged || passwordChanged) && !this.settings.currentPassword) { alert('修改管理员用户名或密码时，必须输入当前密码'); return; }
       if (passwordChanged && (this.settings.adminPassword.length < 8 || this.settings.adminPassword.length > 128)) { alert('密码长度必须介于 8 和 128 之间'); return; }
       try {
-        const res = await this.api('/admin/api/settings', { method:'PUT', body:JSON.stringify(this.settings) });
+        const res = await this.api('/admin/api/settings', { method:'PUT', body:JSON.stringify(this.settingsPayload()) });
         this.adminUsernameOriginal = this.settings.adminUsername || this.adminUsernameOriginal;
         this.settings.adminPassword = ''; this.settings.currentPassword = '';
         // 改密会吊销包括本次会话在内的全部令牌，下一个请求必然 401：保存成功
@@ -222,15 +246,25 @@ createApp({
     },
     async refreshLogs(signal) { this.isLoadingLogs = true; try { this.logs = await this.api('/admin/api/logs?limit=500', { signal }); this.listErrors.logs = ''; this.$nextTick(() => { const b=this.$refs.logBox; if(b) b.scrollTop=b.scrollHeight; lucide.createIcons(); }); } catch(e) { if (!this.isAbort(e)) this.listErrors.logs = e.message || '加载日志失败'; } finally { this.isLoadingLogs=false; } },
     async downloadLogs() {
-      const t = localStorage.getItem('eio_admin_token');
-      const res = await fetch('/admin/api/logs/download', { headers: t ? { 'X-Emby-Token': t } : {} });
-      if (!res.ok) { alert('下载失败'); return; }
-      const blob = await res.blob();
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = 'emby-in-one.log';
-      a.click();
-      URL.revokeObjectURL(a.href);
+      // 走 api() 才能复用 401 登出与统一错误处理；raw 只取响应体，不按 JSON 解析。
+      let res;
+      try {
+        res = await this.api('/admin/api/logs/download', { raw: true });
+      } catch (e) {
+        if (e && e.status === 401) return; // api() 已经登出并提示“登录已过期”，不重复报错
+        alert('下载日志失败：' + (e.message || '未知错误'));
+        return;
+      }
+      try {
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'emby-in-one.log';
+        a.click();
+        // 立即 revoke 会让部分浏览器取消尚未开始的下载，等它接手后再释放。
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } catch (e) { alert('下载日志失败：' + (e.message || '未知错误')); }
     },
     async clearLogs() { if(!confirm('确认清空所有日志？')) return; try { await this.api('/admin/api/logs', { method:'DELETE' }); this.logs = []; } catch(e) { alert('清空失败：' + (e.message || '未知错误')); } },
     getProxyName(id) { const p = this.proxyList.find(x => x.id === id); return p ? p.name : '不使用'; },
@@ -413,8 +447,10 @@ createApp({
     async saveUser() {
       try {
         if (this.editUserId) {
-          const body = {};
-          if (this.userForm.username) body.username = this.userForm.username;
+          // 清空用户名时后端收不到该键会保持原名，界面却弹“保存成功”：先中止并提示。
+          const username = (this.userForm.username || '').trim();
+          if (!username) { alert('用户名不能为空'); return; }
+          const body = { username };
           if (this.userForm.password && (this.userForm.password.length < 8 || this.userForm.password.length > 128)) { alert('密码长度必须介于 8 和 128 之间'); return; }
           if (this.userForm.password) body.password = this.userForm.password;
           body.enabled = this.userForm.enabled;
@@ -487,16 +523,23 @@ createApp({
     async openAdminHome() {
       this.adminHomeOpen = true;
       this.adminLibraryGroups = [];
+      this.adminHomeError = '';
       this.libraryGroupsLoading = true;
       try {
         const hidden = (await this.api('/admin/api/home-libraries')).hidden || {};
         this.adminLibraryGroups = this.buildLibraryGroupSkeletons(this.upstreamList, hidden);
+      } catch (e) {
+        // 失败必须是一个明确的错误状态，不能渲染成“暂无已配置的上游服务器”。
+        this.adminHomeError = e && e.message ? e.message : '未知错误';
+        alert('加载上游库失败：' + this.adminHomeError);
       } finally {
         this.libraryGroupsLoading = false;
         this.$nextTick(()=>lucide.createIcons());
       }
     },
     async saveAdminHome() {
+      // 空列表可能只是加载失败：此时保存会用空 payload 抹掉已存的隐藏项。
+      if (this.adminHomeError) { alert('上游库列表加载失败，请重试后再保存'); return; }
       try {
         await this.api('/admin/api/home-libraries', { method:'PUT', body:JSON.stringify({ hidden: this.groupHiddenPayload(this.adminLibraryGroups) }) });
         this.adminHomeOpen = false;

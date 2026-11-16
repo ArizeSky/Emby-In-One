@@ -54,6 +54,7 @@ function adminHarness(options = {}) {
         headers: { get: () => null },
         json: async () => JSON.parse(bodyText),
         text: async () => bodyText,
+        blob: async () => result && result.__blob,
       });
     }),
     Vue: {
@@ -951,4 +952,150 @@ test('theme update sends the row revision as If-Match through the panel API', as
   assert.strictEqual(put.headers['Content-Type'], 'application/zip');
   assert.strictEqual(vm.themeAdmin.dialog, null);
   assert.strictEqual(vm.themeAdmin.themes.find(theme => theme.id === 'aurora').revision, 7);
+});
+// --- 管理面板审查修复（P2-A-1/A-3/A-4/A-6/A-7/A-8） -------------------------
+
+test('every refresh button passes an argument list instead of the MouseEvent', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'admin.html'), 'utf8');
+  // @click="refreshX" 不带括号时，Vue 会把 MouseEvent 作为第一个实参传进
+  // async refreshX(signal)，api() 再把它当 AbortSignal 交给 fetch → TypeError。
+  const bare = [...html.matchAll(/@click="(refresh[A-Za-z]*)"/g)].map(match => match[1]);
+  assert.deepStrictEqual(bare, [], 'a bare @click="refreshX" hands the MouseEvent to fetch as the AbortSignal');
+  const calls = [...html.matchAll(/@click="(refresh[A-Za-z]*)\(\)"/g)].map(match => match[1]);
+  assert.ok(calls.length >= 8, 'the refresh/retry buttons must call their handler with an empty argument list');
+  for (const name of ['refreshLogs', 'refreshServers', 'refreshProxies', 'refreshUsers', 'refreshSettings']) {
+    assert.ok(calls.includes(name), name + '() is missing from the template');
+  }
+});
+
+test('a failed admin home load shows an error state instead of an empty server list', async () => {
+  const h = adminHarness({
+    reply: url => url.includes('/admin/api/home-libraries') ? { __status: 500, __body: { error: 'boom' } } : {},
+  });
+  const vm = h.vm;
+  vm.upstreamList = [{ id: 's1', name: 'A' }];
+
+  await vm.openAdminHome();
+
+  assert.strictEqual(vm.adminHomeOpen, true);
+  assert.strictEqual(vm.libraryGroupsLoading, false);
+  assert.strictEqual(vm.adminLibraryGroups.length, 0);
+  assert.strictEqual(vm.adminHomeError, 'boom', 'the failure must be an explicit error state, not an empty list');
+  assert.deepStrictEqual(h.alerts, ['加载上游库失败：boom']);
+
+  // 空列表可能只是加载失败：此时保存会用空 payload 抹掉已存的隐藏项，必须拦住。
+  await vm.saveAdminHome();
+  assert.strictEqual(h.seen.filter(call => call.method === 'PUT').length, 0, 'a failed load must not be saved as an empty config');
+  assert.deepStrictEqual(h.alerts, ['加载上游库失败：boom', '上游库列表加载失败，请重试后再保存']);
+});
+
+test('logging out drops the previous administrator data, not just the token', async () => {
+  const h = adminHarness({ reply: () => ({ success: true }) });
+  const vm = h.vm;
+  const fresh = h.options.data();
+  vm.isLoggedIn = true;
+  vm.upstreamList = [{ id: 's1', name: 'A' }];
+  vm.proxyList = [{ id: 'p1', name: 'P' }];
+  vm.userList = [{ id: 'u1', username: 'alice' }];
+  vm.logs = [{ level: 'INFO', message: 'secret' }];
+  vm.stats = { upstreamCount: 3, upstreamOnline: 2, idMappings: { mappingCount: 9, persistent: false }, upstream: [{ id: 's1' }] };
+  vm.clientInfo = { userAgent: 'Emby/4.8 Android', deviceName: 'Pixel 9' };
+  vm.listErrors = { upstream: '加载失败', proxies: '', users: '', logs: '' };
+
+  await vm.logout();
+
+  // 换人登录时不能先渲染上一位管理员的数据（含管理员 UA / 设备名）。
+  assert.deepStrictEqual(vm.upstreamList, fresh.upstreamList);
+  assert.deepStrictEqual(vm.proxyList, fresh.proxyList);
+  assert.deepStrictEqual(vm.userList, fresh.userList);
+  assert.deepStrictEqual(vm.logs, fresh.logs);
+  assert.deepStrictEqual(vm.stats, fresh.stats);
+  assert.strictEqual(vm.clientInfo, null);
+  assert.deepStrictEqual(vm.listErrors, fresh.listErrors);
+  assert.strictEqual(h.context.localStorage.getItem('eio_admin_token'), null);
+});
+
+test('a 401 while downloading logs ends the session instead of a bare download error', async () => {
+  const h = adminHarness({ reply: () => ({ __status: 401, __body: { error: 'unauthorized' } }) });
+  const vm = h.vm;
+  vm.isLoggedIn = true;
+
+  await vm.downloadLogs();
+
+  assert.deepStrictEqual(h.alerts, ['登录已过期，请重新登录'], 'the 401 must end the session, not just report a download failure');
+  assert.strictEqual(vm.isLoggedIn, false);
+  assert.strictEqual(h.context.localStorage.getItem('eio_admin_token'), null);
+  const downloads = h.seen.filter(call => call.url === '/admin/api/logs/download');
+  assert.strictEqual(downloads.length, 1);
+  assert.strictEqual(downloads[0].headers['X-Emby-Token'], 'admin-token', 'the download must still carry the token');
+});
+
+test('a failed log download reports the server error instead of a bare message', async () => {
+  const h = adminHarness({ reply: () => ({ __status: 500, __body: { error: 'boom' } }) });
+  await h.vm.downloadLogs();
+  assert.deepStrictEqual(h.alerts, ['下载日志失败：boom']);
+});
+
+test('downloadLogs goes through api() and defers the object URL release', async () => {
+  const h = adminHarness({ reply: () => ({ __blob: { size: 3 } }) });
+  const revoked = [];
+  h.context.URL = { createObjectURL: () => 'blob:log', revokeObjectURL: url => revoked.push(url) };
+
+  try {
+    await h.vm.downloadLogs();
+
+    assert.deepStrictEqual(h.alerts, []);
+    assert.strictEqual(h.seen.length, 1);
+    assert.strictEqual(h.seen[0].url, '/admin/api/logs/download');
+    assert.strictEqual(h.seen[0].headers['X-Emby-Token'], 'admin-token');
+    assert.ok(!('raw' in h.seen[0].init), 'the internal raw option leaked into the fetch init');
+    assert.deepStrictEqual(revoked, [], 'revoking right after click() can cancel the download');
+    assert.strictEqual(h.timers.length, 1, 'the object URL must be released after the download starts');
+  } finally {
+    for (const id of h.timers) clearTimeout(id);
+  }
+});
+
+test('a cleared timeout field is omitted so the rest of the settings still save', async () => {
+  const h = adminHarness({ reply: url => url.includes('/admin/api/settings') ? { success: true } : {} });
+  const vm = h.vm;
+  vm.settingsLoadedOnce = true;
+  vm.settingsLoadState = 'loaded';
+  vm.isLoggedIn = true;
+  vm.settings.serverName = 'Renamed';
+  vm.settings.timeouts = {
+    api: '', global: 20000, login: NaN, healthCheck: 10000, healthInterval: 60000,
+    searchGracePeriod: 3000, metadataGracePeriod: 3000, latestGracePeriod: 0,
+  };
+
+  try {
+    await vm.saveSettings();
+
+    const put = h.seen.find(call => call.method === 'PUT' && call.url === '/admin/api/settings');
+    assert.ok(put, 'the save was never issued');
+    const body = JSON.parse(put.body);
+    assert.strictEqual(body.serverName, 'Renamed', 'the unrelated edit must survive');
+    assert.strictEqual('api' in body.timeouts, false, 'an empty timeout box must not be sent as ""');
+    assert.strictEqual('login' in body.timeouts, false, 'a NaN timeout must not be sent as null');
+    assert.strictEqual(body.timeouts.global, 20000, 'the untouched timeouts must still be sent');
+    assert.strictEqual(vm.saveSuccess, true);
+    assert.deepStrictEqual(h.alerts, []);
+  } finally {
+    for (const id of h.timers) clearTimeout(id);
+  }
+});
+
+test('editing a user with a blank username aborts instead of reporting success', async () => {
+  const h = adminHarness({ reply: () => ({ success: true }) });
+  const vm = h.vm;
+  vm.editUserId = 'user-1';
+  vm.userForm = { username: '   ', password: '', enabled: true, allowedServers: [], maxParentalRating: 0, blockUnratedItems: false };
+  vm.userLibraryGroups = [];
+  vm.showUserModal = true;
+
+  await vm.saveUser();
+
+  assert.deepStrictEqual(h.alerts, ['用户名不能为空']);
+  assert.strictEqual(h.seen.length, 0, 'a blank username must not reach the server');
+  assert.strictEqual(vm.showUserModal, true, 'the dialog must stay open so the name can be fixed');
 });
