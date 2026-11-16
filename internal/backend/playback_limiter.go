@@ -23,7 +23,8 @@ type streamKey struct {
 // that starts a different item; repeated per-resource stream requests are
 // idempotent touches and keep the version stable. ReleaseReservation compares
 // the version so the failure cleanup of an older reservation cannot delete a
-// later, successful one.
+// later, successful one. A failed takeover puts the version it replaced back
+// (see playbackSlotSnapshot), which is why older reservations stay locked out.
 //
 // Claim is the last client identity accepted for this unit and ClaimVersion the
 // Version it was accepted at. A claim whose ClaimVersion no longer equals
@@ -101,13 +102,73 @@ func (e *streamEntry) reservationProvesOtherAttempt(identity playbackSessionIden
 	return e.boundReservation() && !e.reservedFor(identity)
 }
 
+// playbackSlotSnapshot is the complete state a unit held before a PlaybackInfo
+// reservation took it over. Restoring it is what makes a failed takeover
+// harmless: the takeover replaced the item, bumped the version and cleared the
+// virtual PlaySessionId, so the previous attempt's claim (ClaimVersion) became
+// frozen and its Progress events were rejected. Writing back only Reserved
+// would not revive that claim, because ClaimVersion != Version still.
+type playbackSlotSnapshot struct {
+	version               uint64
+	itemID                string
+	lastHeartbeat         time.Time
+	claim                 playbackSessionIdentity
+	claimVersion          uint64
+	reserved              bool
+	reservedPlaySessionID string
+}
+
+// snapshotStreamEntry captures every field a takeover can change or that the
+// ownership rules read.
+func snapshotStreamEntry(entry *streamEntry) *playbackSlotSnapshot {
+	return &playbackSlotSnapshot{
+		version:               entry.Version,
+		itemID:                entry.ItemID,
+		lastHeartbeat:         entry.LastHeartbeat,
+		claim:                 entry.Claim,
+		claimVersion:          entry.ClaimVersion,
+		reserved:              entry.Reserved,
+		reservedPlaySessionID: entry.ReservedPlaySessionID,
+	}
+}
+
+// restoreTo writes the pre-takeover state back onto entry.
+//
+// Restoring Version is the load-bearing part: it makes the previous attempt's
+// claim live again (ClaimVersion == Version), so its Progress events refresh the
+// unit and may write the local watch state. Because version numbers are never
+// reused, restoring the older Version also keeps the isolation rule intact: a
+// reservation older than the restored version still cannot act on the unit.
+//
+// The heartbeat only ever moves forward. The takeover refreshed it while the
+// previous attempt kept playing (its own rejected Progress events could not
+// refresh anything), and moving it back would let a running playback expire
+// before its next heartbeat arrives — the silent accounting bypass this restore
+// exists to prevent.
+func (s *playbackSlotSnapshot) restoreTo(entry *streamEntry) {
+	entry.Version = s.version
+	entry.ItemID = s.itemID
+	entry.Claim = s.claim
+	entry.ClaimVersion = s.claimVersion
+	entry.Reserved = s.reserved
+	entry.ReservedPlaySessionID = s.reservedPlaySessionID
+	if s.lastHeartbeat.After(entry.LastHeartbeat) {
+		entry.LastHeartbeat = s.lastHeartbeat
+	}
+}
+
 // playbackSlotReservation is the token returned to PlaybackInfo for the unit it
 // reserved. The zero value means "no unit": no limit configured, admin, or the
 // limiter is absent, and releasing it is a no-op.
+//
+// restore is set when this reservation took over an existing unit instead of
+// creating one; releasing such a reservation writes the snapshot back rather
+// than deleting the unit (see ReleaseReservation).
 type playbackSlotReservation struct {
 	userID   string
 	serverID string
 	version  uint64
+	restore  *playbackSlotSnapshot
 }
 
 func (r playbackSlotReservation) valid() bool { return r.version != 0 }
@@ -190,6 +251,10 @@ func (l *PlaybackLimiter) dropExpiredLocked(key streamKey, now time.Time) *strea
 // late stop/progress of that attempt can no longer act on the unit. The
 // capacity check only runs for a user who does not already hold the unit, and
 // expired units are removed first.
+//
+// Taking a unit over also captures the state it replaces, so that a failed
+// negotiation can give the unit back instead of deleting another attempt's slot
+// (P1-3).
 func (l *PlaybackLimiter) TryReserve(userID, serverID, itemID string, maxConcurrent int) (playbackSlotReservation, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -203,6 +268,11 @@ func (l *PlaybackLimiter) TryReserve(userID, serverID, itemID string, maxConcurr
 	now := time.Now()
 	key := streamKey{UserID: userID, ServerID: serverID}
 	if entry := l.dropExpiredLocked(key, now); entry != nil {
+		// Taking the unit over freezes the attempt that holds it. Snapshot its
+		// state first: if this negotiation fails, releasing the reservation must
+		// put that attempt back instead of deleting a unit it is still playing on
+		// (P1-3).
+		snapshot := snapshotStreamEntry(entry)
 		version := l.bumpVersionLocked()
 		entry.Version = version
 		entry.ItemID = itemID
@@ -211,7 +281,7 @@ func (l *PlaybackLimiter) TryReserve(userID, serverID, itemID string, maxConcurr
 		// The new reservation has not returned a PlaySessionId yet; the previous
 		// attempt's binding must not survive into it.
 		entry.ReservedPlaySessionID = ""
-		return playbackSlotReservation{userID: userID, serverID: serverID, version: version}, true
+		return playbackSlotReservation{userID: userID, serverID: serverID, version: version, restore: snapshot}, true
 	}
 
 	if l.activeCountLocked(serverID, now) >= maxConcurrent {
@@ -365,10 +435,32 @@ func (l *PlaybackLimiter) BindReservationPlaySession(reservation playbackSlotRes
 	entry.ReservedPlaySessionID = playSessionID
 }
 
-// ReleaseReservation releases the unit a PlaybackInfo call reserved. It
-// deletes only the exact reservation it was given: when a later reservation
-// already replaced this one, the older failure cleanup leaves the newer unit
-// alone (W05).
+// ReleaseReservation releases the unit a PlaybackInfo call reserved. It acts
+// only on the exact reservation it was given: when a later reservation already
+// replaced this one, the older failure cleanup leaves the newer unit alone
+// (W05).
+//
+// A reservation that created its unit deletes it: nothing was playing before and
+// nothing will play now. A reservation that took an existing unit over restores
+// the state it replaced instead. Deleting that unit made a failure in a *new*
+// negotiation erase the capacity slot of the attempt that is still playing, so
+// the user stopped being counted and later Progress events were treated as
+// untracked until the next PlaybackInfo — a silent bypass of the concurrency
+// limit (P1-3).
+//
+// The version check is what makes the restore idempotent and conservative. After
+// a restore the entry carries the snapshot's version again, which never equals
+// the releasing reservation's version, so a repeated release is a no-op. When
+// the unit is gone (released or expired) or was taken over again by a later
+// reservation, entry.Version does not match either and nothing is written: the
+// current owner — or the heartbeat timeout — decides the unit's fate, and a
+// restore never resurrects or overwrites a newer attempt.
+//
+// A chain of takeovers therefore restores one step per release, in whatever
+// order the failures arrive. A middle release whose unit was already taken over
+// again is a no-op and cannot restore its step; the unit then keeps the later
+// takeover's snapshot state (still counted, claim frozen) until the heartbeat
+// timeout, which is the conservative outcome.
 func (l *PlaybackLimiter) ReleaseReservation(reservation playbackSlotReservation) bool {
 	if l == nil || !reservation.valid() {
 		return false
@@ -380,6 +472,10 @@ func (l *PlaybackLimiter) ReleaseReservation(reservation playbackSlotReservation
 	entry, ok := l.streams[key]
 	if !ok || entry.Version != reservation.version {
 		return false
+	}
+	if snapshot := reservation.restore; snapshot != nil {
+		snapshot.restoreTo(entry)
+		return true
 	}
 	delete(l.streams, key)
 	return true
