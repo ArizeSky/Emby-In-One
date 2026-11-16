@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -37,6 +38,20 @@ type sqliteDB struct {
 	// Readers take the lock shared; single write statements and whole
 	// transactions take it exclusive.
 	mu sync.RWMutex
+
+	// commitObserver, when installed, is called once per durable commit: an
+	// explicit transaction COMMIT (true) or a single-statement autocommit write
+	// (false). A test or benchmark installs it to count transactions instead of
+	// inferring them from timings. Production leaves it nil and pays one atomic
+	// load per commit.
+	commitObserver atomic.Pointer[func(explicitTransaction bool)]
+}
+
+// noteCommit reports one durable commit to the installed observer, if any.
+func (db *sqliteDB) noteCommit(explicitTransaction bool) {
+	if observer := db.commitObserver.Load(); observer != nil {
+		(*observer)(explicitTransaction)
+	}
 }
 
 type sqliteStmt struct {
@@ -132,13 +147,20 @@ func (db *sqliteDB) withWriteTx(fn func() error) error {
 			_ = db.exec(`ROLLBACK`)
 			return err
 		}
+		db.noteCommit(true)
 		return nil
 	})
 }
 
 // writeParams runs a parameterized write statement under the connection write lock.
 func (db *sqliteDB) writeParams(query string, args ...any) error {
-	return db.withWriteLock(func() error { return db.execParams(query, args...) })
+	return db.withWriteLock(func() error {
+		if err := db.execParams(query, args...); err != nil {
+			return err
+		}
+		db.noteCommit(false)
+		return nil
+	})
 }
 
 func closeSQLite(db *sqliteDB) error {
@@ -235,6 +257,19 @@ func (stmt *sqliteStmt) bindAll(args ...any) error {
 		default:
 			return fmt.Errorf("unsupported sqlite bind type %T", arg)
 		}
+	}
+	return nil
+}
+
+// reset rewinds a completed statement so it can be re-bound and re-stepped.
+// That is how a batch writes N rows of one table after a single prepare: the
+// bindings are all positional parameters, so the next bindAll overwrites them.
+func (stmt *sqliteStmt) reset() error {
+	if stmt == nil || stmt.ptr == nil {
+		return errSQLiteClosed
+	}
+	if rc := C.sqlite3_reset(stmt.ptr); rc != 0 {
+		return fmt.Errorf("sqlite reset: %d", int(rc))
 	}
 	return nil
 }

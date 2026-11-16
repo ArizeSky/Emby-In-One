@@ -149,6 +149,11 @@ func (a *App) handleShowsSeasons(w http.ResponseWriter, r *http.Request) {
 	}
 	instances := a.collectAllowedInstances(requestContextFrom(r.Context()), resolved)
 	cfg := a.ConfigStore.Snapshot()
+	// The whole page is one write unit: the merge loop mints a mapping per
+	// season and the output loop rewrites each item, so per-ID commits would put
+	// one fsync behind every field of every row. The commit below still happens
+	// before the response.
+	batch := a.IDStore.beginWriteBatch()
 	merged := map[int]*indexedItem{}
 	unknown := []indexedItem{}
 	identities := map[string]string{}
@@ -164,7 +169,7 @@ func (a *App) handleShowsSeasons(w http.ResponseWriter, r *http.Request) {
 				originalID, _ := season["Id"].(string)
 				season["_originalId"] = originalID
 				if originalID != "" {
-					season["Id"] = a.IDStore.GetOrCreateVirtualID(originalID, inst.ServerID)
+					season["Id"] = batch.GetOrCreateVirtualID(originalID, inst.ServerID)
 				}
 				unknown = append(unknown, indexedItem{Item: season, ServerID: inst.ServerID})
 				continue
@@ -173,11 +178,11 @@ func (a *App) handleShowsSeasons(w http.ResponseWriter, r *http.Request) {
 				virtualID, _ := existing.Item["Id"].(string)
 				if virtualID == "" {
 					if originalID, _ := existing.Item["_originalId"].(string); originalID != "" {
-						virtualID = a.IDStore.GetOrCreateVirtualID(originalID, existing.ServerID)
+						virtualID = batch.GetOrCreateVirtualID(originalID, existing.ServerID)
 					}
 				}
 				if originalID, _ := season["Id"].(string); virtualID != "" && originalID != "" {
-					a.IDStore.AssociateAdditionalInstance(virtualID, originalID, inst.ServerID)
+					batch.AssociateAdditionalInstance(virtualID, originalID, inst.ServerID)
 				}
 				// Check if candidate has better metadata; if so, replace
 				if isBetterMetadata(existing.Item, existing.ServerID, season, inst.ServerID, cfg) {
@@ -190,7 +195,7 @@ func (a *App) handleShowsSeasons(w http.ResponseWriter, r *http.Request) {
 			}
 			originalID, _ := season["Id"].(string)
 			season["_originalId"] = originalID
-			season["Id"] = a.IDStore.GetOrCreateVirtualID(originalID, inst.ServerID)
+			season["Id"] = batch.GetOrCreateVirtualID(originalID, inst.ServerID)
 			merged[idx] = &indexedItem{Item: season, ServerID: inst.ServerID, SortA: idx}
 		}
 	}
@@ -206,7 +211,7 @@ func (a *App) handleShowsSeasons(w http.ResponseWriter, r *http.Request) {
 		a.recordShowDisplaySource(item, preservedID, merged[idx].ServerID)
 		delete(item, "_originalId")
 		delete(item, "Id")
-		rewriteResponseIDs(item, merged[idx].ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
+		rewriteResponseIDsInto(item, merged[idx].ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r), batch)
 		item["Id"] = preservedID
 		items = append(items, item)
 	}
@@ -215,10 +220,11 @@ func (a *App) handleShowsSeasons(w http.ResponseWriter, r *http.Request) {
 		a.recordShowDisplaySource(entry.Item, preservedID, entry.ServerID)
 		delete(entry.Item, "_originalId")
 		delete(entry.Item, "Id")
-		rewriteResponseIDs(entry.Item, entry.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
+		rewriteResponseIDsInto(entry.Item, entry.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r), batch)
 		entry.Item["Id"] = preservedID
 		items = append(items, entry.Item)
 	}
+	batch.commit()
 	a.writeAvailableShowItems(w, r, items, availability)
 }
 
@@ -233,6 +239,9 @@ func (a *App) handleShowsEpisodes(w http.ResponseWriter, r *http.Request) {
 	}
 	instances := a.collectAllowedInstances(requestContextFrom(r.Context()), resolved)
 	cfg := a.ConfigStore.Snapshot()
+	// Same write unit as the seasons page: one commit for the whole list, issued
+	// before the response (see handleShowsSeasons).
+	batch := a.IDStore.beginWriteBatch()
 	merged := map[string]*indexedItem{}
 	var unkeyed []indexedItem
 	identities := map[string]string{}
@@ -248,7 +257,7 @@ func (a *App) handleShowsEpisodes(w http.ResponseWriter, r *http.Request) {
 			if !okSeason || !okEpisode {
 				originalID, _ := episode["Id"].(string)
 				episode["_originalId"] = originalID
-				episode["Id"] = a.IDStore.GetOrCreateVirtualID(originalID, inst.ServerID)
+				episode["Id"] = batch.GetOrCreateVirtualID(originalID, inst.ServerID)
 				unkeyed = append(unkeyed, indexedItem{Item: episode, ServerID: inst.ServerID})
 				continue
 			}
@@ -257,11 +266,11 @@ func (a *App) handleShowsEpisodes(w http.ResponseWriter, r *http.Request) {
 				virtualID, _ := existing.Item["Id"].(string)
 				if virtualID == "" {
 					if originalID, _ := existing.Item["_originalId"].(string); originalID != "" {
-						virtualID = a.IDStore.GetOrCreateVirtualID(originalID, existing.ServerID)
+						virtualID = batch.GetOrCreateVirtualID(originalID, existing.ServerID)
 					}
 				}
 				if originalID, _ := episode["Id"].(string); virtualID != "" && originalID != "" {
-					a.IDStore.AssociateAdditionalInstance(virtualID, originalID, inst.ServerID)
+					batch.AssociateAdditionalInstance(virtualID, originalID, inst.ServerID)
 				}
 				// Check if candidate has better metadata; if so, replace
 				if isBetterMetadata(existing.Item, existing.ServerID, episode, inst.ServerID, cfg) {
@@ -274,7 +283,7 @@ func (a *App) handleShowsEpisodes(w http.ResponseWriter, r *http.Request) {
 			}
 			originalID, _ := episode["Id"].(string)
 			episode["_originalId"] = originalID
-			episode["Id"] = a.IDStore.GetOrCreateVirtualID(originalID, inst.ServerID)
+			episode["Id"] = batch.GetOrCreateVirtualID(originalID, inst.ServerID)
 			merged[key] = &indexedItem{Item: episode, ServerID: inst.ServerID, SortA: seasonNum, SortB: episodeNum}
 		}
 	}
@@ -294,7 +303,7 @@ func (a *App) handleShowsEpisodes(w http.ResponseWriter, r *http.Request) {
 		a.recordShowDisplaySource(entry.Item, preservedID, entry.ServerID)
 		delete(entry.Item, "_originalId")
 		delete(entry.Item, "Id")
-		rewriteResponseIDs(entry.Item, entry.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
+		rewriteResponseIDsInto(entry.Item, entry.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r), batch)
 		entry.Item["Id"] = preservedID
 		items = append(items, entry.Item)
 	}
@@ -303,10 +312,11 @@ func (a *App) handleShowsEpisodes(w http.ResponseWriter, r *http.Request) {
 		a.recordShowDisplaySource(entry.Item, preservedID, entry.ServerID)
 		delete(entry.Item, "_originalId")
 		delete(entry.Item, "Id")
-		rewriteResponseIDs(entry.Item, entry.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
+		rewriteResponseIDsInto(entry.Item, entry.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r), batch)
 		entry.Item["Id"] = preservedID
 		items = append(items, entry.Item)
 	}
+	batch.commit()
 	a.writeAvailableShowItems(w, r, items, availability)
 }
 

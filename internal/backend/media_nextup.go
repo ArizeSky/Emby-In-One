@@ -147,6 +147,9 @@ func (a *App) handleLocalNextUp(w http.ResponseWriter, r *http.Request, reqCtx *
 		nextUpBatch = limit
 	}
 	var nextUpItems []map[string]any
+	// One commit for the page: the inner loop rewrites up to nextUpBatch
+	// episodes, and a commit per episode would fsync once per item.
+	writeBatch := a.IDStore.beginWriteBatch()
 	for start := 0; start < len(seriesList); start += nextUpBatch {
 		if !fullOrder && desiredEnd > 0 && len(nextUpItems) >= desiredEnd {
 			if start < len(seriesList) {
@@ -177,7 +180,7 @@ func (a *App) handleLocalNextUp(w http.ResponseWriter, r *http.Request, reqCtx *
 			if nextEp == nil {
 				continue
 			}
-			rewriteResponseIDs(nextEp, serverIDs[i], a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
+			rewriteResponseIDsInto(nextEp, serverIDs[i], a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r), writeBatch)
 			if id := itemID(nextEp); id != "" && !a.strictSanitizedUserData(w, r, id, nextEp) {
 				continue
 			}
@@ -188,6 +191,9 @@ func (a *App) handleLocalNextUp(w http.ResponseWriter, r *http.Request, reqCtx *
 			break
 		}
 	}
+	// Commit before the page is written, so durability still precedes the
+	// response even though the rows were collected across the whole loop.
+	writeBatch.commit()
 	a.writeLocalNextUpPage(w, r, nextUpItems, incomplete)
 }
 

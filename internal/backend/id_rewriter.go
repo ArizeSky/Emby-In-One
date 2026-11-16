@@ -34,11 +34,25 @@ var simpleIDFields = map[string]struct{}{
 	"LiveStreamId":         {},
 }
 
+// rewriteResponseIDs rewrites one response's IDs. It is the batching boundary for
+// the mappings the response mints: every new mapping goes into one transaction
+// that commits before this returns, i.e. before the caller can send the response
+// the IDs appear in. Durability is still synchronous — only the number of
+// commits drops, from one per new ID to one per response.
 func rewriteResponseIDs(value any, serverID string, idStore *IDStore, proxyServerID, proxyUserID string) any {
+	batch := idStore.beginWriteBatch()
+	defer batch.commit()
+	return rewriteResponseIDsInto(value, serverID, idStore, proxyServerID, proxyUserID, batch)
+}
+
+// rewriteResponseIDsInto rewrites value and records new mappings in batch, so a
+// caller that rewrites several payloads for one response (a merged list, a page)
+// commits all of them together.
+func rewriteResponseIDsInto(value any, serverID string, idStore *IDStore, proxyServerID, proxyUserID string, batch *idWriteBatch) any {
 	switch typed := value.(type) {
 	case []any:
 		for i := range typed {
-			typed[i] = rewriteResponseIDs(typed[i], serverID, idStore, proxyServerID, proxyUserID)
+			typed[i] = rewriteResponseIDsInto(typed[i], serverID, idStore, proxyServerID, proxyUserID, batch)
 		}
 		return typed
 	case map[string]any:
@@ -55,13 +69,13 @@ func rewriteResponseIDs(value any, serverID string, idStore *IDStore, proxyServe
 					if proxyUserID != "" {
 						typed[key] = proxyUserID
 					} else if text != "" {
-						typed[key] = idStore.GetOrCreateVirtualID(text, serverID)
+						typed[key] = batch.GetOrCreateVirtualID(text, serverID)
 					}
 				}
 				continue
 			case "SessionId", "PlaySessionId":
 				if text, ok := raw.(string); ok && text != "" {
-					typed[key] = idStore.GetOrCreateVirtualID(text, serverID)
+					typed[key] = batch.GetOrCreateVirtualID(text, serverID)
 				}
 				continue
 			case "ImageTags", "BackdropImageTags", "ParentBackdropImageTags", "ImageBlurHashes":
@@ -69,7 +83,7 @@ func rewriteResponseIDs(value any, serverID string, idStore *IDStore, proxyServe
 			case "UserData":
 				if block, ok := raw.(map[string]any); ok {
 					if itemID, ok := block["ItemId"].(string); ok && itemID != "" {
-						block["ItemId"] = idStore.GetOrCreateVirtualID(itemID, serverID)
+						block["ItemId"] = batch.GetOrCreateVirtualID(itemID, serverID)
 					}
 				}
 				// The UserData block carries a single ID field (ItemId); recursing into it would
@@ -79,7 +93,7 @@ func rewriteResponseIDs(value any, serverID string, idStore *IDStore, proxyServe
 
 			if _, ok := simpleIDFields[key]; ok {
 				if text, ok := raw.(string); ok && text != "" && text != "0" {
-					typed[key] = idStore.GetOrCreateVirtualID(text, serverID)
+					typed[key] = batch.GetOrCreateVirtualID(text, serverID)
 				}
 				continue
 			}
@@ -88,14 +102,14 @@ func rewriteResponseIDs(value any, serverID string, idStore *IDStore, proxyServe
 				if block, ok := raw.(map[string]any); ok {
 					rewritten := map[string]any{}
 					for oldKey, blockValue := range block {
-						rewritten[idStore.GetOrCreateVirtualID(oldKey, serverID)] = blockValue
+						rewritten[batch.GetOrCreateVirtualID(oldKey, serverID)] = blockValue
 					}
 					typed[key] = rewritten
 				}
 				continue
 			}
 
-			typed[key] = rewriteResponseIDs(raw, serverID, idStore, proxyServerID, proxyUserID)
+			typed[key] = rewriteResponseIDsInto(raw, serverID, idStore, proxyServerID, proxyUserID, batch)
 		}
 		return typed
 	default:

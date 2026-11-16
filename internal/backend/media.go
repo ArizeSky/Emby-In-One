@@ -153,8 +153,13 @@ func asItems(payload any) []map[string]any {
 // global admin placeholder.
 func (a *App) rewriteItems(items []map[string]any, serverID string, clientUserID string) []map[string]any {
 	cfg := a.ConfigStore.Snapshot()
+	// One list, one commit: rewriting the items separately would put one fsync
+	// behind each item's IDs. The batch commits before this returns, so the
+	// caller still sends nothing the store cannot reproduce after a restart.
+	batch := a.IDStore.beginWriteBatch()
+	defer batch.commit()
 	for _, item := range items {
-		rewriteResponseIDs(item, serverID, a.IDStore, cfg.Server.ID, clientUserID)
+		rewriteResponseIDsInto(item, serverID, a.IDStore, cfg.Server.ID, clientUserID, batch)
 	}
 	return items
 }

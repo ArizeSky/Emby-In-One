@@ -186,11 +186,16 @@ func (a *App) drainBackgroundResults(bgCtx context.Context, bgCancel context.Can
 // This ensures that the next search/detail request can find these items.
 func (a *App) registerBackgroundIDs(result upstreamItemsResult) {
 	cfg := a.ConfigStore.Snapshot()
+	// A late result is registered as one unit: the drain runs after the request
+	// that started it is gone, so nothing waits for these IDs, and one commit for
+	// the whole batch keeps the writer from fsyncing once per item.
+	batch := a.IDStore.beginWriteBatch()
+	defer batch.commit()
 	for _, item := range result.Items {
 		if originalID, ok := item["Id"].(string); ok && originalID != "" {
-			a.IDStore.GetOrCreateVirtualID(originalID, result.ServerID)
+			batch.GetOrCreateVirtualID(originalID, result.ServerID)
 		}
-		rewriteResponseIDs(item, result.ServerID, a.IDStore, cfg.Server.ID, a.Auth.ProxyUserID())
+		rewriteResponseIDsInto(item, result.ServerID, a.IDStore, cfg.Server.ID, a.Auth.ProxyUserID(), batch)
 	}
 }
 

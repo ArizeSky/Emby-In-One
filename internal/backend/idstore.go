@@ -205,7 +205,205 @@ func compositeKey(originalID, serverID string) string {
 	return fmt.Sprintf("%s:%s", originalID, serverID)
 }
 
+// id_mappings and id_additional_instances rows are written one per mapping. One
+// client-visible operation (a response rewrite, a merged item list) can mint
+// hundreds of them, so the rows of one operation are collected in an idWriteBatch
+// and committed once instead of once per row: every commit is an fsync in WAL
+// mode, and it used to happen inside the store lock.
+const (
+	sqliteInsertIDMapping          = `INSERT OR IGNORE INTO id_mappings (virtual_id, original_id, server_id) VALUES (?, ?, ?)`
+	sqliteInsertAdditionalInstance = `INSERT OR IGNORE INTO id_additional_instances (virtual_id, original_id, server_id) VALUES (?, ?, ?)`
+)
+
+// idBatchRow is one deferred INSERT OR IGNORE.
+type idBatchRow struct {
+	additional bool
+	virtualID  string
+	originalID string
+	serverID   string
+}
+
+func (row idBatchRow) statement() string {
+	if row.additional {
+		return sqliteInsertAdditionalInstance
+	}
+	return sqliteInsertIDMapping
+}
+
+// idWriteBatch defers the durable half of GetOrCreateVirtualID and
+// AssociateAdditionalInstance for the duration of one operation.
+//
+// Only the row insert moves to commit: the in-memory maps are still updated when
+// the ID is minted, so resolution (including the "this triple already has an ID"
+// check) behaves exactly as before, and a response never contains an ID the
+// store cannot resolve. Callers own one batch for one operation and commit it
+// before the response is sent, so durability stays synchronous — once per
+// operation instead of once per row. A batch is owned by the goroutine running
+// that operation.
+type idWriteBatch struct {
+	store *IDStore
+
+	mu      sync.Mutex
+	pending []idBatchRow
+	closed  bool
+}
+
+// beginWriteBatch starts collecting the mapping rows of one operation. The
+// caller must commit the batch on every path (begin + defer commit, or an
+// explicit commit before the response is written).
+func (s *IDStore) beginWriteBatch() *idWriteBatch {
+	return &idWriteBatch{store: s}
+}
+
+// GetOrCreateVirtualID is the batched form of IDStore.GetOrCreateVirtualID.
+func (b *idWriteBatch) GetOrCreateVirtualID(originalID, serverID string) string {
+	return b.store.getOrCreateVirtualID(originalID, serverID, b)
+}
+
+// AssociateAdditionalInstance is the batched form of the store method.
+func (b *idWriteBatch) AssociateAdditionalInstance(virtualID, originalID, serverID string) {
+	b.store.associateAdditionalInstance(virtualID, originalID, serverID, b)
+}
+
+// enqueue records a row for the batch commit. It reports false once the batch has
+// been committed, so a late caller writes the row itself instead of losing it.
+func (b *idWriteBatch) enqueue(row idBatchRow) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return false
+	}
+	b.pending = append(b.pending, row)
+	return true
+}
+
+// commit writes every collected row in one transaction. A batch holding a single
+// row uses the plain autocommit statement: wrapping one INSERT in BEGIN/COMMIT
+// costs more than it saves, and a response that minted one ID then behaves
+// exactly like the unbatched path.
+func (b *idWriteBatch) commit() {
+	if b == nil || b.store == nil {
+		return
+	}
+	b.mu.Lock()
+	rows := b.pending
+	b.pending = nil
+	b.closed = true
+	b.mu.Unlock()
+	if len(rows) == 0 {
+		return
+	}
+	rows = b.store.liveBatchRows(rows)
+	if len(rows) == 0 {
+		return
+	}
+	if err := b.store.writeBatchRows(rows); err != nil {
+		// Same contract as the unbatched path: the mapping keeps resolving in this
+		// process and the durability loss is reported, never swallowed.
+		for _, row := range rows {
+			b.store.logPersistFailure(row, err)
+		}
+	}
+}
+
+// liveBatchRows drops rows whose mapping no longer exists in memory. An open
+// batch must not undo a concurrent RemoveByServerID (or a re-home) by
+// resurrecting a row this process has just decided to forget.
+func (s *IDStore) liveBatchRows(rows []idBatchRow) []idBatchRow {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	kept := make([]idBatchRow, 0, len(rows))
+	for _, row := range rows {
+		if s.batchRowStillWantedLocked(row) {
+			kept = append(kept, row)
+		}
+	}
+	return kept
+}
+
+func (s *IDStore) batchRowStillWantedLocked(row idBatchRow) bool {
+	entry, ok := s.virtualToOriginal[row.virtualID]
+	if !ok {
+		return false
+	}
+	if entry.OriginalID == row.originalID && entry.ServerID == row.serverID {
+		return true
+	}
+	if !row.additional {
+		return false
+	}
+	for _, instance := range entry.OtherInstances {
+		if instance.OriginalID == row.originalID && instance.ServerID == row.serverID {
+			return true
+		}
+	}
+	return false
+}
+
+// writeBatchRows persists the rows of one batch: one transaction, one statement
+// prepared per table, one commit.
+func (s *IDStore) writeBatchRows(rows []idBatchRow) error {
+	if len(rows) == 1 {
+		return s.db.writeParams(rows[0].statement(), rows[0].virtualID, rows[0].originalID, rows[0].serverID)
+	}
+	return s.db.withWriteTx(func() error {
+		var mapping, additional *sqliteStmt
+		defer func() {
+			if mapping != nil {
+				mapping.finalize()
+			}
+			if additional != nil {
+				additional.finalize()
+			}
+		}()
+		for _, row := range rows {
+			stmt := &mapping
+			if row.additional {
+				stmt = &additional
+			}
+			if *stmt == nil {
+				prepared, err := s.db.prepare(row.statement())
+				if err != nil {
+					return err
+				}
+				*stmt = prepared
+			} else if err := (*stmt).reset(); err != nil {
+				return err
+			}
+			if err := (*stmt).bindAll(row.virtualID, row.originalID, row.serverID); err != nil {
+				return err
+			}
+			if _, err := (*stmt).step(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// logPersistFailure reports a mapping that could not be written, keeping the
+// degraded-but-usable behaviour of the unbatched path: the mapping is already
+// registered so the item keeps resolving until the process ends, and only its
+// durability is lost.
+func (s *IDStore) logPersistFailure(row idBatchRow, err error) {
+	if s.logger == nil {
+		return
+	}
+	if row.additional {
+		s.logger.Warnf("idstore: persist additional instance %s -> %s@%s: %v", row.virtualID, row.originalID, row.serverID, err)
+		return
+	}
+	s.logger.Warnf("idstore: persist mapping %s -> %s@%s: %v", row.virtualID, row.originalID, row.serverID, err)
+}
+
 func (s *IDStore) GetOrCreateVirtualID(originalID, serverID string) string {
+	return s.getOrCreateVirtualID(originalID, serverID, nil)
+}
+
+// getOrCreateVirtualID mints and registers a mapping. A nil batch writes the row
+// immediately; otherwise the row is queued for the batch commit and the ID is
+// returned right away, so the caller never waits for the fsync of a single row.
+func (s *IDStore) getOrCreateVirtualID(originalID, serverID string, batch *idWriteBatch) string {
 	if originalID == "" {
 		return originalID
 	}
@@ -216,21 +414,17 @@ func (s *IDStore) GetOrCreateVirtualID(originalID, serverID string) string {
 		return existing
 	}
 	virtualID := randomHex(16)
+	row := idBatchRow{virtualID: virtualID, originalID: originalID, serverID: serverID}
 	// Persist first: a mapping that only ever lives in memory turns every client-held
-	// virtual ID for this item into a 404 after a restart. The row is written before
-	// the in-memory maps are touched, so the durable store is updated first and a
-	// failure is handled deliberately instead of leaving memory permanently ahead of
-	// the database.
+	// virtual ID for this item into a 404 after a restart. Without a batch the row is
+	// written before the in-memory maps are touched, so the durable store is updated
+	// first and a failure is handled deliberately instead of leaving memory
+	// permanently ahead of the database. With a batch the durable write happens at
+	// commit — still before the response that carries this ID is sent.
 	if s.db != nil {
-		if err := s.db.writeParams(
-			`INSERT OR IGNORE INTO id_mappings (virtual_id, original_id, server_id) VALUES (?, ?, ?)`,
-			virtualID, originalID, serverID,
-		); err != nil {
-			if s.logger != nil {
-				// Degraded but still consistent within this process: the mapping is
-				// registered below so the item keeps resolving until the process ends.
-				// What is lost is durability — the ID will not survive a restart.
-				s.logger.Warnf("idstore: persist mapping %s -> %s@%s: %v", virtualID, originalID, serverID, err)
+		if batch == nil || !batch.enqueue(row) {
+			if err := s.db.writeParams(sqliteInsertIDMapping, virtualID, originalID, serverID); err != nil {
+				s.logPersistFailure(row, err)
 			}
 		}
 	}
@@ -241,6 +435,10 @@ func (s *IDStore) GetOrCreateVirtualID(originalID, serverID string) string {
 }
 
 func (s *IDStore) AssociateAdditionalInstance(virtualID, originalID, serverID string) {
+	s.associateAdditionalInstance(virtualID, originalID, serverID, nil)
+}
+
+func (s *IDStore) associateAdditionalInstance(virtualID, originalID, serverID string, batch *idWriteBatch) {
 	if virtualID == "" || originalID == "" {
 		return
 	}
@@ -255,12 +453,13 @@ func (s *IDStore) AssociateAdditionalInstance(virtualID, originalID, serverID st
 	}
 	// Persist first, for the same reason as GetOrCreateVirtualID: the durable store is
 	// updated before any in-memory map, so a failure cannot leave memory ahead of it.
+	// A batch defers the row to its commit.
 	if s.db != nil {
-		if err := s.db.writeParams(
-			`INSERT OR IGNORE INTO id_additional_instances (virtual_id, original_id, server_id) VALUES (?, ?, ?)`,
-			virtualID, originalID, serverID,
-		); err != nil && s.logger != nil {
-			s.logger.Warnf("idstore: persist additional instance %s -> %s@%s: %v", virtualID, originalID, serverID, err)
+		row := idBatchRow{additional: true, virtualID: virtualID, originalID: originalID, serverID: serverID}
+		if batch == nil || !batch.enqueue(row) {
+			if err := s.db.writeParams(sqliteInsertAdditionalInstance, virtualID, originalID, serverID); err != nil {
+				s.logPersistFailure(row, err)
+			}
 		}
 	}
 	entry.OtherInstances = appendIfMissing(entry.OtherInstances, AdditionalInstance{OriginalID: originalID, ServerID: serverID})

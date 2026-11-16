@@ -239,6 +239,8 @@ func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []
 
 	// Build result in original order, overlay local UserData
 	var result []map[string]any
+	// One commit for the whole resume page instead of one per rewritten item.
+	batch := a.IDStore.beginWriteBatch()
 	for _, wp := range items {
 		metadata, ok := fetched[watchMetadataKey{wp.ServerID, wp.OriginalItemID}]
 		if !ok {
@@ -246,7 +248,7 @@ func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []
 		}
 		item := deepCloneMap(metadata)
 		// Rewrite upstream IDs to virtual
-		rewriteResponseIDs(item, wp.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
+		rewriteResponseIDsInto(item, wp.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r), batch)
 		// Overlay local UserData
 		ud, _ := item["UserData"].(map[string]any)
 		if ud == nil {
@@ -258,6 +260,9 @@ func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []
 		item["UserData"] = ud
 		result = append(result, item)
 	}
+	// Commit before the caller can send this page: the IDs in it stay durable
+	// even though the rows were written once for the whole list.
+	batch.commit()
 	return result
 }
 

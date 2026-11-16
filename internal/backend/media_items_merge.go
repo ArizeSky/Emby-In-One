@@ -265,6 +265,11 @@ func (a *App) mergedItemsPayload(results []upstreamItemsResult, clientUserID str
 // episode-series identity plus season/episode coordinates.
 func (a *App) mergeRoundRobinItems(results []upstreamItemsResult, clientUserID string) []map[string]any {
 	cfg := a.ConfigStore.Snapshot()
+	// Every item of a merged list mints its own mappings, and the loop rewrites
+	// them one item at a time. Collect them in one batch so a page costs one
+	// commit instead of one per item (and one per ID inside it).
+	batch := a.IDStore.beginWriteBatch()
+	defer batch.commit()
 	merged := make([]map[string]any, 0)
 	seenProviders := map[string][]*dedupSeenEntry{}
 	seenName := map[string][]*dedupSeenEntry{}
@@ -304,7 +309,7 @@ func (a *App) mergeRoundRobinItems(results []upstreamItemsResult, clientUserID s
 			item := result.Items[i]
 			originalID, _ := item["Id"].(string)
 			if originalID == "" {
-				rewriteResponseIDs(item, result.ServerID, a.IDStore, cfg.Server.ID, clientUserID)
+				rewriteResponseIDsInto(item, result.ServerID, a.IDStore, cfg.Server.ID, clientUserID, batch)
 				merged = append(merged, item)
 				continue
 			}
@@ -362,7 +367,7 @@ func (a *App) mergeRoundRobinItems(results []upstreamItemsResult, clientUserID s
 			if entry != nil {
 				registerResponseRelations(item, result.ServerID, a.IDStore)
 				// Duplicate: associate as an additional instance of the same item.
-				a.IDStore.AssociateAdditionalInstance(entry.virtualID, originalID, result.ServerID)
+				batch.AssociateAdditionalInstance(entry.virtualID, originalID, result.ServerID)
 				base := merged[entry.mergedIndex]
 				baseHasImage := hasPrimaryImage(base)
 				candidateHasImage := hasPrimaryImage(item)
@@ -370,7 +375,7 @@ func (a *App) mergeRoundRobinItems(results []upstreamItemsResult, clientUserID s
 				oldOriginalID := entry.originalID
 				if isBetterMetadata(base, entry.serverID, item, result.ServerID, cfg) {
 					delete(item, "Id")
-					rewriteResponseIDs(item, result.ServerID, a.IDStore, cfg.Server.ID, clientUserID)
+					rewriteResponseIDsInto(item, result.ServerID, a.IDStore, cfg.Server.ID, clientUserID, batch)
 					item["Id"] = entry.virtualID
 					merged[entry.mergedIndex] = item
 					entry.serverID = result.ServerID
@@ -396,12 +401,12 @@ func (a *App) mergeRoundRobinItems(results []upstreamItemsResult, clientUserID s
 
 			// First occurrence: keep the virtual ID, rewrite everything else.
 			registerResponseRelations(item, result.ServerID, a.IDStore)
-			virtualID := a.IDStore.GetOrCreateVirtualID(originalID, result.ServerID)
+			virtualID := batch.GetOrCreateVirtualID(originalID, result.ServerID)
 			entry = &dedupSeenEntry{virtualID: virtualID, mergedIndex: len(merged), serverID: result.ServerID, originalID: originalID, facts: facts}
 			entries = append(entries, entry)
 			addEntryIndexes(entry)
 			delete(item, "Id")
-			rewriteResponseIDs(item, result.ServerID, a.IDStore, cfg.Server.ID, clientUserID)
+			rewriteResponseIDsInto(item, result.ServerID, a.IDStore, cfg.Server.ID, clientUserID, batch)
 			item["Id"] = virtualID
 			merged = append(merged, item)
 		}
