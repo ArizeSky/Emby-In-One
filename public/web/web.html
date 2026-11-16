@@ -7,10 +7,10 @@
 <script src="/web/web/theme-boot.js?v=v1.4.4-rc5"></script>
 <link rel="stylesheet" href="/web/vendor/inter.css?v=v1.4.4-rc5">
 <link rel="stylesheet" href="/web/vendor/tailwind.css?v=v1.4.4-rc5">
-<link rel="stylesheet" href="/web/web/ui.css?v=v1.4.4-rc5">
-<link rel="stylesheet" href="/web/web/ui-views.css?v=v1.4.4-rc5">
-<link rel="stylesheet" href="/web/web/home-library-rows.css?v=v1.4.4-rc5">
-<link rel="stylesheet" href="/web/web/player-progress.css?v=v1.4.4-rc5">
+<link rel="stylesheet" href="/web/web/ui.css?v=v1.4.4-rc5-cinema2">
+<link rel="stylesheet" href="/web/web/ui-views.css?v=v1.4.4-rc5-cinema2">
+<link rel="stylesheet" href="/web/web/home-library-rows.css?v=v1.4.4-rc5-cinema2">
+<link rel="stylesheet" href="/web/web/player-progress.css?v=v1.4.4-rc5-cinema2">
 </head>
 <body class="eio-web font-sans">
 <div id="app" v-cloak>
@@ -56,7 +56,7 @@
     <header class="eio-topbar" :class="{ scrolled: libraryScrolled }">
       <div class="eio-topbar-inner">
         <div class="eio-topbar-left">
-          <button class="eio-play-btn eio-topbar-menu-btn" aria-label="菜单" @click="mobileMenu=!mobileMenu">
+          <button class="eio-topbar-menu-btn" aria-label="菜单" @click="mobileMenu=!mobileMenu">
             <i data-lucide="menu" class="w-5 h-5"></i>
           </button>
           <a href="#/home" class="eio-brand" @click.prevent="navigateTo('home')">
