@@ -122,6 +122,17 @@ func hlsSegmentPath(raw, playlistRest string) string {
 	p := u.Path
 	if strings.HasPrefix(p, "/") {
 		parts := strings.Split(strings.TrimPrefix(p, "/"), "/")
+		// Strict playback addresses every local resource through the frozen
+		// ingress and its per-attempt id: /eio/playback/v1/{attempt}/Videos/{item}/...
+		// (the segments of playbackIngressPrefix, matched verbatim because only
+		// this proxy writes them). Dropping exactly that head once, before the
+		// item rule below, gives the strict and the non-strict form the same key,
+		// which is what the resource request side looks up ("eio-resource/{id}").
+		// The attempt id is one non-empty path segment; a repeated or malformed
+		// prefix does not match and keeps the original key.
+		if len(parts) > 4 && parts[0] == "eio" && parts[1] == "playback" && parts[2] == "v1" && parts[3] != "" {
+			parts = parts[4:]
+		}
 		if len(parts) >= 3 && (strings.EqualFold(parts[0], "Videos") || strings.EqualFold(parts[0], "Audio")) {
 			p = strings.Join(parts[2:], "/")
 		}
