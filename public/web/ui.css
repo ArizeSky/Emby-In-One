@@ -1243,9 +1243,6 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
 
 .eio-toast.error { border-color: rgba(248, 113, 113, .45); }
 .eio-toast-close { background: none; border: none; color: var(--t2); cursor: pointer; }
-.eio-play-layer.hidden { opacity: 0; }
-.eio-play-layer.hidden .eio-play-top,
-.eio-play-layer.hidden .eio-play-bottom { pointer-events: none; }
 
 .eio-muted { color: var(--t2); }
 .eio-sr-only {
