@@ -44,6 +44,21 @@ func (a *App) handleFallbackProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// The fallback proxy carries the shared upstream account's token. A non-admin
+	// caller may only reach the read/playback compatibility surface, never an
+	// upstream management API that has no dedicated handler here (review P1-1).
+	// The role comes from the authenticated request context, not from a header.
+	role := ""
+	if reqCtx != nil && reqCtx.ProxyUser != nil {
+		role = reqCtx.ProxyUser.Role
+	}
+	if !fallbackAllowedForRole(role, r.Method, r.URL.Path) {
+		if a.Logger != nil {
+			a.Logger.Warnf("Fallback: role %q denied %s %s", role, r.Method, r.URL.Path)
+		}
+		writeUserFallbackRouteNotAllowed(w)
+		return
+	}
 	// A collection filter that names local per-user state (watched/unplayed/
 	// resumable) cannot be honoured by forwarding to the shared upstream
 	// account: the upstream would pre-filter with its own shared state, so a

@@ -13,7 +13,7 @@ import (
 	"testing"
 )
 
-// fallbackPrivacyStub serves a generic JSON endpoint whose payload carries the
+// fallbackPrivacyStub serves an allowed fallback read whose payload carries the
 // shared upstream account's UserData, plus shared cache validators.
 func fallbackPrivacyStub(t *testing.T) *httptest.Server {
 	t.Helper()
@@ -21,7 +21,7 @@ func fallbackPrivacyStub(t *testing.T) *httptest.Server {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
 			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok-a", "User": map[string]any{"Id": "user-a"}})
-		case r.Method == http.MethodGet && r.URL.Path == "/Things/X":
+		case r.Method == http.MethodGet && r.URL.Path == "/Shows/series-a":
 			w.Header().Set("ETag", "shared-etag")
 			w.Header().Set("Cache-Control", "public,max-age=86400")
 			_ = json.NewEncoder(w).Encode(map[string]any{"Items": []map[string]any{{
@@ -52,13 +52,14 @@ func TestFallbackJSONUserDataIsolated(t *testing.T) {
 		bobToken := loginTokenAs(t, handler, "bob", "bob12345")
 		clientID := app.Upstream.Clients()[0].ID
 		virtual := app.IDStore.GetOrCreateVirtualID("item-x", clientID)
+		seriesVirtual := app.IDStore.GetOrCreateVirtualID("series-a", clientID)
 
 		// Bob favorites locally, then reads the generic fallback JSON route.
 		if rr := doJSONRequest(t, handler, http.MethodPost,
 			"/Users/"+app.Auth.ProxyUserID()+"/FavoriteItems/"+virtual, nil, bobToken); rr.Code != http.StatusNoContent && rr.Code != http.StatusOK {
 			t.Fatalf("favorite add: status=%d", rr.Code)
 		}
-		rr := doJSONRequest(t, handler, http.MethodGet, "/Things/X", nil, bobToken)
+		rr := doJSONRequest(t, handler, http.MethodGet, "/Shows/"+seriesVirtual, nil, bobToken)
 		if rr.Code != http.StatusOK {
 			t.Fatalf("bob fallback status=%d body=%s", rr.Code, rr.Body.String())
 		}
@@ -82,7 +83,7 @@ func TestFallbackJSONUserDataIsolated(t *testing.T) {
 			t.Fatalf("create carol: status=%d", rr.Code)
 		}
 		carolToken := loginTokenAs(t, handler, "carol", "carol123")
-		rr = doJSONRequest(t, handler, http.MethodGet, "/Things/X", nil, carolToken)
+		rr = doJSONRequest(t, handler, http.MethodGet, "/Shows/"+seriesVirtual, nil, carolToken)
 		if rr.Code != http.StatusOK {
 			t.Fatalf("carol fallback status=%d", rr.Code)
 		}
@@ -92,7 +93,7 @@ func TestFallbackJSONUserDataIsolated(t *testing.T) {
 		}
 
 		// The admin passthrough keeps the shared state and validators.
-		rr = doJSONRequest(t, handler, http.MethodGet, "/Things/X", nil, adminToken)
+		rr = doJSONRequest(t, handler, http.MethodGet, "/Shows/"+seriesVirtual, nil, adminToken)
 		if rr.Code != http.StatusOK {
 			t.Fatalf("admin fallback status=%d", rr.Code)
 		}
@@ -120,17 +121,17 @@ func TestFallbackLocalStateFilterRefused(t *testing.T) {
 		bobToken := loginTokenAs(t, handler, "bob", "bob12345")
 
 		for _, filters := range []string{"IsPlayed", "isunplayed", "IsPlayed,Videos", "Videos,IsResumable"} {
-			rr := doJSONRequest(t, handler, http.MethodGet, "/Things?Filters="+filters, nil, bobToken)
+			rr := doJSONRequest(t, handler, http.MethodGet, "/Shows?Filters="+filters, nil, bobToken)
 			if rr.Code != http.StatusBadRequest {
 				t.Fatalf("Filters=%s: status=%d body=%s, want 400", filters, rr.Code, rr.Body.String())
 			}
 		}
 		// A request without local-state filters still passes through.
-		if rr := doJSONRequest(t, handler, http.MethodGet, "/Things?Filters=Videos", nil, bobToken); rr.Code != http.StatusOK {
+		if rr := doJSONRequest(t, handler, http.MethodGet, "/Shows?Filters=Videos", nil, bobToken); rr.Code != http.StatusOK {
 			t.Fatalf("non-local Filters=Videos: status=%d", rr.Code)
 		}
 		// The admin is served by the upstream and keeps the passthrough route.
-		if rr := doJSONRequest(t, handler, http.MethodGet, "/Things?Filters=IsPlayed", nil, adminToken); rr.Code != http.StatusOK {
+		if rr := doJSONRequest(t, handler, http.MethodGet, "/Shows?Filters=IsPlayed", nil, adminToken); rr.Code != http.StatusOK {
 			t.Fatalf("admin Filters=IsPlayed: status=%d", rr.Code)
 		}
 	})

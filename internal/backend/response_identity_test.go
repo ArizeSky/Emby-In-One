@@ -174,7 +174,7 @@ func TestFallbackCurrentUserIdentity(t *testing.T) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
 			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "token-a", "User": map[string]any{"Id": "user-a"}})
-		case r.Method == http.MethodGet && r.URL.Path == "/Users/user-a/CustomEndpoint/orig-item":
+		case r.Method == http.MethodGet && r.URL.Path == "/Search":
 			queryUserID = r.URL.Query().Get("UserId")
 			_ = json.NewEncoder(w).Encode(map[string]any{"ItemId": "orig-item", "UserId": "user-a"})
 		case r.Method == http.MethodPost && r.URL.Path == "/Users/user-a/UnknownWrite":
@@ -196,9 +196,10 @@ func TestFallbackCurrentUserIdentity(t *testing.T) {
 
 		virtualItem := app.IDStore.GetOrCreateVirtualID("orig-item", app.Upstream.Clients()[0].ID)
 
-		// A regular user's unclassified read is normalized to the target upstream.
+		// A regular user's allowed unclassified read is normalized to the target
+		// upstream.
 		rr := doJSONRequest(t, handler, http.MethodGet,
-			"/Users/"+legacyProxyUser+"/CustomEndpoint/"+virtualItem+"?UserId="+legacyProxyUser, nil, aliceToken)
+			"/Search?UserId="+legacyProxyUser, nil, aliceToken)
 		if rr.Code != http.StatusOK {
 			t.Fatalf("fallback read status = %d, body=%s", rr.Code, rr.Body.String())
 		}
@@ -210,17 +211,32 @@ func TestFallbackCurrentUserIdentity(t *testing.T) {
 		if got, _ := payload["UserId"].(string); got != aliceID {
 			t.Fatalf("fallback response UserId = %q, want %q", got, aliceID)
 		}
+		if got, _ := payload["ItemId"].(string); got != virtualItem {
+			t.Fatalf("fallback response ItemId = %q, want virtual id %q", got, virtualItem)
+		}
 
-		// An unknown write body keeps the values the client sent, including one that
-		// matches a registered local user.
+		// An unmodelled write path is refused for a regular user before the shared
+		// upstream token can reach it (review P1-1).
 		rr = doJSONRequest(t, handler, http.MethodPost,
 			"/Users/"+legacyProxyUser+"/UnknownWrite",
 			map[string]any{"UserId": aliceID, "TargetUserId": "someone-else"}, aliceToken)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("unknown user write status = %d, body=%s, want %d", rr.Code, rr.Body.String(), http.StatusForbidden)
+		}
+		if bodyUserID != "" {
+			t.Fatalf("a refused write reached the upstream with UserId %q", bodyUserID)
+		}
+
+		// Admin behaviour is unchanged: an unknown write body keeps the values the
+		// client sent, including one that matches a registered local user.
+		rr = doJSONRequest(t, handler, http.MethodPost,
+			"/Users/"+legacyProxyUser+"/UnknownWrite",
+			map[string]any{"UserId": aliceID, "TargetUserId": "someone-else"}, adminToken)
 		if rr.Code >= http.StatusInternalServerError {
-			t.Fatalf("unknown write status = %d, body=%s", rr.Code, rr.Body.String())
+			t.Fatalf("admin unknown write status = %d, body=%s", rr.Code, rr.Body.String())
 		}
 		if bodyUserID != aliceID {
-			t.Fatalf("unknown write body UserId = %q, want the client's own value %q", bodyUserID, aliceID)
+			t.Fatalf("admin unknown write body UserId = %q, want the client's own value %q", bodyUserID, aliceID)
 		}
 	})
 }
