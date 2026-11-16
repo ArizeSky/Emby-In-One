@@ -323,6 +323,7 @@
     max-width: var(--page-max);
     margin: 0 auto;
     padding: var(--eio-density-space) clamp(14px, 3vw, 32px) 56px;
+    animation: eio-page-enter var(--dur-base) var(--ease);
   }
 
   .eio-main.is-home .eio-page {
@@ -973,6 +974,10 @@
   .eio-shake { animation: eio-shake .36s var(--ease); }
 
   @keyframes eio-spin { to { transform: rotate(360deg); } }
+  @keyframes eio-page-enter {
+    from { opacity: 0; transform: translate3d(0, 6px, 0); }
+    to { opacity: 1; transform: translate3d(0, 0, 0); }
+  }
   @keyframes eio-shimmer {
     0% { background-position: 200% 0; }
     100% { background-position: -200% 0; }
@@ -981,6 +986,12 @@
     0%, 100% { transform: translateX(0); }
     25% { transform: translateX(-6px); }
     75% { transform: translateX(6px); }
+  }
+
+  @media (dynamic-range: high) {
+    .eio-chip-4k, .eio-chip-hdr, .eio-chip-dv {
+      box-shadow: 0 0 12px color-mix(in oklch, currentColor 28%, transparent);
+    }
   }
 
   @media (prefers-reduced-motion: reduce) {
