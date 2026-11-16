@@ -7,10 +7,10 @@
 <script src="/web/web/theme-boot.js?v=v1.4.4-rc5"></script>
 <link rel="stylesheet" href="/web/vendor/inter.css?v=v1.4.4-rc5">
 <link rel="stylesheet" href="/web/vendor/tailwind.css?v=v1.4.4-rc5">
-<link rel="stylesheet" href="/web/web/ui.css?v=v1.4.4-rc5-cinema3">
-<link rel="stylesheet" href="/web/web/ui-views.css?v=v1.4.4-rc5-cinema3">
-<link rel="stylesheet" href="/web/web/home-library-rows.css?v=v1.4.4-rc5-cinema3">
-<link rel="stylesheet" href="/web/web/player-progress.css?v=v1.4.4-rc5-cinema3">
+<link rel="stylesheet" href="/web/web/ui.css?v=v1.4.4-rc5-cinema4">
+<link rel="stylesheet" href="/web/web/ui-views.css?v=v1.4.4-rc5-cinema4">
+<link rel="stylesheet" href="/web/web/home-library-rows.css?v=v1.4.4-rc5-cinema4">
+<link rel="stylesheet" href="/web/web/player-progress.css?v=v1.4.4-rc5-cinema4">
 </head>
 <body class="eio-web font-sans">
 <div id="app" v-cloak>
@@ -146,12 +146,12 @@
 
         <section class="eio-section">
           <div class="eio-row-head"><h2 class="eio-row-title">继续观看</h2><a class="eio-row-more" href="#/resume">全部</a></div>
-          <div v-if="home.resumeLoading" class="eio-grid">
-            <div v-for="n in 4" :key="n" class="eio-skeleton" style="aspect-ratio:2/3"></div>
+          <div v-if="home.resumeLoading" class="eio-grid eio-row-scroll">
+            <div v-for="n in 6" :key="n" class="eio-skeleton" style="aspect-ratio:2/3"></div>
           </div>
           <div v-else-if="home.resumeError" class="eio-inline-error"><span>{{ home.resumeError }}</span><button class="eio-btn eio-btn-sm" @click="home.retryResume()">重试</button></div>
           <div v-else-if="!home.resumeItems.length" class="eio-state"><div class="eio-state-msg">还没有观看记录。</div></div>
-          <div v-else class="eio-grid">
+          <div v-else class="eio-grid eio-row-scroll">
             <eio-poster-card v-for="it in home.resumeItems" :key="it.Id" :item="it" :image-src="imageUrl(it,300)"
                              :detail-href="resumeCard(it).href" :title="resumeCard(it).title"
                              :show-progress="true" :sub="resumeCard(it).subtitle" @play="playItem(it)"></eio-poster-card>
