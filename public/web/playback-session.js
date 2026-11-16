@@ -338,7 +338,21 @@
 
     // startPlayerFromRoute is the single entry point that begins playback.
     async function startPlayerFromRoute(id, force) {
-      if (!id || !localStorage.getItem('eio_token')) return;
+      if (!id || !localStorage.getItem('eio_token')) {
+        // The player page is already the current page (the router set
+        // navPage='player'), so an early return would leave an empty stage
+        // with no loading and no error overlay: #/play (empty id) and a
+        // session whose token vanished mid-navigation are both blackboards
+        // (W-4). Show the existing error card instead.
+        stopPlayer();
+        playerUI.fail('failed',
+          !id
+            ? '播放地址缺少条目 ID，请从详情页重新选择要播放的内容'
+            : '登录状态已失效，请重新登录后播放',
+          null);
+        refreshIcons();
+        return;
+      }
       if (!force && playItemId.value === id && playerItemId === id) return;
       const operation = playerUI.operation; // preserve an in-flight switch across stopPlayer
       stopPlayer();
@@ -654,6 +668,13 @@
       startupSubtitleError = null;
       reportedSubtitleIndex = null;
       lastAudioError = '';
+      // A switch that was still in flight can never clear its own busy flag
+      // after this generation change (its finally is generation-guarded), so
+      // the flags are released here. Otherwise the subtitle/version/audio
+      // menus stay disabled until the page is reloaded (W-2).
+      subtitleAttempt = null;
+      subtitleBusy.value = false;
+      trackBusy.value = false;
       episodeQueueLoader.invalidate();
       episodeQueueLoading.value = false;
       playbackRequest?.abort(); playbackRequest = null;

@@ -19,6 +19,13 @@
   // Set by setup() so a partial-results response can surface a lightweight toast
   // without api() needing the reactive toast store directly (plan §8.9).
   let notifyPartialResults = null;
+  // Set by setup() for the same reason: api() lives outside the component and
+  // cannot touch page/login state itself. It is the only authority allowed to
+  // end a browsing session on a 401 (W-3).
+  let notifySessionExpired = null;
+  // A 401 from the login request itself means "wrong credentials", not "the
+  // session expired", and must keep its own message.
+  const AUTHENTICATE_PATH = '/Users/AuthenticateByName';
 
 
   // Server-side playback feature flags (/System/PlaybackFeatures). The
@@ -89,6 +96,17 @@
       }
       const error = new Error(`${res.status}: ${detail}`);
       error.status = res.status;
+      // A 401 while browsing means the token is no longer accepted: end the
+      // session once with an explicit reason instead of failing every page
+      // with "加载失败：401" and retrying forever (W-3). A response for a token
+      // that is no longer current (switched account/logged out in the
+      // meantime) cannot end the newer session. The error is still thrown so
+      // the caller's own state stays truthful; non-401 errors are untouched.
+      if (res.status === 401 && token && !anonymous && !path.startsWith(AUTHENTICATE_PATH)
+          && localStorage.getItem('eio_token') === token
+          && typeof notifySessionExpired === 'function') {
+        try { notifySessionExpired(); } catch (e) { /* the login view still wins */ }
+      }
       throw error;
     }
     if (res.status === 204) return null;
@@ -207,6 +225,27 @@
         return { r, param: rest.join('/') };
       }
 
+      // Assigning the fragment the address bar already holds fires no
+      // hashchange event, and a fragment this module changed itself has
+      // already applied its route. Both cases must neither wait for the
+      // router nor run it twice, otherwise a login that lands on #/home while
+      // the URL already reads #/home stays on the login form forever (W-1).
+      let selfAppliedHash = null;
+      function setHash(target) {
+        if (window.location.hash === target) return false;
+        selfAppliedHash = target;
+        window.location.hash = target;
+        return true;
+      }
+      function onHashChange() {
+        if (selfAppliedHash !== null && window.location.hash === selfAppliedHash) {
+          selfAppliedHash = null;
+          return;
+        }
+        selfAppliedHash = null;
+        syncFromHash();
+      }
+
       /* ---- navigation ---- */
       const pages = [
         { id: 'home', label: '首页', icon: 'home' },
@@ -269,7 +308,11 @@
           refreshAppearanceRemote();
           currentUser.value = res.User;
           recentSearches.read();
-          window.location.hash = '#/home';
+          // Enter the home page through explicit page state: the fragment may
+          // already be #/home (a reloaded home page whose startup check hit a
+          // 502/network failure) and assigning it again fires no hashchange
+          // event, which used to leave the login form on screen forever (W-1).
+          enterHomeAfterLogin();
         } catch (e) {
           loginError.value = '登录失败：' + safeError(e);
           loginShake.value = true;
@@ -277,6 +320,30 @@
         }
         loginLoading.value = false;
       }
+
+      // The login result is applied directly to the page refs; the fragment is
+      // kept in sync for reload/share but is never the trigger for rendering.
+      function enterHomeAfterLogin() {
+        currentRoute.value = 'home'; routeParam.value = '';
+        page.value = 'app'; navPage.value = 'home';
+        setHash('#/home');
+        loadHome();
+        refreshIcons();
+      }
+
+      // A 401 during browsing: clear the local session, return to the login
+      // form with an explicit reason, and leave the fragment on the login
+      // route so the next login is a real transition. The failing request was
+      // already rejected to its caller (W-3).
+      function handleSessionExpired() {
+        leavePagesToLogin();
+        if (appearance) appearance.leaveSession();
+        currentUser.value = null;
+        localStorage.removeItem('eio_token'); localStorage.removeItem('eio_user_id');
+        loginError.value = '登录状态已失效，请重新登录。';
+        setHash('#/');
+      }
+      notifySessionExpired = handleSessionExpired;
 
       function doLogout() {
         home.cancel(); search.cancel();
@@ -724,7 +791,7 @@
       function onScroll() { libraryScrolled.value = window.scrollY > 8; }
 
       onMounted(async () => {
-        window.addEventListener('hashchange', syncFromHash);
+        window.addEventListener('hashchange', onHashChange);
         window.addEventListener('scroll', onScroll, { passive: true });
         lucide.createIcons();
         if (localStorage.getItem('eio_token')) {
@@ -738,6 +805,7 @@
               if (appearance) appearance.leaveSession();
               loginError.value = '管理员账号请使用 /admin 管理面板登录。';
               page.value = 'login';
+              setHash('#/');
               refreshAppearanceRemote();
               return;
             }
@@ -757,6 +825,10 @@
             if (e && e.status === 401) { doLogout(); return; }
             loginError.value = '暂时无法连接服务器，请刷新重试。';
             page.value = 'login';
+            // Do not keep the post-login fragment in the address bar while the
+            // login form is shown: a later successful login would assign the
+            // same fragment and fire no hashchange (W-1).
+            setHash('#/');
           }
         } else {
           syncFromHash();
@@ -765,8 +837,9 @@
       });
 
       onBeforeUnmount(() => {
-        window.removeEventListener('hashchange', syncFromHash);
+        window.removeEventListener('hashchange', onHashChange);
         window.removeEventListener('scroll', onScroll);
+        if (notifySessionExpired === handleSessionExpired) notifySessionExpired = null;
         home.dispose(); search.dispose(); hero.dispose(); toasts.dispose();
         libraryView.dispose(); library.dispose(); playerUI.dispose(); rateUI.dispose();
         itemRequest?.abort(); collectionRequest?.abort();
