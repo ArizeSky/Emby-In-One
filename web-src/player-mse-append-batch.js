@@ -43,11 +43,16 @@
       // Core failures stay charged and visible in the manager snapshot.
       handle.release({referencesDropped:true});
     }};
+    // N inputs must always attempt N drops: one throwing release may not skip
+    // the claims after it, and the first error is rethrown once the loop is
+    // done so the failure is reported rather than silently swallowed.
+    let failure=null;
     for(let j=0;j<originals.length;j++){
       const item=originals[j],claim=item.eioClaim;
       item.buffer=null;item.eioClaim=null;originals[j]=null;
-      claim.drop();
+      try{claim.drop();}catch(error){if(!failure)failure=error;}
     }
+    if(failure)throw failure;
     return true;
   }
   function dropInput(input){

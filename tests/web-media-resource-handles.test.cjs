@@ -201,6 +201,39 @@ test('retained aliases block release until the matching drop', { timeout: 5000 }
   assert.equal(held(controller), 0);
 });
 
+test('commitFinalFree refuses to zero the charge while a lease is outstanding',
+  { timeout: 5000 }, () => {
+    const { controller, ledger } = make(4096);
+    const acquired = ledger.acquire({
+      kind: 'sample', size: 256, label: 'closing-retained', owner: 0x33, generation: 5
+    });
+    assert.equal(acquired.ok, true);
+    assert.equal(acquired.handle.bindNative({ data: 0x3300, buffer: 0x4300 }).ok, true);
+    assert.equal(acquired.handle.retain().ok, true);
+    const prepared = acquired.handle.prepareFinalFree();
+    assert.equal(prepared.ok, true);
+    assert.equal(acquired.handle.state, 'closing');
+
+    const blocked = acquired.handle.commitFinalFree(prepared.ticket, { dataFreed: true });
+    assert.equal(blocked.ok, false, 'an outstanding lease must survive the commit attempt');
+    assert.equal(blocked.code, 'aliases-remain');
+    assert.equal(blocked.leases, 1);
+    assert.equal(blocked.chargedBytes, 256);
+    assert.equal(held(controller), 256, 'the shared charge is not zeroed by a refused commit');
+    assert.equal(acquired.handle.state, 'closing', 'the armed ticket is not consumed');
+
+    const dropped = acquired.handle.drop();
+    assert.equal(dropped.ok, true, 'the retained alias is still droppable after the refusal');
+    assert.equal(dropped.leases, 0);
+    const committed = acquired.handle.commitFinalFree(prepared.ticket, { dataFreed: true });
+    assert.equal(committed.ok, true);
+    assert.equal(committed.releasedBytes, 256);
+    assert.equal(held(controller), 0);
+    assert.equal(acquired.handle.state, 'released');
+    assert.equal(acquired.handle.drop().code, 'already-released');
+    assert.equal(ledger.snapshot().retainedLeases, 0);
+  });
+
 test('batch reservation is all-or-nothing on capacity pressure', { timeout: 5000 }, () => {
   const { controller, ledger } = make(1000);
   const batch = ledger.acquireBatch([

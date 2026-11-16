@@ -51,6 +51,28 @@ test('append callbacks and timestamp changes retain their exact queue position',
   }
 });
 
+test('one throwing original claim still attempts every drop and reports the error',()=>{
+  const {controller,manager,input}=harness(100);
+  const injected=new Error('injected claim drop failure'),attempts=[];
+  const first=input([1]),failing=input([2]),tail=input([3]);
+  const count=(label,item,throws)=>{
+    const claim=item.eioClaim;
+    item.eioClaim={drop(){
+      attempts.push(label);
+      if(throws)throw injected;
+      claim.drop();
+    }};
+  };
+  count('first',first,false);count('failing',failing,true);count('tail',tail,false);
+  const queue=[failing,tail];
+  assert.throws(()=>batchInput(first,queue,manager,0),error=>error===injected,
+    'the first drop error is still reported');
+  assert.deepEqual(attempts,['first','failing','tail'],'three inputs attempt three drops');
+  assert.deepEqual(Array.from(first.buffer),[1,2,3],'the merged copy still replaced the original input');
+  assert.equal(queue.length,0,'consumed queue entries are removed even when a drop throws');
+  assert.equal(failing.buffer,null);assert.equal(failing.eioClaim,null);
+  assert.equal(controller.snapshot().heldBytes,4,'the throwing claim and the batch copy stay charged');
+});
 test('strict loop backs off before planning and resumes the same packet after queue or budget pressure',()=>{
   const fs=require('node:fs'),vm=require('node:vm');
   const source=fs.readFileSync('public/vendor/web/libmedia/26.avplayer.js','utf8');

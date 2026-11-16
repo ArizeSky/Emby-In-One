@@ -797,6 +797,11 @@
     if (!record.closingTicket || ticket !== record.closingTicket) {
       return failure('invalid-ticket', 'commit requires the ticket returned by prepareFinalFree');
     }
+    /* Same predicate as _finalRelease: committing now would zero the charge
+     * while a retained local alias is still outstanding. The refusal keeps the
+     * armed ticket and the closing state, so a later commit still succeeds. */
+    var leased = this._leaseGuard(record);
+    if (leased) return leased;
     var committed;
     try {
       committed = this._controller.commitFinalFree(ticket, evidence);
@@ -824,6 +829,19 @@
     }
   };
 
+  /* One shared lease predicate. No release path may credit bytes while a
+   * retained local alias is outstanding, and both paths must report the same
+   * code/details so callers cannot tell the direct final release from a
+   * prepare/commit pair by its refusal shape. */
+  Ledger.prototype._leaseGuard = function _leaseGuard(record) {
+    if (record.leases > 0) {
+      return failure('aliases-remain',
+        'a retained local alias is still outstanding; release refused without credit',
+        { leases: record.leases, chargedBytes: record.bytes });
+    }
+    return null;
+  };
+
   Ledger.prototype._finalRelease = function _finalRelease(record, proof) {
     if (record.released) {
       return failure('already-released', 'release is single use', {
@@ -841,11 +859,8 @@
         'release requires { referencesDropped: true } after the last controlled alias',
         { chargedBytes: record.bytes });
     }
-    if (record.leases > 0) {
-      return failure('aliases-remain',
-        'a retained local alias is still outstanding; release refused without credit',
-        { leases: record.leases, chargedBytes: record.bytes });
-    }
+    var leased = this._leaseGuard(record);
+    if (leased) return leased;
 
     /* The true Q7 final-free branch can retire the shared record without the
      * handle's prepare/commit pair. Accept that path only when the controller
