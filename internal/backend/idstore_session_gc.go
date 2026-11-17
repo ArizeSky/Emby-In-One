@@ -159,7 +159,7 @@ func (s *IDStore) CleanupSessionMappings(ttl time.Duration) (int, error) {
 // older than cutoff. The stored value is only a hint — a row can be fresher in
 // memory — so the collector re-checks every candidate before deleting it.
 func (s *IDStore) staleSessionMappings(cutoff int64) ([]idMappingCandidate, error) {
-	stmt, err := s.db.prepare(`SELECT virtual_id, last_seen FROM id_mappings
+	stmt, err := s.db.prepare(`SELECT virtual_id, last_seen, original_id, server_id FROM id_mappings
 		WHERE kind = 'session' AND last_seen < ? LIMIT ?`)
 	if err != nil {
 		return nil, err
@@ -177,7 +177,10 @@ func (s *IDStore) staleSessionMappings(cutoff int64) ([]idMappingCandidate, erro
 		if !hasRow {
 			return candidates, nil
 		}
-		candidates = append(candidates, idMappingCandidate{virtualID: stmt.columnText(0), lastSeen: stmt.columnInt64(1)})
+		candidates = append(candidates, idMappingCandidate{
+			virtualID: stmt.columnText(0), lastSeen: stmt.columnInt64(1),
+			originalID: stmt.columnText(2), serverID: stmt.columnText(3),
+		})
 	}
 }
 
@@ -195,7 +198,8 @@ func (s *IDStore) collectSessionMappings(candidates []idMappingCandidate, ttl ti
 		entry, ok := s.virtualToOriginal[candidate.virtualID]
 		if !ok {
 			// No live entry: the durable row is an orphan left behind by a failed
-			// write, and only the database has to lose it.
+			// write. The query carries its native identity so its ownership edges
+			// can still be reclaimed together with the durable row.
 			expired = append(expired, candidate)
 			continue
 		}
@@ -224,6 +228,9 @@ func (s *IDStore) collectSessionMappings(candidates []idMappingCandidate, ttl ti
 		return 0, nil
 	}
 
+	// Capture the whole aggregation before deleting any source-session edge. The
+	// same plan is applied to disk and memory, with memory changed only on success.
+	relations := s.expiredSessionRelationKeysLocked(expired)
 	if err := s.db.withWriteTx(func() error {
 		for _, candidate := range promoted {
 			if err := s.db.execParams(`UPDATE id_mappings SET kind = 'resource' WHERE kind = 'session' AND virtual_id = ?`, candidate.virtualID); err != nil {
@@ -245,17 +252,9 @@ func (s *IDStore) collectSessionMappings(candidates []idMappingCandidate, ttl ti
 			if err := s.db.execParams(`DELETE FROM id_additional_instances WHERE virtual_id = ?`, candidate.virtualID); err != nil {
 				return err
 			}
-			// The play-attempt ownership edges live exactly as long as the session
-			// row: session/session-source are keyed by the upstream session id on the
-			// session's own server, while source-session is keyed by
-			// "<public session>|<source id>" on EVERY server the aggregation used.
-			// Scoping the whole statement to one server would leave the other servers'
-			// rows behind — deleted in memory, still in the table, back after a restart.
-			key := candidate.virtualID + "|"
-			if err := s.db.execParams(`DELETE FROM id_resource_parents
-				WHERE (kind IN ('session', 'session-source') AND server_id = ? AND resource_id = ?)
-				   OR (kind = 'source-session' AND substr(resource_id, 1, length(?)) = ?)`,
-				candidate.serverID, candidate.originalID, key, key); err != nil {
+		}
+		for _, key := range relations {
+			if err := s.db.execParams(`DELETE FROM id_resource_parents WHERE kind = ? AND server_id = ? AND resource_id = ?`, key.kind, key.serverID, key.resourceID); err != nil {
 				return err
 			}
 		}
@@ -272,7 +271,10 @@ func (s *IDStore) collectSessionMappings(candidates []idMappingCandidate, ttl ti
 	for _, candidate := range expired {
 		s.dropMappingLocked(candidate.virtualID)
 	}
-	s.forgetSessionRelationsLocked(expired)
+	for _, key := range relations {
+		delete(s.resourceParents, key)
+		delete(s.resourceParentsDurable, key)
+	}
 	return len(expired), nil
 }
 
@@ -302,40 +304,55 @@ func (s *IDStore) dropMappingLocked(virtualID string) {
 	delete(s.displaySources, virtualID)
 }
 
-// forgetSessionRelationsLocked drops the in-memory source-session relations whose
-// key embeds a reclaimed session ID. Those keys are the only ones built from a
-// virtual ID (media_playback pairs the public PlaySessionId with a source ID), so
-// one pass over the relation map removes them all.
-func (s *IDStore) forgetSessionRelationsLocked(removed []idMappingCandidate) {
-	if len(removed) == 0 || len(s.resourceParents) == 0 {
-		return
+// expiredSessionRelationKeysLocked plans ownership cleanup under the store lock.
+// A public session names native sessions on every aggregated server through its
+// source-session parents. Other public sessions or a surviving mapping can still
+// own a native session; retain its native-keyed edges until the last owner dies.
+func (s *IDStore) expiredSessionRelationKeysLocked(removed []idMappingCandidate) []resourceRelationKey {
+	if len(removed) == 0 {
+		return nil
 	}
-	// Two key shapes die with the session: exact (server, upstream session id) for the
-	// session/session-source edges, and "<public session>|<source id>" for the
-	// source-session ones. Building both lookups once keeps this O(relations).
-	exact := make(map[resourceRelationKey]bool, len(removed)*2)
 	publicSessions := make(map[string]bool, len(removed))
+	nativeSessions := map[resourceRelationKey]bool{}
+	retained := map[resourceRelationKey]bool{}
 	for _, candidate := range removed {
 		publicSessions[candidate.virtualID] = true
-		if candidate.originalID == "" || candidate.serverID == "" {
+		if candidate.originalID != "" && candidate.serverID != "" {
+			nativeSessions[resourceRelationKey{"session", candidate.serverID, candidate.originalID}] = true
+		}
+	}
+	var keys []resourceRelationKey
+	for key, parents := range s.resourceParents {
+		if key.kind != "source-session" {
 			continue
 		}
-		exact[resourceRelationKey{"session", candidate.serverID, candidate.originalID}] = true
-		exact[resourceRelationKey{"session-source", candidate.serverID, candidate.originalID}] = true
-	}
-	for key := range s.resourceParents {
-		drop := exact[key]
-		if !drop && key.kind == "source-session" {
-			if base, _, ok := strings.Cut(key.resourceID, "|"); ok {
-				drop = publicSessions[base]
+		public, _, ok := strings.Cut(key.resourceID, "|")
+		if !ok {
+			continue
+		}
+		expired := publicSessions[public]
+		if expired {
+			keys = append(keys, key)
+		}
+		for native := range parents {
+			nativeKey := resourceRelationKey{"session", key.serverID, native}
+			if expired {
+				nativeSessions[nativeKey] = true
+			} else {
+				retained[nativeKey] = true
 			}
 		}
-		if !drop {
+	}
+	for key := range nativeSessions {
+		if retained[key] {
 			continue
 		}
-		delete(s.resourceParents, key)
-		delete(s.resourceParentsDurable, key)
+		if mapped := s.originalToVirtual[compositeKey(key.resourceID, key.serverID)]; mapped != "" && !publicSessions[mapped] {
+			continue // An independent session/resource identity still owns these edges.
+		}
+		keys = append(keys, key, resourceRelationKey{"session-source", key.serverID, key.resourceID})
 	}
+	return keys
 }
 
 // removeStringValue removes every occurrence of value from values.
