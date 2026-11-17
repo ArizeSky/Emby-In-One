@@ -246,13 +246,15 @@ func (s *IDStore) collectSessionMappings(candidates []idMappingCandidate, ttl ti
 				return err
 			}
 			// The play-attempt ownership edges live exactly as long as the session
-			// row: session/session-source are keyed by the upstream session id, and
-			// source-session by "<public session>|<source id>". Leaving them behind
-			// made them the one table that grew without any bound.
+			// row: session/session-source are keyed by the upstream session id on the
+			// session's own server, while source-session is keyed by
+			// "<public session>|<source id>" on EVERY server the aggregation used.
+			// Scoping the whole statement to one server would leave the other servers'
+			// rows behind — deleted in memory, still in the table, back after a restart.
 			key := candidate.virtualID + "|"
 			if err := s.db.execParams(`DELETE FROM id_resource_parents
-				WHERE kind IN ('session', 'session-source', 'source-session')
-				  AND server_id = ? AND (resource_id = ? OR substr(resource_id, 1, length(?)) = ?)`,
+				WHERE (kind IN ('session', 'session-source') AND server_id = ? AND resource_id = ?)
+				   OR (kind = 'source-session' AND substr(resource_id, 1, length(?)) = ?)`,
 				candidate.serverID, candidate.originalID, key, key); err != nil {
 				return err
 			}

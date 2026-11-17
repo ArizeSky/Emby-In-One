@@ -234,3 +234,37 @@ func TestCleanupSessionMappingsReclaimsPlayAttemptRelations(t *testing.T) {
 		t.Fatal("a resource edge was reclaimed together with the session")
 	}
 }
+
+// Aggregated playback mints one public session but registers a source-session edge per
+// source, on that source's own server. Reclaiming the session has to clear all of them:
+// scoping the delete to the session's server leaves the other servers' rows in the table,
+// so they reappear after a restart even though memory already forgot them.
+func TestCleanupSessionMappingsReclaimsRelationsOnEveryServer(t *testing.T) {
+	dir := t.TempDir()
+	store := openIDStoreAt(t, dir)
+	publicSession := store.GetOrCreateSessionVirtualID("play-session-upstream", "srv-a")
+	store.RegisterResourceParent("source-session", "srv-a", publicSession+"|ms-a", "upstream-session-a")
+	store.RegisterResourceParent("source-session", "srv-b", publicSession+"|ms-b", "upstream-session-b")
+
+	ageSessionMapping(t, store, publicSession, 2*sessionMappingTTL)
+	if _, err := store.CleanupSessionMappings(0); err != nil {
+		t.Fatalf("CleanupSessionMappings: %v", err)
+	}
+
+	for _, edge := range []struct{ serverID, resourceID, parentID string }{
+		{"srv-a", publicSession + "|ms-a", "upstream-session-a"},
+		{"srv-b", publicSession + "|ms-b", "upstream-session-b"},
+	} {
+		if _, known := store.resourceParentMatches("source-session", edge.serverID, edge.resourceID, edge.parentID); known {
+			t.Fatalf("source-session edge on %s survived the cleanup in memory", edge.serverID)
+		}
+		if got := countRelationRows(t, store, "source-session", edge.serverID, edge.resourceID, edge.parentID); got != 0 {
+			t.Fatalf("source-session edge on %s survived the cleanup in the database", edge.serverID)
+		}
+	}
+
+	restarted := openIDStoreAt(t, dir)
+	if _, known := restarted.resourceParentMatches("source-session", "srv-b", publicSession+"|ms-b", "upstream-session-b"); known {
+		t.Fatal("the other server's edge came back after a restart")
+	}
+}
