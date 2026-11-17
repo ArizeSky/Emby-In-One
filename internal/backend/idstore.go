@@ -450,13 +450,13 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 		for _, row := range rows {
 			s.logPersistFailure(row, err)
 		}
-		// An edge that could not be persisted must not stay visible: an ownership
-		// binding is only sound while it exists on disk too.
-		if len(liveRelations) > 0 {
-			s.forgetResourceParentsLocked(liveRelations)
-			if s.logger != nil {
-				s.logger.Warnf("idstore: %d resource ownership edge(s) could not be persisted: %v", len(liveRelations), err)
-			}
+		// The edges stay visible but unpersisted. Deleting them here would erase an
+		// edge another open batch is still responsible for, and that batch would then
+		// skip it as already known — the row would never be written. Keeping them
+		// unpersisted means the next caller (or the other batch) writes them, which is
+		// the contract the mapping rows already follow.
+		if len(liveRelations) > 0 && s.logger != nil {
+			s.logger.Warnf("idstore: %d resource ownership edge(s) could not be persisted: %v", len(liveRelations), err)
 		}
 		return
 	}

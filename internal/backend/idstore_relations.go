@@ -128,38 +128,6 @@ func (s *IDStore) markRelationDurableLocked(key resourceRelationKey, parentID st
 	s.resourceParentsDurable[key][parentID] = true
 }
 
-// forgetRelationDurableLocked clears the durable mark of an edge that is being
-// removed or whose write failed. The caller holds the write lock.
-func (s *IDStore) forgetRelationDurableLocked(key resourceRelationKey, parentID string) {
-	entries := s.resourceParentsDurable[key]
-	if entries == nil {
-		return
-	}
-	delete(entries, parentID)
-	if len(entries) == 0 {
-		delete(s.resourceParentsDurable, key)
-	}
-}
-
-// forgetResourceParentsLocked drops bindings a failed commit could not persist. Only
-// rows this batch enqueued are named here, and enqueueing only happens for a binding
-// that was absent, so removing them restores the pre-batch state. The caller holds
-// the write lock.
-func (s *IDStore) forgetResourceParentsLocked(rows []resourceParentRow) {
-	for _, row := range rows {
-		key := resourceRelationKey{row.kind, row.serverID, row.resourceID}
-		parents := s.resourceParents[key]
-		if parents == nil {
-			continue
-		}
-		delete(parents, row.parentID)
-		s.forgetRelationDurableLocked(key, row.parentID)
-		if len(parents) == 0 {
-			delete(s.resourceParents, key)
-		}
-	}
-}
-
 func (s *IDStore) resourceParentMatches(kind, serverID, resourceID, parentID string) (matches, known bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

@@ -63,9 +63,9 @@ func TestBatchedRelationsSurviveRestart(t *testing.T) {
 	}
 }
 
-// An edge is only useful while it also exists on disk: a write that fails must not
-// leave the binding visible, neither on the unbatched path nor through a batch.
-func TestFailedRelationWriteLeavesNoBinding(t *testing.T) {
+// An edge is only useful while it also exists on disk, so the unbatched path writes
+// first and fails closed: a failed write never becomes visible.
+func TestFailedUnbatchedRelationWriteLeavesNoBinding(t *testing.T) {
 	unbatched := openIDStoreAt(t, t.TempDir())
 	if err := unbatched.Close(); err != nil {
 		t.Fatalf("close store: %v", err)
@@ -74,19 +74,44 @@ func TestFailedRelationWriteLeavesNoBinding(t *testing.T) {
 	if _, known := unbatched.resourceParentMatches("source", "srv-a", "ms-x", "item-x"); known {
 		t.Fatal("an edge that could not be persisted must not be visible")
 	}
+}
 
-	batched := openIDStoreAt(t, t.TempDir())
-	batch := batched.beginWriteBatch()
-	batched.registerResourceParent("source", "srv-a", "ms-y", "item-y", batch)
-	if _, known := batched.resourceParentMatches("source", "srv-a", "ms-y", "item-y"); !known {
-		t.Fatal("the edge must be visible while its batch is open")
+// A failed commit must not erase an edge another batch still owes. Here both batches
+// register the same relation, the first write is rejected, the database recovers and the
+// second batch commits. Deleting the binding on failure made the second batch skip it as
+// already known, so the row was lost for good.
+func TestFailedCommitKeepsEdgeForTheOtherBatch(t *testing.T) {
+	dir := t.TempDir()
+	store := openIDStoreAt(t, dir)
+	if err := store.DB().exec(`CREATE TRIGGER reject_relation BEFORE INSERT ON id_resource_parents
+		BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END`); err != nil {
+		t.Fatalf("create reject trigger: %v", err)
 	}
-	if err := batched.Close(); err != nil {
-		t.Fatalf("close store: %v", err)
+
+	batchA := store.beginWriteBatch()
+	store.registerResourceParent("source", "srv-a", "ms-a", "item-a", batchA)
+	batchB := store.beginWriteBatch()
+	store.registerResourceParent("source", "srv-a", "ms-a", "item-a", batchB)
+
+	batchA.commit() // rejected by the trigger
+	if _, known := store.resourceParentMatches("source", "srv-a", "ms-a", "item-a"); !known {
+		t.Fatal("the failed commit removed a binding another batch is still responsible for")
 	}
-	batch.commit()
-	if _, known := batched.resourceParentMatches("source", "srv-a", "ms-y", "item-y"); known {
-		t.Fatal("a batch commit that failed must drop the edge it could not persist")
+	if got := countRelationRows(t, store, "source", "srv-a", "ms-a", "item-a"); got != 0 {
+		t.Fatalf("the rejected write left %d rows", got)
+	}
+
+	// The database recovers and the second batch commits.
+	if err := store.DB().exec(`DROP TRIGGER reject_relation`); err != nil {
+		t.Fatalf("drop reject trigger: %v", err)
+	}
+	batchB.commit()
+	if got := countRelationRows(t, store, "source", "srv-a", "ms-a", "item-a"); got != 1 {
+		t.Fatalf("durable rows after the second batch = %d, want 1", got)
+	}
+	restarted := openIDStoreAt(t, dir)
+	if _, known := restarted.resourceParentMatches("source", "srv-a", "ms-a", "item-a"); !known {
+		t.Fatal("the edge did not survive a restart")
 	}
 }
 
