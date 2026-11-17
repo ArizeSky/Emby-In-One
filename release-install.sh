@@ -208,6 +208,36 @@ _MIGRATED_FROM_ROOT=false
 _USER_CREATED=false
 _GROUP_CREATED=false
 
+# service_stays_active UNIT [WARM_SECONDS] [STABLE_SECONDS]
+#
+# 先把 UNIT 等成 active（有界），再要求它在随后 STABLE_SECONDS 秒里持续 active。
+# Type=simple 的进程可能在 systemctl start 返回后一两百毫秒内就崩掉，但那一眼
+# is-active 已经翻过 active 了；只认第一次成功会让脚本在服务已死的情况下关掉
+# 回滚、以 0 退出。两个时长做成参数，只为了能用秒级窗口测试这段逻辑。
+service_stays_active() {
+  local unit="$1" warm_seconds="${2:-10}" stable_seconds="${3:-3}"
+  local waited=0
+  while (( waited < warm_seconds )); do
+    if systemctl is-active --quiet "${unit}"; then
+      break
+    fi
+    waited=$((waited + 1))
+    sleep 1
+  done
+  if ! systemctl is-active --quiet "${unit}"; then
+    return 1
+  fi
+  local stable=0
+  while (( stable < stable_seconds )); do
+    stable=$((stable + 1))
+    sleep 1
+    if ! systemctl is-active --quiet "${unit}"; then
+      return 1
+    fi
+  done
+  return 0
+}
+
 cleanup() {
   local exit_code=$?
   if [[ "$_ROLLBACK_NEEDED" != true || $exit_code -eq 0 ]]; then
@@ -481,15 +511,11 @@ if command -v systemctl &>/dev/null; then
   # start 自身失败不在这里退出：交给下面的有界轮询统一判定并打印诊断
   systemctl start "${SERVICE_NAME}" || true
   _SERVICE_STARTED=false
-  # 最多轮询约 10 秒（每秒一次）：Type=simple 的服务在 systemctl start 返回之后
-  # 仍可能立刻退出，只查一次 is-active 会漏掉这种情况。
-  for ((_try = 0; _try < 10; _try++)); do
-    if systemctl is-active --quiet "${SERVICE_NAME}"; then
-      _SERVICE_STARTED=true
-      break
-    fi
-    sleep 1
-  done
+  # 起来还不够，要求它有界地等成 active 并持续 active（见 service_stays_active）：
+  # Type=simple 的服务崩溃发生在 start 返回之后，只看一眼会把死掉的服务判成功。
+  if service_stays_active "${SERVICE_NAME}"; then
+    _SERVICE_STARTED=true
+  fi
   if [[ "$_SERVICE_STARTED" != true ]]; then
     # 只打印 unit 状态与最近日志行；不读 config.yaml，避免把管理员口令带进日志
     warn "服务未能启动，最近状态:"

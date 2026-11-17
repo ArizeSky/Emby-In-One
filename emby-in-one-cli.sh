@@ -542,20 +542,32 @@ download_and_install_docker() {
   echo -e "  ${DIM}更新项目文件...${NC}"
   # 暂存/备份目录用 mktemp -d：名字不可预测，PID 复用也不会撞上上一轮遗留的目录。
   local stage_dir="" backup_dir="" item
+  # 本次真正做过的动作，回退只认这两份清单。按"目标位置有没有东西"猜是错的：
+  # 阶段 2 中途失败时，还没搬走的那几项仍然躺在 PROJECT_DIR 里且是**旧源码**，
+  # 把它们当成新源码挪进暂存目录再删，就等于把旧源码删了。
+  local backed_up=() installed=()
 
-  # 清掉本次的暂存/备份目录（本函数专用，不装全局 EXIT trap）
+  # 清掉本次的暂存/备份目录（本函数专用，不装全局 EXIT trap）。备份目录只在
+  # 空的时候才删：里面还有东西说明回退没做完，删掉就是又丢一次旧源码。
   drop_docker_stage() {
     rm -rf "${stage_dir}" 2>/dev/null || true
-    rm -rf "${backup_dir}" 2>/dev/null || true
+    [[ -n "${backup_dir}" ]] || return 0
+    rmdir "${backup_dir}" 2>/dev/null && return 0
+    echo -e "${YELLOW}⚠ 回退未完成，未恢复的旧源码保留在 ${backup_dir}，请人工确认后再删除${NC}"
+    return 0
   }
-  # 把备份目录里的旧源码逐项搬回去（备份里没有的项跳过）；目标位置上已有的新源码
-  # 先挪进暂存目录，避免 mv 落进已存在的目录，该副本随后随暂存目录一起删除。
+  # 两步回退：先把本批换进去的新源码移回暂存目录（随后随暂存目录删除），再把
+  # 备份目录里的旧源码搬回原位。两份清单都为空时什么也不做。
   restore_docker_sources() {
     local restore_item
-    for restore_item in cmd internal third_party public go.mod; do
+    for restore_item in "${installed[@]:-}"; do
+      [[ -n "${restore_item}" ]] || continue
       if [[ -e "${PROJECT_DIR}/${restore_item}" ]]; then
         mv "${PROJECT_DIR}/${restore_item}" "${stage_dir}/${restore_item}" 2>/dev/null || true
       fi
+    done
+    for restore_item in "${backed_up[@]:-}"; do
+      [[ -n "${restore_item}" ]] || continue
       if [[ -e "${backup_dir}/${restore_item}" ]]; then
         mv "${backup_dir}/${restore_item}" "${PROJECT_DIR}/${restore_item}" 2>/dev/null || true
       fi
@@ -590,12 +602,13 @@ download_and_install_docker() {
   for item in cmd internal third_party public go.mod; do
     if [[ -e "${PROJECT_DIR}/${item}" ]]; then
       if ! mv "${PROJECT_DIR}/${item}" "${backup_dir}/${item}"; then
-        echo -e "${RED}✘ 备份现有源码失败，已回退（源码未改动）${NC}"
+        echo -e "${RED}✘ 备份现有源码失败，正在回退到更新前的源码${NC}"
         restore_docker_sources
         drop_docker_stage
         rm -rf "${tmp_dir}"
         return 1
       fi
+      backed_up+=("${item}")
     fi
   done
 
@@ -609,6 +622,7 @@ download_and_install_docker() {
         rm -rf "${tmp_dir}"
         return 1
       fi
+      installed+=("${item}")
     fi
   done
 

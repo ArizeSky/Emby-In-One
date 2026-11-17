@@ -333,8 +333,9 @@ test('release-install: service start failure rolls back instead of exiting 0', (
   // exited 0 on a dead service.
   assert.doesNotMatch(start, /服务可能没有正常运行/);
 
-  // Bounded polling: Type=simple units can exit right after start returns.
-  assert.match(start, /for \(\(_try = 0; _try < 10; _try\+\+\)\)/);
+  // Readiness is delegated to service_stays_active, which waits for active and then
+  // requires it to stay active: Type=simple units can exit right after start returns.
+  assert.match(start, /if service_stays_active "\$\{SERVICE_NAME\}"; then/);
   assert.match(start, /error "服务启动失败，已回滚到安装前的状态/);
   // Non-systemd branch verifies the backgrounded PID is still alive.
   assert.match(start, /kill -0 "\$\{_SERVICE_PID\}"/);
@@ -473,4 +474,115 @@ test('cli docker upgrade: a failed build restores the previous source tree', { s
     block.indexOf('bash "${_docker_installer}"') > block.indexOf('[[ -s "${_docker_installer}" ]]'),
     'the installer must be verified before it is executed',
   );
+});
+// The rollback must only undo what this run actually did. It used to infer that from
+// "PROJECT_DIR has this path", which is wrong in the middle of phase 2: the items not
+// yet backed up are still the OLD sources, and moving them into the staging directory
+// (deleted right after) destroyed them while the script claimed nothing had changed.
+test('cli docker upgrade: a failed backup keeps every old source', { skip: !hasBash && 'bash not available on this host' }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eio-cli-backup-'));
+  const project = path.join(dir, 'project');
+  const build = path.join(dir, 'build', 'emby-in-one');
+  const fixture = path.join(dir, 'fixture.tar.gz');
+  try {
+    const files = {
+      'cmd/main.go': 'NEW-MAIN',
+      'internal/x.go': 'NEW-INTERNAL',
+      'public/index.html': 'NEW-INDEX',
+      'third_party/notes.txt': 'NEW-THIRD',
+      'go.mod': 'NEW-MOD',
+      Dockerfile: 'FROM scratch',
+    };
+    for (const rel of Object.keys(files)) fs.mkdirSync(path.dirname(path.join(build, rel)), { recursive: true });
+    for (const [rel, body] of Object.entries(files)) fs.writeFileSync(path.join(build, rel), body + '\n');
+    const tar = spawnSync('tar', ['-czf', fixture, '-C', path.join(dir, 'build'), 'emby-in-one'], { encoding: 'utf8' });
+    assert.equal(tar.status, 0, 'tar failed: ' + (tar.stderr || ''));
+
+    const old = {
+      'cmd/main.go': 'OLD-MAIN',
+      'internal/x.go': 'OLD-INTERNAL',
+      'public/index.html': 'OLD-INDEX',
+      'third_party/notes.txt': 'OLD-THIRD',
+      'go.mod': 'OLD-MOD',
+    };
+    for (const rel of Object.keys(old)) fs.mkdirSync(path.dirname(path.join(project, rel)), { recursive: true });
+    for (const [rel, body] of Object.entries(old)) fs.writeFileSync(path.join(project, rel), body + '\n');
+
+    const fnPath = path.join(dir, 'fn.sh');
+    fs.writeFileSync(fnPath, shellFunction(cli, 'download_and_install_docker() {'));
+    const harness = path.join(dir, 'run.sh');
+    fs.writeFileSync(harness, [
+      'set -u',
+      'ROOT=' + dir,
+      'PROJECT_DIR=' + project,
+      'GITHUB_REPO=ArizeSky/Emby-In-One',
+      "RED=''; GREEN=''; YELLOW=''; CYAN=''; BLUE=''; MAGENTA=''; BOLD=''; DIM=''; NC=''",
+      'verify_download() { return 0; }',
+      'chown() { :; }',
+      'compose_cmd() { return 0; }',
+      'curl() { local dest="" prev=""; for a in "$@"; do if [ "$prev" = "-o" ]; then dest="$a"; fi; prev="$a"; done; [ -n "$dest" ] || return 1; cp "' + fixture + '" "$dest"; }',
+      '# Fail while moving the third item into the backup directory, so phase 2 is',
+      '# interrupted with two items backed up and three still in place.',
+      'mv() { case "$2" in */.eio-src-backup.*/public) echo "simulated backup failure" >&2; return 1;; esac; command mv "$@"; }',
+      'source ' + fnPath,
+      'download_and_install_docker 9.9.9',
+      'echo "RC=$?"',
+    ].join('\n'));
+
+    const run = spawnSync('bash', [harness], { encoding: 'utf8', env: { ...process.env, TMPDIR: dir } });
+    const out = (run.stdout || '') + (run.stderr || '');
+    assert.match(out, /RC=1/, 'a failed backup must return non-zero:\n' + out);
+    assert.match(out, /备份现有源码失败/);
+
+    // Every old file is still there, byte for byte.
+    for (const [rel, body] of Object.entries(old)) {
+      const target = path.join(project, rel);
+      assert.ok(fs.existsSync(target), rel + ' was deleted by the rollback');
+      assert.equal(fs.readFileSync(target, 'utf8'), body + '\n', rel + ' was not left as it was');
+    }
+    // A successful rollback leaves no staging or backup directory behind.
+    assert.deepEqual(fs.readdirSync(project).filter((n) => n.startsWith('.eio-src-')), []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+// A service that reports active and then dies 100ms later used to be accepted: the
+// poll broke on the first successful is-active and the install closed its rollback
+// window with exit 0. service_stays_active now requires the unit to stay active.
+test('release-install: a service that dies right after start is not a success', { skip: !hasBash && 'bash not available on this host' }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eio-stability-'));
+  try {
+    const fnPath = path.join(dir, 'fn.sh');
+    fs.writeFileSync(fnPath, shellFunction(releaseInstall, 'service_stays_active() {'));
+
+    // The stub reports active for the first `activeCalls` is-active calls only,
+    // which is exactly the crash-after-start shape. sleep is stubbed out so the
+    // window is instant.
+    const runWith = (activeCalls) => {
+      const harness = path.join(dir, 'run.sh');
+      fs.writeFileSync(harness, [
+        'set -u',
+        'calls=0',
+        'sleep() { :; }',
+        'systemctl() { calls=$((calls + 1)); if [ "$calls" -le ' + activeCalls + ' ]; then return 0; fi; return 3; }',
+        'source ' + fnPath,
+        'if service_stays_active unit 2 3; then echo "RESULT=active"; else echo "RESULT=failed"; fi',
+      ].join('\n'));
+      return spawnSync('bash', [harness], { encoding: 'utf8' });
+    };
+
+    // active once, gone by the first stability check: the old flow called this a success.
+    const crashing = runWith(1);
+    assert.match((crashing.stdout || '') + (crashing.stderr || ''), /RESULT=failed/);
+
+    // Stays active for the whole window.
+    const healthy = runWith(99);
+    assert.match((healthy.stdout || '') + (healthy.stderr || ''), /RESULT=active/);
+
+    // Never becomes active at all.
+    const never = runWith(0);
+    assert.match((never.stdout || '') + (never.stderr || ''), /RESULT=failed/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
