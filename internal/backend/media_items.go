@@ -254,8 +254,13 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		}
 		if m, ok := payload.(map[string]any); ok {
 			m["Items"] = toAnySlice(items)
+			// Never turn this page's length into an exact total: the parental filter may
+			// have dropped items, so the length is a lower bound. Restricted users take
+			// handleRestrictedContainerItems before this branch, which is why this is
+			// defensive rather than live — keep the upstream total and mark the response
+			// partial, exactly like the Similar/ThemeMedia path does.
 			if a.parentalSessionFor(r).restricted() {
-				m["TotalRecordCount"] = len(items)
+				markIncompleteResults(w, m)
 			}
 		}
 		if localFilter {
