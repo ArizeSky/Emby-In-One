@@ -13,19 +13,28 @@ import (
 type ssrfPolicy struct {
 	blockLoopback    bool
 	blockPrivate     bool
+	blockShared      bool
 	blockLinkLocal   bool
 	blockUnspecified bool
 }
 
+// sharedAddressSpace is RFC 6598 carrier-grade NAT space (100.64.0.0/10).
+// net.IP.IsPrivate does not cover it, and IsGlobalUnicast reports true, so a
+// policy that only asks those two questions lets such an address through.
+var sharedAddressSpace = &net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)}
+
 var (
 	// strictSSRFPolicy refuses every address that is not reachable from the
 	// public internet. Used for admin-supplied probe targets.
-	strictSSRFPolicy = ssrfPolicy{blockLoopback: true, blockPrivate: true, blockLinkLocal: true, blockUnspecified: true}
+	strictSSRFPolicy = ssrfPolicy{blockLoopback: true, blockPrivate: true, blockShared: true, blockLinkLocal: true, blockUnspecified: true}
 
 	// upstreamSSRFPolicy only refuses link-local and unspecified addresses,
 	// which is where cloud instance metadata services (169.254.169.254) live.
 	// Loopback and RFC1918 stay reachable because self-hosted Emby servers
-	// commonly run on the same host or the local network.
+	// commonly run on the same host or the local network. Shared address space
+	// (100.64.0.0/10) stays reachable on purpose: Tailscale and Netbird hand out
+	// exactly that range, and an Emby server reached over a mesh VPN is a normal
+	// deployment. Only the probe policy refuses it.
 	upstreamSSRFPolicy = ssrfPolicy{blockLinkLocal: true, blockUnspecified: true}
 )
 
@@ -35,6 +44,8 @@ func (p ssrfPolicy) blocks(ip net.IP) bool {
 		return p.blockLoopback
 	case ip.IsPrivate():
 		return p.blockPrivate
+	case p.blockShared && sharedAddressSpace.Contains(ip):
+		return p.blockShared
 	case ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast():
 		return p.blockLinkLocal
 	case ip.IsUnspecified():
@@ -49,6 +60,8 @@ func (p ssrfPolicy) reason(ip net.IP) string {
 		return "loopback"
 	case ip.IsPrivate():
 		return "private"
+	case p.blockShared && sharedAddressSpace.Contains(ip):
+		return "shared address space (CGNAT 100.64.0.0/10)"
 	case ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast():
 		return "link-local"
 	default:

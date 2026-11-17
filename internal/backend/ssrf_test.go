@@ -181,3 +181,23 @@ func TestProxyTestSSRFBlocksPrivateIP(t *testing.T) {
 		}
 	})
 }
+func TestStrictPolicyBlocksSharedAddressSpace(t *testing.T) {
+	// net.IP.IsPrivate does not cover RFC 6598, and IsGlobalUnicast says true, so
+	// an admin probe target inside 100.64.0.0/10 used to pass every check.
+	for _, raw := range []string{"100.64.0.1", "100.127.255.254", "::ffff:100.64.0.1"} {
+		if !strictSSRFPolicy.blocks(net.ParseIP(raw)) {
+			t.Errorf("strict policy must block CGNAT %s", raw)
+		}
+	}
+	for _, raw := range []string{"100.63.255.255", "100.128.0.1", "8.8.8.8"} {
+		if strictSSRFPolicy.blocks(net.ParseIP(raw)) {
+			t.Errorf("strict policy must allow %s, which is outside 100.64.0.0/10", raw)
+		}
+	}
+	// Tailscale and Netbird hand out 100.64.0.0/10 addresses, and an Emby server
+	// reached over a mesh VPN is a normal deployment, so the upstream transport
+	// keeps allowing that range.
+	if upstreamSSRFPolicy.blocks(net.ParseIP("100.64.0.1")) {
+		t.Error("upstream policy must keep allowing CGNAT so Tailscale-hosted Emby stays reachable")
+	}
+}
