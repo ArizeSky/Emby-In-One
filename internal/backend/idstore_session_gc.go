@@ -49,12 +49,12 @@ func normaliseIDKind(kind string) string {
 // effectiveKind is the kind an idBatchRow is written with.
 func (row idBatchRow) effectiveKind() string { return normaliseIDKind(row.kind) }
 
-// ensureIDMappingLifecycleColumns adds the (kind, last_seen) columns to a database
+// ensureIDMappingLifecycleSchema adds the (kind, last_seen) columns to a database
 // created before they existed. CREATE TABLE IF NOT EXISTS leaves an existing table
 // alone, so an upgrade has to migrate in place. Both defaults are correct for
 // pre-existing rows: session rows were indistinguishable then and every such row is
 // a resource mapping.
-func ensureIDMappingLifecycleColumns(db *sqliteDB) error {
+func ensureIDMappingLifecycleSchema(db *sqliteDB) error {
 	columns := []struct{ name, ddl string }{
 		{"kind", `ALTER TABLE id_mappings ADD COLUMN kind TEXT NOT NULL DEFAULT 'resource'`},
 		{"last_seen", `ALTER TABLE id_mappings ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0`},
@@ -71,7 +71,10 @@ func ensureIDMappingLifecycleColumns(db *sqliteDB) error {
 			return fmt.Errorf("add id_mappings.%s: %w", column.name, err)
 		}
 	}
-	return nil
+	// Resource identities dominate the table and are never GC candidates. Index
+	// only session timestamps so periodic cleanup does not scan the whole library.
+	return db.exec(`CREATE INDEX IF NOT EXISTS idx_session_last_seen
+		ON id_mappings(last_seen) WHERE kind = 'session'`)
 }
 
 // observeEntryKindLocked records a reference to an entry that already exists.
@@ -155,12 +158,14 @@ func (s *IDStore) CleanupSessionMappings(ttl time.Duration) (int, error) {
 	return removed, nil
 }
 
+const sqliteStaleSessionMappings = `SELECT virtual_id, last_seen, original_id, server_id FROM id_mappings
+ WHERE kind = 'session' AND last_seen < ? LIMIT ?`
+
 // staleSessionMappings reads one batch of session rows whose stored last_seen is
 // older than cutoff. The stored value is only a hint — a row can be fresher in
 // memory — so the collector re-checks every candidate before deleting it.
 func (s *IDStore) staleSessionMappings(cutoff int64) ([]idMappingCandidate, error) {
-	stmt, err := s.db.prepare(`SELECT virtual_id, last_seen, original_id, server_id FROM id_mappings
-		WHERE kind = 'session' AND last_seen < ? LIMIT ?`)
+	stmt, err := s.db.prepare(sqliteStaleSessionMappings)
 	if err != nil {
 		return nil, err
 	}

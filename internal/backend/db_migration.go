@@ -134,7 +134,6 @@ func migrateDatabaseToServerID(db *sqliteDB, upstreamIDs []string, logger *Logge
 				LEFT JOIN temp_server_index_map t ON a.server_index = t.server_index;
 				DROP TABLE id_additional_instances;
 				ALTER TABLE id_additional_instances_new RENAME TO id_additional_instances;
-				CREATE INDEX IF NOT EXISTS idx_additional_virtual ON id_additional_instances(virtual_id);
 			`); err != nil {
 				return fmt.Errorf("migrate id_additional_instances: %w", err)
 			}

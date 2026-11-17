@@ -141,14 +141,15 @@ func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore
             server_id TEXT NOT NULL,
             UNIQUE(virtual_id, original_id, server_id)
         );
-        CREATE INDEX IF NOT EXISTS idx_additional_virtual ON id_additional_instances(virtual_id);
+        -- The UNIQUE index above already covers virtual_id-prefixed lookups.
+        DROP INDEX IF EXISTS idx_additional_virtual;
     `); err != nil {
 		_ = closeSQLite(db)
 		return nil, err
 	}
 	// CREATE TABLE IF NOT EXISTS leaves an existing table alone, so a database
 	// written before the mapping life cycle existed still needs the two columns.
-	if err := ensureIDMappingLifecycleColumns(db); err != nil {
+	if err := ensureIDMappingLifecycleSchema(db); err != nil {
 		_ = closeSQLite(db)
 		return nil, err
 	}

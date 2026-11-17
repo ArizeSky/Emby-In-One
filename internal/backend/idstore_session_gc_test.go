@@ -3,6 +3,7 @@ package backend
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -59,6 +60,7 @@ func storedMappingKind(t testing.TB, store *IDStore, virtualID string) (string, 
 func TestCleanupSessionMappingsReclaimsOnlyIdleSessions(t *testing.T) {
 	dir := t.TempDir()
 	store := openIDStoreAt(t, dir)
+	assertSessionGCRangeIndex(t, store)
 	itemID := store.GetOrCreateVirtualID("item-1", "server-a")
 	sessionA := store.GetOrCreateSessionVirtualID("session-1", "server-a")
 	sessionB := store.GetOrCreateSessionVirtualID("session-2", "server-a")
@@ -244,6 +246,7 @@ func TestIDMappingLifecycleColumnsMigrateExistingDatabase(t *testing.T) {
 	}
 
 	store := openIDStoreAt(t, dir)
+	assertSessionGCRangeIndex(t, store)
 	for _, column := range []string{"kind", "last_seen"} {
 		has, err := tableHasColumn(store.DB(), "id_mappings", column)
 		if err != nil || !has {
@@ -269,5 +272,93 @@ func TestIDMappingLifecycleColumnsMigrateExistingDatabase(t *testing.T) {
 	}
 	if store.ResolveVirtualID("virt-old") == nil {
 		t.Fatal("the pre-existing resource row was reclaimed")
+	}
+}
+
+// The periodic collector must search the bounded session timestamp index, even
+// when old installations contain hundreds of thousands of permanent identities.
+func assertSessionGCRangeIndex(t *testing.T, store *IDStore) {
+	t.Helper()
+	err := store.DB().withReadLock(func() error {
+		stmt, err := store.DB().prepare("EXPLAIN QUERY PLAN " + sqliteStaleSessionMappings)
+		if err != nil {
+			return err
+		}
+		defer stmt.finalize()
+		if err := stmt.bindAll(time.Now().Unix(), sessionMappingGCBatch); err != nil {
+			return err
+		}
+		var plans []string
+		for {
+			row, err := stmt.step()
+			if err != nil {
+				return err
+			}
+			if !row {
+				break
+			}
+			plans = append(plans, stmt.columnText(3))
+		}
+		plan := strings.Join(plans, "; ")
+		if !strings.Contains(plan, "SEARCH id_mappings USING INDEX idx_session_last_seen") {
+			t.Errorf("session GC must use the timestamp range index, plan=%s", plan)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestIDStoreDropsRedundantAdditionalInstanceIndex(t *testing.T) {
+	dir := t.TempDir()
+	store := openIDStoreAt(t, dir)
+	id := store.GetOrCreateVirtualID("film-a", "srv-a")
+	store.AssociateAdditionalInstance(id, "film-b", "srv-b")
+	if err := store.DB().exec(`CREATE INDEX idx_additional_virtual ON id_additional_instances(virtual_id)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := openIDStoreAt(t, dir)
+	if err := reopened.DB().withReadLock(func() error {
+		stmt, err := reopened.DB().prepare(`SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_additional_virtual'`)
+		if err != nil {
+			return err
+		}
+		defer stmt.finalize()
+		row, err := stmt.step()
+		if row {
+			t.Error("redundant prefix index survived the upgrade")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resolved := reopened.ResolveVirtualID(id)
+	if resolved == nil || resolved.OriginalID != "film-a" || len(resolved.OtherInstances) != 1 || resolved.OtherInstances[0].OriginalID != "film-b" {
+		t.Fatalf("index migration lost multi-instance identity: %+v", resolved)
+	}
+	// Dropping the secondary prefix index must leave the covering UNIQUE index intact.
+	if err := reopened.DB().writeParams(sqliteInsertAdditionalInstance, id, "film-b", "srv-b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.DB().withReadLock(func() error {
+		stmt, err := reopened.DB().prepare(`SELECT count(*) FROM id_additional_instances WHERE virtual_id=?`)
+		if err != nil {
+			return err
+		}
+		defer stmt.finalize()
+		if err := stmt.bindAll(id); err != nil {
+			return err
+		}
+		_, err = stmt.step()
+		if err == nil && stmt.columnInt64(0) != 1 {
+			t.Error("additional instance uniqueness was lost")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
