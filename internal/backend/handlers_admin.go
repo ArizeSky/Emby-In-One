@@ -595,7 +595,11 @@ func (a *App) handleAdminProxyTest(w http.ResponseWriter, r *http.Request) {
 	resp, err := client.Do(request)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"success": false, "latency": latency, "error": err.Error()})
+		// The panel gets a failure class; the address-bearing error stays in the log.
+		if a.Logger != nil {
+			a.Logger.Warnf("proxy probe failed: %s", redactURLInError(err))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"success": false, "latency": latency, "error": probeErrorSummary(err)})
 		return
 	}
 	resp.Body.Close()

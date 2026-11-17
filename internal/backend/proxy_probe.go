@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -119,4 +120,36 @@ func probeProxyTLSDialer(base *http.Transport, host string) func(context.Context
 		}
 		return secure, nil
 	}
+}
+
+// probeErrorSummary turns a failed connectivity probe into a stable message that
+// names the class of failure instead of quoting the transport error. The raw error
+// carries the dialled address, and for a proxied probe that address is the proxy's
+// internal endpoint rather than the administrator's target, so echoing it widens
+// what the panel exposes for no diagnostic gain. The full error goes to the log.
+func probeErrorSummary(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return "请求超时或已取消（10 秒）"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "请求超时或已取消（10 秒）"
+	}
+	text := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(text, "connection refused"):
+		return "连接被拒绝（目标端口未监听）"
+	case strings.Contains(text, "no such host"), strings.Contains(text, "server misbehaving"):
+		return "域名解析失败"
+	case strings.Contains(text, "certificate"), strings.Contains(text, "tls:"), strings.Contains(text, "handshake"):
+		return "TLS 握手失败"
+	case strings.Contains(text, "i/o timeout"):
+		return "请求超时或已取消（10 秒）"
+	case strings.Contains(text, "proxyconnect"), strings.Contains(text, "proxy"):
+		return "经代理连接失败"
+	}
+	return "请求失败（详见服务端日志）"
 }
