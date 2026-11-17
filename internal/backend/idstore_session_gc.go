@@ -109,6 +109,12 @@ func (b *idWriteBatch) GetOrCreateSessionVirtualID(originalID, serverID string) 
 type idMappingCandidate struct {
 	virtualID string
 	lastSeen  int64
+	// originalID and serverID key the play-attempt ownership edges that share this
+	// session's lifetime: the session/session-source edges are registered under the
+	// UPSTREAM session id, and the source-session edges under the public (virtual)
+	// one, prefixed with the source id.
+	originalID string
+	serverID   string
 }
 
 // CleanupSessionMappings deletes session mappings that nothing has resolved for
@@ -210,6 +216,8 @@ func (s *IDStore) collectSessionMappings(candidates []idMappingCandidate, ttl ti
 			}
 			continue
 		}
+		candidate.originalID = entry.OriginalID
+		candidate.serverID = entry.ServerID
 		expired = append(expired, candidate)
 	}
 	if len(expired) == 0 && len(refresh) == 0 && len(promoted) == 0 {
@@ -237,8 +245,15 @@ func (s *IDStore) collectSessionMappings(candidates []idMappingCandidate, ttl ti
 			if err := s.db.execParams(`DELETE FROM id_additional_instances WHERE virtual_id = ?`, candidate.virtualID); err != nil {
 				return err
 			}
+			// The play-attempt ownership edges live exactly as long as the session
+			// row: session/session-source are keyed by the upstream session id, and
+			// source-session by "<public session>|<source id>". Leaving them behind
+			// made them the one table that grew without any bound.
 			key := candidate.virtualID + "|"
-			if err := s.db.execParams(`DELETE FROM id_resource_parents WHERE substr(resource_id, 1, length(?)) = ?`, key, key); err != nil {
+			if err := s.db.execParams(`DELETE FROM id_resource_parents
+				WHERE kind IN ('session', 'session-source', 'source-session')
+				  AND server_id = ? AND (resource_id = ? OR substr(resource_id, 1, length(?)) = ?)`,
+				candidate.serverID, candidate.originalID, key, key); err != nil {
 				return err
 			}
 		}
@@ -293,17 +308,31 @@ func (s *IDStore) forgetSessionRelationsLocked(removed []idMappingCandidate) {
 	if len(removed) == 0 || len(s.resourceParents) == 0 {
 		return
 	}
-	deadPrefixes := make([]string, 0, len(removed))
+	// Two key shapes die with the session: exact (server, upstream session id) for the
+	// session/session-source edges, and "<public session>|<source id>" for the
+	// source-session ones. Building both lookups once keeps this O(relations).
+	exact := make(map[resourceRelationKey]bool, len(removed)*2)
+	publicSessions := make(map[string]bool, len(removed))
 	for _, candidate := range removed {
-		deadPrefixes = append(deadPrefixes, candidate.virtualID+"|")
+		publicSessions[candidate.virtualID] = true
+		if candidate.originalID == "" || candidate.serverID == "" {
+			continue
+		}
+		exact[resourceRelationKey{"session", candidate.serverID, candidate.originalID}] = true
+		exact[resourceRelationKey{"session-source", candidate.serverID, candidate.originalID}] = true
 	}
 	for key := range s.resourceParents {
-		for _, prefix := range deadPrefixes {
-			if strings.HasPrefix(key.resourceID, prefix) {
-				delete(s.resourceParents, key)
-				break
+		drop := exact[key]
+		if !drop && key.kind == "source-session" {
+			if base, _, ok := strings.Cut(key.resourceID, "|"); ok {
+				drop = publicSessions[base]
 			}
 		}
+		if !drop {
+			continue
+		}
+		delete(s.resourceParents, key)
+		delete(s.resourceParentsDurable, key)
 	}
 }
 

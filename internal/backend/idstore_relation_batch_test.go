@@ -168,3 +168,44 @@ func TestCommitAfterServerRemovalDoesNotResurrectRelations(t *testing.T) {
 		t.Fatal("the resurrected edge came back after a restart")
 	}
 }
+
+// The play-attempt ownership edges live exactly as long as the session row, in both
+// key shapes: session/session-source use the upstream session id, source-session uses
+// "<public session>|<source id>". Reclaiming the mapping without them left the one
+// table that never stopped growing.
+func TestCleanupSessionMappingsReclaimsPlayAttemptRelations(t *testing.T) {
+	dir := t.TempDir()
+	store := openIDStoreAt(t, dir)
+	publicSession := store.GetOrCreateSessionVirtualID("play-session-upstream", "srv-a")
+	store.RegisterResourceParent("session", "srv-a", "play-session-upstream", "item-a")
+	store.RegisterResourceParent("session-source", "srv-a", "play-session-upstream", "ms-a")
+	store.RegisterResourceParent("source-session", "srv-a", publicSession+"|ms-a", "upstream-session")
+	// A resource edge that must survive the session cleanup.
+	store.RegisterResourceParent("episode-series", "srv-a", "ep-1", "series-1")
+
+	ageSessionMapping(t, store, publicSession, 2*sessionMappingTTL)
+	removed, err := store.CleanupSessionMappings(0)
+	if err != nil {
+		t.Fatalf("CleanupSessionMappings: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("removed %d mappings, want 1", removed)
+	}
+
+	sessionEdges := []struct{ kind, resourceID, parentID string }{
+		{"session", "play-session-upstream", "item-a"},
+		{"session-source", "play-session-upstream", "ms-a"},
+		{"source-session", publicSession + "|ms-a", "upstream-session"},
+	}
+	for _, edge := range sessionEdges {
+		if _, known := store.resourceParentMatches(edge.kind, "srv-a", edge.resourceID, edge.parentID); known {
+			t.Fatalf("%s edge survived the session cleanup in memory", edge.kind)
+		}
+		if got := countRelationRows(t, store, edge.kind, "srv-a", edge.resourceID, edge.parentID); got != 0 {
+			t.Fatalf("%s edge survived the session cleanup in the database", edge.kind)
+		}
+	}
+	if _, known := store.resourceParentMatches("episode-series", "srv-a", "ep-1", "series-1"); !known {
+		t.Fatal("a resource edge was reclaimed together with the session")
+	}
+}
