@@ -226,47 +226,14 @@ func (t *noticeThrottle) allow(key string) bool {
 // localUserStateRows returns the local records satisfying every locally-computed
 // predicate, keyed by virtual item ID.
 func (a *App) localUserStateRows(proxyUserID string, f userStateFilter) map[string]WatchProgress {
-	var rows []WatchProgress
-	var err error
-	// Start from the narrowest set the store can produce, then apply the rest in
-	// memory — every row carries all three fields.
-	switch {
-	case f.favorite:
-		rows, err = a.WatchStore.GetFavoriteItems(proxyUserID)
-	case f.resumable:
-		rows, err = a.WatchStore.GetResumableItems(proxyUserID)
-	default:
-		rows, err = a.WatchStore.GetPlayedItems(proxyUserID)
-	}
+	// One implementation: the candidate collector already needed the same rows, and
+	// two copies had drifted in how they reported a read failure.
+	matched, err := a.localFilterStateRows(proxyUserID, f)
 	if err != nil {
 		if a.Logger != nil {
 			a.Logger.Warnf("local user-state filter read failed: %s", redactURLInError(err))
 		}
 		return nil
-	}
-	matched := make(map[string]WatchProgress, len(rows))
-	seen := map[string]bool{}
-	for _, row := range rows {
-		if seen[row.VirtualItemID] {
-			continue
-		}
-		merged, err := a.localWatchState(proxyUserID, row.VirtualItemID)
-		if err != nil {
-			if a.Logger != nil {
-				a.Logger.Warnf("alias user-state filter read failed: %s", redactURLInError(err))
-			}
-			return nil
-		}
-		aliases := []string{row.VirtualItemID}
-		if a.IDStore != nil {
-			aliases = a.IDStore.AliasVirtualIDs(row.VirtualItemID)
-		}
-		for _, id := range aliases {
-			seen[id] = true
-			if merged != nil && satisfiesUserState(*merged, f) {
-				matched[id] = *merged
-			}
-		}
 	}
 	return matched
 }

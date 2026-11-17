@@ -67,16 +67,23 @@ func (a *App) localUserState(userID string, item privacyItem) (*WatchProgress, e
 	if len(aliases) == 0 && item.virtualID != "" {
 		aliases = []string{item.virtualID}
 	}
-	// Favorite/played flags are unions; a favorite-only row must never displace
-	// the most recently played positive position. Reads never migrate rows.
+	rows, err := a.WatchStore.GetProgressBatch(userID, aliases)
+	if err != nil {
+		return nil, err
+	}
+	return mergeWatchProgress(aliases, rows), nil
+}
+
+// mergeWatchProgress folds the rows of one alias family into the record the overlay
+// answers with. Favorite/played flags are unions; a favorite-only row must never
+// displace the most recently played positive position. Callers that already hold the
+// rows (the list filter) share this function instead of re-reading per item.
+func mergeWatchProgress(aliases []string, rows map[string]WatchProgress) *WatchProgress {
 	var merged *WatchProgress
 	var positionTime int64
 	for _, alias := range aliases {
-		p, err := a.WatchStore.GetProgress(userID, alias)
-		if err != nil {
-			return nil, err
-		}
-		if p == nil {
+		p, ok := rows[alias]
+		if !ok {
 			continue
 		}
 		if merged == nil {
@@ -97,7 +104,7 @@ func (a *App) localUserState(userID string, item privacyItem) (*WatchProgress, e
 			positionTime = p.LastPlayed
 		}
 	}
-	return merged, nil
+	return merged
 }
 
 // isUserDataBlock reports whether a map looks like a UserData DTO. It needs at

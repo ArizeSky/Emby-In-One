@@ -189,15 +189,15 @@ func (a *App) localFilterStateRows(proxyUserID string, f userStateFilter) (map[s
 	if err != nil {
 		return nil, err
 	}
-	matched := make(map[string]WatchProgress, len(rows))
-	seen := map[string]bool{}
+	// Resolve every alias family first, then read all of them in one statement. The
+	// per-row read this replaced issued one query per candidate on the page, and a
+	// filtered page can resolve to hundreds of aliases.
+	families := make([][]string, 0, len(rows))
+	ids := make([]string, 0, len(rows))
+	seen := make(map[string]bool, len(rows))
 	for _, row := range rows {
 		if seen[row.VirtualItemID] {
 			continue
-		}
-		merged, err := a.localWatchState(proxyUserID, row.VirtualItemID)
-		if err != nil {
-			return nil, err
 		}
 		aliases := []string{row.VirtualItemID}
 		if a.IDStore != nil {
@@ -205,6 +205,21 @@ func (a *App) localFilterStateRows(proxyUserID string, f userStateFilter) (map[s
 		}
 		for _, id := range aliases {
 			seen[id] = true
+		}
+		families = append(families, aliases)
+		ids = append(ids, aliases...)
+	}
+	if len(ids) == 0 {
+		return map[string]WatchProgress{}, nil
+	}
+	table, err := a.WatchStore.GetProgressBatch(proxyUserID, ids)
+	if err != nil {
+		return nil, err
+	}
+	matched := make(map[string]WatchProgress, len(ids))
+	for _, aliases := range families {
+		merged := mergeWatchProgress(aliases, table)
+		for _, id := range aliases {
 			if merged != nil && satisfiesUserState(*merged, f) {
 				matched[id] = *merged
 			}

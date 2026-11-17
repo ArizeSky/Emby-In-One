@@ -2,6 +2,7 @@ package backend
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -30,8 +31,10 @@ type WatchProgress struct {
 
 // WatchStore manages per-user watch history in SQLite.
 type WatchStore struct {
-	db     *sqliteDB
-	mu     sync.Mutex
+	db *sqliteDB
+	// mu serializes access to the connection; readers take RLock so page requests
+	// for different users do not queue behind each other.
+	mu     sync.RWMutex
 	logger *Logger
 }
 
@@ -374,8 +377,8 @@ func (ws *WatchStore) DeleteServerData(serverID string) error {
 // connection read lock, so a read in progress can never interleave with
 // another store's open transaction on the shared SQLite connection.
 func (ws *WatchStore) queryProgress(proxyUserID, query string, args ...any) (rows []WatchProgress, err error) {
-	ws.mu.Lock()
-	defer ws.mu.Unlock()
+	ws.mu.RLock()
+	defer ws.mu.RUnlock()
 	err = ws.db.withReadLock(func() error {
 		stmt, err := ws.db.prepare(query)
 		if err != nil {
@@ -430,4 +433,41 @@ func boolToInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// progressBatchIDs caps one IN list. IDs are short, but a filtered page can resolve
+// to hundreds of aliases and every one of them is a bound parameter.
+const progressBatchIDs = 200
+
+// GetProgressBatch returns the watch rows for a set of virtual item IDs, keyed by
+// ID. It is the list form of GetProgress: the local user-state filter needs the
+// alias family of every candidate on the page, and reading them one at a time
+// turned a single request into one statement per candidate.
+func (ws *WatchStore) GetProgressBatch(proxyUserID string, virtualItemIDs []string) (map[string]WatchProgress, error) {
+	out := make(map[string]WatchProgress, len(virtualItemIDs))
+	for start := 0; start < len(virtualItemIDs); start += progressBatchIDs {
+		end := min(start+progressBatchIDs, len(virtualItemIDs))
+		chunk := virtualItemIDs[start:end]
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, proxyUserID)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		rows, err := ws.queryProgress(proxyUserID, `
+			SELECT virtual_item_id, server_id, original_item_id, item_type,
+				series_virtual_id, series_original_id, series_name,
+				parent_index_number, index_number, name, production_year, provider_tmdb,
+				position_ticks, runtime_ticks, played, is_favorite, last_played
+			FROM user_watch_progress
+			WHERE proxy_user_id = ? AND virtual_item_id IN (`+placeholders+`)
+		`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			out[row.VirtualItemID] = row
+		}
+	}
+	return out, nil
 }
