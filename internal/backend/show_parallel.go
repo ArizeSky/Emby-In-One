@@ -42,6 +42,9 @@ func (a *App) collectShowPages(r *http.Request, instances []seriesInstance, suff
 		slots = reqCtx.Parental.showSlots
 	}
 	// There can be at most 100 page events plus one terminal event per task.
+	// Each worker owns one index, so the per-source outcome needs no lock: the
+	// handler reads it only after every terminal event (or after workers.Wait).
+	episodeSources := make([]showEpisodeSourceAvailability, len(instances))
 	events := make(chan showPageEvent, 100+len(instances))
 	jobs := make(chan int, len(instances))
 	for i := range instances {
@@ -64,9 +67,22 @@ func (a *App) collectShowPages(r *http.Request, instances []seriesInstance, suff
 				inst := instances[index]
 				query, skip, err := a.showInstanceQuery(ctx, reqCtx, inst, instances, base, budget)
 				if err == nil && !skip {
-					_, err = a.fetchShowPages(ctx, reqCtx, inst, "/Shows/"+inst.OriginalID+"/"+suffix, query, budget, func(rows []map[string]any) {
-						events <- showPageEvent{index: index, rows: rows}
+					rows, fetchErr := a.fetchShowPages(ctx, reqCtx, inst, "/Shows/"+inst.OriginalID+"/"+suffix, query, budget, func(page []map[string]any) {
+						events <- showPageEvent{index: index, rows: page}
 					})
+					err = fetchErr
+					// An episode scan that reached the upstream's end signal is the one
+					// place this request already holds the whole series, so the shared
+					// inventory is published here without a second read (design 6.3).
+					if suffix == "Episodes" {
+						outcome := showEpisodeSourceAvailability{ServerID: inst.ServerID, SeriesOriginalID: inst.OriginalID}
+						if err == nil {
+							outcome.Published, outcome.Reason = a.publishScannedEpisodeInventory(inst, query, rows)
+						} else {
+							outcome.Reason = "scan-incomplete"
+						}
+						episodeSources[index] = outcome
+					}
 				}
 				<-slots
 				events <- showPageEvent{index: index, done: true, err: err}
@@ -120,10 +136,12 @@ func (a *App) collectShowPages(r *http.Request, instances []seriesInstance, suff
 			goto drain
 		}
 	}
+	state.episodeSources = episodeSources
 	return pages, state
 drain:
 	cancel()
 	workers.Wait()
+	state.episodeSources = episodeSources
 	// Keep already queued pages even if the deadline won the select race.
 	for {
 		select {

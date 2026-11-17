@@ -45,6 +45,13 @@ type App struct {
 	StreamResources      *streamResourceStore
 	PlaybackIdentities   *playbackIdentityStore
 	PlaybackCapabilities *playbackCapabilityStore
+	// EpisodeInventory is the shared, physical per-series episode catalog (N-4).
+	// It is nil when the shared SQLite handle or its schema is unavailable; the
+	// unplayed count then answers unknown instead of a shared upstream number.
+	EpisodeInventory *episodeInventoryStore
+	// episodeRefresher owns the bounded inventory refresh tasks. Close cancels and
+	// waits for it before the SQLite handle goes away.
+	episodeRefresher *episodeInventoryRefresher
 	// sessionEvents is the per-item local progress-owner registry (B-1): it
 	// decides which playback attempt may write the watch state of one item,
 	// independently of the concurrency-slot owner. The field name is historical
@@ -126,6 +133,7 @@ func NewApp() (*App, error) {
 	var hiddenLibraries *HiddenLibraryStore
 	var upstreamActivity *UpstreamActivityStore
 	var themeStore *ThemeStore
+	var episodeInventory *episodeInventoryStore
 	if db := idStore.DB(); db != nil {
 		us, err := NewUserStore(db, logger)
 		if err != nil {
@@ -150,6 +158,15 @@ func NewApp() (*App, error) {
 			logger.Warnf("UpstreamActivityStore init failed: %v (upstream viewing statistics unavailable)", err)
 		} else {
 			upstreamActivity = as
+		}
+		// The shared episode inventory lives in the same database. A failure
+		// disables the per-user unplayed count (it answers unknown), never the
+		// rest of the application.
+		inventory, err := newEpisodeInventoryStore(db, logger)
+		if err != nil {
+			logger.Warnf("EpisodeInventory init failed: %v (per-user unplayed counts disabled)", err)
+		} else {
+			episodeInventory = inventory
 		}
 		// The theme store shares the IDStore-owned SQLite handle and never
 		// opens or closes it. A failure degrades /web to the builtin theme;
@@ -180,6 +197,7 @@ func NewApp() (*App, error) {
 		HiddenLibraries:      hiddenLibraries,
 		UpstreamActivity:     upstreamActivity,
 		ThemeStore:           themeStore,
+		EpisodeInventory:     episodeInventory,
 		activityTracker:      newUpstreamActivityTracker(),
 		libraryCache:         newUpstreamLibraryCache(),
 		PlaybackLimiter:      NewPlaybackLimiter(),
@@ -191,6 +209,16 @@ func NewApp() (*App, error) {
 		uaJobsCancel:         uaJobsCancel,
 		bgWorkCtx:            bgWorkCtx,
 		bgWorkCancel:         bgWorkCancel,
+	}
+	// An explicit played/unplayed decision is one user action on one media item,
+	// so the watch store must write it to every verified alias of that item.
+	if watchStore != nil {
+		watchStore.SetAliasResolver(idStore.AliasVirtualIDs)
+	}
+	// The refresh queue is App-owned: it never outlives Close and never triggers a
+	// login or a reconnect.
+	if episodeInventory != nil {
+		app.episodeRefresher = newEpisodeInventoryRefresher(app)
 	}
 	// Initialize per-server activity scopes from the current configuration. A
 	// failure is logged inside and never blocks startup or playback.
@@ -228,6 +256,11 @@ func (a *App) Close() error {
 	a.bgWorkWG.Wait()
 	if a.Upstream != nil {
 		a.Upstream.stopHealthChecks()
+	}
+	// Inventory refresh tasks write to the shared connection: cancel them and wait
+	// before the database is taken away, so none can write into a closed handle.
+	if a.episodeRefresher != nil {
+		a.episodeRefresher.close()
 	}
 	// The theme store shares the IDStore-owned connection; stop it before the
 	// connection goes away. It never closes the database itself.

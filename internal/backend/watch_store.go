@@ -27,6 +27,11 @@ type WatchProgress struct {
 	Played            bool
 	IsFavorite        bool
 	LastPlayed        int64 // Unix milliseconds
+	// PlayedRevision orders explicit played/unplayed operations across the alias
+	// family of one media item (design 6.5). Zero means "written before the
+	// revision column existed" (or by a path that does not express played state),
+	// and those rows keep the historical OR merge.
+	PlayedRevision int64
 }
 
 // WatchStore manages per-user watch history in SQLite.
@@ -36,6 +41,11 @@ type WatchStore struct {
 	// for different users do not queue behind each other.
 	mu     sync.RWMutex
 	logger *Logger
+	// aliasResolver answers the currently verified public IDs of one media item.
+	// An explicit played/unplayed decision is one user action on one media item,
+	// so it must land on every alias the client may later ask about (design 6.5);
+	// without a resolver the store falls back to the ID it was given.
+	aliasResolver func(virtualItemID string) []string
 }
 
 // NewWatchStore initializes the watch_progress table on the shared DB.
@@ -63,6 +73,7 @@ func NewWatchStore(db *sqliteDB, logger *Logger) (*WatchStore, error) {
 			played INTEGER NOT NULL DEFAULT 0,
 			is_favorite INTEGER NOT NULL DEFAULT 0,
 			last_played INTEGER NOT NULL DEFAULT 0,
+			played_revision INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (proxy_user_id, virtual_item_id)
 		);
 		CREATE INDEX IF NOT EXISTS idx_watch_user ON user_watch_progress(proxy_user_id);
@@ -70,14 +81,24 @@ func NewWatchStore(db *sqliteDB, logger *Logger) (*WatchStore, error) {
 	`); err != nil {
 		return nil, fmt.Errorf("watch store schema: %w", err)
 	}
+	// An existing database was created without played_revision. The column must
+	// exist before any statement below references it; CREATE TABLE IF NOT EXISTS
+	// leaves the old shape untouched and no watch row may be dropped.
+	if err := ensureWatchStateSchema(db); err != nil {
+		return nil, fmt.Errorf("watch store schema: %w", err)
+	}
 
-	// Migrate dirty data: mark items as played if they were watched >= 90%
+	// Migrate dirty data: mark items as played if they were watched >= 90%. Only
+	// rows that never recorded an explicit decision (played_revision = 0) may be
+	// repaired: resurrecting a row the user explicitly marked unplayed would undo
+	// that decision at every restart (design 6.5).
 	if err := db.exec(`
 		UPDATE user_watch_progress
 		SET played = 1
 		WHERE position_ticks > 0
 		  AND runtime_ticks > 0
 		  AND played = 0
+		  AND played_revision = 0
 		  AND CAST(position_ticks AS REAL) / runtime_ticks >= 0.9
 	`); err != nil {
 		if logger != nil {
@@ -90,42 +111,28 @@ func NewWatchStore(db *sqliteDB, logger *Logger) (*WatchStore, error) {
 
 // RecordProgress upserts watch progress for a user+item. Metadata fields are
 // only updated when non-empty (allows progressive enrichment).
+//
+// A report that completes the item (Played = true while the local record was not
+// played) is an effective watched operation: it allocates a clock revision and
+// writes it, with the same played value, to the whole alias family, so it wins
+// over any earlier explicit unplayed decision (design 6.5). Position-only and
+// metadata-only reports never touch played_revision.
 func (ws *WatchStore) RecordProgress(p *WatchProgress) error {
+	if p.Played {
+		// Resolve the alias family before taking the store lock: aliasFamily takes
+		// the read lock itself, and recordProgressCompleting runs with the write
+		// lock held and an open transaction (taking it again would deadlock).
+		aliases := ws.aliasFamily(p.VirtualItemID)
+		ws.mu.Lock()
+		defer ws.mu.Unlock()
+		return ws.recordProgressCompleting(p, time.Now().UnixMilli(), aliases)
+	}
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 	now := time.Now().UnixMilli()
-	return ws.db.writeParams(`
-		INSERT INTO user_watch_progress (
-			proxy_user_id, virtual_item_id, server_id, original_item_id,
-			item_type, series_virtual_id, series_original_id, series_name,
-			parent_index_number, index_number, name, production_year, provider_tmdb,
-			position_ticks, runtime_ticks, played, is_favorite, last_played
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(proxy_user_id, virtual_item_id) DO UPDATE SET
-			position_ticks = excluded.position_ticks,
-			runtime_ticks = CASE WHEN excluded.runtime_ticks > 0 THEN excluded.runtime_ticks ELSE runtime_ticks END,
-			played = CASE WHEN excluded.played = 1 THEN 1 ELSE played END,
-			is_favorite = CASE WHEN excluded.is_favorite = 1 THEN 1 ELSE is_favorite END,
-			last_played = excluded.last_played,
-			server_id = excluded.server_id,
-			original_item_id = CASE WHEN excluded.original_item_id != '' THEN excluded.original_item_id ELSE original_item_id END,
-			item_type = CASE WHEN excluded.item_type != '' THEN excluded.item_type ELSE item_type END,
-			series_virtual_id = CASE WHEN excluded.series_virtual_id != '' THEN excluded.series_virtual_id ELSE series_virtual_id END,
-			series_original_id = CASE WHEN excluded.series_original_id != '' THEN excluded.series_original_id
-				WHEN server_id != excluded.server_id OR (excluded.original_item_id != '' AND original_item_id != excluded.original_item_id) THEN ''
-				ELSE series_original_id END,
-			series_name = CASE WHEN excluded.series_name != '' THEN excluded.series_name ELSE series_name END,
-			parent_index_number = CASE WHEN excluded.parent_index_number > 0 THEN excluded.parent_index_number ELSE parent_index_number END,
-			index_number = CASE WHEN excluded.index_number > 0 THEN excluded.index_number ELSE index_number END,
-			name = CASE WHEN excluded.name != '' THEN excluded.name ELSE name END,
-			production_year = CASE WHEN excluded.production_year > 0 THEN excluded.production_year ELSE production_year END,
-			provider_tmdb = CASE WHEN excluded.provider_tmdb != '' THEN excluded.provider_tmdb ELSE provider_tmdb END
-	`,
-		p.ProxyUserID, p.VirtualItemID, p.ServerID, p.OriginalItemID,
-		p.ItemType, p.SeriesVirtualID, p.SeriesOriginalID, p.SeriesName,
-		p.ParentIndexNumber, p.IndexNumber, p.Name, p.ProductionYear, p.ProviderTmdb,
-		p.PositionTicks, p.RuntimeTicks, boolToInt(p.Played), boolToInt(p.IsFavorite), now,
-	)
+	return ws.db.writeStatements(func() error {
+		return execProgressRow(ws.db, p, now, 0, false)
+	})
 }
 
 // UpdatePosition updates only the position (and optionally runtime) for an existing record.
@@ -142,15 +149,41 @@ func (ws *WatchStore) UpdatePosition(proxyUserID, virtualItemID string, position
 	`, positionTicks, runtimeTicks, runtimeTicks, now, proxyUserID, virtualItemID)
 }
 
-// MarkPlayed sets the played status for a user+item.
-func (ws *WatchStore) MarkPlayed(proxyUserID, virtualItemID string, played bool) error {
+// SetAliasResolver installs the verified-alias lookup explicit played writes use.
+// It is called once during App construction, before any request is served.
+func (ws *WatchStore) SetAliasResolver(resolve func(virtualItemID string) []string) {
+	if ws == nil {
+		return
+	}
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
-	return ws.db.writeParams(`
-		INSERT INTO user_watch_progress (proxy_user_id, virtual_item_id, server_id, played, last_played)
-		VALUES (?, ?, '', ?, ?)
-		ON CONFLICT(proxy_user_id, virtual_item_id) DO UPDATE SET played = excluded.played
-	`, proxyUserID, virtualItemID, boolToInt(played), time.Now().UnixMilli())
+	ws.aliasResolver = resolve
+}
+
+// aliasFamily expands one item ID to every alias an explicit played write must
+// cover. The requested ID always comes first and the result is never empty.
+func (ws *WatchStore) aliasFamily(virtualItemID string) []string {
+	ws.mu.RLock()
+	resolve := ws.aliasResolver
+	ws.mu.RUnlock()
+	aliases := []string{virtualItemID}
+	if resolve == nil || virtualItemID == "" {
+		return aliases
+	}
+	for _, alias := range resolve(virtualItemID) {
+		if alias == "" || containsString(aliases, alias) {
+			continue
+		}
+		aliases = append(aliases, alias)
+	}
+	return aliases
+}
+
+// MarkPlayed sets the played status for a user+item across its whole alias family.
+// It is the one-item form of MarkPlayedAliases; both allocate a new clock revision
+// so a later explicit unplayed decision is never overruled by a stale alias true.
+func (ws *WatchStore) MarkPlayed(proxyUserID, virtualItemID string, played bool) error {
+	return ws.MarkPlayedAliases(proxyUserID, ws.aliasFamily(virtualItemID), played)
 }
 
 // SetFavorite sets the favorite status for a user+item.
@@ -268,11 +301,11 @@ func (ws *WatchStore) GetResumableItems(proxyUserID string) ([]WatchProgress, er
 // can tell "no local record" apart from "the read failed" — the overlay layer
 // clears upstream userdata on the former, and must not do so on the latter.
 func (ws *WatchStore) GetProgress(proxyUserID, virtualItemID string) (*WatchProgress, error) {
-	rows, err := ws.queryProgress(proxyUserID, `
+	rows, err := ws.queryProgressWithRevision(proxyUserID, true, `
  		SELECT virtual_item_id, server_id, original_item_id, item_type,
  			series_virtual_id, series_original_id, series_name,
  			parent_index_number, index_number, name, production_year, provider_tmdb,
- 			position_ticks, runtime_ticks, played, is_favorite, last_played
+ 			position_ticks, runtime_ticks, played, is_favorite, last_played, played_revision
  		FROM user_watch_progress
  		WHERE proxy_user_id = ? AND virtual_item_id = ?
  	`, proxyUserID, virtualItemID)
@@ -377,6 +410,13 @@ func (ws *WatchStore) DeleteServerData(serverID string) error {
 // connection read lock, so a read in progress can never interleave with
 // another store's open transaction on the shared SQLite connection.
 func (ws *WatchStore) queryProgress(proxyUserID, query string, args ...any) (rows []WatchProgress, err error) {
+	return ws.queryProgressWithRevision(proxyUserID, false, query, args...)
+}
+
+// queryProgressWithRevision is queryProgress for a column list that also selects
+// played_revision. Both share one implementation so the lock and the read window
+// stay identical.
+func (ws *WatchStore) queryProgressWithRevision(proxyUserID string, withRevision bool, query string, args ...any) (rows []WatchProgress, err error) {
 	ws.mu.RLock()
 	defer ws.mu.RUnlock()
 	err = ws.db.withReadLock(func() error {
@@ -388,13 +428,28 @@ func (ws *WatchStore) queryProgress(proxyUserID, query string, args ...any) (row
 		if err := stmt.bindAll(args...); err != nil {
 			return err
 		}
-		rows, err = ws.scanRows(proxyUserID, stmt)
+		if withRevision {
+			rows, err = ws.scanRowsWithRevision(proxyUserID, stmt)
+		} else {
+			rows, err = ws.scanRows(proxyUserID, stmt)
+		}
 		return err
 	})
 	return rows, err
 }
 
 func (ws *WatchStore) scanRows(proxyUserID string, stmt *sqliteStmt) ([]WatchProgress, error) {
+	return scanProgressRows(proxyUserID, stmt, false)
+}
+
+// scanRowsWithRevision is scanRows for the queries that also select
+// played_revision. The legacy 17-column selects (watch_candidates.go) keep
+// using scanRows, so the extra column never has to exist for them.
+func (ws *WatchStore) scanRowsWithRevision(proxyUserID string, stmt *sqliteStmt) ([]WatchProgress, error) {
+	return scanProgressRows(proxyUserID, stmt, true)
+}
+
+func scanProgressRows(proxyUserID string, stmt *sqliteStmt, withRevision bool) ([]WatchProgress, error) {
 	var results []WatchProgress
 	for {
 		hasRow, err := stmt.step()
@@ -404,7 +459,7 @@ func (ws *WatchStore) scanRows(proxyUserID string, stmt *sqliteStmt) ([]WatchPro
 		if !hasRow {
 			break
 		}
-		results = append(results, WatchProgress{
+		row := WatchProgress{
 			ProxyUserID:       proxyUserID,
 			VirtualItemID:     stmt.columnText(0),
 			ServerID:          stmt.columnText(1),
@@ -423,7 +478,11 @@ func (ws *WatchStore) scanRows(proxyUserID string, stmt *sqliteStmt) ([]WatchPro
 			Played:            stmt.columnInt(14) != 0,
 			IsFavorite:        stmt.columnInt(15) != 0,
 			LastPlayed:        stmt.columnInt64(16),
-		})
+		}
+		if withRevision {
+			row.PlayedRevision = stmt.columnInt64(17)
+		}
+		results = append(results, row)
 	}
 	return results, nil
 }
@@ -454,11 +513,11 @@ func (ws *WatchStore) GetProgressBatch(proxyUserID string, virtualItemIDs []stri
 		for _, id := range chunk {
 			args = append(args, id)
 		}
-		rows, err := ws.queryProgress(proxyUserID, `
+		rows, err := ws.queryProgressWithRevision(proxyUserID, true, `
 			SELECT virtual_item_id, server_id, original_item_id, item_type,
 				series_virtual_id, series_original_id, series_name,
 				parent_index_number, index_number, name, production_year, provider_tmdb,
-				position_ticks, runtime_ticks, played, is_favorite, last_played
+				position_ticks, runtime_ticks, played, is_favorite, last_played, played_revision
 			FROM user_watch_progress
 			WHERE proxy_user_id = ? AND virtual_item_id IN (`+placeholders+`)
 		`, args...)
@@ -470,4 +529,224 @@ func (ws *WatchStore) GetProgressBatch(proxyUserID string, virtualItemIDs []stri
 		}
 	}
 	return out, nil
+}
+
+// ————— played-state clock and revisions (design 6.5) ————————————————
+
+// ensureWatchStateSchema adds the single-row watch_state_clock table and the
+// played_revision column idempotently. It never rewrites existing watch rows: a
+// pre-migration row keeps played_revision = 0 and therefore keeps the legacy OR
+// merge until the user next marks it.
+func ensureWatchStateSchema(db *sqliteDB) error {
+	if db == nil {
+		return nil
+	}
+	hasRevision, err := tableHasColumn(db, "user_watch_progress", "played_revision")
+	if err != nil {
+		return err
+	}
+	if !hasRevision {
+		if err := db.exec("ALTER TABLE user_watch_progress ADD COLUMN played_revision INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
+	if err := db.exec(`
+		CREATE TABLE IF NOT EXISTS watch_state_clock (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			revision INTEGER NOT NULL
+		);
+		INSERT OR IGNORE INTO watch_state_clock (id, revision) VALUES (1, 0);
+	`); err != nil {
+		return err
+	}
+	// The clock must never be behind a revision that is already published, or a
+	// retry could hand out a revision that is no longer unique.
+	return db.exec(`
+		UPDATE watch_state_clock
+		SET revision = (SELECT COALESCE(MAX(played_revision), 0) FROM user_watch_progress)
+		WHERE revision < (SELECT COALESCE(MAX(played_revision), 0) FROM user_watch_progress);
+	`)
+}
+
+// watchStateClockRevision reports the last revision handed out. Tests and the
+// startup repair use it; a normal request path never needs the raw value.
+func (ws *WatchStore) watchStateClockRevision() (int64, error) {
+	var revision int64
+	err := ws.db.withReadLock(func() error {
+		stmt, err := ws.db.prepare("SELECT revision FROM watch_state_clock WHERE id = 1")
+		if err != nil {
+			return err
+		}
+		defer stmt.finalize()
+		hasRow, err := stmt.step()
+		if err != nil {
+			return err
+		}
+		if hasRow {
+			revision = stmt.columnInt64(0)
+		}
+		return nil
+	})
+	return revision, err
+}
+
+// nextClockRevision bumps the clock inside the caller's transaction and returns the
+// new value. The caller must already hold the connection write lock (withWriteTx),
+// so no other writer can interleave and hand out the same revision twice.
+func nextClockRevision(db *sqliteDB) (int64, error) {
+	var current int64
+	stmt, err := db.prepare("SELECT revision FROM watch_state_clock WHERE id = 1")
+	if err != nil {
+		return 0, err
+	}
+	hasRow, stepErr := stmt.step()
+	if stepErr == nil && hasRow {
+		current = stmt.columnInt64(0)
+	}
+	stmt.finalize()
+	if stepErr != nil {
+		return 0, stepErr
+	}
+	next := current + 1
+	if hasRow {
+		if err := db.execParams("UPDATE watch_state_clock SET revision = ? WHERE id = 1", next); err != nil {
+			return 0, err
+		}
+		return next, nil
+	}
+	if err := db.execParams("INSERT INTO watch_state_clock (id, revision) VALUES (1, ?)", next); err != nil {
+		return 0, err
+	}
+	return next, nil
+}
+
+// MarkPlayedAliases records one explicit played/unplayed decision for every alias
+// in the family. The clock bump, the local rows and the caller's whole change are
+// one transaction: a failure leaves both the played state and the clock untouched,
+// so a retry allocates a fresh revision instead of reusing a published one.
+func (ws *WatchStore) MarkPlayedAliases(proxyUserID string, aliases []string, played bool) error {
+	if len(aliases) == 0 {
+		return nil
+	}
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	now := time.Now().UnixMilli()
+	return ws.db.withWriteTx(func() error {
+		revision, err := nextClockRevision(ws.db)
+		if err != nil {
+			return err
+		}
+		return writePlayedAliases(ws.db, proxyUserID, aliases, played, revision, now)
+	})
+}
+
+// writePlayedAliases writes one played value and revision to every alias. It only
+// touches played, played_revision and last_played: favourites, positions and the
+// rest of the metadata row must survive an unplayed/played toggle.
+func writePlayedAliases(db *sqliteDB, proxyUserID string, aliases []string, played bool, revision, now int64) error {
+	for _, alias := range aliases {
+		if alias == "" {
+			continue
+		}
+		if err := db.execParams(`
+			INSERT INTO user_watch_progress (proxy_user_id, virtual_item_id, server_id, played, played_revision, last_played)
+			VALUES (?, ?, '', ?, ?, ?)
+			ON CONFLICT(proxy_user_id, virtual_item_id) DO UPDATE SET
+				played = excluded.played,
+				played_revision = excluded.played_revision,
+				last_played = excluded.last_played
+		`, proxyUserID, alias, boolToInt(played), revision, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// recordProgressCompleting is RecordProgress for a report that claims the item is
+// played. Only a real transition allocates a revision; an already-played row keeps
+// its metadata update and its existing revision.
+func (ws *WatchStore) recordProgressCompleting(p *WatchProgress, now int64, aliases []string) error {
+	return ws.db.withWriteTx(func() error {
+		localPlayed, known, err := playedRowState(ws.db, p.ProxyUserID, p.VirtualItemID)
+		if err != nil {
+			return err
+		}
+		if known && localPlayed {
+			return execProgressRow(ws.db, p, now, 0, false)
+		}
+		revision, err := nextClockRevision(ws.db)
+		if err != nil {
+			return err
+		}
+		if err := execProgressRow(ws.db, p, now, revision, true); err != nil {
+			return err
+		}
+		return writePlayedAliases(ws.db, p.ProxyUserID, aliases, true, revision, now)
+	})
+}
+
+// playedRowState reads the current played flag of one row. known is false when the
+// row does not exist yet.
+func playedRowState(db *sqliteDB, proxyUserID, virtualItemID string) (played, known bool, err error) {
+	stmt, err := db.prepare("SELECT played FROM user_watch_progress WHERE proxy_user_id = ? AND virtual_item_id = ?")
+	if err != nil {
+		return false, false, err
+	}
+	defer stmt.finalize()
+	if err := stmt.bindAll(proxyUserID, virtualItemID); err != nil {
+		return false, false, err
+	}
+	hasRow, err := stmt.step()
+	if err != nil {
+		return false, false, err
+	}
+	if !hasRow {
+		return false, false, nil
+	}
+	return stmt.columnInt(0) != 0, true, nil
+}
+
+// execProgressRow is the RecordProgress upsert. It must run inside the caller's
+// transaction (the connection write lock is already held). allocateRevision writes
+// the given revision and forces played = 1; otherwise played_revision is left as it
+// was, so a metadata or position enrichment can never rewrite the decision order.
+func execProgressRow(db *sqliteDB, p *WatchProgress, now, revision int64, allocateRevision bool) error {
+	playedRevision := int64(0)
+	if allocateRevision {
+		playedRevision = revision
+	}
+	query := `
+		INSERT INTO user_watch_progress (
+			proxy_user_id, virtual_item_id, server_id, original_item_id,
+			item_type, series_virtual_id, series_original_id, series_name,
+			parent_index_number, index_number, name, production_year, provider_tmdb,
+			position_ticks, runtime_ticks, played, is_favorite, last_played, played_revision
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(proxy_user_id, virtual_item_id) DO UPDATE SET
+			position_ticks = excluded.position_ticks,
+			runtime_ticks = CASE WHEN excluded.runtime_ticks > 0 THEN excluded.runtime_ticks ELSE runtime_ticks END,
+			played = CASE WHEN excluded.played = 1 THEN 1 ELSE played END,
+			is_favorite = CASE WHEN excluded.is_favorite = 1 THEN 1 ELSE is_favorite END,
+			last_played = excluded.last_played,
+			server_id = excluded.server_id,
+			original_item_id = CASE WHEN excluded.original_item_id != '' THEN excluded.original_item_id ELSE original_item_id END,
+			item_type = CASE WHEN excluded.item_type != '' THEN excluded.item_type ELSE item_type END,
+			series_virtual_id = CASE WHEN excluded.series_virtual_id != '' THEN excluded.series_virtual_id ELSE series_virtual_id END,
+			series_original_id = CASE WHEN excluded.series_original_id != '' THEN excluded.series_original_id
+				WHEN server_id != excluded.server_id OR (excluded.original_item_id != '' AND original_item_id != excluded.original_item_id) THEN ''
+				ELSE series_original_id END,
+			series_name = CASE WHEN excluded.series_name != '' THEN excluded.series_name ELSE series_name END,
+			parent_index_number = CASE WHEN excluded.parent_index_number > 0 THEN excluded.parent_index_number ELSE parent_index_number END,
+			index_number = CASE WHEN excluded.index_number > 0 THEN excluded.index_number ELSE index_number END,
+			name = CASE WHEN excluded.name != '' THEN excluded.name ELSE name END,
+			production_year = CASE WHEN excluded.production_year > 0 THEN excluded.production_year ELSE production_year END,
+			provider_tmdb = CASE WHEN excluded.provider_tmdb != '' THEN excluded.provider_tmdb ELSE provider_tmdb END,
+			played_revision = CASE WHEN excluded.played_revision > 0 THEN excluded.played_revision ELSE played_revision END
+	`
+	return db.execParams(query,
+		p.ProxyUserID, p.VirtualItemID, p.ServerID, p.OriginalItemID,
+		p.ItemType, p.SeriesVirtualID, p.SeriesOriginalID, p.SeriesName,
+		p.ParentIndexNumber, p.IndexNumber, p.Name, p.ProductionYear, p.ProviderTmdb,
+		p.PositionTicks, p.RuntimeTicks, boolToInt(p.Played || allocateRevision), boolToInt(p.IsFavorite), now, playedRevision,
+	)
 }

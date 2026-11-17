@@ -74,6 +74,21 @@ func (a *App) fetchShowPages(ctx context.Context, reqCtx *RequestContext, inst s
 type showListAvailability struct {
 	confirmed  bool
 	incomplete bool
+	// episodeSources records, per physical series scanned for episodes, whether
+	// this request's unfiltered whole-series scan published a complete shared
+	// episode inventory. A scan that could not prove completeness keeps its
+	// bounded reason instead of being treated as complete (design 6.2).
+	episodeSources []showEpisodeSourceAvailability
+}
+
+// showEpisodeSourceAvailability is the per-source outcome of one episode scan.
+// Published is true only for a whole-series, unfiltered scan that reached an
+// upstream end signal and was stored; Reason then is empty.
+type showEpisodeSourceAvailability struct {
+	ServerID         string
+	SeriesOriginalID string
+	Published        bool
+	Reason           string
 }
 
 func (a *App) writeAvailableShowItems(w http.ResponseWriter, r *http.Request, items []map[string]any, state showListAvailability) {

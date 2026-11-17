@@ -8,6 +8,7 @@
 package backend
 
 import (
+	"context"
 	"errors"
 	"net/http"
 )
@@ -75,12 +76,17 @@ func (a *App) localUserState(userID string, item privacyItem) (*WatchProgress, e
 }
 
 // mergeWatchProgress folds the rows of one alias family into the record the overlay
-// answers with. Favorite/played flags are unions; a favorite-only row must never
-// displace the most recently played positive position. Callers that already hold the
-// rows (the list filter) share this function instead of re-reading per item.
+// answers with. Favorite flags are unions and a favorite-only row must never
+// displace the most recently played positive position. Played follows the explicit
+// operation order of design 6.5: when any row carries a played_revision, the
+// highest revision wins for the whole family, so an explicit unplayed on the alias
+// a client currently holds is not overruled by a stale true on an older one. A
+// family that has no revision at all keeps the historical OR behaviour.
 func mergeWatchProgress(aliases []string, rows map[string]WatchProgress) *WatchProgress {
 	var merged *WatchProgress
 	var positionTime int64
+	var playedRevision int64
+	var playedAtRevision bool
 	for _, alias := range aliases {
 		p, ok := rows[alias]
 		if !ok {
@@ -95,6 +101,13 @@ func mergeWatchProgress(aliases []string, rows map[string]WatchProgress) *WatchP
 		}
 		merged.IsFavorite = merged.IsFavorite || p.IsFavorite
 		merged.Played = merged.Played || p.Played
+		switch {
+		case p.PlayedRevision > playedRevision:
+			playedRevision = p.PlayedRevision
+			playedAtRevision = p.Played
+		case p.PlayedRevision > 0 && p.PlayedRevision == playedRevision:
+			playedAtRevision = playedAtRevision || p.Played
+		}
 		if p.LastPlayed > merged.LastPlayed {
 			merged.LastPlayed = p.LastPlayed
 		}
@@ -103,6 +116,10 @@ func mergeWatchProgress(aliases []string, rows map[string]WatchProgress) *WatchP
 			merged.RuntimeTicks = p.RuntimeTicks
 			positionTime = p.LastPlayed
 		}
+	}
+	if merged != nil && playedRevision > 0 {
+		merged.Played = playedAtRevision
+		merged.PlayedRevision = playedRevision
 	}
 	return merged
 }
@@ -188,15 +205,12 @@ func rebuildUserDataBlock(block map[string]any, userID string, record *WatchProg
 		rebuilt["PlayCount"] = int64(0)
 	}
 	rebuilt["PlayedPercentage"] = durationPercentage(positionTicks, runtimeTicks, played)
-	// UnplayedItemCount is a recursive count: for a Series it is the number of
-	// episodes this viewer has not watched. The proxy cannot answer it. The local
-	// watch store records only the items the user touched, so it holds no episode
-	// inventory to subtract from; the two other sources are upstream's
-	// RecursiveUnplayedItemCount (the shared account's watch state, which this
-	// rebuild exists to strip) and one upstream query per Series (an N+1 read on
-	// every list). Until a real inventory exists the clean default is the honest
-	// value, so an unwatched episode count stays 0 rather than becoming a guess
-	// (review C-2).
+	// UnplayedItemCount is a recursive count: for a Series/Season it is the number
+	// of episodes this viewer has not watched. A leaf item never carries one, so
+	// the clean default is 0 here. Containers are handled by
+	// applyContainerUnplayed, which writes the local number when it can be proven
+	// from the shared inventory and this user's own watch rows, and removes the
+	// field otherwise (review C-2 / design 6.6).
 	rebuilt["UnplayedItemCount"] = int64(0)
 	if stamp := lastPlayedUTC(lastPlayed); !stamp.IsZero() {
 		rebuilt["LastPlayedDate"] = stamp.Format(embyDateTimeLayout)
@@ -250,6 +264,10 @@ type privacySanitizer struct {
 	req   *http.Request
 	depth int
 	err   error
+	// episodeCounts caches this request's per-container unplayed answer: one
+	// response can reference the same series in several places (a list page, a
+	// detail body, a nested UserData DTO) and must not recompute it each time.
+	episodeCounts map[string]episodeUnplayedResult
 }
 
 // maxPrivacyDepth caps the recursion so a hostile body cannot blow the stack.
@@ -285,6 +303,7 @@ func (p *privacySanitizer) sanitizeMap(node map[string]any, item privacyItem) {
 	}
 	if isUserDataBlock(node) {
 		p.rebuild(node, item)
+		p.applyStandaloneUnplayed(node, item)
 		return // leaf: no nested content to sanitise
 	}
 	// An item's own Id names the item its nested UserData describes. Walk the
@@ -295,6 +314,13 @@ func (p *privacySanitizer) sanitizeMap(node map[string]any, item privacyItem) {
 	if _, present := node["UserData"]; present {
 		if block, ok := node["UserData"].(map[string]any); ok {
 			p.rebuild(block, p.resolveRecordItem(item, block))
+		}
+	}
+	// Series/Season are the only containers whose recursive unplayed count this
+	// proxy can answer; every other item keeps its rebuilt per-viewer state.
+	if itemType, _ := node["Type"].(string); itemType != "" {
+		if kind, ok := containerEpisodeKind(itemType); ok && item.virtualID != "" {
+			p.applyContainerUnplayed(node, item.virtualID, kind)
 		}
 	}
 	p.bump()
@@ -447,4 +473,145 @@ func (a *App) strictSanitizedUserDataItems(w http.ResponseWriter, r *http.Reques
 // localUserState so the merge semantics live in exactly one place.
 func (a *App) localWatchState(userID, virtualItemID string) (*WatchProgress, error) {
 	return a.localUserState(userID, privacyItem{virtualID: virtualItemID, aliases: a.privacyAliases(virtualItemID)})
+}
+
+// ————— per-user recursive unplayed counts (N-4) ————————————————
+//
+// Series/Season carry Emby's RecursiveUnplayedItemCount and
+// UserData.UnplayedItemCount, both of which describe the *shared* upstream account
+// in the body this overlay rewrites. For a restricted local user they are replaced
+// with the same locally computed number, or removed together when the proxy cannot
+// prove it. A container never gets a number the proxy cannot derive from the
+// user's own per-episode watch rows.
+
+// containerUnplayed resolves (and caches per request) the count of one container.
+func (p *privacySanitizer) containerUnplayed(virtualID string, kind episodeCountKind) episodeUnplayedResult {
+	cacheKey := string(kind) + "\x00" + virtualID
+	if cached, ok := p.episodeCounts[cacheKey]; ok {
+		return cached
+	}
+	result := p.app.episodeUnplayedFor(p.context(), p.requestContext(), p.userID(), virtualID, kind)
+	if p.episodeCounts == nil {
+		p.episodeCounts = map[string]episodeUnplayedResult{}
+	}
+	p.episodeCounts[cacheKey] = result
+	return result
+}
+
+func (p *privacySanitizer) context() context.Context {
+	if p == nil || p.req == nil {
+		return context.Background()
+	}
+	return p.req.Context()
+}
+
+func (p *privacySanitizer) requestContext() *RequestContext {
+	if p == nil || p.req == nil {
+		return nil
+	}
+	return requestContextFrom(p.req.Context())
+}
+
+// userID is the identity the local watch rows are keyed by, resolved exactly the
+// way the UserData rebuild resolves it.
+func (p *privacySanitizer) userID() string {
+	if p == nil {
+		return ""
+	}
+	return p.app.clientFacingUserIDFor(p.req)
+}
+
+// applyContainerUnplayed rewrites the two count fields of one Series/Season item
+// and the container-level Played/PlayedPercentage the same set proves. Unknown
+// removes the fields instead of writing a number, forces Played=false and drops the
+// percentage, because neither can be derived.
+func (p *privacySanitizer) applyContainerUnplayed(item map[string]any, virtualID string, kind episodeCountKind) {
+	result := p.containerUnplayed(virtualID, kind)
+	block, hasBlock := item["UserData"].(map[string]any)
+	if result.Known {
+		count := int64(result.Unplayed)
+		item["RecursiveUnplayedItemCount"] = count
+		item["EioUnplayedCountStatus"] = "known"
+		if hasBlock {
+			block["UnplayedItemCount"] = count
+			block["Played"] = result.containerPlayed()
+			block["PlayedPercentage"] = result.containerPlayedPercentage()
+		}
+		return
+	}
+	delete(item, "RecursiveUnplayedItemCount")
+	item["EioUnplayedCountStatus"] = "unknown"
+	if hasBlock {
+		delete(block, "UnplayedItemCount")
+		delete(block, "PlayedPercentage")
+		block["Played"] = false
+	}
+}
+
+// applyStandaloneUnplayed handles a UserData DTO that is not nested inside its
+// item. When its identity resolves to a container the count is written or removed
+// like the nested case; when it does not, the unprovable count field is deleted
+// rather than guessed (design 6.6).
+func (p *privacySanitizer) applyStandaloneUnplayed(block map[string]any, item privacyItem) {
+	kind, virtualID, ok := p.resolveContainerIdentity(block, item)
+	if !ok {
+		delete(block, "UnplayedItemCount")
+		return
+	}
+	result := p.containerUnplayed(virtualID, kind)
+	if result.Known {
+		block["UnplayedItemCount"] = int64(result.Unplayed)
+		block["Played"] = result.containerPlayed()
+		block["PlayedPercentage"] = result.containerPlayedPercentage()
+		return
+	}
+	delete(block, "UnplayedItemCount")
+	delete(block, "PlayedPercentage")
+	block["Played"] = false
+}
+
+// resolveContainerIdentity finds a container identity for a standalone UserData
+// DTO: the enclosing item's id, the block's own ItemId, or a verified alias of
+// either. An id that is neither a Season (IDStore season ownership) nor a series
+// with a stored inventory is not a container this proxy can count.
+func (p *privacySanitizer) resolveContainerIdentity(block map[string]any, item privacyItem) (episodeCountKind, string, bool) {
+	candidates := make([]string, 0, len(item.aliases)+2)
+	if item.virtualID != "" {
+		candidates = append(candidates, item.virtualID)
+	}
+	if id, ok := block["ItemId"].(string); ok && id != "" {
+		candidates = append(candidates, id)
+	}
+	candidates = append(candidates, item.aliases...)
+	for _, candidate := range candidates {
+		if candidate == "" {
+			continue
+		}
+		if kind, ok := p.app.containerKindFor(candidate); ok {
+			return kind, candidate, true
+		}
+	}
+	return "", "", false
+}
+
+// containerKindFor classifies one virtual id as a Season (IDStore season
+// ownership) or a Series (a stored physical inventory). Anything else is not
+// countable.
+func (a *App) containerKindFor(virtualID string) (episodeCountKind, bool) {
+	if a == nil || a.IDStore == nil || virtualID == "" {
+		return "", false
+	}
+	seriesCandidate := false
+	for _, instance := range a.IDStore.PhysicalInstances(virtualID) {
+		if len(a.IDStore.resourceParentIDs("season", instance.ServerID, instance.OriginalID)) > 0 {
+			return episodeCountSeason, true
+		}
+		if a.EpisodeInventory != nil && a.EpisodeInventory.hasSeriesSource(instance.ServerID, instance.OriginalID) {
+			seriesCandidate = true
+		}
+	}
+	if seriesCandidate {
+		return episodeCountSeries, true
+	}
+	return "", false
 }

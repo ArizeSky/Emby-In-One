@@ -1,0 +1,430 @@
+// episode_unplayed.go answers one question for one local user: how many episodes of
+// this Series/Season has this viewer not watched yet? The answer is computed from
+// the shared physical episode inventory intersected with the viewer's own watch
+// rows, and is withheld (status unknown) whenever the proxy cannot prove the
+// visible episode set (design 6.4 / 6.5 / 6.6). A shared upstream number is never
+// substituted.
+package backend
+
+import (
+	"context"
+	"sort"
+)
+
+// episodeCountKind names the two containers N-4 can answer.
+type episodeCountKind string
+
+const (
+	episodeCountSeries episodeCountKind = "series"
+	episodeCountSeason episodeCountKind = "season"
+)
+
+// episodeUnplayedResult is the answer for one container. Known=false means the
+// proxy cannot prove the number; the response then carries neither count field.
+type episodeUnplayedResult struct {
+	Known    bool
+	Total    int
+	Watched  int
+	Unplayed int
+	// Reason is a short bounded label for logs and tests; it never carries an
+	// upstream error text.
+	Reason string
+	// Err is the read failure that made the answer unknown, if any.
+	Err error
+}
+
+func unknownEpisodeUnplayed(reason string, err error) episodeUnplayedResult {
+	return episodeUnplayedResult{Reason: reason, Err: err}
+}
+
+// containerPlayed reports the container-level Played flag this result proves: every
+// visible episode is played and the set is not empty. An unknown or empty set
+// never claims the whole container is watched.
+func (r episodeUnplayedResult) containerPlayed() bool {
+	return r.Known && r.Total > 0 && r.Unplayed == 0
+}
+
+// containerPlayedPercentage derives the watched share of the visible set. An
+// unknown result has no percentage at all; the caller drops the field instead of
+// writing a zero it cannot prove.
+func (r episodeUnplayedResult) containerPlayedPercentage() int64 {
+	if !r.Known || r.Total <= 0 {
+		return 0
+	}
+	if r.Unplayed == 0 {
+		return 100
+	}
+	return int64(r.Watched * 100 / r.Total)
+}
+
+// episodeInventorySource is one physical series source the count depends on, plus
+// the physical season IDs that belong to the requested Season (empty for a Series).
+type episodeInventorySource struct {
+	key       episodeInventoryKey
+	client    *UpstreamClient
+	seasonIDs map[string]struct{}
+}
+
+// episodeInventoryGroup is one logical episode: every physical copy of it, deduped
+// with the same identity judgement the merge path uses.
+type episodeInventoryGroup struct {
+	facts      dedupFacts
+	virtualIDs []string
+}
+
+// episodeUnplayedFor computes the unplayed count of one Series/Season for one
+// local user. It is the only producer of the two response count fields.
+func (a *App) episodeUnplayedFor(ctx context.Context, reqCtx *RequestContext, userID, targetVirtualID string, kind episodeCountKind) episodeUnplayedResult {
+	if a == nil || a.EpisodeInventory == nil || a.WatchStore == nil || a.IDStore == nil {
+		return unknownEpisodeUnplayed("unavailable", nil)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return unknownEpisodeUnplayed("canceled", ctx.Err())
+	}
+	if userID == "" || targetVirtualID == "" {
+		return unknownEpisodeUnplayed("unresolved-target", nil)
+	}
+	if kind != episodeCountSeries && kind != episodeCountSeason {
+		return unknownEpisodeUnplayed("unsupported-container", nil)
+	}
+	sources, failure := a.episodeInventorySources(reqCtx, targetVirtualID, kind)
+	if sources == nil {
+		return failure
+	}
+	snapshots := make([]episodeInventorySnapshot, 0, len(sources))
+	for _, source := range sources {
+		snapshot, found, err := a.EpisodeInventory.snapshot(source.key)
+		if err != nil {
+			return unknownEpisodeUnplayed("inventory-read-failed", err)
+		}
+		if !found {
+			a.enqueueEpisodeInventoryRefresh(userID, source.key)
+			return unknownEpisodeUnplayed("inventory-missing", nil)
+		}
+		if !snapshot.Head.freshAt(a.EpisodeInventory.clock()) {
+			a.enqueueEpisodeInventoryRefresh(userID, source.key)
+			return unknownEpisodeUnplayed("inventory-stale", nil)
+		}
+		snapshots = append(snapshots, snapshot)
+	}
+	groups, unproven := a.episodeInventoryGroups(reqCtx, sources, snapshots, kind)
+	if unproven != "" {
+		return unknownEpisodeUnplayed(unproven, nil)
+	}
+	watched, err := a.countWatchedGroups(userID, groups)
+	if err != nil {
+		return unknownEpisodeUnplayed("watch-read-failed", err)
+	}
+	total := len(groups)
+	return episodeUnplayedResult{Known: true, Total: total, Watched: watched, Unplayed: total - watched}
+}
+
+// episodeInventorySources resolves the expected physical sources of one container.
+// The set is every allowed, visible physical copy of the series — not just the copy
+// the current page happened to render (design 6.4 step 1). A Season resolves its
+// real physical parent series through IDStore season ownership, never by number.
+func (a *App) episodeInventorySources(reqCtx *RequestContext, targetVirtualID string, kind episodeCountKind) ([]episodeInventorySource, episodeUnplayedResult) {
+	instances := a.IDStore.PhysicalInstances(targetVirtualID)
+	if len(instances) == 0 {
+		return nil, unknownEpisodeUnplayed("no-physical-instance", nil)
+	}
+	var sources []episodeInventorySource
+	if kind == episodeCountSeries {
+		for _, instance := range instances {
+			if !a.episodeInventoryServerUsable(reqCtx, instance.ServerID) {
+				continue
+			}
+			source, failure := a.episodeInventorySourceFor(instance.ServerID, instance.OriginalID)
+			if source == nil {
+				return nil, failure
+			}
+			sources = append(sources, *source)
+		}
+	} else {
+		grouped := map[string]*episodeInventorySource{}
+		for _, instance := range instances {
+			if !a.episodeInventoryServerUsable(reqCtx, instance.ServerID) {
+				continue
+			}
+			owners := a.IDStore.resourceParentIDs("season", instance.ServerID, instance.OriginalID)
+			if len(owners) != 1 {
+				return nil, unknownEpisodeUnplayed("season-parent-unconfirmed", nil)
+			}
+			groupID := instance.ServerID + "\x00" + owners[0]
+			source := grouped[groupID]
+			if source == nil {
+				built, failure := a.episodeInventorySourceFor(instance.ServerID, owners[0])
+				if built == nil {
+					return nil, failure
+				}
+				source = built
+				grouped[groupID] = source
+			}
+			source.seasonIDs[instance.OriginalID] = struct{}{}
+		}
+		for _, source := range grouped {
+			sources = append(sources, *source)
+		}
+	}
+	if len(sources) == 0 {
+		return nil, unknownEpisodeUnplayed("no-visible-source", nil)
+	}
+	sort.Slice(sources, func(i, j int) bool { return sources[i].key.String() < sources[j].key.String() })
+	return sources, episodeUnplayedResult{}
+}
+
+// episodeInventorySourceFor resolves one online source and its content-view hash.
+// An offline source is unknown, never "assume nothing is unplayed there".
+func (a *App) episodeInventorySourceFor(serverID, seriesOriginalID string) (*episodeInventorySource, episodeUnplayedResult) {
+	client := a.upstreamClientFor(serverID)
+	if client == nil || !client.IsOnline() {
+		return nil, unknownEpisodeUnplayed("source-offline", nil)
+	}
+	viewHash, err := episodeInventoryViewHash(client)
+	if err != nil {
+		return nil, unknownEpisodeUnplayed("source-offline", err)
+	}
+	return &episodeInventorySource{
+		key: episodeInventoryKey{
+			ServerID:         serverID,
+			SeriesOriginalID: seriesOriginalID,
+			ViewHash:         viewHash,
+		},
+		client:    client,
+		seasonIDs: map[string]struct{}{},
+	}, episodeUnplayedResult{}
+}
+
+// episodeInventoryServerUsable is the combined grant/aggregation predicate. A
+// ConfigStore-less App (unit tests) falls back to the grant check alone.
+func (a *App) episodeInventoryServerUsable(reqCtx *RequestContext, serverID string) bool {
+	if a == nil || serverID == "" {
+		return false
+	}
+	if a.ConfigStore == nil {
+		return a.isServerAllowed(reqCtx, serverID)
+	}
+	return a.canUseAggregatedServer(reqCtx, serverID)
+}
+
+// episodeInventoryGroups applies hidden-library, parental and season-parent
+// filtering, then reduces the physical entries to logical episodes with the same
+// identity judgement the merge path uses.
+//
+// A non-empty returned reason means the visible set cannot be proven at all (an
+// unverifiable parental rating or a missing season attribution): the caller answers
+// unknown instead of an invented number.
+func (a *App) episodeInventoryGroups(reqCtx *RequestContext, sources []episodeInventorySource, snapshots []episodeInventorySnapshot, kind episodeCountKind) ([]*episodeInventoryGroup, string) {
+	hidden := a.hiddenLibrariesFor(reqCtx)
+	maxRating, blockUnrated := 0, false
+	if reqCtx != nil && reqCtx.Parental != nil {
+		maxRating, blockUnrated = reqCtx.Parental.maxRating, reqCtx.Parental.blockUnrated
+	}
+	restricted := maxRating > 0 || blockUnrated
+	groups := make([]*episodeInventoryGroup, 0)
+	providerBuckets := map[string][]*episodeInventoryGroup{}
+	signatureBuckets := map[string][]*episodeInventoryGroup{}
+	addBuckets := func(group *episodeInventoryGroup) {
+		for provider, providerID := range group.facts.providers {
+			key := providerBucketKey(group.facts, provider, providerID)
+			providerBuckets[key] = appendUniqueGroup(providerBuckets[key], group)
+		}
+		for _, signature := range group.facts.episodeSignatures {
+			for seriesGroup := range signature.seriesGroups {
+				key := episodeSignatureBucketKey(seriesGroup, signature)
+				signatureBuckets[key] = appendUniqueGroup(signatureBuckets[key], group)
+			}
+		}
+	}
+	for index, source := range sources {
+		for _, entry := range snapshots[index].Entries {
+			visible, unproven := a.episodeInventoryEntryVisible(entry, source, kind, hidden, maxRating, blockUnrated, restricted)
+			if unproven != "" {
+				return nil, unproven
+			}
+			if !visible {
+				continue
+			}
+			facts := dedupFactsOf(entry.Metadata)
+			if facts.typ != "Episode" {
+				continue
+			}
+			if signature, ok := episodeSeriesSignature(entry.Metadata, source.key.ServerID, a.IDStore); ok {
+				facts.episodeSignatures = append(facts.episodeSignatures, signature)
+			}
+			if matched := matchEpisodeGroup(facts, providerBuckets, signatureBuckets); matched != nil {
+				mergeDedupFacts(&matched.facts, facts)
+				matched.virtualIDs = append(matched.virtualIDs, entry.VirtualItemID)
+				addBuckets(matched)
+				continue
+			}
+			group := &episodeInventoryGroup{facts: facts, virtualIDs: []string{entry.VirtualItemID}}
+			groups = append(groups, group)
+			addBuckets(group)
+		}
+	}
+	return groups, ""
+}
+
+// episodeInventoryEntryVisible decides one physical episode. The second return
+// value asks the caller to answer unknown instead of silently dropping the entry:
+// dropping it would shrink the visible set the count claims to be exact about.
+func (a *App) episodeInventoryEntryVisible(entry episodeInventoryEntry, source episodeInventorySource, kind episodeCountKind, hidden map[string]map[string]struct{}, maxRating int, blockUnrated, restricted bool) (bool, string) {
+	if entryType, _ := entry.Metadata["Type"].(string); entryType != "Episode" {
+		return false, ""
+	}
+	if series, _ := entry.Metadata["SeriesId"].(string); series != source.key.SeriesOriginalID {
+		return false, ""
+	}
+	if library, _ := entry.Metadata["LibraryId"].(string); library != "" && len(hidden) > 0 {
+		if libraries, ok := hidden[source.key.ServerID]; ok {
+			if _, isHidden := libraries[library]; isHidden {
+				return false, ""
+			}
+		}
+	}
+	if restricted {
+		score, presence := classifyItemRating(entry.Metadata)
+		if presence == ratingMissing {
+			// The inventory stores the episode's own rating only. Inheriting an
+			// unverified parent rating would let an unproven item through the
+			// filter, so the whole container is unknown instead.
+			return false, "parental-unconfirmed"
+		}
+		if decideRating(score, presence, maxRating, blockUnrated) == parentalDeny {
+			return false, ""
+		}
+	}
+	if kind == episodeCountSeason {
+		if entry.SeasonOriginalID == "" {
+			return false, "season-attribution"
+		}
+		if _, ok := source.seasonIDs[entry.SeasonOriginalID]; !ok {
+			return false, ""
+		}
+		owners := a.IDStore.resourceParentIDs("season", source.key.ServerID, entry.SeasonOriginalID)
+		if len(owners) > 0 && !containsString(owners, source.key.SeriesOriginalID) {
+			return false, ""
+		}
+	}
+	return true, ""
+}
+
+// appendUniqueGroup adds a group to a bucket once.
+func appendUniqueGroup(bucket []*episodeInventoryGroup, candidate *episodeInventoryGroup) []*episodeInventoryGroup {
+	for _, group := range bucket {
+		if group == candidate {
+			return bucket
+		}
+	}
+	return append(bucket, candidate)
+}
+
+// matchEpisodeGroup finds the logical episode a new candidate belongs to, using the
+// merge path's buckets and its identity judgement. Bucket and provider order are
+// sorted so the same inventory always yields the same grouping.
+func matchEpisodeGroup(facts dedupFacts, providerBuckets, signatureBuckets map[string][]*episodeInventoryGroup) *episodeInventoryGroup {
+	providers := make([]string, 0, len(facts.providers))
+	for provider := range facts.providers {
+		providers = append(providers, provider)
+	}
+	sort.Strings(providers)
+	candidates := make([]*episodeInventoryGroup, 0)
+	seen := map[*episodeInventoryGroup]struct{}{}
+	add := func(bucket []*episodeInventoryGroup) {
+		for _, group := range bucket {
+			if _, ok := seen[group]; ok {
+				continue
+			}
+			seen[group] = struct{}{}
+			candidates = append(candidates, group)
+		}
+	}
+	for _, provider := range providers {
+		add(providerBuckets[providerBucketKey(facts, provider, facts.providers[provider])])
+	}
+	for _, signature := range facts.episodeSignatures {
+		seriesGroups := make([]string, 0, len(signature.seriesGroups))
+		for seriesGroup := range signature.seriesGroups {
+			seriesGroups = append(seriesGroups, seriesGroup)
+		}
+		sort.Strings(seriesGroups)
+		for _, seriesGroup := range seriesGroups {
+			add(signatureBuckets[episodeSignatureBucketKey(seriesGroup, signature)])
+		}
+	}
+	for _, group := range candidates {
+		if episodeMatch(facts, group.facts) {
+			return group
+		}
+	}
+	return nil
+}
+
+// countWatchedGroups reads the viewer's watch rows for every alias of every logical
+// episode and counts the played ones. A read failure is an error, never zero.
+func (a *App) countWatchedGroups(userID string, groups []*episodeInventoryGroup) (int, error) {
+	aliases := make(map[string]struct{})
+	for _, group := range groups {
+		for _, alias := range a.groupAliases(group) {
+			aliases[alias] = struct{}{}
+		}
+	}
+	ids := make([]string, 0, len(aliases))
+	for alias := range aliases {
+		ids = append(ids, alias)
+	}
+	sort.Strings(ids)
+	rows, err := a.WatchStore.GetProgressBatch(userID, ids)
+	if err != nil {
+		return 0, err
+	}
+	watched := 0
+	for _, group := range groups {
+		merged := mergeWatchProgress(a.groupAliases(group), rows)
+		if merged != nil && merged.Played {
+			watched++
+		}
+	}
+	return watched, nil
+}
+
+// groupAliases lists every public alias of one logical episode: the physical
+// entries' own virtual IDs plus the aliases the IDStore verified for them.
+func (a *App) groupAliases(group *episodeInventoryGroup) []string {
+	seen := make(map[string]struct{}, len(group.virtualIDs)*2)
+	aliases := make([]string, 0, len(group.virtualIDs)*2)
+	appendAlias := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		aliases = append(aliases, id)
+	}
+	for _, virtualID := range group.virtualIDs {
+		appendAlias(virtualID)
+		if a.IDStore == nil {
+			continue
+		}
+		for _, alias := range a.IDStore.AliasVirtualIDs(virtualID) {
+			appendAlias(alias)
+		}
+	}
+	sort.Strings(aliases)
+	return aliases
+}
+
+// containerEpisodeKind maps an item type to the counting mode. Leaf items and
+// other containers are not counted at all.
+func containerEpisodeKind(itemType string) (episodeCountKind, bool) {
+	switch itemType {
+	case "Series":
+		return episodeCountSeries, true
+	case "Season":
+		return episodeCountSeason, true
+	}
+	return "", false
+}
