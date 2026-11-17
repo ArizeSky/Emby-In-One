@@ -295,7 +295,11 @@ type idWriteBatch struct {
 
 	mu      sync.Mutex
 	pending []idBatchRow
-	closed  bool
+	// relations are the ownership edges of the same operation. They are written by
+	// the same commit: a page registers one edge per episode, and each of them used
+	// to cost its own fsync.
+	relations []resourceParentRow
+	closed    bool
 }
 
 // beginWriteBatch starts collecting the mapping rows of one operation. The
@@ -327,6 +331,19 @@ func (b *idWriteBatch) enqueue(row idBatchRow) bool {
 	return true
 }
 
+// enqueueRelation records one ownership edge for the batch commit. It reports false
+// once the batch has been committed, so a late caller writes the edge itself instead
+// of losing it.
+func (b *idWriteBatch) enqueueRelation(row resourceParentRow) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return false
+	}
+	b.relations = append(b.relations, row)
+	return true
+}
+
 // commit writes the mappings this batch is responsible for. A batch holding a
 // single row uses plain autocommit statements: wrapping one INSERT in
 // BEGIN/COMMIT costs more than it saves, and a response that minted one ID then
@@ -337,13 +354,15 @@ func (b *idWriteBatch) commit() {
 	}
 	b.mu.Lock()
 	pending := b.pending
+	relations := b.relations
 	b.pending = nil
+	b.relations = nil
 	b.closed = true
 	b.mu.Unlock()
-	if len(pending) == 0 {
+	if len(pending) == 0 && len(relations) == 0 {
 		return
 	}
-	b.store.commitBatch(pending)
+	b.store.commitBatch(pending, relations)
 }
 
 // commitBatch persists the identities one batch touched from their live in-memory
@@ -362,7 +381,7 @@ func (b *idWriteBatch) commit() {
 // Serializing and writing under the store lock is what keeps two committers and a
 // concurrent RemoveByServerID from interleaving: whoever writes last sees the live
 // entry, and INSERT OR IGNORE keeps the overlapping writes idempotent.
-func (s *IDStore) commitBatch(pending []idBatchRow) {
+func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRow) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -392,23 +411,31 @@ func (s *IDStore) commitBatch(pending []idBatchRow) {
 			rows = append(rows, idBatchRow{additional: true, virtualID: virtualID, originalID: instance.OriginalID, serverID: instance.ServerID})
 		}
 	}
-	if len(rows) == 0 {
+	if len(rows) == 0 && len(relations) == 0 {
 		return
 	}
 	if s.db == nil {
 		// Memory-only store: there is nothing to write, so stop asking the next
-		// resolve to retry.
+		// resolve to retry. Ownership edges are memory-only in this mode anyway.
 		for _, row := range primaryRows {
 			s.virtualToOriginal[row.virtualID].persisted = true
 		}
 		return
 	}
-	if err := s.writeBatchRows(rows); err != nil {
+	if err := s.writeBatchRows(rows, relations); err != nil {
 		// Same contract as the unbatched path: the mapping keeps resolving in this
 		// process and the durability loss is reported, never swallowed. The entries
 		// stay unpersisted, so the next caller that hands out the ID retries.
 		for _, row := range rows {
 			s.logPersistFailure(row, err)
+		}
+		// An edge that could not be persisted must not stay visible: an ownership
+		// binding is only sound while it exists on disk too.
+		if len(relations) > 0 {
+			s.forgetResourceParentsLocked(relations)
+			if s.logger != nil {
+				s.logger.Warnf("idstore: %d resource ownership edge(s) could not be persisted: %v", len(relations), err)
+			}
 		}
 		return
 	}
@@ -421,7 +448,7 @@ func (s *IDStore) commitBatch(pending []idBatchRow) {
 
 // writeBatchRows persists the serialized rows of one batch: one transaction for
 // the whole batch, or plain autocommit statements for a single row.
-func (s *IDStore) writeBatchRows(rows []idBatchRow) error {
+func (s *IDStore) writeBatchRows(rows []idBatchRow, relations []resourceParentRow) error {
 	write := func() error {
 		for _, row := range rows {
 			if row.additional {
@@ -434,9 +461,18 @@ func (s *IDStore) writeBatchRows(rows []idBatchRow) error {
 				return err
 			}
 		}
+		// Ownership edges share the transaction. They are independent of the mappings
+		// (one can be new while the other already exists), so they are written
+		// unconditionally and INSERT OR IGNORE keeps the overlap idempotent.
+		for _, relation := range relations {
+			if err := s.db.execParams(sqliteInsertResourceParent,
+				relation.kind, relation.serverID, relation.resourceID, relation.parentID); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
-	if len(rows) == 1 {
+	if len(rows)+len(relations) == 1 {
 		return s.db.writeStatements(write)
 	}
 	return s.db.withWriteTx(write)

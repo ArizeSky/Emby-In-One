@@ -56,7 +56,7 @@ func rewriteResponseIDsInto(value any, serverID string, idStore *IDStore, proxyS
 		}
 		return typed
 	case map[string]any:
-		registerResponseRelations(typed, serverID, idStore)
+		registerResponseRelations(typed, serverID, idStore, batch)
 		for key, raw := range typed {
 			switch key {
 			case "ServerId":

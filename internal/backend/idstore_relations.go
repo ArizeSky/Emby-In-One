@@ -40,7 +40,28 @@ func (s *IDStore) loadResourceRelations() error {
 	}
 }
 
+// resourceParentRow is one pending ownership edge of a write batch.
+type resourceParentRow struct {
+	kind       string
+	serverID   string
+	resourceID string
+	parentID   string
+}
+
+const sqliteInsertResourceParent = `INSERT OR IGNORE INTO id_resource_parents
+	(kind, server_id, resource_id, parent_id) VALUES (?, ?, ?, ?)`
+
 func (s *IDStore) RegisterResourceParent(kind, serverID, resourceID, parentID string) {
+	s.registerResourceParent(kind, serverID, resourceID, parentID, nil)
+}
+
+// registerResourceParent records one ownership edge. With a batch the durable row
+// joins the batch transaction: a page registers an edge per episode, and each one
+// used to cost its own commit. Memory is updated immediately, and a commit that
+// cannot write drops exactly those bindings again (see commitBatch), so an
+// unpersisted edge never outlives the batch. The unbatched path writes first and
+// fails closed, as before.
+func (s *IDStore) registerResourceParent(kind, serverID, resourceID, parentID string, batch *idWriteBatch) {
 	if resourceID == "" || parentID == "" || serverID == "" {
 		return
 	}
@@ -51,12 +72,16 @@ func (s *IDStore) RegisterResourceParent(kind, serverID, resourceID, parentID st
 		return
 	}
 	if s.db != nil {
-		if err := s.db.writeParams(`INSERT OR IGNORE INTO id_resource_parents
-			(kind, server_id, resource_id, parent_id) VALUES (?, ?, ?, ?)`, kind, serverID, resourceID, parentID); err != nil {
-			if s.logger != nil {
-				s.logger.Warnf("idstore: resource ownership could not be persisted: %v", err)
+		queued := batch != nil && batch.enqueueRelation(resourceParentRow{
+			kind: kind, serverID: serverID, resourceID: resourceID, parentID: parentID,
+		})
+		if !queued {
+			if err := s.db.writeParams(sqliteInsertResourceParent, kind, serverID, resourceID, parentID); err != nil {
+				if s.logger != nil {
+					s.logger.Warnf("idstore: resource ownership could not be persisted: %v", err)
+				}
+				return // Never expose a binding that will silently change on restart.
 			}
-			return // Never expose a binding that will silently change on restart.
 		}
 	}
 	if s.resourceParents == nil {
@@ -66,6 +91,24 @@ func (s *IDStore) RegisterResourceParent(kind, serverID, resourceID, parentID st
 		s.resourceParents[key] = map[string]bool{}
 	}
 	s.resourceParents[key][parentID] = true
+}
+
+// forgetResourceParentsLocked drops bindings a failed commit could not persist. Only
+// rows this batch enqueued are named here, and enqueueing only happens for a binding
+// that was absent, so removing them restores the pre-batch state. The caller holds
+// the write lock.
+func (s *IDStore) forgetResourceParentsLocked(rows []resourceParentRow) {
+	for _, row := range rows {
+		key := resourceRelationKey{row.kind, row.serverID, row.resourceID}
+		parents := s.resourceParents[key]
+		if parents == nil {
+			continue
+		}
+		delete(parents, row.parentID)
+		if len(parents) == 0 {
+			delete(s.resourceParents, key)
+		}
+	}
 }
 
 func (s *IDStore) resourceParentMatches(kind, serverID, resourceID, parentID string) (matches, known bool) {
@@ -148,21 +191,25 @@ func (s *IDStore) ResourceItem(virtualItem string, resource *ResolvedID, kind st
 }
 
 // Register before rewriting IDs: these edges must always contain original IDs.
-func registerResponseRelations(item map[string]any, serverID string, store *IDStore) {
+//
+// batch may be nil. When the caller already owns a write batch for this operation the
+// edges join its commit instead of each costing their own fsync; a page registers one
+// edge per episode, so an unbatched list pays one commit per item.
+func registerResponseRelations(item map[string]any, serverID string, store *IDStore, batch *idWriteBatch) {
 	id, _ := item["Id"].(string)
 	series, _ := item["SeriesId"].(string)
 	if item["Type"] == "Episode" {
-		store.RegisterResourceParent("episode-series", serverID, id, series)
+		store.registerResourceParent("episode-series", serverID, id, series, batch)
 	}
 	if item["Type"] == "Season" {
-		store.RegisterResourceParent("season", serverID, id, series)
+		store.registerResourceParent("season", serverID, id, series, batch)
 	}
 	if season, _ := item["SeasonId"].(string); season != "" {
-		store.RegisterResourceParent("season", serverID, season, series)
+		store.registerResourceParent("season", serverID, season, series, batch)
 	}
 	for _, source := range asItems(map[string]any{"Items": item["MediaSources"]}) {
 		sourceID, _ := source["Id"].(string)
-		store.RegisterResourceParent("source", serverID, sourceID, id)
+		store.registerResourceParent("source", serverID, sourceID, id, batch)
 	}
 }
 

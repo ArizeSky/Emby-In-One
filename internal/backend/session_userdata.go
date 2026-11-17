@@ -237,7 +237,7 @@ func (a *App) enrichWatchProgressMetadata(r *http.Request, reqCtx *RequestContex
 	if !ok {
 		return
 	}
-	registerResponseRelations(item, serverID, a.IDStore)
+	registerResponseRelations(item, serverID, a.IDStore, nil)
 	p.ItemType, _ = item["Type"].(string)
 	p.Name, _ = item["Name"].(string)
 	if year, ok := numericInt(item["ProductionYear"]); ok {

@@ -58,7 +58,7 @@ func (a *App) handleMergedItemDetail(w http.ResponseWriter, r *http.Request, ins
 				resultCh <- nil
 				return
 			}
-			registerResponseRelations(data, si.ServerID, a.IDStore)
+			registerResponseRelations(data, si.ServerID, a.IDStore, nil)
 			var mediaSources []map[string]any
 			for _, raw := range asItems(map[string]any{"Items": data["MediaSources"]}) {
 				ms := deepCloneMap(raw)
