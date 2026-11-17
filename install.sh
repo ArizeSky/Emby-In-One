@@ -96,7 +96,20 @@ $(lsb_release -cs) stable" > /etc/apt/sources.list.d/docker.list
 
 if ! command -v docker &>/dev/null; then
   info "Docker 未安装，正在安装..."
-  if curl -fsSL --max-time 60 https://get.docker.com | bash; then
+  # 不把下载流直接接给 bash：脚本被截断时前半段仍是可执行的合法脚本，bash 会带着
+  # 退出码 0 跑完一次残缺安装（pipefail 只盯 curl 的退出码，看不到"内容不全"）。
+  # 先完整落盘，确认非空且带 shebang，再交给 bash 执行。
+  _docker_installer=$(mktemp)
+  _docker_install_ok=false
+  if curl -fsSL --max-time 60 -o "${_docker_installer}" https://get.docker.com &&
+    [[ -s "${_docker_installer}" ]] &&
+    [[ "$(head -c 2 "${_docker_installer}")" == '#!' ]]; then
+    if bash "${_docker_installer}"; then
+      _docker_install_ok=true
+    fi
+  fi
+  rm -f "${_docker_installer}"
+  if [[ "${_docker_install_ok}" == true ]]; then
     systemctl enable docker
     systemctl start docker
   else

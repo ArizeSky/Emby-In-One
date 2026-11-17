@@ -456,4 +456,21 @@ test('cli docker upgrade: a failed build restores the previous source tree', { s
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});test('install.sh: the Docker installer is downloaded and checked, not piped into a shell', () => {
+  // `curl ... | bash` runs whatever prefix arrived: a truncated download is still a
+  // syntactically valid script that can report success after a half-install, and
+  // pipefail only observes curl's own exit code.
+  assert.doesNotMatch(codeLines(install).join('\n'), /get\.docker\.com\s*\|\s*(ba)?sh/);
+
+  const block = install.slice(install.indexOf('Docker 未安装，正在安装'), install.indexOf('Docker 安装完成'));
+  assert.ok(block.length > 0, 'docker install block not found');
+  assert.match(block, /_docker_installer=\$\(mktemp\)/);
+  assert.match(block, /-o "\$\{_docker_installer\}" https:\/\/get\.docker\.com/);
+  assert.match(block, /\[\[ -s "\$\{_docker_installer\}" \]\]/);
+  assert.match(block, /head -c 2/);
+  assert.match(block, /rm -f "\$\{_docker_installer\}"/);
+  assert.ok(
+    block.indexOf('bash "${_docker_installer}"') > block.indexOf('[[ -s "${_docker_installer}" ]]'),
+    'the installer must be verified before it is executed',
+  );
 });
