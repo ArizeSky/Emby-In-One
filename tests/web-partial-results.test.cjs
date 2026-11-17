@@ -5,6 +5,13 @@
  * candidate set is a lower bound. These tests exercise only data.js and
  * library-state.js in a VM with a fake API: no harness/app.js changes, no
  * network, no upstream.
+ *
+ * C-5 changed one contract here: a frozen browse round cannot be extended by
+ * loading more, so "continue collecting" is a refresh — it re-reads the first
+ * page of a new round (offset 0, no browse id) and replaces the list. Partial
+ * stickiness, the stalled notice and the window retry (加载更多 / retryPage
+ * inside the current round) keep their existing semantics; the repeated-window
+ * cases below use that retry instead of continuePartial.
  */
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -137,13 +144,15 @@ test('the same one-item payload without the marker still ends normally', async (
 test('partial growth continues only on user action and never via the observer', async () => {
   const pages = [
     { Items: [{ Id: 'a' }], TotalRecordCount: 1, EioIncompleteResults: true },
-    { Items: [{ Id: 'b' }], TotalRecordCount: 2, EioIncompleteResults: true },
-    { Items: [{ Id: 'c' }], TotalRecordCount: 3 },
+    { Items: [{ Id: 'a' }], TotalRecordCount: 2, EioIncompleteResults: true },
+    { Items: [{ Id: 'a' }, { Id: 'b' }], TotalRecordCount: 2 },
   ];
+  let itemCall = 0;
   const { lib, calls, attached } = createRuntime(url => {
     if (url.pathname === '/Genres') return { Items: [] };
-    return pages[Number(url.searchParams.get('StartIndex'))];
+    return pages[itemCall++];
   });
+  const itemCalls = () => calls.filter(url => url.pathname.endsWith('/Items'));
 
   await lib.load('lib-a');
   await flush();
@@ -151,35 +160,39 @@ test('partial growth continues only on user action and never via the observer', 
   assert.equal(lib.partial.value, true);
   assert.equal(lib.hasMore.value, false, 'Total=1 at the first page is only a lower bound');
   assert.equal(attached.length, 0);
-  assert.equal(calls.filter(url => url.pathname.endsWith('/Items')).length, 1);
+  assert.equal(itemCalls().length, 1);
+
+  await lib.continuePartial();
+  await flush();
+  assert.deepEqual(ids(lib.items.value), ['a'], 'the refreshed first page replaces the list');
+  assert.equal(lib.partial.value, true);
+  assert.equal(lib.hasMore.value, true);
+  assert.equal(lib.partialStalled.value, false, 'a new round first page is not a stalled round');
+  assert.equal(attached.length, 0, 'user-driven refresh does not re-arm auto-paging');
+  assert.equal(itemCalls().length, 2);
+  assert.equal(itemCalls()[1].searchParams.get('StartIndex'), '0',
+    'continue-collecting starts a new round at the first page');
 
   await lib.continuePartial();
   await flush();
   assert.deepEqual(ids(lib.items.value), ['a', 'b']);
-  assert.equal(lib.partial.value, true);
-  assert.equal(lib.hasMore.value, false);
-  assert.equal(lib.partialStalled.value, false);
-  assert.equal(attached.length, 0, 'user-driven pages do not re-arm auto-paging');
-  assert.equal(calls.filter(url => url.pathname.endsWith('/Items')).length, 2);
-
-  await lib.continuePartial();
-  await flush();
-  assert.deepEqual(ids(lib.items.value), ['a', 'b', 'c']);
   assert.equal(lib.partial.value, false, 'an explicitly complete end page confirms the listing');
   assert.equal(lib.hasMore.value, false);
-  assert.equal(lib.countText.value, '共 3 项');
-  assert.equal(calls.filter(url => url.pathname.endsWith('/Items')).length, 3);
+  assert.equal(lib.countText.value, '共 2 项');
+  assert.equal(itemCalls().length, 3);
+  assert.deepEqual(itemCalls().map(url => url.searchParams.get('StartIndex')), ['0', '0', '0']);
 });
 
 test('partial stays sticky across an intermediate complete page and clears at the complete end', async () => {
   const pages = [
-    { Items: [{ Id: 'a' }], TotalRecordCount: 3, EioIncompleteResults: true },
-    { Items: [{ Id: 'b' }], TotalRecordCount: 3 },
-    { Items: [{ Id: 'c' }], TotalRecordCount: 3 },
+    { Items: [{ Id: 'a' }], TotalRecordCount: 5, EioIncompleteResults: true },
+    { Items: [{ Id: 'a' }, { Id: 'b' }], TotalRecordCount: 5 },
+    { Items: [{ Id: 'a' }, { Id: 'b' }], TotalRecordCount: 2 },
   ];
+  let itemCall = 0;
   const { lib } = createRuntime(url => {
     if (url.pathname === '/Genres') return { Items: [] };
-    return pages[Number(url.searchParams.get('StartIndex'))];
+    return pages[itemCall++];
   });
 
   await lib.load('lib-a');
@@ -188,9 +201,9 @@ test('partial stays sticky across an intermediate complete page and clears at th
   assert.equal(lib.partial.value, true, 'an intermediate complete page does not erase earlier partial results');
 
   await lib.continuePartial();
-  assert.deepEqual(ids(lib.items.value), ['a', 'b', 'c']);
+  assert.deepEqual(ids(lib.items.value), ['a', 'b']);
   assert.equal(lib.partial.value, false);
-  assert.equal(lib.countText.value, '共 3 项');
+  assert.equal(lib.countText.value, '共 2 项');
 });
 
 test('repeated or empty partial pages keep a retry prompt instead of auto-looping', async () => {
@@ -209,7 +222,9 @@ test('repeated or empty partial pages keep a retry prompt instead of auto-loopin
   assert.equal(lib.partial.value, true);
   assert.equal(lib.partialStalled.value, false);
 
-  await lib.continuePartial();
+  // The explicit window retry is the only action that re-reads the current
+  // window inside one round; a partial listing never arms 加载更多.
+  await lib.retryPage();
   await flush();
   assert.deepEqual(ids(lib.items.value), ['a'], 'duplicates are not appended');
   assert.equal(lib.partial.value, true);
@@ -219,7 +234,7 @@ test('repeated or empty partial pages keep a retry prompt instead of auto-loopin
   assert.equal(attached.length, 0);
   assert.equal(calls.filter(url => url.pathname.endsWith('/Items')).length, 2);
 
-  await lib.continuePartial();
+  await lib.retryPage();
   await flush();
   assert.equal(lib.partial.value, true);
   assert.equal(lib.partialStalled.value, true);
@@ -243,13 +258,20 @@ test('switching library or filter clears stale partial state and aborted pages c
 
   const continuing = runtime.lib.continuePartial();
   await until(() => items().length === 2, 'partial continuation');
-  assert.equal(items()[1].url.searchParams.get('StartIndex'), '1');
+  assert.equal(items()[1].url.searchParams.get('StartIndex'), '0',
+    'continue-collecting re-reads the first page of a new round');
+  assert.equal(items()[1].url.searchParams.get('EioBrowseId'), null,
+    'a refresh never carries a browse id');
+  assert.equal(runtime.lib.partial.value, true, 'the partial notice stays until the answer arrives');
+  assert.equal(runtime.lib.partialCanContinue.value, false, 'a second continue cannot race the refresh');
 
   const loadB = runtime.lib.load('lib-b');
   assert.equal(runtime.lib.partial.value, false, 'switching library resets partial synchronously');
   await until(() => items().length === 3, 'library B first page');
   items()[2].resolve({ Items: [{ Id: 'b1' }], TotalRecordCount: 1 });
   await loadB;
+  // Library A's refresh answer is late: it must not land on library B.
+  items()[1].resolve({ Items: [{ Id: 'a' }, { Id: 'a2' }], TotalRecordCount: 2 });
   await continuing;
   await flush();
   assert.deepEqual(ids(runtime.lib.items.value), ['b1']);
@@ -286,7 +308,7 @@ test('an explicitly complete empty append page clears a stale partial state', as
   assert.equal(lib.partial.value, true);
   assert.equal(lib.hasMore.value, true);
 
-  await lib.continuePartial();
+  await lib.retryPage();
   assert.equal(lib.partial.value, false, 'the server explicitly confirmed the complete end');
   assert.equal(lib.partialStalled.value, false);
   assert.equal(lib.hasMore.value, false);
@@ -308,7 +330,7 @@ test('an empty complete page before the reported total is an anomaly, not the en
   });
 
   await lib.load('lib-a');
-  await lib.continuePartial();
+  await lib.retryPage();
   await flush();
   assert.equal(lib.partial.value, true, 'a short empty page is not proof of completeness');
   assert.equal(lib.partialStalled.value, true);
@@ -322,15 +344,16 @@ test('an empty complete page before the reported total is an anomaly, not the en
   assert.equal(calls.filter(url => url.pathname.endsWith('/Items')).length, 2);
 });
 
-test('known-total partial paging advances the cursor on each continuePartial', async () => {
+test('known-total partial paging restarts from the first page on each continuePartial', async () => {
   const pages = [
     { Items: [{ Id: 'a' }], TotalRecordCount: 3, EioIncompleteResults: true },
-    { Items: [{ Id: 'b' }], TotalRecordCount: 3, EioIncompleteResults: true },
-    { Items: [{ Id: 'c' }], TotalRecordCount: 3 },
+    { Items: [{ Id: 'a' }, { Id: 'b' }], TotalRecordCount: 3, EioIncompleteResults: true },
+    { Items: [{ Id: 'a' }, { Id: 'b' }, { Id: 'c' }], TotalRecordCount: 3 },
   ];
+  let itemCall = 0;
   const { lib, calls, attached } = createRuntime(url => {
     if (url.pathname === '/Genres') return { Items: [] };
-    return pages[offsetOf(url.href)];
+    return pages[itemCall++];
   });
   const itemCalls = () => calls.filter(url => url.pathname.endsWith('/Items'));
 
@@ -340,14 +363,15 @@ test('known-total partial paging advances the cursor on each continuePartial', a
   await flush();
   assert.deepEqual(ids(lib.items.value), ['a', 'b']);
   assert.equal(lib.partial.value, true);
+  assert.equal(lib.hasMore.value, true);
 
   await lib.continuePartial();
   await flush();
   assert.deepEqual(ids(lib.items.value), ['a', 'b', 'c']);
   assert.equal(lib.partial.value, false);
   assert.equal(lib.countText.value, '共 3 项');
-  assert.deepEqual(itemCalls().map(url => url.searchParams.get('StartIndex')), ['0', '1', '2']);
-  assert.equal(itemCalls().length, 3, 'each continue fetches exactly one new window');
+  assert.deepEqual(itemCalls().map(url => url.searchParams.get('StartIndex')), ['0', '0', '0']);
+  assert.equal(itemCalls().length, 3, 'each continue fetches exactly one new round page');
   assert.equal(attached.length, 0);
 });
 

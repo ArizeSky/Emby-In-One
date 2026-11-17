@@ -18,11 +18,18 @@
   // yields SortOrder === undefined, exactly like the pre-refactor library page.
   // `filter` is the genre filter and stays an empty string when unused, so
   // EIOData.query() drops both it and an empty IncludeItemTypes from the URL.
+  //
+  // `browseId` is the optional frozen-browse round (C-5): only an append page of
+  // an already started round carries it, so a first page / refresh never asks
+  // the server to reopen an old round. When it is absent the returned object is
+  // byte-identical to the pre-C-5 parameter set (same keys, same order), which
+  // is what keeps an older backend on exactly today's paging behaviour.
   function pageParams({
     id, type, sort = 'DateCreated,Descending', filter = '', limit = PAGE_LIMIT, startIndex = 0,
+    browseId = '',
   } = {}) {
     const [sortField, sortDir] = sort.split(',');
-    return {
+    const params = {
       ParentId: id,
       Limit: limit,
       SortBy: sortField,
@@ -33,6 +40,8 @@
       IncludeItemTypes: type === 'tvshows' ? 'Series' : type === 'movies' ? 'Movie' : '',
       StartIndex: startIndex,
     };
+    if (browseId) params.EioBrowseId = browseId;
+    return params;
   }
 
   window.EIOLibraryQuery = { PAGE_LIMIT, FIELDS, pageParams };

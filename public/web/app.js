@@ -87,7 +87,17 @@
       const body = await res.text().catch(() => '');
       let detail = body || res.statusText;
       let hasMessage = false;
-      try { const parsed = JSON.parse(body); if (parsed && parsed.message) { detail = parsed.message; hasMessage = true; } } catch (e) {}
+      // A parsed JSON error body travels with the thrown error so callers read
+      // protocol fields (e.g. the C-5 catalog-browse-* `kind`) instead of
+      // matching message text. Unparsable bodies leave it absent.
+      let payload = null;
+      try {
+        const parsed = JSON.parse(body);
+        if (parsed && typeof parsed === 'object') {
+          payload = parsed;
+          if (parsed.message) { detail = parsed.message; hasMessage = true; }
+        }
+      } catch (e) {}
       // A bare 403/502 (no upstream message) gets a clear local explanation so a
       // parental restriction is not shown as a generic network failure (plan §8.9).
       if (!hasMessage) {
@@ -96,6 +106,7 @@
       }
       const error = new Error(`${res.status}: ${detail}`);
       error.status = res.status;
+      if (payload) error.payload = payload;
       // A 401 while browsing means the token is no longer accepted: end the
       // session once with an explicit reason instead of failing every page
       // with "加载失败：401" and retrying forever (W-3). A response for a token

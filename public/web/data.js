@@ -23,6 +23,17 @@
   const ALL_MAX_PAGES = 500;
   const ALL_MAX_RESULTS = 100000;
 
+  // C-5 frozen browse round: the first response of a collection may carry
+  // EioBrowseId, every later page replays it so one collection never mixes two
+  // rounds, and a page whose round is gone (HTTP 409, kind catalog-browse-*) is
+  // never continued as a live list. Every kind shares this prefix.
+  const BROWSE_PREFIX = 'catalog-browse-';
+
+  function browseKind(error) {
+    const kind = error && error.payload && error.payload.kind;
+    return typeof kind === 'string' && kind.startsWith(BROWSE_PREFIX) ? kind : '';
+  }
+
   function query(path, params) {
     const url = new URL(path, location.origin);
     for (const [key, value] of Object.entries(params)) {
@@ -48,6 +59,10 @@
     let partial = false;
     let lowerBound = null;
     let pages = 0;
+    // The frozen round this collection reads. Empty until the first response
+    // hands one out; an older backend never does and keeps today's behaviour.
+    let browseId = '';
+    let restarted = false;
     const partialError = () => new PartialResultsError(results, lowerBound);
 
     while (true) {
@@ -58,7 +73,34 @@
         if (partial) throw partialError();
         throw new Error('列表分页超过安全上限，请重试');
       }
-      const payload = await api(query(path, { ...params, Limit: ALL_PAGE_LIMIT, StartIndex: offset }), fetchOptions);
+      let payload;
+      try {
+        payload = await api(query(path, {
+          ...params, EioBrowseId: browseId, Limit: ALL_PAGE_LIMIT, StartIndex: offset,
+        }), fetchOptions);
+      } catch (error) {
+        const kind = browseKind(error);
+        // The round this collection reads is gone. Never continue on a live
+        // list: restart the collection once from the first page with a fresh
+        // round. The items of the dead round are dropped rather than mixed,
+        // because they belong to a different membership/order.
+        if (kind && !restarted && (browseId || offset > 0)) {
+          restarted = true;
+          browseId = ''; offset = 0;
+          results.length = 0; seen.clear();
+          partial = false; lowerBound = null;
+          continue;
+        }
+        // A second failure (or a rejection that cannot be fixed by restarting)
+        // reaches the caller with the kind attached: the page is not a plain
+        // load failure and must offer a refresh instead of retrying silently.
+        if (kind) error.browseKind = kind;
+        throw error;
+      }
+      // Remember the round so every later page stays inside it.
+      if (typeof payload?.EioBrowseId === 'string' && payload.EioBrowseId) {
+        browseId = payload.EioBrowseId;
+      }
       const incomplete = payload?.EioIncompleteResults === true;
       if (incomplete) partial = true;
       if (payload?.TotalRecordCount != null) lowerBound = payload.TotalRecordCount;

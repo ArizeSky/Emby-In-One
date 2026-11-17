@@ -10,6 +10,15 @@
  * request exactly the same first page. A missing global is a script-order bug,
  * so this module throws instead of silently falling back to another parameter
  * set. Paging, dedupe, partial and cursor semantics are unchanged.
+ *
+ * C-5 frozen browse round: a first-page response may carry EioBrowseId /
+ * EioBrowseExpiresAt. That id is replayed on every append page so the server
+ * keeps serving one frozen membership and order, and a page whose round is gone
+ * (HTTP 409 with a catalog-browse-* kind) never silently continues on a live
+ * list: the shown items stay, auto-paging stops and only an explicit refresh
+ * starts a new round. Continuing a partial listing is therefore "refresh to keep
+ * collecting" instead of "load more". A backend that never sends an id keeps
+ * today's unfrozen paging behaviour exactly.
  */
 (function () {
   'use strict';
@@ -19,6 +28,18 @@
   // Kept as the shared constant: this module holds no local copy of the field
   // list any more, and the builder is the only place that assembles a request.
   const FIELDS = EIOLibraryQuery.FIELDS;
+  // Every browse-round rejection shares this prefix (catalog-browse-expired /
+  // -changed / -mismatch / -required). The parsed body's `kind` is the durable
+  // signal; the status is always 409 and is not needed to classify it.
+  const BROWSE_PREFIX = 'catalog-browse-';
+  // Deliberately different from '加载失败：…' and '分页未推进，请重试': a dead round
+  // is not a network failure and not a stalled window, it needs a refresh.
+  const BROWSE_STALE_NOTICE = '列表已更新，请刷新后继续';
+
+  function browseKind(e) {
+    const kind = e && e.payload && e.payload.kind;
+    return typeof kind === 'string' && kind.startsWith(BROWSE_PREFIX) ? kind : '';
+  }
 
   function create(deps) {
     const { ref, computed } = window.Vue;
@@ -40,6 +61,19 @@
     const partialStalled = ref(false);
     const error = ref('');
     const pageError = ref('');
+    // C-5: the frozen round this list came from. Empty means either an older
+    // backend that has no frozen rounds (nothing is sent) or a round a refresh
+    // has already dropped.
+    const browseId = ref('');
+    const browseExpiresAt = ref('');
+    // The server no longer accepts the round these items came from: they stay on
+    // screen, auto-paging stops and the page offers a refresh instead.
+    const browseStale = ref(false);
+    // Explicit refresh in flight (continue-collecting re-reads the first page).
+    const browseRefreshing = ref(false);
+    // Round identity for the late-response guard. An id can be empty on older
+    // backends, so the epoch — not the id — is what tells two rounds apart.
+    let browseEpoch = 0;
     let offset = 0;                    // StartIndex of the next page
     let id = '';
     let type = '';
@@ -70,19 +104,34 @@
     });
 
     const partialCanContinue = computed(() =>
-      partial.value && !loading.value && !pageLoading.value);
+      partial.value && !loading.value && !pageLoading.value && !browseRefreshing.value);
 
     function uid() { return deps.getUserId?.(); }
     function active() { return !!deps.isActive?.(); }
+
+    // Dropping the round also bumps the epoch, so an answer that is still in
+    // flight for the previous round can never land on the new one.
+    function dropBrowseRound() {
+      browseId.value = ''; browseExpiresAt.value = ''; browseEpoch += 1;
+    }
+
+    function markBrowseStale() {
+      browseStale.value = true;
+      dropBrowseRound();
+    }
 
     function resetPaging() {
       offset = 0; total.value = null; hasMore.value = false;
       partial.value = false; partialStalled.value = false;
       retryAppend.value = false; pageError.value = '';
+      // A new listing never inherits the previous listing's frozen round.
+      browseStale.value = false;
+      dropBrowseRound();
     }
 
     function canPage() {
-      return active() && hasMore.value && !pageLoading.value && !pageError.value && !loading.value;
+      return active() && hasMore.value && !pageLoading.value && !pageError.value
+        && !loading.value && !browseRefreshing.value;
     }
 
     function canAutoPage() {
@@ -120,18 +169,26 @@
       if (!id || !active() || request?.signal.aborted) return;
       if (append) {
         // A partial lower bound may be reached with hasMore=false (or with
-        // hasMore=true); the explicit "continue" action is allowed either way,
-        // but only while the listing is still partial.
+        // hasMore=true); the explicit retry action is allowed either way, but
+        // only while the listing is still partial.
         if (forcePartial) {
           if (!partial.value || loading.value || pageLoading.value) return;
         } else if (!canPage()) return;
         pageLoading.value = true;
       } else {
         pageRequest?.abort();
+        // The aborted append no longer owns the append state (its own finally
+        // cannot release it once a newer request owns the slot).
+        pageLoading.value = false;
+        // A first page always starts a fresh round: the previous round and any
+        // answer still in flight for it are dropped before the request.
+        browseStale.value = false;
+        dropBrowseRound();
       }
       const current = pageRequest = new AbortController();
       const parentId = id;
       const requestOffset = append ? offset : 0;
+      const roundEpoch = browseEpoch;
       const filterSnapshot = filter.value;
       pageError.value = ''; retryAppend.value = false;
       try {
@@ -139,11 +196,25 @@
           ...EIOLibraryQuery.pageParams({
             id, type, sort: sort.value, filter: filter.value,
             limit: PAGE_LIMIT, startIndex: requestOffset,
+            // Only an append page continues the frozen round; a refresh from
+            // offset 0 must never ask the server to reopen an old one.
+            browseId: append ? browseId.value : '',
           }),
         };
         const result = await deps.api(deps.query(`/Users/${uid()}/Items`, params), { signal: current.signal });
         if (pageRequest !== current || id !== parentId || current.signal.aborted) return;
         if (filter.value !== filterSnapshot) return; // filter changed under us
+        if (browseEpoch !== roundEpoch) return;      // a newer round owns the list
+        // Remember the round of this listing so later pages stay inside one
+        // frozen membership/order. A backend that sends no id keeps today's
+        // unfrozen paging untouched.
+        const responseId = result?.EioBrowseId;
+        if (typeof responseId === 'string' && responseId) {
+          browseId.value = responseId;
+          browseExpiresAt.value = typeof result.EioBrowseExpiresAt === 'string'
+            ? result.EioBrowseExpiresAt : '';
+          browseStale.value = false;
+        }
         const incomplete = result?.EioIncompleteResults === true;
         const batch = result.Items || [];
         const existing = items.value;
@@ -190,7 +261,9 @@
             hasMore.value = batch.length > 0;
           }
           if (incomplete) {
-            partial.value = true; partialStalled.value = !fresh.length;
+            // A first page/refresh is a new round's own first page, so "no new
+            // items compared with the list it replaces" is not a stalled round.
+            partial.value = true; partialStalled.value = append ? !fresh.length : false;
           } else if (!hasMore.value) {
             // An explicitly complete end page confirms this listing.
             partial.value = false; partialStalled.value = false;
@@ -198,7 +271,17 @@
         }
       } catch (e) {
         if (e.name === 'AbortError' || pageRequest !== current) return;
-        if (append) { pageError.value = '加载失败：' + deps.formatError(e); retryAppend.value = true; }
+        if (browseEpoch !== roundEpoch) return;      // already owned by a newer round
+        if (browseKind(e)) {
+          // The frozen round is gone (expired / changed / mismatch / required).
+          // Never fall back to a live page: keep everything already shown, stop
+          // auto-paging and let only an explicit refresh start a new round.
+          markBrowseStale();
+          hasMore.value = false;
+          retryAppend.value = false;
+          if (append) pageError.value = BROWSE_STALE_NOTICE;
+          else error.value = BROWSE_STALE_NOTICE;
+        } else if (append) { pageError.value = '加载失败：' + deps.formatError(e); retryAppend.value = true; }
         else error.value = '加载失败：' + deps.formatError(e);
       } finally {
         if (pageRequest === current) pageLoading.value = false;
@@ -216,15 +299,32 @@
     }
 
     function loadMore() { if (!canPage()) return; return loadItems(true); }
+
+    // Explicit refresh of the same library/filter/sort: drop the round, request
+    // offset 0 without an id and replace the list when the answer arrives.
+    function refresh() {
+      if (!id || !active() || browseRefreshing.value) return;
+      browseRefreshing.value = true;
+      const done = () => { browseRefreshing.value = false; };
+      // loadItems(false) owns the request, the round reset and the error slots;
+      // it never rejects, but the busy flag is released either way.
+      return Promise.resolve(loadItems(false)).then(done, done);
+    }
+
     function retryPage() {
       pageError.value = ''; retryAppend.value = false;
+      // 加载更多 only pages the current round, so the retry action for a round
+      // the server rejected is a refresh, never a silent live page.
+      if (browseStale.value) return refresh();
       if (partial.value) return loadItems(true, true);
       return loadItems(true);
     }
+    // "Continue collecting" is a refresh in the C-5 protocol: a frozen round is
+    // never extended by loading more. The shown list and its partial notice stay
+    // until the new answer arrives, then the list is replaced by the new round.
     function continuePartial() {
       if (!partialCanContinue.value) return;
-      pageError.value = ''; retryAppend.value = false;
-      return loadItems(true, true);
+      return refresh();
     }
     function retry() { return load(id); }
 
@@ -246,11 +346,18 @@
       view.disconnect();
       partial.value = false; partialStalled.value = false;
       loading.value = false; pageLoading.value = false;
+      browseRefreshing.value = false;
+      // The listing is abandoned: its frozen round must not be reused later.
+      browseStale.value = false;
+      dropBrowseRound();
     }
     function dispose() { cancel(); items.value = []; }
 
     return { name, items, loading, pageLoading, total, retryAppend, filter, sort, genres, hasMore,
       partial, partialStalled, partialNotice, partialCanContinue, error, pageError, countText, view,
+      // C-5 browse round: the id/expiry the list is frozen on, whether the
+      // server rejected it, and the refresh action the page offers for it.
+      browseId, browseExpiresAt, browseStale, refresh,
       load, loadMore, retryPage, continuePartial, retry,
       setFilter, setSort, clearFilter, cancel, dispose };
   }
