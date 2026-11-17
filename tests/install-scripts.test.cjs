@@ -364,17 +364,17 @@ test('cli docker upgrade: source replacement is staged and restorable', () => {
   // The backup and staging trees must never enter the build context.
   assert.match(read('.dockerignore'), /^\.eio-\*/m);
 
-  // Both failure paths restore the old sources and say so.
+  // Both compose failures attempt restoration; the helper reports its result.
   const buildFail = fn.slice(fn.indexOf('if ! ( cd "\$\{PROJECT_DIR\}" && compose_cmd build --no-cache ); then'));
   assert.ok(buildFail.length > 0, 'build failure branch not found');
   assert.match(buildFail, /restore_docker_sources/);
-  assert.match(buildFail, /已回退到更新前的源码/);
-  assert.match(buildFail, /启动容器失败，已回退源码/);
+  assert.match(fn, /已回退到更新前的源码/);
+  assert.match(buildFail, /启动容器失败，正在回退源码/);
   // The build runs in a subshell, so the CLI\'s working directory is untouched.
   assert.match(fn, /\( cd "\$\{PROJECT_DIR\}" && compose_cmd build --no-cache \)/);
   // The downloaded source package survives a failed build for diagnosis/retry.
   assert.ok(
-    fn.lastIndexOf('rm -rf "\$\{tmp_dir\}"') > fn.indexOf('启动容器失败，已回退源码'),
+    fn.lastIndexOf('rm -rf "\$\{tmp_dir\}"') > fn.indexOf('启动容器失败，正在回退源码'),
     'the new source package must not be deleted on the failure path',
   );
 });
@@ -590,63 +590,66 @@ test('release-install: a service that dies right after start is not a success', 
 // old directory must not be moved onto a path that still holds the new one: mv would
 // nest it (cmd/cmd) and the backup would look restored while the old sources are
 // buried inside the new tree.
-test('cli docker upgrade: a rollback that cannot park the new tree keeps the backup', { skip: !hasBash && 'bash not available on this host' }, () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eio-cli-nest-'));
-  const project = path.join(dir, 'project');
-  const build = path.join(dir, 'build', 'emby-in-one');
-  const fixture = path.join(dir, 'fixture.tar.gz');
-  try {
-    for (const rel of ['cmd/main.go', 'internal/x.go', 'public/index.html', 'third_party/notes.txt', 'go.mod', 'Dockerfile']) {
-      fs.mkdirSync(path.dirname(path.join(build, rel)), { recursive: true });
-      fs.writeFileSync(path.join(build, rel), 'NEW\n');
+for (const failedCommand of ['build', 'up']) {
+  test('cli docker upgrade: a rollback that cannot park the new tree keeps the backup (' + failedCommand + ')', { skip: !hasBash && 'bash not available on this host' }, () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eio-cli-nest-'));
+    const project = path.join(dir, 'project');
+    const build = path.join(dir, 'build', 'emby-in-one');
+    const fixture = path.join(dir, 'fixture.tar.gz');
+    try {
+      for (const rel of ['cmd/main.go', 'internal/x.go', 'public/index.html', 'third_party/notes.txt', 'go.mod', 'Dockerfile']) {
+        fs.mkdirSync(path.dirname(path.join(build, rel)), { recursive: true });
+        fs.writeFileSync(path.join(build, rel), 'NEW\n');
+      }
+      const tar = spawnSync('tar', ['-czf', fixture, '-C', path.join(dir, 'build'), 'emby-in-one'], { encoding: 'utf8' });
+      assert.equal(tar.status, 0, 'tar failed: ' + (tar.stderr || ''));
+
+      const old = { 'cmd/main.go': 'OLD-MAIN', 'internal/x.go': 'OLD-INTERNAL', 'public/index.html': 'OLD-INDEX', 'third_party/notes.txt': 'OLD-THIRD', 'go.mod': 'OLD-MOD' };
+      for (const rel of Object.keys(old)) fs.mkdirSync(path.dirname(path.join(project, rel)), { recursive: true });
+      for (const [rel, body] of Object.entries(old)) fs.writeFileSync(path.join(project, rel), body + '\n');
+
+      const fnPath = path.join(dir, 'fn.sh');
+      fs.writeFileSync(fnPath, shellFunction(cli, 'download_and_install_docker() {'));
+      const harness = path.join(dir, 'run.sh');
+      fs.writeFileSync(harness, [
+        'set -u',
+        'ROOT=' + dir,
+        'PROJECT_DIR=' + project,
+        'GITHUB_REPO=ArizeSky/Emby-In-One',
+        "RED=''; GREEN=''; YELLOW=''; CYAN=''; BLUE=''; MAGENTA=''; BOLD=''; DIM=''; NC=''",
+        'verify_download() { return 0; }',
+        'chown() { :; }',
+        'compose_cmd() { [[ "$1" != "' + failedCommand + '" ]]; }',
+        'curl() { local dest="" prev=""; for a in "$@"; do if [ "$prev" = "-o" ]; then dest="$a"; fi; prev="$a"; done; [ -n "$dest" ] || return 1; cp "' + fixture + '" "$dest"; }',
+        '# Build or up fails, and the rollback cannot park the new cmd/: moving it into the',
+        '# discard directory is refused, which is the state that used to produce cmd/cmd.',
+        'mv() { case "$1:$2" in */project/cmd:*/.eio-src-staging.*/cmd|*/project/cmd:*/.eio-src-discard.*/cmd) echo "simulated park failure" >&2; return 1;; esac; command mv "$@"; }',
+        'source ' + fnPath,
+        'download_and_install_docker 9.9.9',
+        'echo "RC=$?"',
+      ].join('\n'));
+
+      const run = spawnSync('bash', [harness], { encoding: 'utf8', env: { ...process.env, TMPDIR: dir } });
+      const out = (run.stdout || '') + (run.stderr || '');
+      assert.match(out, /RC=1/);
+
+      // The old tree is NOT nested inside the new one.
+      assert.ok(!fs.existsSync(path.join(project, 'cmd', 'cmd')), 'the old cmd/ was nested inside the new one');
+      // The un-restorable old source is still in the backup directory, not deleted.
+      const backups = fs.readdirSync(project).filter((n) => n.startsWith('.eio-src-backup.'));
+      assert.equal(backups.length, 1, 'the backup directory holding the old source must be kept');
+      assert.equal(
+        fs.readFileSync(path.join(project, backups[0], 'cmd', 'main.go'), 'utf8'),
+        'OLD-MAIN\n',
+        'the old source must still be recoverable from the kept backup',
+      );
+      assert.match(out, /回退未能完成/, 'the script must report the incomplete rollback:\n' + out);
+      assert.doesNotMatch(out, /已回退(?:到|源码)/, 'an incomplete rollback must not claim it restored the sources:\n' + out);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
-    const tar = spawnSync('tar', ['-czf', fixture, '-C', path.join(dir, 'build'), 'emby-in-one'], { encoding: 'utf8' });
-    assert.equal(tar.status, 0, 'tar failed: ' + (tar.stderr || ''));
-
-    const old = { 'cmd/main.go': 'OLD-MAIN', 'internal/x.go': 'OLD-INTERNAL', 'public/index.html': 'OLD-INDEX', 'third_party/notes.txt': 'OLD-THIRD', 'go.mod': 'OLD-MOD' };
-    for (const rel of Object.keys(old)) fs.mkdirSync(path.dirname(path.join(project, rel)), { recursive: true });
-    for (const [rel, body] of Object.entries(old)) fs.writeFileSync(path.join(project, rel), body + '\n');
-
-    const fnPath = path.join(dir, 'fn.sh');
-    fs.writeFileSync(fnPath, shellFunction(cli, 'download_and_install_docker() {'));
-    const harness = path.join(dir, 'run.sh');
-    fs.writeFileSync(harness, [
-      'set -u',
-      'ROOT=' + dir,
-      'PROJECT_DIR=' + project,
-      'GITHUB_REPO=ArizeSky/Emby-In-One',
-      "RED=''; GREEN=''; YELLOW=''; CYAN=''; BLUE=''; MAGENTA=''; BOLD=''; DIM=''; NC=''",
-      'verify_download() { return 0; }',
-      'chown() { :; }',
-      'compose_cmd() { return 1; }',
-      'curl() { local dest="" prev=""; for a in "$@"; do if [ "$prev" = "-o" ]; then dest="$a"; fi; prev="$a"; done; [ -n "$dest" ] || return 1; cp "' + fixture + '" "$dest"; }',
-      '# The build fails, and the rollback cannot park the new cmd/: moving it into the',
-      '# discard directory is refused, which is the state that used to produce cmd/cmd.',
-      'mv() { case "$1:$2" in */project/cmd:*/.eio-src-staging.*/cmd|*/project/cmd:*/.eio-src-discard.*/cmd) echo "simulated park failure" >&2; return 1;; esac; command mv "$@"; }',
-      'source ' + fnPath,
-      'download_and_install_docker 9.9.9',
-      'echo "RC=$?"',
-    ].join('\n'));
-
-    const run = spawnSync('bash', [harness], { encoding: 'utf8', env: { ...process.env, TMPDIR: dir } });
-    const out = (run.stdout || '') + (run.stderr || '');
-    assert.match(out, /RC=1/);
-
-    // The old tree is NOT nested inside the new one.
-    assert.ok(!fs.existsSync(path.join(project, 'cmd', 'cmd')), 'the old cmd/ was nested inside the new one');
-    // The un-restorable old source is still in the backup directory, not deleted.
-    const backups = fs.readdirSync(project).filter((n) => n.startsWith('.eio-src-backup.'));
-    assert.equal(backups.length, 1, 'the backup directory holding the old source must be kept');
-    assert.equal(
-      fs.readFileSync(path.join(project, backups[0], 'cmd', 'main.go'), 'utf8'),
-      'OLD-MAIN\n',
-      'the old source must still be recoverable from the kept backup',
-    );
-    assert.match(out, /回退未能完成/, 'the script must report the incomplete rollback:\n' + out);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
+  });
+}
 // The success path must not go through the rollback bookkeeping: the backup directory
 // is full of the old sources by design, so treating "non-empty backup" as a failed
 // rollback printed a warning and left a full copy of the previous source tree behind.

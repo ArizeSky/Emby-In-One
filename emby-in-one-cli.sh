@@ -566,7 +566,7 @@ download_and_install_docker() {
   }
   # 回退本次真正动过的项：先把新源码挪进丢弃目录（空目录，mv 绝不会嵌套），
   # 再把备份的旧源码搬回原位。任何一步失败都置 restore_failed=true 并保留备份，
-  # 调用方据此如实报错，而不是在旧源码还埋着的时候说"已回退"。
+  # 恢复结果只在这里报告，调用方不能无条件宣称"已回退"。
   restore_docker_sources() {
     local restore_item touched=()
     for restore_item in "${backed_up[@]:-}" "${installed[@]:-}"; do
@@ -591,6 +591,8 @@ download_and_install_docker() {
     done
     if [[ "${restore_failed}" == true ]]; then
       echo -e "${RED}✘ 回退未能完成，旧源码仍在 ${backup_dir}，请人工恢复后再重试更新${NC}"
+    else
+      echo -e "${GREEN}✔ 已回退到更新前的源码${NC}"
     fi
     return 0
   }
@@ -642,7 +644,7 @@ download_and_install_docker() {
   for item in cmd internal third_party public go.mod; do
     if [[ -e "${stage_dir}/${item}" ]]; then
       if ! mv "${stage_dir}/${item}" "${PROJECT_DIR}/${item}"; then
-        echo -e "${RED}✘ 换入新源码失败，已回退到更新前的源码${NC}"
+        echo -e "${RED}✘ 换入新源码失败，正在回退到更新前的源码${NC}"
         restore_docker_sources
         rollback_cleanup
         rm -rf "${tmp_dir}"
@@ -741,9 +743,9 @@ EOF
   # 构建放进子 shell：不把 CLI 的当前目录改到 ${PROJECT_DIR}
   if ! ( cd "${PROJECT_DIR}" && compose_cmd build --no-cache ); then
     # 构建失败：镜像没被替换，把旧源码逐项搬回、删掉暂存目录，${tmp_dir} 保留
+    echo -e "${RED}✘ 构建镜像失败，正在回退到更新前的源码${NC}"
     restore_docker_sources
     rollback_cleanup
-    echo -e "${RED}✘ 构建镜像失败，已回退到更新前的源码${NC}"
     echo -e "${DIM}  新源码包仍保留在 ${tmp_dir}，排查后可重新执行更新${NC}"
     return 1
   fi
@@ -752,9 +754,9 @@ EOF
     # 启动失败：源码照原样回退。但镜像已经用新源码重建过——--no-cache 覆盖了同名
     # tag，旧镜像层在这里无法还原。这是本路径的已知限制（源码回退 + 明确报错），
     # 镜像层面的回退需要重新获取旧 Release 源码包再构建。
+    echo -e "${RED}✘ 启动容器失败，正在回退源码${NC}"
     restore_docker_sources
     rollback_cleanup
-    echo -e "${RED}✘ 启动容器失败，已回退源码${NC}"
     echo -e "${DIM}  注意: 镜像可能已被新源码重建，无法自动还原旧镜像；${NC}"
     echo -e "${DIM}        如需旧版本，请重新下载旧 Release 源码包并构建${NC}"
     return 1
