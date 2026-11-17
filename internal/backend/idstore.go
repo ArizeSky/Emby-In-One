@@ -84,6 +84,12 @@ type IDStore struct {
 	imageSources        map[string]imageSourceEntry  // virtualID|type|tag → real image source
 	displaySources      map[string]imageSourceEntry  // virtualID → display winner's real instance
 	resourceParents     map[resourceRelationKey]map[string]bool
+	// resourceParentsDurable records which of those edges id_resource_parents actually
+	// holds. A binding registered through a batch is visible in memory before its
+	// commit, so "the map has it" does not mean "a restart keeps it": a caller that
+	// answers a client with such a binding has to persist it itself. Guarded by
+	// IDStore.mu.
+	resourceParentsDurable map[resourceRelationKey]map[string]bool
 }
 
 func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore, error) {
@@ -411,7 +417,22 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 			rows = append(rows, idBatchRow{additional: true, virtualID: virtualID, originalID: instance.OriginalID, serverID: instance.ServerID})
 		}
 	}
-	if len(rows) == 0 && len(relations) == 0 {
+	// Ownership edges are serialized from the live state for the same reason the
+	// mappings are: the batch was opened when they were registered, and a
+	// RemoveByServerID in between has already forgotten them. Writing the recorded
+	// rows would resurrect an edge for a server that is gone.
+	liveRelations := make([]resourceParentRow, 0, len(relations))
+	for _, relation := range relations {
+		key := resourceRelationKey{relation.kind, relation.serverID, relation.resourceID}
+		if !s.resourceParents[key][relation.parentID] {
+			continue
+		}
+		if s.relationDurableLocked(key, relation.parentID) {
+			continue // another caller persisted it while this batch was open
+		}
+		liveRelations = append(liveRelations, relation)
+	}
+	if len(rows) == 0 && len(liveRelations) == 0 {
 		return
 	}
 	if s.db == nil {
@@ -422,7 +443,7 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 		}
 		return
 	}
-	if err := s.writeBatchRows(rows, relations); err != nil {
+	if err := s.writeBatchRows(rows, liveRelations); err != nil {
 		// Same contract as the unbatched path: the mapping keeps resolving in this
 		// process and the durability loss is reported, never swallowed. The entries
 		// stay unpersisted, so the next caller that hands out the ID retries.
@@ -431,10 +452,10 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 		}
 		// An edge that could not be persisted must not stay visible: an ownership
 		// binding is only sound while it exists on disk too.
-		if len(relations) > 0 {
-			s.forgetResourceParentsLocked(relations)
+		if len(liveRelations) > 0 {
+			s.forgetResourceParentsLocked(liveRelations)
 			if s.logger != nil {
-				s.logger.Warnf("idstore: %d resource ownership edge(s) could not be persisted: %v", len(relations), err)
+				s.logger.Warnf("idstore: %d resource ownership edge(s) could not be persisted: %v", len(liveRelations), err)
 			}
 		}
 		return
@@ -443,6 +464,9 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 		entry := s.virtualToOriginal[row.virtualID]
 		entry.persisted = true
 		entry.lastSeenPersisted = row.lastSeen
+	}
+	for _, relation := range liveRelations {
+		s.markRelationDurableLocked(resourceRelationKey{relation.kind, relation.serverID, relation.resourceID}, relation.parentID)
 	}
 }
 
@@ -993,6 +1017,7 @@ func (s *IDStore) RemoveByServerID(serverID string) error {
 	for key := range s.resourceParents {
 		if key.serverID == serverID {
 			delete(s.resourceParents, key)
+			delete(s.resourceParentsDurable, key)
 		}
 	}
 	s.rebuildIndexesLocked()

@@ -13,6 +13,8 @@ type resourceRelationKey struct {
 
 func (s *IDStore) loadResourceRelations() error {
 	s.resourceParents = map[resourceRelationKey]map[string]bool{}
+	// Every edge read back from the table is durable by definition.
+	s.resourceParentsDurable = map[resourceRelationKey]map[string]bool{}
 	if s.db == nil {
 		return nil
 	}
@@ -36,7 +38,12 @@ func (s *IDStore) loadResourceRelations() error {
 		if s.resourceParents[key] == nil {
 			s.resourceParents[key] = map[string]bool{}
 		}
-		s.resourceParents[key][stmt.columnText(3)] = true
+		parentID := stmt.columnText(3)
+		s.resourceParents[key][parentID] = true
+		if s.resourceParentsDurable[key] == nil {
+			s.resourceParentsDurable[key] = map[string]bool{}
+		}
+		s.resourceParentsDurable[key][parentID] = true
 	}
 }
 
@@ -68,10 +75,11 @@ func (s *IDStore) registerResourceParent(kind, serverID, resourceID, parentID st
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := resourceRelationKey{kind, serverID, resourceID}
-	if s.resourceParents[key][parentID] {
+	durable := s.relationDurableLocked(key, parentID)
+	if s.resourceParents[key][parentID] && durable {
 		return
 	}
-	if s.db != nil {
+	if !durable {
 		queued := batch != nil && batch.enqueueRelation(resourceParentRow{
 			kind: kind, serverID: serverID, resourceID: resourceID, parentID: parentID,
 		})
@@ -82,7 +90,11 @@ func (s *IDStore) registerResourceParent(kind, serverID, resourceID, parentID st
 				}
 				return // Never expose a binding that will silently change on restart.
 			}
+			s.markRelationDurableLocked(key, parentID)
 		}
+		// A queued edge is visible now but durable only at commit. A caller that
+		// arrives while it is still pending re-queues (or writes) it itself, so no
+		// response depends on another request's commit.
 	}
 	if s.resourceParents == nil {
 		s.resourceParents = map[resourceRelationKey]map[string]bool{}
@@ -91,6 +103,42 @@ func (s *IDStore) registerResourceParent(kind, serverID, resourceID, parentID st
 		s.resourceParents[key] = map[string]bool{}
 	}
 	s.resourceParents[key][parentID] = true
+}
+
+// relationDurableLocked reports whether id_resource_parents is known to hold this
+// edge. A memory-only store has nothing to persist, so it is always durable.
+func (s *IDStore) relationDurableLocked(key resourceRelationKey, parentID string) bool {
+	if s.db == nil {
+		return true
+	}
+	return s.resourceParentsDurable[key][parentID]
+}
+
+// markRelationDurableLocked records that the edge is on disk now.
+func (s *IDStore) markRelationDurableLocked(key resourceRelationKey, parentID string) {
+	if s.db == nil {
+		return
+	}
+	if s.resourceParentsDurable == nil {
+		s.resourceParentsDurable = map[resourceRelationKey]map[string]bool{}
+	}
+	if s.resourceParentsDurable[key] == nil {
+		s.resourceParentsDurable[key] = map[string]bool{}
+	}
+	s.resourceParentsDurable[key][parentID] = true
+}
+
+// forgetRelationDurableLocked clears the durable mark of an edge that is being
+// removed or whose write failed. The caller holds the write lock.
+func (s *IDStore) forgetRelationDurableLocked(key resourceRelationKey, parentID string) {
+	entries := s.resourceParentsDurable[key]
+	if entries == nil {
+		return
+	}
+	delete(entries, parentID)
+	if len(entries) == 0 {
+		delete(s.resourceParentsDurable, key)
+	}
 }
 
 // forgetResourceParentsLocked drops bindings a failed commit could not persist. Only
@@ -105,6 +153,7 @@ func (s *IDStore) forgetResourceParentsLocked(rows []resourceParentRow) {
 			continue
 		}
 		delete(parents, row.parentID)
+		s.forgetRelationDurableLocked(key, row.parentID)
 		if len(parents) == 0 {
 			delete(s.resourceParents, key)
 		}

@@ -89,3 +89,82 @@ func TestFailedRelationWriteLeavesNoBinding(t *testing.T) {
 		t.Fatal("a batch commit that failed must drop the edge it could not persist")
 	}
 }
+
+// countRelationRows counts one durable ownership edge.
+func countRelationRows(tb testing.TB, store *IDStore, kind, serverID, resourceID, parentID string) int {
+	tb.Helper()
+	count := 0
+	err := store.DB().withReadLock(func() error {
+		stmt, err := store.DB().prepare(`SELECT COUNT(*) FROM id_resource_parents
+			WHERE kind = ? AND server_id = ? AND resource_id = ? AND parent_id = ?`)
+		if err != nil {
+			return err
+		}
+		defer stmt.finalize()
+		if err := stmt.bindAll(kind, serverID, resourceID, parentID); err != nil {
+			return err
+		}
+		if _, err := stmt.step(); err != nil {
+			return err
+		}
+		count = stmt.columnInt(0)
+		return nil
+	})
+	if err != nil {
+		tb.Fatalf("count id_resource_parents: %v", err)
+	}
+	return count
+}
+
+// A batch makes an edge visible before it is durable. A second caller that answers a
+// client with that edge must not inherit the first caller's pending commit: it has to
+// persist the row itself, or the response depends on another request's batch.
+func TestOwnershipEdgeIsPersistedByEveryCallerThatUsesIt(t *testing.T) {
+	dir := t.TempDir()
+	store := openIDStoreAt(t, dir)
+
+	batch := store.beginWriteBatch()
+	store.registerResourceParent("source", "srv-a", "ms-a", "item-a", batch)
+	if got := countRelationRows(t, store, "source", "srv-a", "ms-a", "item-a"); got != 0 {
+		t.Fatalf("the queued edge is already durable (%d rows)", got)
+	}
+
+	// A second request hits the same binding without a batch of its own.
+	store.RegisterResourceParent("source", "srv-a", "ms-a", "item-a")
+	if got := countRelationRows(t, store, "source", "srv-a", "ms-a", "item-a"); got != 1 {
+		t.Fatalf("durable rows after a second caller used the edge = %d, want 1", got)
+	}
+
+	// Abandoning the first batch must not lose it either.
+	batch.commit()
+	restarted := openIDStoreAt(t, dir)
+	if _, known := restarted.resourceParentMatches("source", "srv-a", "ms-a", "item-a"); !known {
+		t.Fatal("the edge did not survive a restart")
+	}
+}
+
+// A batch opened before an upstream was removed must not write the edges that
+// removal forgot: an edge is only sound while the identity it belongs to exists.
+func TestCommitAfterServerRemovalDoesNotResurrectRelations(t *testing.T) {
+	dir := t.TempDir()
+	store := openIDStoreAt(t, dir)
+	store.GetOrCreateVirtualID("ep-1", "srv-a")
+
+	batch := store.beginWriteBatch()
+	store.registerResourceParent("episode-series", "srv-a", "ep-1", "series-1", batch)
+	if err := store.RemoveByServerID("srv-a"); err != nil {
+		t.Fatalf("RemoveByServerID: %v", err)
+	}
+	batch.commit()
+
+	if _, known := store.resourceParentMatches("episode-series", "srv-a", "ep-1", "series-1"); known {
+		t.Fatal("the late commit resurrected an edge for a removed server")
+	}
+	if got := countRelationRows(t, store, "episode-series", "srv-a", "ep-1", "series-1"); got != 0 {
+		t.Fatalf("durable rows after the late commit = %d, want 0", got)
+	}
+	restarted := openIDStoreAt(t, dir)
+	if _, known := restarted.resourceParentMatches("episode-series", "srv-a", "ep-1", "series-1"); known {
+		t.Fatal("the resurrected edge came back after a restart")
+	}
+}
