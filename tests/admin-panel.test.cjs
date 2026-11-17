@@ -1015,6 +1015,197 @@ test('logging out drops the previous administrator data, not just the token', as
   assert.strictEqual(h.context.localStorage.getItem('eio_admin_token'), null);
 });
 
+// --- Session epoch: a response that lands after the session ended ----------
+// clearSession() bumps the session epoch and aborts the refresh controller, so
+// a response from the previous administrator cannot write stats/lists/settings
+// or raise the "保存成功" badge, no matter whether it is a success or a failure.
+
+// A response that already reached the network layer can still settle after the
+// caller aborted: aborting the request must not be the only guard that drops it.
+function lateAdminFetch(h) {
+  const calls = [];
+  h.context.fetch = (url, opts) => new Promise(resolve => {
+    calls.push({ url: String(url), opts, resolve, method: opts && opts.method, headers: (opts && opts.headers) || {} });
+  });
+  return calls;
+}
+
+function okResponse(body) {
+  return {
+    ok: true, status: 200, headers: { get: () => null },
+    json: async () => body, text: async () => JSON.stringify(body),
+  };
+}
+
+test('a delayed dashboard success cannot refill stats after a forced logout', async () => {
+  const h = adminHarness();
+  const vm = h.vm;
+  const calls = lateAdminFetch(h);
+  const fresh = h.options.data();
+  vm.isLoggedIn = true;
+  vm.stats = { upstreamCount: 7, upstreamOnline: 3, idMappings: { mappingCount: 2, persistent: false }, upstream: [{ id: 'old' }] };
+
+  const signal = vm.refreshSignal();
+  const pending = vm.refreshDashboard(signal);
+  assert.strictEqual(calls.length, 1);
+  assert.ok(calls[0].url.includes('/admin/api/status'), 'the dashboard refresh issued its status request');
+
+  vm.forceLogout();
+  assert.strictEqual(signal.aborted, true, 'clearSession must abort the in-flight refresh');
+  assert.strictEqual(vm.stats.upstreamCount, 0, 'logout must reset the previous account stats');
+
+  calls[0].resolve(okResponse({ marker: 'old-account-stats', upstreamCount: 99, upstream: [] }));
+  await pending;
+
+  assert.deepStrictEqual(vm.stats, fresh.stats, 'a late 200 response refilled the previous account stats');
+  assert.strictEqual(vm.stats.marker, undefined);
+  assert.strictEqual(vm.clientInfo, null, 'the late response went on to refetch client info');
+});
+
+test('a delayed settings success cannot refill the form after a forced logout', async () => {
+  const h = adminHarness();
+  const vm = h.vm;
+  const calls = lateAdminFetch(h);
+  const fresh = h.options.data();
+  vm.isLoggedIn = true;
+  vm.settingsLoadedOnce = true;
+  vm.settingsLoadState = 'loaded';
+  vm.settings.serverName = 'Old';
+  vm.settings.adminPassword = 'newpassword123';
+  vm.settings.currentPassword = 'previous-secret';
+
+  const pending = vm.refreshSettings(vm.refreshSignal());
+  assert.strictEqual(calls.length, 1);
+  vm.forceLogout();
+  calls[0].resolve(okResponse({ serverName: 'old-account', adminUsername: 'admin', timeouts: { api: 1234 } }));
+  await pending;
+
+  assert.deepStrictEqual(vm.settings, fresh.settings, 'a late settings response refilled the previous account form');
+  assert.notStrictEqual(vm.settingsLoadState, 'loaded', 'the late response must not mark the form loaded');
+  assert.strictEqual(vm.settingsLoadedOnce, false);
+  assert.strictEqual(vm.adminUsernameOriginal, '');
+});
+
+test('a settings save that lands after logout must not report success or write the form', async () => {
+  const h = adminHarness();
+  const vm = h.vm;
+  const calls = lateAdminFetch(h);
+  vm.isLoggedIn = true;
+  vm.settingsLoadedOnce = true;
+  vm.settingsLoadState = 'loaded';
+  vm.settings.serverName = 'Renamed';
+  vm.adminUsernameOriginal = 'admin';
+
+  const pending = vm.saveSettings();
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].method, 'PUT', 'the save issued its PUT');
+
+  vm.forceLogout();
+  calls[0].resolve(okResponse({ success: true }));
+  await pending;
+
+  assert.strictEqual(vm.saveSuccess, false, 'the save badge must not appear after the session ended');
+  assert.deepStrictEqual(h.alerts, [], 'a save that lands after logout must stay silent');
+  assert.strictEqual(vm.adminUsernameOriginal, '', 'a late save must not rewrite the saved username');
+  assert.strictEqual(vm.settings.serverName, '');
+  assert.deepStrictEqual(h.timers, [], 'no badge reset timer may be scheduled for a closed session');
+});
+
+test('logging out clears every password it kept in memory', async () => {
+  const h = adminHarness({ reply: () => ({ success: true }) });
+  const vm = h.vm;
+  const fresh = h.options.data();
+  vm.isLoggedIn = true;
+  vm.settings.adminPassword = 'newpassword123';
+  vm.settings.currentPassword = 'previous-secret';
+  vm.loginForm.pass = 'typed-at-login';
+  vm.loginForm.user = 'admin';
+  vm.userForm.password = 'user-secret';
+  vm.serverForm = { name: 'S', password: 'srv-secret', apiKey: 'srv-key' };
+  vm.showModal = true;
+  // Local UI preferences are not account data and must survive the logout.
+  vm.currentPage = 'logs'; vm.logLevelFilter = 'WARN'; vm.logSearch = 'needle'; vm.activityFilter = 'active';
+
+  await vm.logout();
+
+  assert.strictEqual(vm.settings.adminPassword, '', 'the new admin password stayed in the form');
+  assert.strictEqual(vm.settings.currentPassword, '', 'the current password stayed in the form');
+  assert.strictEqual(vm.loginForm.pass, '', 'the login form kept the typed password');
+  assert.strictEqual(vm.loginForm.user, 'admin', 'the login username is a convenience prefill, not a credential');
+  assert.strictEqual(vm.userForm.password, '', 'the user editor kept a password');
+  assert.deepStrictEqual(vm.serverForm, fresh.serverForm);
+  assert.strictEqual(vm.showModal, false);
+  assert.ok(vm.sessionEpoch > fresh.sessionEpoch, 'clearSession must advance the session epoch');
+  assert.strictEqual(vm.currentPage, 'logs', 'the current page is a local UI preference');
+  assert.strictEqual(vm.logLevelFilter, 'WARN', 'the log filter is a local UI preference');
+  assert.strictEqual(vm.logSearch, 'needle');
+  assert.strictEqual(vm.activityFilter, 'active');
+});
+
+test('a normal refresh and save still write after the epoch guard', async () => {
+  const h = adminHarness({ reply: (url, opts) => {
+    if (url.includes('/admin/api/status')) return { upstreamCount: 4, upstreamOnline: 3, idMappings: { mappingCount: 5, persistent: true }, upstream: [] };
+    if (url.includes('/admin/api/settings')) {
+      return opts && opts.method === 'PUT' ? { success: true } : { serverName: 'Live', adminUsername: 'admin', timeouts: { api: 20000 } };
+    }
+    return {};
+  } });
+  const vm = h.vm;
+  vm.isLoggedIn = true;
+
+  await vm.refreshDashboard(vm.refreshSignal());
+  assert.strictEqual(vm.stats.upstreamCount, 4, 'a normal refresh must still write stats');
+
+  await vm.refreshSettings(vm.refreshSignal());
+  assert.strictEqual(vm.settingsLoadState, 'loaded');
+  assert.strictEqual(vm.settings.serverName, 'Live');
+  vm.settings.serverName = 'Renamed';
+  await vm.saveSettings();
+  assert.strictEqual(vm.saveSuccess, true, 'a normal save must still report success');
+  assert.strictEqual(vm.settings.serverName, 'Renamed');
+  assert.strictEqual(h.context.localStorage.getItem('eio_admin_token'), 'admin-token', 'a plain save keeps the session');
+  for (const id of h.timers) clearTimeout(id);
+});
+
+test('a delayed failure cannot write error state into a closed session', async () => {
+  const h = adminHarness();
+  const vm = h.vm;
+  const calls = lateAdminFetch(h);
+  vm.isLoggedIn = true;
+  vm.settingsLoadedOnce = true;
+  vm.settingsLoadState = 'loaded';
+
+  const settingsPending = vm.refreshSettings(vm.refreshSignal());
+  const serversPending = vm.refreshServers(vm.refreshSignal());
+  assert.strictEqual(calls.length, 2, 'both refreshes issued their request');
+  vm.forceLogout();
+
+  const failed = {
+    ok: false, status: 500, headers: { get: () => null },
+    json: async () => ({ error: 'boom' }), text: async () => JSON.stringify({ error: 'boom' }),
+  };
+  calls[0].resolve(failed);
+  calls[1].resolve(failed);
+  await Promise.all([settingsPending, serversPending]);
+
+  assert.notStrictEqual(vm.settingsLoadState, 'error', 'a late failure marked the closed settings form as errored');
+  assert.strictEqual(vm.settingsError, '');
+  assert.strictEqual(vm.listErrors.upstream, '', 'a late failure wrote an error banner into the closed session');
+  assert.strictEqual(vm.upstreamList.length, 0);
+});
+
+test('a refresh issued in the new session after logout still writes', async () => {
+  const h = adminHarness({ reply: () => ({ upstreamCount: 6, upstreamOnline: 2, idMappings: { mappingCount: 1, persistent: true }, upstream: [] }) });
+  const vm = h.vm;
+  vm.isLoggedIn = true;
+  vm.forceLogout();
+  // The next administrator logs in: the guard compares against the new epoch,
+  // so a request issued after the switch must not be dropped as stale.
+  h.context.localStorage.setItem('eio_admin_token', 'next-admin-token');
+  await vm.refreshDashboard(vm.refreshSignal());
+  assert.strictEqual(vm.stats.upstreamCount, 6, 'the new session refresh was dropped as stale');
+});
+
 test('a 401 while downloading logs ends the session instead of a bare download error', async () => {
   const h = adminHarness({ reply: () => ({ __status: 401, __body: { error: 'unauthorized' } }) });
   const vm = h.vm;

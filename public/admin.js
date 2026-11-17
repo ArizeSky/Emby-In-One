@@ -4,6 +4,19 @@ const { createApp } = Vue;
 const activityModule = typeof EIOAdminActivity === 'undefined' ? null : EIOAdminActivity;
 // T3：主题管理的状态机/CAS/预览集中在 admin-theme.js（模板中也先于本文件加载）。
 const themeModule = typeof EIOAdminTheme === 'undefined' ? null : EIOAdminTheme;
+// 会话级状态的初值工厂：data() 与 clearSession() 共用同一份字面量，退出后才能
+// 精确回到“首次登录”的状态（尤其是 settings 里的口令字段），不会因为两处各写
+// 一份字面量而漂移。
+function emptyStats() {
+  return { upstreamCount: 0, upstreamOnline: 0, idMappings: { mappingCount: 0, persistent: true }, upstream: [] };
+}
+function emptySettings() {
+  return {
+    serverName: '', playbackMode: 'proxy', dualCache: false,
+    adminUsername: '', adminPassword: '', currentPassword: '',
+    timeouts: { api: 30000, global: 15000, login: 10000, healthCheck: 10000, healthInterval: 60000, searchGracePeriod: 3000, metadataGracePeriod: 3000, latestGracePeriod: 0 }
+  };
+}
 createApp({
   data() {
     return {
@@ -20,10 +33,13 @@ createApp({
         {id:'themes', name:'主题管理', icon:'palette'},
         {id:'logs', name:'运行日志', icon:'terminal'}
       ],
-      stats: { upstreamCount: 0, upstreamOnline: 0, idMappings: { mappingCount: 0, persistent: true }, upstream: [] },
+      stats: emptyStats(),
       upstreamList: [], proxyList: [],
-      settings: { serverName: '', playbackMode: 'proxy', dualCache: false, adminUsername: '', adminPassword: '', currentPassword: '', timeouts: { api: 30000, global: 15000, login: 10000, healthCheck: 10000, healthInterval: 60000, searchGracePeriod: 3000, metadataGracePeriod: 3000, latestGracePeriod: 0 } },
+      settings: emptySettings(),
       settingsLoadState: 'loading', settingsLoadedOnce: false, settingsError: '', settingsRequestID: 0,
+      // 会话 epoch：clearSession 递增它，在发起时捕获的异步处理器据此把迟到的
+      // 成功/失败响应一起丢弃（成功的旧 200 回写是 401 令牌校验挡不住的）。
+      sessionEpoch: 0,
       listErrors: { upstream: '', proxies: '', users: '', logs: '' },
       adminUsernameOriginal: '',   // 服务端当前的管理员用户名，用于判断这次保存是否真的改了用户名
       logs: [], isLoadingLogs: false, saveSuccess: false,
@@ -142,15 +158,34 @@ createApp({
       this.isLoggedIn = true; this.refresh(); this.refreshClientInfo();
     } catch(e) { this.loginError = '用户名或密码错误'; } },
     // 只做本地清理：退出登录、401 过期、改密后强制重登都汇到这里，保证下一次
-    // 会话拿不到上一个管理员的任何状态（列表、统计、客户端 UA/设备名、错误横幅）。
+    // 会话拿不到上一个管理员的任何状态（列表、统计、客户端 UA/设备名、错误横幅、
+    // 表单里的口令）。在途请求也要在这里统一失效：sessionEpoch 让早先发出的请求
+    // 在响应到达时被丢弃（成功与失败都丢），abortRefresh 复用刷新链路已有的
+    // AbortController 真正取消 fetch，settingsRequestID 让 settings 的迟到响应
+    // 一并作废。
     clearSession() {
+      this.sessionEpoch++;
+      this.abortRefresh();
+      this.settingsRequestID++;
       this.stopUAReconnectPoll(); this.closeActivity(); this.themeReset();
       this.uaRequestID++; this.uaLoadedOnce = false; this.uaLoading = false; this.uaError = ''; this.uaRecent = []; this.uaResident = []; this.uaServers = [];
-      this.upstreamList = []; this.proxyList = []; this.userList = []; this.logs = [];
-      this.stats = { upstreamCount: 0, upstreamOnline: 0, idMappings: { mappingCount: 0, persistent: true }, upstream: [] };
+      this.uaDetail = null; this.uaSaveDialog = null; this.uaReplaceDialog = null; this.uaAssignmentDialog = null;
+      this.uaPending = {}; this.aggregationPending = {};
+      this.upstreamList = []; this.proxyList = []; this.userList = []; this.logs = []; this.isLoadingLogs = false;
+      this.stats = emptyStats();
       this.clientInfo = null;
       this.listErrors = { upstream: '', proxies: '', users: '', logs: '' };
       this.userLibraryGroups = []; this.adminLibraryGroups = []; this.adminHomeError = '';
+      this.adminHomeOpen = false; this.libraryGroupsLoading = false;
+      // 表单态属于上一会话：留着口令或上次编辑的行，等于把它交给下一位管理员。
+      // 与账户无关的纯本地 UI 偏好（当前页、日志筛选、观看筛选）刻意保留。
+      this.settings = emptySettings();
+      this.settingsLoadState = 'loading'; this.settingsLoadedOnce = false; this.settingsError = ''; this.adminUsernameOriginal = '';
+      this.loginForm.pass = ''; // 登录框里只清口令；用户名是下次登录的便利预填
+      this.userForm = { username: '', password: '', enabled: true, allowedServers: [], maxParentalRating: 0, blockUnratedItems: false };
+      this.editUserId = null; this.showUserModal = false;
+      this.proxyForm = { name: '', url: '' }; this.proxyTestState = { loading: false, result: null }; this.showProxyModal = false;
+      this.serverForm = {}; this.showModal = false; this.editID = null; this.editIndex = null;
       this.isLoggedIn = false; this.saveSuccess = false; this.loginError = '';
       localStorage.removeItem('eio_admin_token');
     },
@@ -180,6 +215,8 @@ createApp({
     abortRefresh() { if (this._refreshAbort) { this._refreshAbort.abort(); this._refreshAbort = null; } },
     refreshSignal() { if (!this._refreshAbort) this._refreshAbort = new AbortController(); return this._refreshAbort.signal; },
     isAbort(e) { return e && e.name === 'AbortError'; },
+    // 会话已切换（退出/401/改密）：在途请求的响应无论成功还是失败都不得再写状态。
+    staleSession(epoch) { return epoch !== this.sessionEpoch; },
     refresh() {
       this.abortRefresh();
       const signal = this.refreshSignal();
@@ -192,25 +229,63 @@ createApp({
       if(this.currentPage === 'logs') this.refreshLogs(signal);
       if(this.currentPage === 'ua') this.refreshUAs(signal);
     },
-    async refreshDashboard(signal) { try { this.stats = await this.api('/admin/api/status', { signal }); } catch(e) { if (this.isAbort(e)) return; } this.refreshClientInfo(signal); this.$nextTick(()=>lucide.createIcons()); },
-    async refreshClientInfo(signal) { try { this.clientInfo = await this.api('/admin/api/client-info', { signal }); } catch(e) { if (this.isAbort(e)) return; } this.$nextTick(()=>lucide.createIcons()); },
-    async refreshServers(signal) { try { this.upstreamList = await this.api('/admin/api/upstream', { signal }); this.listErrors.upstream = ''; } catch(e) { if (this.isAbort(e)) return; this.listErrors.upstream = e.message || '加载服务器列表失败'; } try { await this.refreshProxies(signal); } catch(e) {} try { await this.refreshServerUAOptions(signal); } catch(e) {} this.$nextTick(()=>lucide.createIcons()); },
-    async refreshProxies(signal) { try { this.proxyList = await this.api('/admin/api/proxies', { signal }); this.listErrors.proxies = ''; } catch(e) { if (!this.isAbort(e)) this.listErrors.proxies = e.message || '加载代理列表失败'; } this.$nextTick(()=>lucide.createIcons()); },
+    async refreshDashboard(signal) {
+      const epoch = this.sessionEpoch;
+      try {
+        const stats = await this.api('/admin/api/status', { signal });
+        // 退出后迟到的旧 200 是 401 校验挡不住的：epoch 变了就丢弃，不写 stats。
+        if (this.staleSession(epoch)) return;
+        this.stats = stats;
+      } catch(e) { if (this.staleSession(epoch) || this.isAbort(e)) return; }
+      this.refreshClientInfo(signal);
+      this.$nextTick(()=>lucide.createIcons());
+    },
+    async refreshClientInfo(signal) {
+      const epoch = this.sessionEpoch;
+      try {
+        const info = await this.api('/admin/api/client-info', { signal });
+        if (this.staleSession(epoch)) return;
+        this.clientInfo = info;
+      } catch(e) { if (this.staleSession(epoch) || this.isAbort(e)) return; }
+      this.$nextTick(()=>lucide.createIcons());
+    },
+    async refreshServers(signal) {
+      const epoch = this.sessionEpoch;
+      try {
+        const list = await this.api('/admin/api/upstream', { signal });
+        if (this.staleSession(epoch)) return;
+        this.upstreamList = list; this.listErrors.upstream = '';
+      } catch(e) { if (this.staleSession(epoch) || this.isAbort(e)) return; this.listErrors.upstream = e.message || '加载服务器列表失败'; }
+      try { await this.refreshProxies(signal); } catch(e) {}
+      try { await this.refreshServerUAOptions(signal); } catch(e) {}
+      if (this.staleSession(epoch)) return;
+      this.$nextTick(()=>lucide.createIcons());
+    },
+    async refreshProxies(signal) {
+      const epoch = this.sessionEpoch;
+      try {
+        const list = await this.api('/admin/api/proxies', { signal });
+        if (this.staleSession(epoch)) return;
+        this.proxyList = list; this.listErrors.proxies = '';
+      } catch(e) { if (!this.isAbort(e) && !this.staleSession(epoch)) this.listErrors.proxies = e.message || '加载代理列表失败'; }
+      this.$nextTick(()=>lucide.createIcons());
+    },
     async refreshSettings(signal) {
       const requestID = ++this.settingsRequestID;
+      const epoch = this.sessionEpoch;
       this.settingsLoadState = 'loading';
       this.settingsError = '';
       this.saveSuccess = false;
       try {
         const s = await this.api('/admin/api/settings', { signal });
-        if (requestID !== this.settingsRequestID) return;
+        if (requestID !== this.settingsRequestID || this.staleSession(epoch)) return;
         if (!s || typeof s !== 'object' || Array.isArray(s)) throw new Error('设置响应格式无效');
         this.settings = { ...this.settings, ...s, adminPassword: '', currentPassword: '', timeouts: s.timeouts || this.settings.timeouts, dualCache: s.dualCache === true };
         this.adminUsernameOriginal = s.adminUsername || '';
         this.settingsLoadedOnce = true;
         this.settingsLoadState = 'loaded';
       } catch(e) {
-        if (requestID !== this.settingsRequestID || this.isAbort(e)) return;
+        if (requestID !== this.settingsRequestID || this.staleSession(epoch) || this.isAbort(e)) return;
         this.settingsLoadState = 'error';
         this.settingsError = e.message || '加载设置失败';
       }
@@ -233,8 +308,11 @@ createApp({
       const passwordChanged = !!this.settings.adminPassword;
       if ((usernameChanged || passwordChanged) && !this.settings.currentPassword) { alert('修改管理员用户名或密码时，必须输入当前密码'); return; }
       if (passwordChanged && (this.settings.adminPassword.length < 8 || this.settings.adminPassword.length > 128)) { alert('密码长度必须介于 8 和 128 之间'); return; }
+      const epoch = this.sessionEpoch;
       try {
         const res = await this.api('/admin/api/settings', { method:'PUT', body:JSON.stringify(this.settingsPayload()) });
+        // 保存途中退出/被踢：迟到的成功响应既不能写表单，也不能弹“保存成功”。
+        if (this.staleSession(epoch)) return;
         this.adminUsernameOriginal = this.settings.adminUsername || this.adminUsernameOriginal;
         this.settings.adminPassword = ''; this.settings.currentPassword = '';
         // 改密会吊销包括本次会话在内的全部令牌，下一个请求必然 401：保存成功
@@ -242,9 +320,27 @@ createApp({
         if (passwordChanged) { this.forceLogout('密码已修改，请使用新密码重新登录'); return; }
         this.saveSuccess = true;
         setTimeout(()=>this.saveSuccess=false,3000);
-      } catch(e) { alert('保存失败：' + (e.message || '未知错误')); }
+      } catch(e) {
+        if (this.staleSession(epoch)) return; // 会话已结束（含 401 已提示过期），不再二次报错
+        alert('保存失败：' + (e.message || '未知错误'));
+      }
     },
-    async refreshLogs(signal) { this.isLoadingLogs = true; try { this.logs = await this.api('/admin/api/logs?limit=500', { signal }); this.listErrors.logs = ''; this.$nextTick(() => { const b=this.$refs.logBox; if(b) b.scrollTop=b.scrollHeight; lucide.createIcons(); }); } catch(e) { if (!this.isAbort(e)) this.listErrors.logs = e.message || '加载日志失败'; } finally { this.isLoadingLogs=false; } },
+    async refreshLogs(signal) {
+      const epoch = this.sessionEpoch;
+      this.isLoadingLogs = true;
+      try {
+        const logs = await this.api('/admin/api/logs?limit=500', { signal });
+        if (this.staleSession(epoch)) return;
+        this.logs = logs; this.listErrors.logs = '';
+        this.$nextTick(() => { const b=this.$refs.logBox; if(b) b.scrollTop=b.scrollHeight; lucide.createIcons(); });
+      } catch(e) {
+        if (this.staleSession(epoch) || this.isAbort(e)) return;
+        this.listErrors.logs = e.message || '加载日志失败';
+      } finally {
+        // 旧会话的 finally 不再拥有 loading：新会话可能已经开始自己的加载。
+        if (!this.staleSession(epoch)) this.isLoadingLogs = false;
+      }
+    },
     async downloadLogs() {
       // 走 api() 才能复用 401 登出与统一错误处理；raw 只取响应体，不按 JSON 解析。
       let res;
@@ -372,12 +468,14 @@ createApp({
       const id = s.id;
       if (!id || this.aggregationPending[id]) return;
       const enabled = s.aggregationEnabled === false;
+      const epoch = this.sessionEpoch;
       this.aggregationPending[id] = true;
       try {
         const result = await this.api(
           '/admin/api/upstream/' + encodeURIComponent(id) + '/aggregation',
           { method: 'PATCH', body: JSON.stringify({ aggregationEnabled: enabled }) }
         );
+        if (this.staleSession(epoch)) return;
         this.abortRefresh();
         this.upstreamList = this.upstreamList.map(row => row.id === id
           ? { ...row, aggregationEnabled: result.aggregationEnabled } : row);
@@ -386,10 +484,10 @@ createApp({
         if (this.currentPage === 'servers') await this.refreshServers(this.refreshSignal());
         if (this.currentPage === 'dashboard') await this.refreshDashboard(this.refreshSignal());
       } catch (e) {
+        if (this.staleSession(epoch)) return;
         alert('聚合设置失败：' + (e.message || '未知错误'));
       } finally {
-        delete this.aggregationPending[id];
-        this.$nextTick(() => lucide.createIcons());
+        if (!this.staleSession(epoch)) { delete this.aggregationPending[id]; this.$nextTick(() => lucide.createIcons()); }
       }
     },
     openAddProxy() { this.proxyForm = { name:'', url:'' }; this.proxyTestState = { loading: false, result: null }; this.showProxyModal = true; },
@@ -431,7 +529,20 @@ createApp({
     },
     async saveProxy() { try { await this.api('/admin/api/proxies', { method:'POST', body:JSON.stringify(this.proxyForm) }); this.showProxyModal = false; await this.refreshProxies(); } catch(e) { alert('添加失败：' + (e.message || '未知错误')); } },
     async deleteProxy(id) { if(!confirm('删除代理？')) return; try { await this.api('/admin/api/proxies/'+id, { method:'DELETE' }); await this.refreshProxies(); } catch(e) { alert('删除失败：' + (e.message || '未知错误')); } },
-    async refreshUsers(signal) { try { this.userList = await this.api('/admin/api/users', { signal }); this.listErrors.users = ''; } catch(e) { if (this.isAbort(e)) return; this.listErrors.users = e.message || '加载用户列表失败'; } try { this.upstreamList = await this.api('/admin/api/upstream', { signal }); this.listErrors.upstream = ''; } catch(e) { if (this.isAbort(e)) return; this.listErrors.upstream = e.message || '加载服务器列表失败'; } this.$nextTick(()=>lucide.createIcons()); },
+    async refreshUsers(signal) {
+      const epoch = this.sessionEpoch;
+      try {
+        const users = await this.api('/admin/api/users', { signal });
+        if (this.staleSession(epoch)) return;
+        this.userList = users; this.listErrors.users = '';
+      } catch(e) { if (this.staleSession(epoch) || this.isAbort(e)) return; this.listErrors.users = e.message || '加载用户列表失败'; }
+      try {
+        const list = await this.api('/admin/api/upstream', { signal });
+        if (this.staleSession(epoch)) return;
+        this.upstreamList = list; this.listErrors.upstream = '';
+      } catch(e) { if (this.staleSession(epoch) || this.isAbort(e)) return; this.listErrors.upstream = e.message || '加载服务器列表失败'; }
+      this.$nextTick(()=>lucide.createIcons());
+    },
     openAddUser() { this.editUserId = null; this.userForm = { username:'', password:'', enabled:true, allowedServers:[], maxParentalRating:0, blockUnratedItems:false }; this.userLibraryGroups = []; this.showUserModal = true; this.$nextTick(()=>lucide.createIcons()); },
     editUser(u) {
       this.editUserId = u.id;
@@ -494,14 +605,17 @@ createApp({
     },
     async fetchLibraryGroup(g, refresh) {
       if (g.loading) return;
+      const epoch = this.sessionEpoch;
       g.loading = true; g.error = '';
       try {
         const libraries = await this.api('/admin/api/upstream/' + g.serverId + '/libraries' + (refresh ? '?refresh=1' : ''));
+        if (this.staleSession(epoch)) return;
         g.libraries = libraries || [];
         g.online = true;
         g.loaded = true;
         g.hiddenIds = g.hiddenIds.filter(id => g.libraries.some(l => l.id === id));
       } catch (e) {
+        if (this.staleSession(epoch)) return;
         g.online = false;
         g.error = (e && e.message) ? e.message : '加载失败';
       } finally {
@@ -521,55 +635,61 @@ createApp({
       return payload;
     },
     async openAdminHome() {
+      const epoch = this.sessionEpoch;
       this.adminHomeOpen = true;
       this.adminLibraryGroups = [];
       this.adminHomeError = '';
       this.libraryGroupsLoading = true;
       try {
         const hidden = (await this.api('/admin/api/home-libraries')).hidden || {};
+        if (this.staleSession(epoch)) return;
         this.adminLibraryGroups = this.buildLibraryGroupSkeletons(this.upstreamList, hidden);
       } catch (e) {
+        if (this.staleSession(epoch)) return;
         // 失败必须是一个明确的错误状态，不能渲染成“暂无已配置的上游服务器”。
         this.adminHomeError = e && e.message ? e.message : '未知错误';
         alert('加载上游库失败：' + this.adminHomeError);
       } finally {
-        this.libraryGroupsLoading = false;
-        this.$nextTick(()=>lucide.createIcons());
+        if (!this.staleSession(epoch)) { this.libraryGroupsLoading = false; this.$nextTick(()=>lucide.createIcons()); }
       }
     },
     async saveAdminHome() {
       // 空列表可能只是加载失败：此时保存会用空 payload 抹掉已存的隐藏项。
       if (this.adminHomeError) { alert('上游库列表加载失败，请重试后再保存'); return; }
+      const epoch = this.sessionEpoch;
       try {
         await this.api('/admin/api/home-libraries', { method:'PUT', body:JSON.stringify({ hidden: this.groupHiddenPayload(this.adminLibraryGroups) }) });
+        if (this.staleSession(epoch)) return;
         this.adminHomeOpen = false;
-      } catch(e) { alert('保存失败：' + (e.message || '未知错误')); }
+      } catch(e) { if (!this.staleSession(epoch)) alert('保存失败：' + (e.message || '未知错误')); }
     },
     async toggleUser(u) { try { const enabled = !u.enabled; await this.api('/admin/api/users/' + u.id, { method:'PUT', body:JSON.stringify({enabled}) }); await this.refreshUsers(); } catch(e) { alert('操作失败：' + (e.message || '未知错误')); } },
     async deleteUser(id) { if(!confirm('删除用户？该操作不可撤销。')) return; try { await this.api('/admin/api/users/' + id, { method:'DELETE' }); await this.refreshUsers(); } catch(e) { alert('删除失败：' + (e.message || '未知错误')); } },
     async refreshServerUAOptions(signal) {
       const gen = this.uaRequestID;
+      const epoch = this.sessionEpoch;
       const token = localStorage.getItem('eio_admin_token');
       try {
         const ua = await this.api('/admin/api/ua', { signal });
         // 选项预取不设置 uaLoadedOnce；旧账号、已离开页面或已被 refreshUAs 超越的结果不得回填。
-        if (gen !== this.uaRequestID || (signal && signal.aborted)) return;
+        if (gen !== this.uaRequestID || this.staleSession(epoch) || (signal && signal.aborted)) return;
         if (localStorage.getItem('eio_admin_token') !== token) return;
         this.uaResident = ua.resident || []; this.uaServers = ua.servers || [];
       } catch(e) {}
     },
     async refreshUAs(signal) {
       const gen = ++this.uaRequestID;
+      const epoch = this.sessionEpoch;
       const token = localStorage.getItem('eio_admin_token');
       this.uaLoading = true; this.uaError = '';
       try {
         const data = await this.api('/admin/api/ua', { signal });
-        if (gen !== this.uaRequestID || (signal && signal.aborted)) return;
+        if (gen !== this.uaRequestID || this.staleSession(epoch) || (signal && signal.aborted)) return;
         if (localStorage.getItem('eio_admin_token') !== token) return;
         this.uaRecent = data.recent || []; this.uaResident = data.resident || []; this.uaServers = data.servers || [];
         this.uaLoadedOnce = true; this.uaError = '';
       } catch(e) {
-        if (gen !== this.uaRequestID || (signal && signal.aborted) || this.isAbort(e)) return;
+        if (gen !== this.uaRequestID || this.staleSession(epoch) || (signal && signal.aborted) || this.isAbort(e)) return;
         if (localStorage.getItem('eio_admin_token') !== token) return;
         this.uaError = e.message || '加载失败';
         // 首次加载失败不能伪装成“没有数据”；已加载过的列表在刷新失败时保持原样。
@@ -577,7 +697,7 @@ createApp({
       } finally {
         // 旧请求被 abort 后已经离开过 UA 页（可能又快速回来，watch 已同步
         // 设置 uaLoading = true）：它不再拥有 UI 状态，不能清掉新页面的 loading。
-        if (gen === this.uaRequestID && !(signal && signal.aborted)
+        if (gen === this.uaRequestID && !this.staleSession(epoch) && !(signal && signal.aborted)
             && localStorage.getItem('eio_admin_token') === token) {
           this.uaLoading = false;
           this.$nextTick(()=>lucide.createIcons());
@@ -659,7 +779,12 @@ createApp({
       const deadline = Date.now() + 30000;
       this._uaPollTimer = setInterval(async () => {
         if (!this.isLoggedIn || Date.now() >= deadline) { this.stopUAReconnectPoll(); return; }
-        try { this.upstreamList = await this.api('/admin/api/upstream'); this.$nextTick(() => lucide.createIcons()); } catch (e) { /* 轮询失败不弹窗，下一轮重试 */ }
+        const epoch = this.sessionEpoch;
+        try {
+          const list = await this.api('/admin/api/upstream');
+          if (this.staleSession(epoch)) return; // 轮询途中退出：结果不写列表
+          this.upstreamList = list; this.$nextTick(() => lucide.createIcons());
+        } catch (e) { /* 轮询失败不弹窗，下一轮重试 */ }
       }, 2000);
     },
     stopUAReconnectPoll() { if (this._uaPollTimer) { clearInterval(this._uaPollTimer); this._uaPollTimer = null; } },
