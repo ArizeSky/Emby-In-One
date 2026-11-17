@@ -163,6 +163,31 @@ func (db *sqliteDB) writeParams(query string, args ...any) error {
 	})
 }
 
+// changes reports how many rows the most recent statement on this handle
+// modified. Callers must already hold the connection lock (withWriteLock or
+// withWriteTx), so no other store's statement can move the counter in between.
+// It is how an INSERT OR IGNORE tells an insert from an ignored conflict.
+func (db *sqliteDB) changes() int {
+	if db == nil || db.ptr == nil {
+		return 0
+	}
+	return int(C.sqlite3_changes(db.ptr))
+}
+
+// writeStatements runs the autocommit statements of one deferred row under the
+// connection write lock and reports the group once as a commit. It is only used
+// for a single row: N autocommit statements cost N commits, so a multi-row group
+// goes through withWriteTx instead. The group is normally the one INSERT; a
+// second statement only appears when an existing row must be realigned, and the
+// observer still counts the group as the one commit the caller paid for.
+func (db *sqliteDB) writeStatements(fn func() error) error {
+	if err := db.withWriteLock(fn); err != nil {
+		return err
+	}
+	db.noteCommit(false)
+	return nil
+}
+
 func closeSQLite(db *sqliteDB) error {
 	if db == nil || db.ptr == nil {
 		return nil
@@ -257,19 +282,6 @@ func (stmt *sqliteStmt) bindAll(args ...any) error {
 		default:
 			return fmt.Errorf("unsupported sqlite bind type %T", arg)
 		}
-	}
-	return nil
-}
-
-// reset rewinds a completed statement so it can be re-bound and re-stepped.
-// That is how a batch writes N rows of one table after a single prepare: the
-// bindings are all positional parameters, so the next bindAll overwrites them.
-func (stmt *sqliteStmt) reset() error {
-	if stmt == nil || stmt.ptr == nil {
-		return errSQLiteClosed
-	}
-	if rc := C.sqlite3_reset(stmt.ptr); rc != 0 {
-		return fmt.Errorf("sqlite reset: %d", int(rc))
 	}
 	return nil
 }

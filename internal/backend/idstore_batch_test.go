@@ -3,6 +3,7 @@ package backend
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -243,6 +244,217 @@ func TestVirtualIDBatchReportsPersistFailure(t *testing.T) {
 	}
 	if logged := strings.Join(messages, "\n"); !strings.Contains(logged, "idstore: persist mapping") {
 		t.Fatalf("durability loss was not reported; log = %s", logged)
+	}
+}
+
+// TestVirtualIDBatchResolverPersistsUncommittedID is the P1 regression for
+// cross-request exposure: batch A mints the mapping of shared-film@server-a and has
+// not committed yet, and a second request rewrites the same (original, server) pair
+// through the real response rewriter. That second response carries the shared
+// virtual ID, so it must be durable on its own instead of depending on A's pending
+// commit.
+func TestVirtualIDBatchResolverPersistsUncommittedID(t *testing.T) {
+	dir := t.TempDir()
+	store := openIDStoreAt(t, dir)
+
+	pending := store.beginWriteBatch()
+	virtualID := pending.GetOrCreateVirtualID("shared-film", "server-a")
+	if got := countIDMappingRows(t, store); got != 0 {
+		t.Fatalf("id_mappings rows = %d before the owning batch committed, want 0: the fixture must expose the uncommitted window", got)
+	}
+
+	payload := map[string]any{"Id": "shared-film"}
+	rewriteResponseIDs(payload, "server-a", store, "proxy-server", "proxy-user")
+	if got := payload["Id"]; got != virtualID {
+		t.Fatalf("second response Id = %v, want the shared mapping %q", got, virtualID)
+	}
+	if got := countIDMappingRows(t, store); got != 1 {
+		t.Fatalf("id_mappings rows = %d after the second response committed, want 1: its ID must not depend on another request's pending commit", got)
+	}
+	pending.commit()
+	if got := countIDMappingRows(t, store); got != 1 {
+		t.Fatalf("id_mappings rows = %d after the owning batch committed too, want 1 (the primary row is idempotent)", got)
+	}
+
+	_ = store.Close()
+	reopened := openIDStoreAt(t, dir)
+	resolved := reopened.ResolveVirtualID(virtualID)
+	if resolved == nil || resolved.OriginalID != "shared-film" || resolved.ServerID != "server-a" {
+		t.Fatalf("resolved after reopen = %+v, want shared-film@server-a", resolved)
+	}
+}
+
+// TestVirtualIDUnbatchedResolvePersistsUncommittedID covers the other independent
+// path: a caller with no batch of its own resolves the pair while another batch
+// still holds the mint. It has nothing to defer to, so it has to write the primary
+// row before it returns.
+func TestVirtualIDUnbatchedResolvePersistsUncommittedID(t *testing.T) {
+	dir := t.TempDir()
+	store := openIDStoreAt(t, dir)
+
+	pending := store.beginWriteBatch()
+	virtualID := pending.GetOrCreateVirtualID("shared-film", "server-a")
+	if got := store.GetOrCreateVirtualID("shared-film", "server-a"); got != virtualID {
+		t.Fatalf("unbatched resolve = %q, want the shared mapping %q", got, virtualID)
+	}
+	if got := countIDMappingRows(t, store); got != 1 {
+		t.Fatalf("id_mappings rows = %d, want 1: an unbatched caller must persist the mapping before returning", got)
+	}
+	pending.commit()
+
+	_ = store.Close()
+	reopened := openIDStoreAt(t, dir)
+	if got := reopened.ResolveVirtualID(virtualID); got == nil || got.ServerID != "server-a" {
+		t.Fatalf("resolved after reopen = %+v, want server-a", got)
+	}
+}
+
+// TestVirtualIDBatchRemovePromotesSurvivingInstanceDurably is the P1 regression for
+// the real removal order: a page mints film-a@server-a in its batch, links
+// film-b@server-b as an additional instance, and the server is removed before the
+// batch commits. The promotion then exists only in memory, so the commit has to
+// serialize the live entry instead of the row recorded at mint time.
+func TestVirtualIDBatchRemovePromotesSurvivingInstanceDurably(t *testing.T) {
+	dir := t.TempDir()
+	store := openIDStoreAt(t, dir)
+
+	batch := store.beginWriteBatch()
+	virtualID := batch.GetOrCreateVirtualID("film-a", "server-a")
+	batch.AssociateAdditionalInstance(virtualID, "film-b", "server-b")
+	if err := store.RemoveByServerID("server-a"); err != nil {
+		t.Fatalf("RemoveByServerID(server-a): %v", err)
+	}
+	batch.commit()
+
+	resolved := store.ResolveVirtualID(virtualID)
+	if resolved == nil || resolved.OriginalID != "film-b" || resolved.ServerID != "server-b" || len(resolved.OtherInstances) != 0 {
+		t.Fatalf("surviving identity in memory = %+v, want film-b@server-b as the only instance", resolved)
+	}
+	if got := countIDMappingRows(t, store); got != 1 {
+		t.Fatalf("id_mappings rows = %d, want 1 primary row for the surviving instance", got)
+	}
+
+	_ = store.Close()
+	reopened := openIDStoreAt(t, dir)
+	resolved = reopened.ResolveVirtualID(virtualID)
+	if resolved == nil || resolved.OriginalID != "film-b" || resolved.ServerID != "server-b" {
+		t.Fatalf("surviving virtual identity after reopen = %+v, want film-b@server-b: the pending primary was dropped and the promotion only lived in memory", resolved)
+	}
+	if len(resolved.OtherInstances) != 0 {
+		t.Fatalf("reopened identity still lists the promoted copy as an additional instance: %+v", resolved.OtherInstances)
+	}
+	if got := reopened.ResolveByOriginalID("film-a"); got != nil {
+		t.Fatalf("removed upstream identity came back after reopen: %+v", got)
+	}
+}
+
+// TestVirtualIDBatchDoesNotOverwritePromotedPrimary keeps two open batches of the
+// same identity from fighting over the durable primary: both recorded a row for
+// film-a@server-a, the live state is film-b@server-b, and neither commit may put
+// the superseded primary back.
+func TestVirtualIDBatchDoesNotOverwritePromotedPrimary(t *testing.T) {
+	dir := t.TempDir()
+	store := openIDStoreAt(t, dir)
+
+	minting := store.beginWriteBatch()
+	virtualID := minting.GetOrCreateVirtualID("film-a", "server-a")
+	minting.AssociateAdditionalInstance(virtualID, "film-b", "server-b")
+	resolving := store.beginWriteBatch()
+	if got := resolving.GetOrCreateVirtualID("film-a", "server-a"); got != virtualID {
+		t.Fatalf("second batch minted %q, want the shared mapping %q", got, virtualID)
+	}
+	if err := store.RemoveByServerID("server-a"); err != nil {
+		t.Fatalf("RemoveByServerID(server-a): %v", err)
+	}
+	resolving.commit()
+	minting.commit()
+
+	if resolved := store.ResolveVirtualID(virtualID); resolved == nil || resolved.ServerID != "server-b" {
+		t.Fatalf("surviving identity in memory = %+v, want film-b@server-b", resolved)
+	}
+	if got := countIDMappingRows(t, store); got != 1 {
+		t.Fatalf("id_mappings rows = %d, want 1", got)
+	}
+
+	_ = store.Close()
+	reopened := openIDStoreAt(t, dir)
+	resolved := reopened.ResolveVirtualID(virtualID)
+	if resolved == nil || resolved.OriginalID != "film-b" || resolved.ServerID != "server-b" {
+		t.Fatalf("reopened primary = %+v, want film-b@server-b: a batch replayed its mint-time row over the promoted primary", resolved)
+	}
+	if got := reopened.ResolveByOriginalID("film-a"); got != nil {
+		t.Fatalf("superseded primary film-a@server-a is durable again: %+v", got)
+	}
+}
+
+// TestVirtualIDBatchPersistsAdditionalInstances keeps the ordinary batched
+// association durable: the merge path links a second copy inside its batch, and
+// both rows must exist again after a reopen.
+func TestVirtualIDBatchPersistsAdditionalInstances(t *testing.T) {
+	dir := t.TempDir()
+	store := openIDStoreAt(t, dir)
+
+	batch := store.beginWriteBatch()
+	virtualID := batch.GetOrCreateVirtualID("film-a", "server-a")
+	batch.AssociateAdditionalInstance(virtualID, "film-b", "server-b")
+	batch.commit()
+
+	_ = store.Close()
+	reopened := openIDStoreAt(t, dir)
+	resolved := reopened.ResolveVirtualID(virtualID)
+	if resolved == nil || resolved.OriginalID != "film-a" || resolved.ServerID != "server-a" {
+		t.Fatalf("primary after reopen = %+v, want film-a@server-a", resolved)
+	}
+	if len(resolved.OtherInstances) != 1 || resolved.OtherInstances[0].OriginalID != "film-b" || resolved.OtherInstances[0].ServerID != "server-b" {
+		t.Fatalf("additional instances after reopen = %+v, want film-b@server-b", resolved.OtherInstances)
+	}
+	// The linked copy resolves to the same virtual identity, whose primary stays
+	// film-a@server-a; the additional row is what makes the pair known again.
+	if got := reopened.ResolveByOriginalID("film-b"); got == nil || got.OriginalID != "film-a" || got.ServerID != "server-a" {
+		t.Fatalf("linked copy does not resolve to the shared identity after reopen: %+v", got)
+	}
+}
+
+// TestVirtualIDConcurrentResolversPersistOneMapping exercises the concurrent half
+// of the durability contract: batches and unbatched callers racing for the same
+// (original, server) pair must still end with exactly one durable row describing
+// the live mapping, because every committer serializes the row from the live entry
+// and INSERT OR IGNORE keeps the write idempotent.
+func TestVirtualIDConcurrentResolversPersistOneMapping(t *testing.T) {
+	dir := t.TempDir()
+	store := openIDStoreAt(t, dir)
+
+	const workers = 8
+	ids := make([]string, workers)
+	var wait sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wait.Add(1)
+		go func(index int) {
+			defer wait.Done()
+			if index%2 == 0 {
+				batch := store.beginWriteBatch()
+				ids[index] = batch.GetOrCreateVirtualID("concurrent-film", "server-a")
+				batch.commit()
+				return
+			}
+			ids[index] = store.GetOrCreateVirtualID("concurrent-film", "server-a")
+		}(i)
+	}
+	wait.Wait()
+
+	for i, id := range ids {
+		if id == "" || id != ids[0] {
+			t.Fatalf("worker %d got %q, want the shared mapping %q", i, id, ids[0])
+		}
+	}
+	if got := countIDMappingRows(t, store); got != 1 {
+		t.Fatalf("id_mappings rows = %d, want 1 for one (original, server) pair", got)
+	}
+
+	_ = store.Close()
+	reopened := openIDStoreAt(t, dir)
+	if got := reopened.ResolveVirtualID(ids[0]); got == nil || got.OriginalID != "concurrent-film" || got.ServerID != "server-a" {
+		t.Fatalf("resolved after reopen = %+v, want concurrent-film@server-a", got)
 	}
 }
 
