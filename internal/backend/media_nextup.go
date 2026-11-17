@@ -79,6 +79,13 @@ func (a *App) handleShowsNextUp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	results, incomplete := a.fetchItemsAcrossUpstreams(r.Context(), reqCtx, "/Shows/NextUp", query, nil)
+	// NextUp rows from several servers are merged below, so the parent-series
+	// identity has to be complete before any episode signature is computed
+	// (design §3.1). The merge inside the writer still decides visibility.
+	seriesResolution := a.ensureEpisodeSeriesIdentities(r.Context(), reqCtx, results, requestCatalogBudget(reqCtx))
+	if !seriesResolution.ParentFactsComplete {
+		incomplete = true
+	}
 	a.writeMergedParentalResponse(w, r, results, incomplete)
 }
 
