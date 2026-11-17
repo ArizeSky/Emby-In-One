@@ -10,8 +10,9 @@ import "testing"
 // silently bypassed until the next PlaybackInfo. The release has to restore the
 // pre-takeover state instead — restoring only Reserved would not be enough,
 // because the takeover also bumped Version and replacing the item, so A's claim
-// (ClaimVersion) would stay frozen and its local progress would still be
-// dropped.
+// (ClaimVersion) would stay frozen and its Progress events would keep being
+// rejected by the slot rules. (Whether such an event still writes the item's
+// local progress is the separate progress-owner question, B-1.)
 func TestPlaybackLimiterTakeoverReleaseRestoresPlayingUnit(t *testing.T) {
 	l := NewPlaybackLimiter()
 	key := streamKey{UserID: "u", ServerID: "s"}
@@ -22,7 +23,7 @@ func TestPlaybackLimiterTakeoverReleaseRestoresPlayingUnit(t *testing.T) {
 		t.Fatal("device A reservation rejected")
 	}
 	l.BindReservationPlaySession(first, owner.PlaySessionID)
-	if verdict := l.ClaimStarted("u", "s", "item-a", owner); !verdict.Accepted || !verdict.LocalProgress {
+	if verdict := l.ClaimStarted("u", "s", "item-a", owner); !verdict.Accepted || verdict.LocalProgress {
 		t.Fatalf("device A could not claim its unit: %#v", verdict)
 	}
 	entry := l.streams[key]
@@ -66,7 +67,7 @@ func TestPlaybackLimiterTakeoverReleaseRestoresPlayingUnit(t *testing.T) {
 		t.Fatalf("restored claim = %#v, want device A's identity", restored.Claim)
 	}
 	verdict := l.TouchProgress("u", "s", "item-a", owner)
-	if !verdict.Tracked || !verdict.Accepted || !verdict.LocalProgress {
+	if !verdict.Tracked || !verdict.Accepted || verdict.LocalProgress {
 		t.Fatalf("device A's progress was rejected after the restore: %#v", verdict)
 	}
 	// (c) the fields the takeover replaced are back at their previous values.
@@ -127,7 +128,7 @@ func TestPlaybackLimiterConsecutiveFailedTakeoversRestoreOriginalOwner(t *testin
 		t.Fatal("device A reservation rejected")
 	}
 	l.BindReservationPlaySession(first, owner.PlaySessionID)
-	if verdict := l.ClaimStarted("u", "s", "item-a", owner); !verdict.Accepted || !verdict.LocalProgress {
+	if verdict := l.ClaimStarted("u", "s", "item-a", owner); !verdict.Accepted || verdict.LocalProgress {
 		t.Fatalf("device A could not claim its unit: %#v", verdict)
 	}
 	playing := *l.streams[key]
@@ -172,7 +173,7 @@ func TestPlaybackLimiterConsecutiveFailedTakeoversRestoreOriginalOwner(t *testin
 		t.Fatalf("CountForServer = %d after the failed takeovers, want 1", got)
 	}
 	verdict := l.TouchProgress("u", "s", "item-a", owner)
-	if !verdict.Tracked || !verdict.Accepted || !verdict.LocalProgress {
+	if !verdict.Tracked || !verdict.Accepted || verdict.LocalProgress {
 		t.Fatalf("device A's progress was rejected after the failed takeovers: %#v", verdict)
 	}
 
@@ -216,7 +217,7 @@ func TestPlaybackLimiterSuccessfulTakeoverSurvivesLateFailedRelease(t *testing.T
 		t.Fatal("device C takeover rejected")
 	}
 	l.BindReservationPlaySession(takeoverC, ownerC.PlaySessionID)
-	if verdict := l.ClaimStarted("u", "s", "item-c", ownerC); !verdict.Accepted || !verdict.LocalProgress {
+	if verdict := l.ClaimStarted("u", "s", "item-c", ownerC); !verdict.Accepted || verdict.LocalProgress {
 		t.Fatalf("device C could not claim the unit it reserved: %#v", verdict)
 	}
 
@@ -234,7 +235,7 @@ func TestPlaybackLimiterSuccessfulTakeoverSurvivesLateFailedRelease(t *testing.T
 	if got := l.CountForServer("s"); got != 1 {
 		t.Fatalf("CountForServer = %d, want 1", got)
 	}
-	if verdict := l.TouchProgress("u", "s", "item-c", ownerC); !verdict.Accepted || !verdict.LocalProgress {
+	if verdict := l.TouchProgress("u", "s", "item-c", ownerC); !verdict.Accepted || verdict.LocalProgress {
 		t.Fatalf("device C's progress was rejected after the late failed release: %#v", verdict)
 	}
 	// Device A's superseded claim stays frozen: it must not write local state.
@@ -343,7 +344,7 @@ func TestPlaybackLimiterOlderReservationCannotReleaseRestoredUnit(t *testing.T) 
 	if got := l.CountForServer("s"); got != 1 {
 		t.Fatalf("CountForServer = %d after the stale release, want 1", got)
 	}
-	if verdict := l.TouchProgress("u", "s", "item-a", owner); !verdict.Accepted || !verdict.LocalProgress {
+	if verdict := l.TouchProgress("u", "s", "item-a", owner); !verdict.Accepted || verdict.LocalProgress {
 		t.Fatalf("the playing attempt lost its live claim: %#v", verdict)
 	}
 }

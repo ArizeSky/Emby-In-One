@@ -45,9 +45,11 @@ type App struct {
 	StreamResources      *streamResourceStore
 	PlaybackIdentities   *playbackIdentityStore
 	PlaybackCapabilities *playbackCapabilityStore
-	// sessionEvents tracks which playback session is live for (user, item), so
-	// a late event from a superseded session cannot overwrite newer watch
-	// state. Nil in minimal test apps: all methods are nil-safe.
+	// sessionEvents is the per-item local progress-owner registry (B-1): it
+	// decides which playback attempt may write the watch state of one item,
+	// independently of the concurrency-slot owner. The field name is historical
+	// and its type is the tracker (progress_owner.go). Nil in minimal test apps:
+	// all methods are nil-safe and keep the receive-order behaviour.
 	sessionEvents  *sessionEventTracker
 	loginLimiter   loginRateLimiter
 	noticeThrottle noticeThrottle

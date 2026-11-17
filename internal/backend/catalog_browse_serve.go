@@ -1,0 +1,109 @@
+package backend
+
+import (
+	"net/http"
+	"net/url"
+)
+
+// catalogBrowseBuild collects one listing from the upstreams and returns the
+// merged, parental-filtered, locally filtered and sorted member set together
+// with the existing incomplete flag. It is only called when a new round has to
+// be built; a page of an existing round never rebuilds anything.
+//
+// When the build cannot produce a member set at all it must have written its
+// own error response and return ok=false, so a failed build is never published
+// as an empty round.
+type catalogBrowseBuild func() (items []map[string]any, incomplete bool, ok bool)
+
+// catalogBrowseListing is one paged listing request.
+type catalogBrowseListing struct {
+	// Path identifies the route in the query digest (e.g. "/Users/{user}/Items").
+	Path string
+	// Query is the request query with the round id already removed.
+	Query url.Values
+	// RoundID is the id the client sent, if any.
+	RoundID string
+	// Build is the fresh-round collector.
+	Build catalogBrowseBuild
+}
+
+// serveCatalogBrowseListing answers one page of a frozen browse round.
+//
+// It returns true when the response has been written (including every
+// catalog-browse error), and false when the caller must fall back to its own
+// path because rounds are unavailable for this request (no authenticated owner
+// context, which keeps anonymous and minimal test apps on the legacy path).
+func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, listing catalogBrowseListing) bool {
+	reqCtx := requestContextFrom(r.Context())
+	if reqCtx == nil || reqCtx.ProxyUser == nil {
+		return false
+	}
+	request := a.catalogBrowseRequest(reqCtx, listing.Path, listing.Query)
+	if request.Owner == "" || request.Query == "" {
+		return false
+	}
+	start, limit := catalogBrowseWindow(listing.Query)
+
+	// A client that presents a round must be answered from that round or not at
+	// all: falling back to a fresh page would move members under the reader.
+	if listing.RoundID != "" {
+		view, status := a.catalogBrowse.Lookup(listing.RoundID, request, start, limit)
+		if status != catalogBrowseOK {
+			writeCatalogBrowseError(w, status)
+			return true
+		}
+		a.writeCatalogBrowseView(w, r, view)
+		return true
+	}
+
+	// A non-zero offset without a round belongs to a client that only sends
+	// StartIndex. Serve the implicit round of this owner+query; never scan again.
+	if start > 0 {
+		view, status := a.catalogBrowse.LookupImplicit(request, start, limit)
+		if status != catalogBrowseOK {
+			writeCatalogBrowseError(w, status)
+			return true
+		}
+		a.writeCatalogBrowseView(w, r, view)
+		return true
+	}
+
+	if listing.Build == nil {
+		return false
+	}
+	items, incomplete, ok := listing.Build()
+	if !ok {
+		return true
+	}
+	// A round is shared by every page of this listing, so it must not carry the
+	// display copy's personal state; the overlay re-applies the requesting
+	// user's UserData on each served page.
+	snapshot, err := a.catalogBrowse.Put(request, stripBrowsePersonalState(items), incomplete, "")
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"kind":            "catalog-browse-capacity",
+			"message":         "当前列表无法建立固定浏览轮次，请稍后重试",
+			"retryable":       true,
+			"restartRequired": false,
+		})
+		return true
+	}
+	view, status := a.catalogBrowse.Lookup(snapshot.id, request, start, limit)
+	if status != catalogBrowseOK {
+		writeCatalogBrowseError(w, status)
+		return true
+	}
+	a.writeCatalogBrowseView(w, r, view)
+	return true
+}
+
+// writeCatalogBrowseView writes one frozen page after re-applying the current
+// user's personal state. The overlay is the only personal stage left: the round
+// itself holds no UserData.
+func (a *App) writeCatalogBrowseView(w http.ResponseWriter, r *http.Request, view catalogBrowseView) {
+	payload := writeCatalogBrowsePage(w, view)
+	if !a.strictSanitizedUserDataItems(w, r, view.Items) {
+		return
+	}
+	writeJSON(w, http.StatusOK, payload)
+}

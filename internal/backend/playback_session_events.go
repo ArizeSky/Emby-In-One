@@ -102,6 +102,11 @@ type strictPlaybackEvent struct {
 	Identity playbackSessionIdentity
 	Upstream map[string]any
 	Local    map[string]any
+	// Admission is the local progress-owner place of a started event, reserved
+	// before the upstream request and confirmed by its answer (B-1). It is the
+	// zero value for Progress and Stopped events, and for a start that never
+	// reached the upstream.
+	Admission progressAdmission
 }
 
 // strictPlaybackEventFor validates a client body against the binding and builds
@@ -309,11 +314,20 @@ func (a *App) handleStrictSessionEvent(w http.ResponseWriter, r *http.Request, b
 		a.finishStrictPlaybackWithoutUpstream(w, r, event)
 		return
 	}
+	// Reserve the started event's progress-owner admission before the request
+	// leaves the process (B-1, design §5.2). The attempt identity is the strict
+	// attempt ID, so a late answer can never outrank a newer confirmed start.
+	if kind == playbackEventStarted {
+		event.Admission = a.admitSessionStart(r, binding.VirtualItemID, event.Identity, binding.AttemptID)
+	}
 	activityEvent := a.beginUpstreamActivityEvent(r, binding.ServerID, client, map[string]any{"PlaySessionId": binding.AttemptID})
 	if err := a.forwardNoContent(r, client, http.MethodPost, strictPlaybackEventPath(kind), nil, event.Upstream); err != nil {
 		a.discardUpstreamActivityEvent(activityEvent)
 		a.finishStrictPlaybackFailedForward(w, r, event, err)
 		return
+	}
+	if kind == playbackEventStarted {
+		a.confirmSessionStart(event.Admission)
 	}
 	if kind == playbackEventStopped {
 		a.confirmStrictPlaybackCleanup(r, binding)
@@ -339,29 +353,24 @@ func (a *App) strictPlaybackEventAllowed(r *http.Request, event *strictPlaybackE
 }
 
 // applyStrictPlaybackEvent applies the concurrency-slot ownership rules and, when
-// the event may be attributed to the live attempt, the local watch state. Both go
-// through the existing helpers, so a strict event cannot bypass the slot state
-// machine or the watch-store ordering rules.
+// the event's progress owner accepts it, the local watch state. The slot decision
+// and the local-progress decision are independent (B-1, design §5.1): the
+// returned verdict carries the slot result, and LocalProgress is true only when
+// the progress owner actually wrote the item's position.
 func (a *App) applyStrictPlaybackEvent(r *http.Request, event *strictPlaybackEvent) playbackSessionVerdict {
 	if event.Kind == playbackEventStopped {
 		// finishStoppedSession applies the ownership-checked release itself.
-		return a.finishStoppedSession(r, event.Binding.VirtualItemID, event.Binding.ServerID, event.Local, event.Identity, true)
+		return a.finishStoppedSession(r, event.Binding.VirtualItemID, event.Binding.ServerID, event.Local, event.Identity, event.Binding.AttemptID, true)
 	}
 	// A report already in flight when stop began may complete, but may not
 	// reclaim a released slot or overwrite the final local position.
 	if _, err := a.PlaybackIdentities.resolve(event.Binding.AttemptID, event.Binding.Owner); err != nil {
+		a.abortSessionStart(event.Admission)
 		return playbackSessionVerdict{}
 	}
 	verdict := a.applySessionEvent(r, event.Binding.ServerID, event.Binding.VirtualItemID, event.Identity, event.Kind)
-	if verdict.LocalProgress {
-		a.recordSessionToWatchStore(r, event.Binding.VirtualItemID, event.Local, event.Binding.ServerID, false)
-	}
-	if event.Kind == playbackEventStarted && (verdict.Accepted || !verdict.Tracked) {
-		// Only a start the limiter permitted may become the tracked live attempt, so
-		// the accepted attempt's own progress is not mistaken for superseded data.
-		if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyUser != nil {
-			a.sessionEvents.StartSession(reqCtx.ProxyUser.UserID, event.Binding.VirtualItemID, sessionIdentityID(event.Local))
-		}
+	if a.recordSessionToWatchStore(r, event.Binding.VirtualItemID, event.Local, event.Binding.ServerID, event.Kind, event.Identity, event.Binding.AttemptID) {
+		verdict.LocalProgress = true
 	}
 	return verdict
 }
@@ -386,25 +395,29 @@ func (a *App) finishStrictPlaybackFailedForward(w http.ResponseWriter, r *http.R
 		if isPreparation {
 			// The request never left the process (identity, auth or configuration).
 			// Report the frozen protocol status instead of pretending success.
+			a.abortSessionStart(event.Admission)
 			writeJSON(w, status, preparationErrorBody(err))
 			return
 		}
 		if refused {
-			// An explicit non-2xx is a refusal: no local watch state for an event
-			// that did not happen. The client keeps the fire-and-forget answer of a
-			// session report.
+			// An explicit non-2xx is a refusal: no local watch state and no start
+			// order for an event that did not happen. The client keeps the
+			// fire-and-forget answer of a session report.
+			a.abortSessionStart(event.Admission)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		// Transport failure: the request may have been delivered, so the local
-		// record keeps its existing behaviour.
+		// record keeps its existing behaviour and the start is confirmed as
+		// unknown-but-delivered (design §5.2).
+		a.confirmSessionStart(event.Admission)
 		a.applyStrictPlaybackEvent(r, event)
 		w.WriteHeader(http.StatusNoContent)
 	default: // playbackEventStopped
 		// The client really stopped playing: release the concurrency unit and, when
 		// the upstream did not refuse, keep the final position. The attempt is not
 		// retired and the answer does not claim an accepted stop.
-		a.finishStoppedSession(r, event.Binding.VirtualItemID, event.Binding.ServerID, event.Local, event.Identity, !refused)
+		a.finishStoppedSession(r, event.Binding.VirtualItemID, event.Binding.ServerID, event.Local, event.Identity, event.Binding.AttemptID, !refused)
 		if isPreparation {
 			writeJSON(w, status, preparationErrorBody(err))
 			return
@@ -419,7 +432,7 @@ func (a *App) finishStrictPlaybackFailedForward(w http.ResponseWriter, r *http.R
 // would leak it) while the answer still does not claim an upstream confirmation.
 func (a *App) finishStrictPlaybackWithoutUpstream(w http.ResponseWriter, r *http.Request, event *strictPlaybackEvent) {
 	if event.Kind == playbackEventStopped {
-		a.finishStoppedSession(r, event.Binding.VirtualItemID, event.Binding.ServerID, event.Local, event.Identity, true)
+		a.finishStoppedSession(r, event.Binding.VirtualItemID, event.Binding.ServerID, event.Local, event.Identity, event.Binding.AttemptID, true)
 		writeStrictPlaybackStopUnconfirmed(w)
 		return
 	}
@@ -451,7 +464,14 @@ func (a *App) retireStrictPlaybackBinding(binding playbackIdentityBinding) {
 // already draining/finished attempt with its own idempotent acknowledgment and owns
 // the binding at that point, so this helper lets that path release anything the
 // attempt still holds without inventing upstream evidence. It is idempotent and
-// writes no watch position, because a repeated stop has no verified payload.
+// writes no watch position, because a repeated stop has no verified payload; it
+// still closes the attempt's progress record, so a late Progress of the ended
+// attempt cannot overwrite the final position (B-1).
 func (a *App) finishStrictPlaybackAttemptLocally(r *http.Request, binding playbackIdentityBinding) {
 	a.applySessionEvent(r, binding.ServerID, binding.VirtualItemID, strictPlaybackSlotIdentity(binding), playbackEventStopped)
+	a.commitSessionProgress(playbackProgressUserID(r), binding.VirtualItemID, progressOwnerEvent{
+		Kind:            playbackEventStopped,
+		Identity:        strictPlaybackSlotIdentity(binding),
+		StrictAttemptID: binding.AttemptID,
+	}, nil)
 }

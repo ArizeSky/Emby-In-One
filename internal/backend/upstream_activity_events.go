@@ -390,9 +390,13 @@ func upstreamConfigIndexByID(cfg *Config, serverID string) int {
 
 // upstreamActivityEventAllowed applies the existing authorization decisions to
 // statistics: a tracked unit must have accepted the event, and an untracked
-// unit only allows a Progress/Stopped the session-event tracker does not
+// unit only allows a Progress/Stopped the progress-owner tracker does not
 // consider superseded. A Started may supersede an older session, so it is
 // accepted exactly when the limiter allowed it (or no unit is tracked).
+//
+// Only the slot verdict (Tracked/Accepted) is consulted. LocalProgress is not a
+// slot claim: a position written to the local watch store never counts as a
+// held concurrency unit (design §5.6).
 func (a *App) upstreamActivityEventAllowed(r *http.Request, virtualItemID string, body map[string]any, kind playbackEventKind, verdict playbackSessionVerdict) bool {
 	if verdict.Tracked {
 		return verdict.Accepted

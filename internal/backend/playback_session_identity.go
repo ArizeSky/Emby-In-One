@@ -4,11 +4,13 @@ package backend
 // playback attempt an event belongs to. Emby clients send a device-scoped
 // SessionId and a playback-scoped PlaySessionId; either may be missing.
 //
-// Identity is used for *slot ownership only*. It never replaces the existing
-// per-item session event tracker (watch_event.go), whose SessionId-first
-// ordering keeps the local watch store consistent: the tracker identifies one
-// "live session per user+item", while a concurrency slot is one unit per
-// user+server that may host several item attempts over its lifetime.
+// Identity answers two independent questions: which concurrency slot unit an
+// event belongs to (PlaybackLimiter) and which playback attempt may write one
+// item's local progress (progress_owner.go). The two must never be conflated:
+// a slot is one unit per user+server that can host several item attempts over
+// its lifetime, while local progress belongs to the attempt that currently owns
+// that one item. The progress owner therefore keeps the full identity (both
+// fields) instead of collapsing it into a single SessionId-first string.
 //
 // Matching rules (tolerant on one missing field, strict on conflicting or
 // disjoint ones):

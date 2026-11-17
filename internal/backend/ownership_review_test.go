@@ -67,8 +67,8 @@ func TestOwnershipSameItemReplayKeepsNewClaim(t *testing.T) {
 
 	sentinel := time.Now().Add(-time.Minute)
 	l.streams[key].LastHeartbeat = sentinel
-	if verdict := l.TouchProgress("u", "s", "same-item", old); verdict.LocalProgress {
-		t.Fatalf("old attempt progress still writes local state: %#v", verdict)
+	if verdict := l.TouchProgress("u", "s", "same-item", old); verdict.Accepted || verdict.LocalProgress {
+		t.Fatalf("old attempt progress acted on the unit: %#v", verdict)
 	}
 	if !l.streams[key].LastHeartbeat.Equal(sentinel) {
 		t.Fatal("old attempt progress refreshed the new claim")
@@ -80,8 +80,8 @@ func TestOwnershipSameItemReplayKeepsNewClaim(t *testing.T) {
 		t.Fatalf("old same-item stop deleted the new unit: count=%d", got)
 	}
 
-	if verdict := l.TouchProgress("u", "s", "same-item", current); !verdict.Accepted || !verdict.LocalProgress {
-		t.Fatalf("current attempt progress was rejected: %#v", verdict)
+	if verdict := l.TouchProgress("u", "s", "same-item", current); !verdict.Accepted || verdict.LocalProgress {
+		t.Fatalf("current attempt progress was rejected or claimed local progress: %#v", verdict)
 	}
 	if verdict := l.StoppedRelease("u", "s", "same-item", current); !verdict.Release {
 		t.Fatalf("current attempt stop did not release its own unit: %#v", verdict)
@@ -236,8 +236,8 @@ func TestReviewLateStartedCannotReclaimNewReservation(t *testing.T) {
 	}
 
 	// The current attempt's own start must still be able to claim the unit.
-	if verdict := l.ClaimStarted("u", "s", "same-item", current); !verdict.Accepted || !verdict.LocalProgress {
-		t.Fatalf("legitimate new start was rejected: %#v", verdict)
+	if verdict := l.ClaimStarted("u", "s", "same-item", current); !verdict.Accepted || verdict.LocalProgress {
+		t.Fatalf("legitimate new start was rejected or claimed local progress: %#v", verdict)
 	}
 	if !l.streams[key].liveClaim() || !l.streams[key].Claim.matches(current) {
 		t.Fatalf("new attempt does not own the unit: %#v", l.streams[key])
@@ -269,7 +269,7 @@ func TestReviewBoundPlaySessionProvesNewAttempt(t *testing.T) {
 	if l.streams[key].liveClaim() {
 		t.Fatal("a new reservation must freeze the previous claim until the new attempt starts")
 	}
-	if verdict := l.ClaimStarted("u", "s", "same-item", identity); !verdict.Accepted || !verdict.LocalProgress {
+	if verdict := l.ClaimStarted("u", "s", "same-item", identity); !verdict.Accepted || verdict.LocalProgress {
 		t.Fatalf("bound PlaySessionId did not prove the current attempt: %#v", verdict)
 	}
 	if !l.streams[key].liveClaim() {
@@ -441,13 +441,15 @@ func TestReviewLateStartedCannotClaimNewPlaybackInfo(t *testing.T) {
 	})
 }
 
-// TestReviewRejectedStartedKeepsTrackedSession is the handler-level regression
-// for the session-identity tracker: a Started the limiter refuses (it belongs to
-// the attempt a newer claim superseded) must not become the tracked live
-// session. Registering it anyway made every later progress of the accepted
-// attempt look superseded, so the local watch store silently stopped receiving
-// the new position.
-func TestReviewRejectedStartedKeepsTrackedSession(t *testing.T) {
+// TestReviewRejectedStartedKeepsSlotOwner pins the split B-1 introduced: a
+// Started the limiter refuses (it belongs to the attempt a newer claim
+// superseded) must not take the concurrency unit, and the accepted attempt keeps
+// it. Under the old design the same verdict also decided which session tracked
+// the local progress, so registering the refused start made every later progress
+// of the accepted attempt look superseded — that coupling is gone: the local
+// progress owner is decided per item by the progress-owner tracker
+// (progress_owner.go), by the order the proxy accepted the start requests.
+func TestReviewRejectedStartedKeepsSlotOwner(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName" {
 			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok-a", "User": map[string]any{"Id": "user-a"}})
@@ -462,6 +464,7 @@ func TestReviewRejectedStartedKeepsTrackedSession(t *testing.T) {
 		userID := watchUserID(t, app, "child")
 		serverID := app.Upstream.Clients()[0].ID
 		virtualItem := app.IDStore.GetOrCreateVirtualID("item-a", serverID)
+		key := streamKey{UserID: userID, ServerID: serverID}
 
 		start := func(identity map[string]any) {
 			body := map[string]any{"ItemId": virtualItem}
@@ -472,48 +475,61 @@ func TestReviewRejectedStartedKeepsTrackedSession(t *testing.T) {
 				t.Fatalf("started status = %d, body=%s", rr.Code, rr.Body.String())
 			}
 		}
-		trackedSession := func() string {
-			app.sessionEvents.mu.Lock()
-			defer app.sessionEvents.mu.Unlock()
-			return app.sessionEvents.entries[sessionWatchKey{UserID: userID, ItemID: virtualItem}].SessionID
+		progress := func(sessionID, playSessionID string, position int64) {
+			body := map[string]any{
+				"ItemId": virtualItem, "SessionId": sessionID, "PlaySessionId": playSessionID,
+				"PositionTicks": position, "RunTimeTicks": 100000,
+			}
+			if rr := doAuthJSON(t, handler, http.MethodPost, "/Sessions/Playing/Progress", body, userToken); rr.Code != http.StatusNoContent {
+				t.Fatalf("progress status = %d, body=%s", rr.Code, rr.Body.String())
+			}
+		}
+		storedPosition := func() int64 {
+			progress, err := app.WatchStore.GetProgress(userID, virtualItem)
+			if err != nil || progress == nil {
+				t.Fatalf("local progress missing: progress=%#v err=%v", progress, err)
+			}
+			return progress.PositionTicks
 		}
 
 		// The newer attempt owns the unit through its reservation and its start.
 		app.PlaybackLimiter.TryReserve(userID, serverID, virtualItem, 1)
 		start(map[string]any{"SessionId": "device-new", "PlaySessionId": "play-new"})
-		if got := trackedSession(); got != "device-new" {
-			t.Fatalf("accepted start tracked %q, want device-new", got)
+		entry := app.PlaybackLimiter.streams[key]
+		if entry == nil || !entry.liveClaim() || entry.Claim.SessionID != "device-new" {
+			t.Fatalf("accepted start does not own the unit: %#v", entry)
 		}
 
-		// The superseded attempt's late start carries the same item but a
-		// different session identity, so the limiter refuses it. It must not
-		// replace the tracked session either.
+		// The superseded attempt's late start carries the same item but a different
+		// session identity, so the limiter refuses it: the unit, its version and its
+		// live claim stay with device-new.
+		version := entry.Version
 		start(map[string]any{"SessionId": "device-old", "PlaySessionId": "play-old"})
-		if got := trackedSession(); got != "device-new" {
-			t.Fatalf("rejected start replaced the tracked session with %q", got)
+		entry = app.PlaybackLimiter.streams[key]
+		if entry == nil || !entry.liveClaim() || entry.Claim.SessionID != "device-new" || entry.Version != version {
+			t.Fatalf("rejected start changed the slot owner: %#v", entry)
 		}
 		if got := app.PlaybackLimiter.CountForServer(serverID); got != 1 {
 			t.Fatalf("rejected start changed the unit count: %d", got)
 		}
 
-		// The accepted attempt's own progress must still reach the local store.
-		progressBody := map[string]any{
-			"ItemId": virtualItem, "SessionId": "device-new", "PlaySessionId": "play-new",
-			"PositionTicks": 5000, "RunTimeTicks": 100000,
+		// The local progress owner follows the accepted start order instead: the
+		// later start request owns the item, and the superseded attempt's progress
+		// no longer rewrites it.
+		progress("device-old", "play-old", 7000)
+		if got := storedPosition(); got != 7000 {
+			t.Fatalf("local position = %d, want the latest start's 7000", got)
 		}
-		if rr := doAuthJSON(t, handler, http.MethodPost, "/Sessions/Playing/Progress", progressBody, userToken); rr.Code != http.StatusNoContent {
-			t.Fatalf("progress status = %d, body=%s", rr.Code, rr.Body.String())
+		progress("device-new", "play-new", 5000)
+		if got := storedPosition(); got != 7000 {
+			t.Fatalf("superseded progress moved the position to %d, want 7000", got)
 		}
-		progress, err := app.WatchStore.GetProgress(userID, virtualItem)
-		if err != nil || progress == nil {
-			t.Fatalf("accepted progress was dropped: progress=%#v err=%v", progress, err)
-		}
-		if progress.PositionTicks != 5000 {
-			t.Fatalf("local position = %d, want 5000", progress.PositionTicks)
+		// The superseded progress must not touch the slot either.
+		if got := app.PlaybackLimiter.CountForServer(serverID); got != 1 {
+			t.Fatalf("superseded progress changed the unit count: %d", got)
 		}
 	})
 }
-
 func TestPlaybackSessionIdentityConflicts(t *testing.T) {
 	same := playbackSessionIdentity{SessionID: "device", PlaySessionID: "play"}
 	tests := []struct {

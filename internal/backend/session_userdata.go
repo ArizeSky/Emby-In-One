@@ -111,98 +111,6 @@ func (a *App) translateSessionBodyIDs(body map[string]any) (string, bool) {
 	return serverID, serverID != ""
 }
 
-// recordSessionToWatchStore writes playback progress to the local WatchStore
-// for non-admin users. virtualItemID is the pre-translation virtual ID.
-// isStopped indicates whether the playback has ended (Stopped event).
-//
-// Field presence governs position updates: a body that does not carry
-// PositionTicks (or carries an invalid one) must not overwrite the stored
-// value, while an explicit 0 is a real position — rewind-to-start and the
-// end-of-playback reset both rely on it. Late events from a superseded
-// session are identified and dropped instead of overwriting newer state.
-func (a *App) recordSessionToWatchStore(r *http.Request, virtualItemID string, body map[string]any, serverID string, isStopped bool) bool {
-	if a.WatchStore == nil || virtualItemID == "" {
-		return false
-	}
-	reqCtx := requestContextFrom(r.Context())
-	if reqCtx == nil || reqCtx.ProxyUser == nil || reqCtx.ProxyUser.Role == "admin" {
-		return false
-	}
-	userID := reqCtx.ProxyUser.UserID
-
-	// Read the existing record first: it is both the "keep known values"
-	// fallback for fields the event does not carry, and the metadata window
-	// for enrichment. A read error is not "no record" — skip the enrichment
-	// decision on failure rather than treating the item as unseen.
-	existing, progressErr := a.WatchStore.GetProgress(userID, virtualItemID)
-	if progressErr != nil && a.Logger != nil {
-		a.Logger.Warnf("WatchStore progress read error: %s", redactURLInError(progressErr))
-	}
-
-	titleID := sessionIdentityID(body)
-	if !a.sessionEvents.AcceptEvent(userID, virtualItemID, titleID) {
-		// A tracked newer session superseded this one: the event is stale,
-		// not data to record.
-		if a.Logger != nil {
-			a.Logger.Debugf("Session event for %s belongs to a superseded session; dropped", virtualItemID)
-		}
-		return false
-	}
-
-	positionRaw, hasPositionField := numericInt64(body["PositionTicks"])
-	hasPosition := hasPositionField && positionRaw >= 0
-	runtimeRaw, hasRuntimeField := numericInt64(body["RunTimeTicks"])
-	hasRuntime := hasRuntimeField && runtimeRaw >= 0
-	originalItemID, _ := body["ItemId"].(string)
-
-	p := &WatchProgress{
-		ProxyUserID:    userID,
-		VirtualItemID:  virtualItemID,
-		ServerID:       serverID,
-		OriginalItemID: originalItemID,
-	}
-	if existing != nil {
-		p.PositionTicks, p.RuntimeTicks = existing.PositionTicks, existing.RuntimeTicks
-		p.ItemType = existing.ItemType
-		if p.ServerID == "" {
-			p.ServerID = existing.ServerID
-		}
-		if p.OriginalItemID == "" {
-			p.OriginalItemID = existing.OriginalItemID
-		}
-	}
-	if hasPosition {
-		p.PositionTicks = positionRaw
-	}
-	if hasRuntime {
-		p.RuntimeTicks = runtimeRaw
-	}
-
-	// Auto-mark played if stopped near end (>= 90% of runtime). The rule only
-	// applies to data the event actually carries either directly or via the
-	// existing record; a stop without any position keeps what is stored.
-	if isStopped && p.RuntimeTicks > 0 && p.PositionTicks > 0 {
-		ratio := float64(p.PositionTicks) / float64(p.RuntimeTicks)
-		if ratio >= 0.90 {
-			p.Played = true
-			p.PositionTicks = 0
-		}
-	}
-
-	// Enrich with item metadata if not already stored.
-	if a.watchMetadataNeedsRefresh(existing, serverID, originalItemID) {
-		a.enrichWatchProgressMetadata(r, reqCtx, p, originalItemID, serverID)
-	}
-
-	if err := a.WatchStore.RecordProgress(p); err != nil {
-		if a.Logger != nil {
-			a.Logger.Warnf("WatchStore record error: %s", redactURLInError(err))
-		}
-		return false
-	}
-	return true
-}
-
 // sessionIdentityID picks the strongest session identity a playback event
 // carries: Emby's SessionId first, then the playback-scoped PlaySessionId.
 // An empty result means the client provides no ordering information, and the
@@ -388,20 +296,23 @@ func asBodyMap(payload any) (map[string]any, bool) {
 }
 
 // applySessionEvent applies the concurrency-slot ownership rules for one
-// playback session event and reports what the caller may do with it.
+// playback session event and reports the slot result.
 //
 // The slot decision is taken here rather than inside recordSessionToWatchStore
 // because it must hold even when the local watch store is absent, disabled or
-// rejects the write (W05). Permission, server attribution and identity checks
-// stay in the handlers: this helper only runs for an event that was already
-// attributed to a server.
+// rejects the write (W05). It is also deliberately the *only* thing this helper
+// decides: whether the event may write the item's local progress is the
+// progress-owner question (progress_owner.go), so the returned verdict never
+// sets LocalProgress (B-1, design §5.1). Permission, server attribution and
+// identity checks stay in the handlers: this helper only runs for an event that
+// was already attributed to a server.
 func (a *App) applySessionEvent(r *http.Request, serverID, virtualItemID string, identity playbackSessionIdentity, kind playbackEventKind) playbackSessionVerdict {
 	if a.PlaybackLimiter == nil {
-		return playbackSessionVerdict{LocalProgress: true}
+		return playbackSessionVerdict{}
 	}
 	reqCtx := requestContextFrom(r.Context())
 	if reqCtx == nil || reqCtx.ProxyUser == nil {
-		return playbackSessionVerdict{LocalProgress: true}
+		return playbackSessionVerdict{}
 	}
 	userID := reqCtx.ProxyUser.UserID
 	switch kind {
@@ -415,18 +326,22 @@ func (a *App) applySessionEvent(r *http.Request, serverID, virtualItemID string,
 }
 
 // finishStoppedSession closes out a Stopped event locally: the concurrency unit
-// (through the ownership check) and, when the event may be attributed to the
-// live session, the final local progress.
+// (through the slot ownership check) and, when the progress owner accepts it,
+// the final local position.
 //
 // It is used on every path whose caller was already authenticated and
 // attributed to a server, including a preparation failure, an upstream refusal
 // and an offline upstream (W06). A verified stop must not strand a unit or lose
 // its last position, while an event that cannot prove ownership leaves the unit
-// to the heartbeat timeout instead of deleting it blindly.
-func (a *App) finishStoppedSession(r *http.Request, virtualItemID, serverID string, body map[string]any, identity playbackSessionIdentity, recordProgress bool) playbackSessionVerdict {
+// to the heartbeat timeout instead of deleting it blindly. The two decisions are
+// independent: the slot release keeps its conservative rules, and the local
+// progress belongs to whoever owns that item (design §5.3).
+func (a *App) finishStoppedSession(r *http.Request, virtualItemID, serverID string, body map[string]any, identity playbackSessionIdentity, strictAttemptID string, recordProgress bool) playbackSessionVerdict {
 	verdict := a.applySessionEvent(r, serverID, virtualItemID, identity, playbackEventStopped)
-	if recordProgress && verdict.LocalProgress {
-		a.recordSessionToWatchStore(r, virtualItemID, body, serverID, true)
+	if recordProgress {
+		if a.recordSessionToWatchStore(r, virtualItemID, body, serverID, playbackEventStopped, identity, strictAttemptID) {
+			verdict.LocalProgress = true
+		}
 	}
 	if verdict.Tracked && !verdict.Release && a.Logger != nil {
 		a.Logger.Debugf("Stopped event for %s did not own the playback slot on server %s; slot kept until heartbeat expiry", virtualItemID, serverID)
@@ -468,6 +383,10 @@ func (a *App) handleSessionPlaying(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"message": "Server not found"})
 		return
 	}
+	// Reserve this start's local-progress admission before the request leaves the
+	// process: the admission order, not the order of the upstream answers, decides
+	// which start owns the item's progress (B-1, design §5.2).
+	admission := a.admitSessionStart(r, virtualItemID, identity, "")
 	// Capture receipt order and the account scope before the request leaves the
 	// process; statistics are only written for a confirmed 2xx.
 	activityEvent := a.beginUpstreamActivityEvent(r, serverID, client, body)
@@ -477,19 +396,22 @@ func (a *App) handleSessionPlaying(w http.ResponseWriter, r *http.Request) {
 		// client gets the preparation status and no local progress is recorded for
 		// a play event that was never announced upstream.
 		if status, ok := preparationErrorStatus(err); ok {
+			a.abortSessionStart(admission)
 			a.discardUpstreamActivityEvent(activityEvent)
 			writeJSON(w, status, preparationErrorBody(err))
 			return
 		}
 		// An explicit non-2xx answer is a refusal: the play event did not happen, so
-		// it is not recorded locally. A transport failure is different — the request
-		// may have been delivered before the connection dropped — so it keeps the
-		// local record. Session events are fire-and-forget for Emby clients: both
-		// cases answer 204.
+		// it is not recorded locally and it confirms no start order. A transport
+		// failure is different — the request may have been delivered before the
+		// connection dropped — so it keeps the local record and confirms the start
+		// as unknown-but-delivered. Session events are fire-and-forget for Emby
+		// clients: both cases answer 204.
 		if a.Logger != nil {
 			a.Logger.Warnf("Sessions/Playing upstream error (server %s): %v", serverID, redactURLInError(err))
 		}
 		if _, refused := asUpstreamHTTPError(err); refused {
+			a.abortSessionStart(admission)
 			a.discardUpstreamActivityEvent(activityEvent)
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -497,23 +419,13 @@ func (a *App) handleSessionPlaying(w http.ResponseWriter, r *http.Request) {
 	} else {
 		confirmed = true
 	}
+	a.confirmSessionStart(admission)
 	verdict := a.applySessionEvent(r, serverID, virtualItemID, identity, playbackEventStarted)
-	if verdict.LocalProgress {
-		a.recordSessionToWatchStore(r, virtualItemID, body, serverID, false)
-	}
-	// Register the session identity so later progress/stop events that still
-	// carry an older session are recognised as superseded (S9). Only a Started
-	// the limiter permitted may become the tracked live session: a refused
-	// started belongs to the attempt a newer claim superseded, and registering
-	// it would make the accepted attempt's own progress look superseded, so the
-	// local watch store would silently stop receiving its position. Without a
-	// tracked unit nothing is refused, which keeps the legacy behaviour.
-	if verdict.Accepted || !verdict.Tracked {
-		if sessionID := sessionIdentityID(body); sessionID != "" {
-			if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyUser != nil {
-				a.sessionEvents.StartSession(reqCtx.ProxyUser.UserID, virtualItemID, sessionID)
-			}
-		}
+	// The slot verdict no longer decides the local write; the progress owner does.
+	// A refused slot therefore neither grants nor denies the item's progress, and a
+	// written position is not a slot claim (design §5.6).
+	if a.recordSessionToWatchStore(r, virtualItemID, body, serverID, playbackEventStarted, identity, "") {
+		verdict.LocalProgress = true
 	}
 	a.recordUpstreamActivityEvent(r, activityEvent, serverID, virtualItemID, body, playbackEventStarted, confirmed, verdict)
 	w.WriteHeader(http.StatusNoContent)
@@ -577,8 +489,8 @@ func (a *App) handleSessionPlayingProgress(w http.ResponseWriter, r *http.Reques
 		confirmed = true
 	}
 	verdict := a.applySessionEvent(r, serverID, virtualItemID, identity, playbackEventProgress)
-	if verdict.LocalProgress {
-		a.recordSessionToWatchStore(r, virtualItemID, body, serverID, false)
+	if a.recordSessionToWatchStore(r, virtualItemID, body, serverID, playbackEventProgress, identity, "") {
+		verdict.LocalProgress = true
 	}
 	a.recordUpstreamActivityEvent(r, activityEvent, serverID, virtualItemID, body, playbackEventProgress, confirmed, verdict)
 	w.WriteHeader(http.StatusNoContent)
@@ -615,7 +527,7 @@ func (a *App) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Request
 		// The upstream cannot hear the stop, but the playback did end. Finish it
 		// locally so the concurrency unit is not stranded until the heartbeat
 		// timeout and the last position is not lost (W06).
-		a.finishStoppedSession(r, virtualItemID, serverID, body, identity, true)
+		a.finishStoppedSession(r, virtualItemID, serverID, body, identity, "", true)
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -626,7 +538,7 @@ func (a *App) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Request
 			// The stop still has to release the concurrency unit and record the
 			// local progress: leaving them behind would strand a playback permit.
 			a.discardUpstreamActivityEvent(activityEvent)
-			a.finishStoppedSession(r, virtualItemID, serverID, body, identity, true)
+			a.finishStoppedSession(r, virtualItemID, serverID, body, identity, "", true)
 			writeJSON(w, status, preparationErrorBody(err))
 			return
 		}
@@ -639,14 +551,14 @@ func (a *App) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Request
 			if a.Logger != nil {
 				a.Logger.Warnf("Sessions/Playing/Stopped upstream error (server %s): %v", serverID, redactURLInError(err))
 			}
-			a.finishStoppedSession(r, virtualItemID, serverID, body, identity, false)
+			a.finishStoppedSession(r, virtualItemID, serverID, body, identity, "", false)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 	} else {
 		confirmed = true
 	}
-	verdict := a.finishStoppedSession(r, virtualItemID, serverID, body, identity, true)
+	verdict := a.finishStoppedSession(r, virtualItemID, serverID, body, identity, "", true)
 	a.recordUpstreamActivityEvent(r, activityEvent, serverID, virtualItemID, body, playbackEventStopped, confirmed, verdict)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -696,12 +608,57 @@ func (a *App) handleUserPlayingItemStart(w http.ResponseWriter, r *http.Request)
 	a.handleUserPlayingItem(w, r, http.MethodPost)
 }
 
+// playingItemStopStatus captures the status the legacy cleanup handler answered,
+// so the progress-owner bookkeeping runs only for a stop the route accepted.
+type playingItemStopStatus struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *playingItemStopStatus) WriteHeader(status int) {
+	if w.status == 0 {
+		w.status = status
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *playingItemStopStatus) Write(data []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(data)
+}
+
+// handleUserPlayingItemStop answers DELETE /Users/{userId}/PlayingItems/{itemId},
+// the legacy stop-compatibility entry. It keeps forwarding the upstream cleanup
+// unchanged and takes part in the same progress-owner rules as
+// /Sessions/Playing/Stopped: the attempt the item's local progress belongs to is
+// closed, so a later Progress can no longer overwrite the final position. The
+// DELETE carries no position, so it never invents one — only the ownership
+// bookkeeping runs.
 func (a *App) handleUserPlayingItemStop(w http.ResponseWriter, r *http.Request) {
 	if binding, strict := strictPlaybackBindingFor(requestContextFrom(r.Context())); strict {
 		a.handleStrictUserPlayingItem(w, r, binding, false)
 		return
 	}
-	a.handleUserPlayingItemCleanup(w, r)
+	recorder := &playingItemStopStatus{ResponseWriter: w}
+	a.handleUserPlayingItemCleanup(recorder, r)
+	if recorder.status != 0 && recorder.status != http.StatusNoContent {
+		// The route rejected the stop (unknown item, foreign server, refused
+		// grant): it did not happen, so it closes nothing.
+		return
+	}
+	identity := playbackSessionIdentity{}
+	if sessionID := queryValue(r.URL.Query(), "SessionId"); sessionID != "" {
+		identity.SessionID = sessionID
+	}
+	if playSessionID := queryValue(r.URL.Query(), "PlaySessionId"); playSessionID != "" {
+		identity.PlaySessionID = playSessionID
+	}
+	a.commitSessionProgress(playbackProgressUserID(r), r.PathValue("itemId"), progressOwnerEvent{
+		Kind:     playbackEventStopped,
+		Identity: identity,
+	}, nil)
 }
 
 func (a *App) handleUserPlayingItem(w http.ResponseWriter, r *http.Request, method string) {

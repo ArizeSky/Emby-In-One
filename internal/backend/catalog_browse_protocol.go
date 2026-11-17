@@ -3,7 +3,6 @@ package backend
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 	"net/http"
 	"net/url"
 	"sort"
@@ -217,20 +216,4 @@ func catalogBrowseErrorKind(status catalogBrowseStatus) string {
 	default:
 		return "catalog-browse-expired"
 	}
-}
-
-// serveCatalogBrowsePage is the shared handler tail for a frozen page: it
-// writes the annotated page and reports whether the caller should keep the
-// response.
-func (a *App) serveCatalogBrowsePage(w http.ResponseWriter, r *http.Request, view catalogBrowseView) {
-	payload := writeCatalogBrowsePage(w, view)
-	if !a.strictSanitizedUserDataItems(w, r, view.Items) {
-		return
-	}
-	writeJSON(w, http.StatusOK, payload)
-}
-
-// browseUnavailableReason formats a diagnostic reason without leaking ids.
-func browseUnavailableReason(status catalogBrowseStatus) string {
-	return fmt.Sprintf("browse-round:%s", catalogBrowseErrorKind(status))
 }

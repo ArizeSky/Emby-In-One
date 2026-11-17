@@ -120,8 +120,9 @@ func (e *streamEntry) boundReservation() bool {
 // attempt the current reservation bound with a PlaySessionId. A bound
 // reservation only accepts that exact PlaySessionId: an anonymous event and an
 // identity that merely omits the PlaySessionId are equally unproven, so they
-// must not refresh the unit or write local state. Unbound reservations return
-// false and keep the conservative claim-contradiction rules elsewhere.
+// must not refresh the unit. Unbound reservations return false and keep the
+// conservative claim-contradiction rules elsewhere. Whether such an event may
+// still write the item's local progress is the progress owner's decision.
 func (e *streamEntry) reservationProvesOtherAttempt(identity playbackSessionIdentity) bool {
 	return e.boundReservation() && !e.reservedFor(identity)
 }
@@ -161,7 +162,7 @@ func snapshotStreamEntry(entry *streamEntry) *playbackSlotSnapshot {
 //
 // Restoring Version is the load-bearing part: it makes the previous attempt's
 // claim live again (ClaimVersion == Version), so its Progress events refresh the
-// unit and may write the local watch state. Because version numbers are never
+// unit again. Because version numbers are never
 // reused, restoring the older Version also keeps the isolation rule intact: a
 // reservation older than the restored version still cannot act on the unit.
 //
@@ -213,11 +214,16 @@ const (
 // playbackSessionVerdict is how one session event relates to the user's unit.
 //
 // Tracked reports that a live unit exists for user+server, so the caller should
-// trust the remaining fields. LocalProgress reports whether the event may write
-// the local watch state: a stale event must not overwrite a newer session's
-// position, and this decision is independent of whether a WatchStore exists.
-// Release reports that this Stopped event ended the unit (already applied by
-// the limiter).
+// trust the remaining fields; Accepted reports that the event refreshed or took
+// the unit, and Release that this Stopped event ended it (already applied by the
+// limiter).
+//
+// LocalProgress reports whether the event may write the item's local watch
+// state. The limiter deliberately leaves it false: a concurrency unit covers one
+// user on one server and says nothing about which item's progress an event owns
+// (B-1, design §5.1). The progress owner (progress_owner.go) decides that per
+// item, and the handlers set this field from its commit result. Every slot
+// decision below is unchanged by that split.
 type playbackSessionVerdict struct {
 	Tracked       bool
 	Accepted      bool
@@ -225,10 +231,10 @@ type playbackSessionVerdict struct {
 	LocalProgress bool
 }
 
-// untrackedVerdict is returned when there is no unit to protect. Local progress
-// keeps its legacy behaviour in that case.
+// untrackedVerdict is returned when there is no unit to protect. It reports no
+// slot decision; local progress is not this function's question.
 func untrackedVerdict() playbackSessionVerdict {
-	return playbackSessionVerdict{LocalProgress: true}
+	return playbackSessionVerdict{}
 }
 
 type PlaybackLimiter struct {
@@ -597,12 +603,12 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 	key := streamKey{UserID: userID, ServerID: serverID}
 	entry := l.dropExpiredLocked(key, now)
 	if entry == nil {
-		// No unit to protect (no limit, admins, or an expired unit). Local
-		// progress keeps its legacy behaviour; nothing is released here.
+		// No unit to protect (no limit, admins, or an expired unit). Nothing is
+		// released here; local progress is decided by the progress owner.
 		return untrackedVerdict()
 	}
 
-	verdict := playbackSessionVerdict{Tracked: true, LocalProgress: true}
+	verdict := playbackSessionVerdict{Tracked: true}
 	itemMatches := entry.ItemID == "" || itemID == "" || entry.ItemID == itemID
 
 	if !itemMatches {
@@ -616,7 +622,6 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 		// attempt (or of an unattributable client) must not refresh the unit
 		// that the newer attempt now holds — item ID alone is not ownership.
 		if identity.empty() || !entry.liveClaim() || !entry.Claim.matches(identity) {
-			verdict.LocalProgress = false
 			return verdict
 		}
 		version := l.bumpVersionLocked()
@@ -637,7 +642,6 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 		if liveClaim && !entry.Claim.matches(identity) {
 			// Another attempt already claimed this unit: an anonymous or
 			// different-identity start cannot take it over.
-			verdict.LocalProgress = false
 			return verdict
 		}
 		if !claimHistory && entry.reservationProvesOtherAttempt(identity) {
@@ -645,7 +649,6 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 			// out, so a start carrying any other identity (including one missing
 			// the PlaySessionId) is the attempt the reservation replaced. It must
 			// not become the first claimant of the new reservation.
-			verdict.LocalProgress = false
 			return verdict
 		}
 		if claimHistory && !liveClaim {
@@ -654,7 +657,6 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 			// the unit; a late start of the superseded attempt on the same item
 			// (a replay keeps the item, a new PlaySessionId) must not.
 			if !entry.acceptsNewAttempt(identity) {
-				verdict.LocalProgress = false
 				return verdict
 			}
 		}
@@ -679,7 +681,6 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 				verdict.Accepted = true
 				return verdict
 			}
-			verdict.LocalProgress = false
 			return verdict
 		}
 		if claimHistory {
@@ -687,7 +688,6 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 			// evidence than a start, so it never takes the unit back: a late
 			// progress of a superseded same-item replay would otherwise refresh
 			// and re-own the new reservation.
-			verdict.LocalProgress = false
 			return verdict
 		}
 		if entry.reservationProvesOtherAttempt(identity) {
@@ -696,7 +696,6 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 			// binding is the only available evidence; a different or partial
 			// identity is the superseded attempt and must not become the first
 			// claimant (and must not refresh the unit).
-			verdict.LocalProgress = false
 			return verdict
 		}
 		entry.LastHeartbeat = now
@@ -717,7 +716,6 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 				verdict.Release = true
 				return verdict
 			}
-			verdict.LocalProgress = false
 			return verdict
 		}
 		if claimHistory {
@@ -726,16 +724,15 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 			// or is a different identity. This also covers an unattributable
 			// stop on a unit some earlier attempt claimed. Keep the unit and let
 			// the heartbeat timeout reclaim it.
-			verdict.LocalProgress = false
 			return verdict
 		}
 		if entry.boundReservation() && !entry.reservedFor(identity) {
 			// The reservation handed out a PlaySessionId, so only that attempt
 			// can end it. An anonymous (legacy) or different identity may be the
 			// superseded attempt; keep the unit for the heartbeat timeout rather
-			// than deleting a reservation it cannot prove it owns, and do not
-			// overwrite the local position with an unattributable stop.
-			verdict.LocalProgress = false
+			// than deleting a reservation it cannot prove it owns. Whether the
+			// stop may still write the local position is the progress owner's
+			// decision, not this check's.
 			return verdict
 		}
 		delete(l.streams, key)

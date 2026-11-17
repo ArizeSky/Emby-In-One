@@ -1,138 +1,271 @@
 package backend
 
+// B-1 wiring between the session-event handlers and the per-item progress
+// owner.
+//
+// The tracker and its attempt state machine live in progress_owner.go. This
+// file is the App-facing layer the handlers use:
+//
+//   - a started event reserves its admission order *before* the upstream
+//     request is sent (admitSessionStart) and turns it into a start order only
+//     when the upstream accepted the start or its outcome is unknown but
+//     delivered (confirmSessionStart); a refused start releases its place
+//     (abortSessionStart) and confirms nothing;
+//   - every local progress write goes through one commit that runs the
+//     ownership check, the WatchStore write and the attempt bookkeeping under
+//     the tracker's single commit lock (commitSessionProgress), with all
+//     forwarding and metadata work already done outside it.
+//
+// The concurrency slot decisions stay in PlaybackLimiter and are independent:
+// a written local position is not a slot claim, and a slot claim is not a
+// permission to write another item's progress (design §5.1/§5.6).
+
 import (
-	"sort"
-	"sync"
+	"net/http"
 	"time"
 )
 
-// maxSessionWatchEntries bounds the number of concurrently tracked playback
-// sessions. The registry only exists to tell a superseded session apart from
-// the live one, so a small bounded set is enough; per design S9 it must never
-// become unbounded memory.
-const maxSessionWatchEntries = 1024
-
-// sessionWatchEventTTL expires tracked sessions whose last event is older
-// than this. Among other things it bounds the damage of a client that never
-// sends Stopped: its identity stops filtering some minutes after the last
-// progress report.
-const sessionWatchEventTTL = 10 * time.Minute
-
-// sessionWatchKey identifies the stream a session event belongs to: one proxy
-// user playing one (virtual) item.
-type sessionWatchKey struct {
-	UserID string
-	ItemID string
-}
-
-type sessionWatchState struct {
-	SessionID string
-	LastSeen  time.Time
-}
-
-// sessionEventTracker remembers, per (user, item), which playback session is
-// currently live. A Sessions/Playing start for the same user+item replaces
-// the tracked session, so a late progress/stop event that still carries the
-// old identity is detected and not written to the local watch store. The
-// tracker orders events only by session identity: it never interprets
-// position values or arrival times as event ordering (no monotonic
-// conditions), and events without any session identity keep plain
-// receive-order semantics.
+// recordSessionToWatchStore writes one session event's position to the local
+// WatchStore for non-admin users. virtualItemID is the pre-translation virtual
+// ID; identity and strictAttemptID are the playback identity the event proved.
 //
-// State is intentionally in-memory only: across a restart the proxy knows no
-// session, the first event with a session identity is accepted and tracked,
-// and nothing is persisted (cross-restart ordering would need a defined
-// persistent sequence field first).
-type sessionEventTracker struct {
-	mu      sync.Mutex
-	entries map[sessionWatchKey]sessionWatchState
-	now     func() time.Time // replaceable in tests
-}
-
-func newSessionEventTracker() *sessionEventTracker {
-	return &sessionEventTracker{entries: map[sessionWatchKey]sessionWatchState{}, now: time.Now}
-}
-
-func (t *sessionEventTracker) currentTimeLocked() time.Time {
-	if t.now == nil {
-		return time.Now()
-	}
-	return t.now()
-}
-
-// evictLocked drops expired entries, then enforces the capacity bound by
-// dropping the least recently seen ones first.
-func (t *sessionEventTracker) evictLocked(now time.Time) {
-	for key, st := range t.entries {
-		if now.Sub(st.LastSeen) >= sessionWatchEventTTL {
-			delete(t.entries, key)
-		}
-	}
-	if len(t.entries) < maxSessionWatchEntries {
-		return
-	}
-	type entryRef struct {
-		key   sessionWatchKey
-		state sessionWatchState
-	}
-	refs := make([]entryRef, 0, len(t.entries))
-	for key, st := range t.entries {
-		refs = append(refs, entryRef{key: key, state: st})
-	}
-	sort.Slice(refs, func(i, j int) bool {
-		return refs[i].state.LastSeen.Before(refs[j].state.LastSeen)
-	})
-	// Keep room for the entry the caller is about to insert.
-	for i := 0; len(t.entries) >= maxSessionWatchEntries && i < len(refs); i++ {
-		delete(t.entries, refs[i].key)
-	}
-}
-
-// StartSession records the beginning of a playback session for user+item,
-// invalidating any older session still tracked for that stream. An empty
-// sessionID offers no identity, so nothing is invalidated and the event keeps
-// receive-order semantics.
-func (t *sessionEventTracker) StartSession(userID, itemID, sessionID string) {
-	if t == nil || sessionID == "" {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.entries == nil {
-		t.entries = map[sessionWatchKey]sessionWatchState{}
-	}
-	now := t.currentTimeLocked()
-	t.evictLocked(now)
-	t.entries[sessionWatchKey{UserID: userID, ItemID: itemID}] = sessionWatchState{SessionID: sessionID, LastSeen: now}
-}
-
-// AcceptEvent reports whether a progress/stop event carrying sessionID may
-// still update the local watch state for user+item. It returns true when
-// either side has no session identity (no order information available) or the
-// identity matches the session currently tracked for that stream; a different
-// identity means the event belongs to a session that a newer start has
-// superseded. Accepting an event with no tracked session registers it as the
-// live one from now on.
-func (t *sessionEventTracker) AcceptEvent(userID, itemID, sessionID string) bool {
-	if t == nil || sessionID == "" {
-		return true
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.entries == nil {
-		t.entries = map[sessionWatchKey]sessionWatchState{}
-	}
-	now := t.currentTimeLocked()
-	t.evictLocked(now)
-	key := sessionWatchKey{UserID: userID, ItemID: itemID}
-	cur, ok := t.entries[key]
-	if !ok {
-		t.entries[key] = sessionWatchState{SessionID: sessionID, LastSeen: now}
-		return true
-	}
-	if cur.SessionID != sessionID {
+// Preparation (reading the stored row, the field-presence decisions and the
+// metadata enrichment) happens outside the tracker's commit lock, because the
+// enrichment may talk to the upstream. Only the ownership check, the store
+// write and the attempt bookkeeping run inside it, so an event that a newer
+// attempt superseded between preparation and commit is dropped instead of
+// overwriting the new owner's position (design §5.5).
+//
+// Field presence governs position updates: a body that does not carry
+// PositionTicks (or carries an invalid one) must not overwrite the stored
+// value, while an explicit 0 is a real position — rewind-to-start and the
+// end-of-playback reset both rely on it.
+func (a *App) recordSessionToWatchStore(r *http.Request, virtualItemID string, body map[string]any, serverID string, kind playbackEventKind, identity playbackSessionIdentity, strictAttemptID string) bool {
+	reqCtx := requestContextFrom(r.Context())
+	userID := playbackProgressUserID(r)
+	if reqCtx == nil || userID == "" {
 		return false
 	}
-	t.entries[key] = sessionWatchState{SessionID: sessionID, LastSeen: now}
+	ownerEvent := progressOwnerEvent{Kind: kind, Identity: identity, StrictAttemptID: strictAttemptID}
+	if a.WatchStore == nil || virtualItemID == "" || reqCtx.ProxyUser.Role == "admin" {
+		// No local watch record is written for an admin (unchanged behaviour) or
+		// without a store, but the ownership order still advances without a write.
+		// That keeps the upstream-activity gate's superseded-session decision, which
+		// must not depend on whether this deployment persists a watch store.
+		a.commitSessionProgress(userID, virtualItemID, ownerEvent, nil)
+		return false
+	}
+
+	// Read the existing record first: it is the metadata window for enrichment
+	// and the "keep known values" fallback. A read error is not "no record" —
+	// skip the enrichment decision on failure rather than treating the item as
+	// unseen.
+	existing, progressErr := a.WatchStore.GetProgress(userID, virtualItemID)
+	if progressErr != nil && a.Logger != nil {
+		a.Logger.Warnf("WatchStore progress read error: %s", redactURLInError(progressErr))
+	}
+
+	update := &sessionWatchUpdate{
+		userID:        userID,
+		virtualItemID: virtualItemID,
+		serverID:      serverID,
+		isStopped:     kind == playbackEventStopped,
+	}
+	update.originalItemID, _ = body["ItemId"].(string)
+	if positionRaw, ok := numericInt64(body["PositionTicks"]); ok && positionRaw >= 0 {
+		update.position = &positionRaw
+	}
+	if runtimeRaw, ok := numericInt64(body["RunTimeTicks"]); ok && runtimeRaw >= 0 {
+		update.runtime = &runtimeRaw
+	}
+
+	// Enrich with item metadata if not already stored. The upstream request must
+	// stay outside the commit lock, so it fills a scratch record and the commit
+	// reuses only the metadata fields.
+	if a.watchMetadataNeedsRefresh(existing, serverID, update.originalItemID) {
+		scratch := &WatchProgress{ProxyUserID: userID, VirtualItemID: virtualItemID, ServerID: update.serverID, OriginalItemID: update.originalItemID}
+		if existing != nil {
+			scratch.PositionTicks, scratch.RuntimeTicks = existing.PositionTicks, existing.RuntimeTicks
+		}
+		if update.position != nil {
+			scratch.PositionTicks = *update.position
+		}
+		if update.runtime != nil {
+			scratch.RuntimeTicks = *update.runtime
+		}
+		a.enrichWatchProgressMetadata(r, reqCtx, scratch, update.originalItemID, serverID)
+		update.enrichment = scratch
+	}
+
+	return a.commitSessionProgress(userID, virtualItemID, ownerEvent, func() bool {
+		return a.applyPreparedWatchProgress(update)
+	})
+}
+
+// sessionWatchUpdate is one prepared local progress write. It carries what the
+// event itself proved plus the metadata discovered outside the commit lock; the
+// stored row is read again inside the lock, so a position the event does not
+// carry is never taken from a stale read.
+type sessionWatchUpdate struct {
+	userID         string
+	virtualItemID  string
+	serverID       string
+	originalItemID string
+	position       *int64
+	runtime        *int64
+	isStopped      bool
+	enrichment     *WatchProgress
+}
+
+// applyPreparedWatchProgress performs the store write under the tracker's commit
+// lock. It never performs network, metadata or image work.
+func (a *App) applyPreparedWatchProgress(update *sessionWatchUpdate) bool {
+	if a.WatchStore == nil {
+		return false
+	}
+	existing, err := a.WatchStore.GetProgress(update.userID, update.virtualItemID)
+	if err != nil && a.Logger != nil {
+		a.Logger.Warnf("WatchStore progress read error: %s", redactURLInError(err))
+	}
+	p := &WatchProgress{
+		ProxyUserID:    update.userID,
+		VirtualItemID:  update.virtualItemID,
+		ServerID:       update.serverID,
+		OriginalItemID: update.originalItemID,
+	}
+	if existing != nil {
+		p.PositionTicks, p.RuntimeTicks = existing.PositionTicks, existing.RuntimeTicks
+		if p.ServerID == "" {
+			p.ServerID = existing.ServerID
+		}
+		if p.OriginalItemID == "" {
+			p.OriginalItemID = existing.OriginalItemID
+		}
+	}
+	if update.position != nil {
+		p.PositionTicks = *update.position
+	}
+	if update.runtime != nil {
+		p.RuntimeTicks = *update.runtime
+	}
+	if enrichment := update.enrichment; enrichment != nil {
+		p.ItemType = enrichment.ItemType
+		p.Name = enrichment.Name
+		p.ProductionYear = enrichment.ProductionYear
+		p.ProviderTmdb = enrichment.ProviderTmdb
+		p.SeriesName = enrichment.SeriesName
+		p.SeriesOriginalID = enrichment.SeriesOriginalID
+		p.SeriesVirtualID = enrichment.SeriesVirtualID
+		p.ParentIndexNumber = enrichment.ParentIndexNumber
+		p.IndexNumber = enrichment.IndexNumber
+		if p.RuntimeTicks == 0 {
+			p.RuntimeTicks = enrichment.RuntimeTicks
+		}
+	}
+
+	// Auto-mark played if stopped near end (>= 90% of runtime). The rule only
+	// applies to data the event actually carries either directly or via the
+	// existing record; a stop without any position keeps what is stored.
+	if update.isStopped && p.RuntimeTicks > 0 && p.PositionTicks > 0 {
+		ratio := float64(p.PositionTicks) / float64(p.RuntimeTicks)
+		if ratio >= 0.90 {
+			p.Played = true
+			p.PositionTicks = 0
+		}
+	}
+
+	if err := a.WatchStore.RecordProgress(p); err != nil {
+		if a.Logger != nil {
+			a.Logger.Warnf("WatchStore record error: %s", redactURLInError(err))
+		}
+		return false
+	}
 	return true
+}
+
+// newSessionEventTracker constructs the local progress-owner registry. The name
+// is historical: App.sessionEvents holds the tracker (server.go), and the field
+// and constructor keep their names so the App field and the upstream-activity
+// gate do not change identity.
+func newSessionEventTracker() *progressOwnerTracker {
+	return &progressOwnerTracker{
+		attempts: map[progressAttemptID]*progressAttempt{},
+		items:    map[progressItemKey]*progressItemState{},
+		now:      time.Now,
+	}
+}
+
+// playbackProgressUserID returns the local user whose progress state the request
+// belongs to. Admins have no local watch record, but their events still take part
+// in the ownership order so the upstream-activity gate can reject a superseded
+// session exactly as it did before B-1; recordSessionToWatchStore only skips the
+// store write for them.
+func playbackProgressUserID(r *http.Request) string {
+	reqCtx := requestContextFrom(r.Context())
+	if reqCtx == nil || reqCtx.ProxyUser == nil {
+		return ""
+	}
+	return reqCtx.ProxyUser.UserID
+}
+
+// admitSessionStart reserves the admission order of a Started event. It runs
+// after the identity, permission and attribution checks and before the upstream
+// request, so ownership follows the order in which the proxy accepted the start
+// requests (design §5.2). A refused admission is reported as
+// progress-owner-capacity and simply means this start cannot become the item's
+// progress owner; the event itself keeps its existing upstream and HTTP
+// behaviour.
+func (a *App) admitSessionStart(r *http.Request, virtualItemID string, identity playbackSessionIdentity, strictAttemptID string) progressAdmission {
+	if a == nil || a.sessionEvents == nil || virtualItemID == "" {
+		return progressAdmission{}
+	}
+	userID := playbackProgressUserID(r)
+	if userID == "" {
+		return progressAdmission{}
+	}
+	admission := a.sessionEvents.AdmitStart(userID, virtualItemID, identity, strictAttemptID)
+	if admission.refused && a.Logger != nil {
+		a.Logger.Debugf("progress-owner-capacity: no free progress-owner slot for item %s; the start keeps its slot and upstream behaviour but owns no local progress", virtualItemID)
+	}
+	return admission
+}
+
+// confirmSessionStart confirms a started event whose upstream request was
+// accepted (2xx) or whose outcome is unknown but delivered (transport failure).
+// The attempt's start order becomes its admission order, which is what makes a
+// late answer of an older start unable to take the item from a newer one.
+func (a *App) confirmSessionStart(admission progressAdmission) {
+	if a == nil || a.sessionEvents == nil {
+		return
+	}
+	a.sessionEvents.ConfirmStart(admission)
+}
+
+// abortSessionStart releases the registry place of a start that never happened
+// upstream (explicit refusal or preparation failure). The attempt confirms no
+// start order, so it cannot own local progress.
+func (a *App) abortSessionStart(admission progressAdmission) {
+	if a == nil || a.sessionEvents == nil {
+		return
+	}
+	a.sessionEvents.AbortStart(admission)
+}
+
+// commitSessionProgress runs one local progress commit through the tracker's
+// single commit lock. write must only perform the WatchStore write: forwarding,
+// metadata enrichment and every other slow operation happen before this call.
+//
+// It returns true when the event owned the item's progress and the write
+// succeeded. When the tracker is absent (a minimal App) the write keeps the
+// historical receive-order behaviour.
+func (a *App) commitSessionProgress(userID, itemID string, ev progressOwnerEvent, write func() bool) bool {
+	if a == nil || a.sessionEvents == nil || userID == "" || itemID == "" {
+		return runProgressWrite(write)
+	}
+	refused := a.sessionEvents.capacityRefusals()
+	committed := a.sessionEvents.WithCommit(userID, itemID, ev, write)
+	if a.Logger != nil && a.sessionEvents.capacityRefusals() != refused {
+		a.Logger.Debugf("progress-owner-capacity: no free progress-owner slot for item %s", itemID)
+	}
+	return committed
 }
