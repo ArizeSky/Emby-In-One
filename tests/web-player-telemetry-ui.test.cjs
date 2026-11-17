@@ -26,11 +26,13 @@ const UI_PATH = path.join(WEB_DIR, 'player-telemetry-ui.js');
 const CSS_PATH = path.join(WEB_DIR, 'player-progress.css');
 const HTML_PATH = path.join(WEB_DIR, 'web.html');
 const UI_CSS_PATH = path.join(WEB_DIR, 'ui.css');
+const UI_VIEWS_CSS_PATH = path.join(WEB_DIR, 'ui-views.css');
 
 const UI_SRC = fs.readFileSync(UI_PATH, 'utf8');
 const CSS_SRC = fs.readFileSync(CSS_PATH, 'utf8');
 const HTML_SRC = fs.readFileSync(HTML_PATH, 'utf8');
 const UI_CSS_SRC = fs.readFileSync(UI_CSS_PATH, 'utf8');
+const UI_VIEWS_CSS_SRC = fs.readFileSync(UI_VIEWS_CSS_PATH, 'utf8');
 
 const UNKNOWN = '\u2014';
 
@@ -749,8 +751,8 @@ test('player-progress.css never hides the HUD on its own and stays out of the pa
   assert.match(hud.body, /pointer-events:\s*none/, 'the HUD cannot widen hover/touch capture');
   assert.doesNotMatch(hud.body, /position:\s*fixed/);
   // The single visibility source stays the existing control-layer rule.
-  assert.match(UI_CSS_SRC, /\.eio-play-layer\.hidden \.eio-play-top/);
-  assert.match(UI_CSS_SRC, /\.eio-play-layer\.hidden \.eio-play-bottom/);
+  assert.match(UI_VIEWS_CSS_SRC, /\.eio-play-layer\.hidden \.eio-play-top/);
+  assert.match(UI_VIEWS_CSS_SRC, /\.eio-play-layer\.hidden \.eio-play-bottom/);
 });
 
 /* ------------------------------------------------- playback session ---- */

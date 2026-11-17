@@ -699,16 +699,22 @@ test('transport: a validated theme background and density reach page surfaces, b
 });
 
 test('transport: ui.css consumes background/density only on non-player page surfaces', () => {
+  // The CSS layer was split (page surfaces in ui.css, page views and the player
+  // chrome in ui-views.css) and the cinema redesign gives the login page its own
+  // gradient instead of the theme background image. The contract that still
+  // holds: only page-level surfaces consume theme background/density, never the
+  // player chrome.
   const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'web', 'ui.css'), 'utf8');
-  const playerStart = css.indexOf('/* ================= player');
-  const playerEnd = css.indexOf('/* ================= appearance entry');
-  assert.ok(playerStart > 0 && playerEnd > playerStart);
-  const player = css.slice(playerStart, playerEnd);
-  assert.equal(/--eio-(?:theme-bg|density)/.test(player), false,
+  const views = fs.readFileSync(path.join(__dirname, '..', 'public', 'web', 'ui-views.css'), 'utf8');
+  const playerStart = views.indexOf('/* ---- player chrome ----');
+  const playerEnd = views.indexOf('/* ---- appearance popover ----');
+  assert.ok(playerStart > 0 && playerEnd > playerStart, 'ui-views.css keeps a player chrome section');
+  assert.equal(/--eio-(?:theme-bg|density)/.test(views.slice(playerStart, playerEnd)), false,
     'player, subtitle and media selectors never consume theme background/density');
 
   assert.match(css, /\.eio-shell\s*\{[^}]*var\(--eio-theme-bg-image\)/s);
-  assert.match(css, /\.eio-login\s*\{[^}]*var\(--eio-theme-bg-image\)/s);
+  assert.doesNotMatch(views.match(/\.eio-login\s*\{([^}]*)\}/s) ? views.match(/\.eio-login\s*\{([^}]*)\}/s)[1] : '',
+    /--eio-theme-bg/, 'the login page paints its own gradient, not the theme background');
   assert.match(css, /\.eio-page\s*\{[^}]*padding:\s*var\(--eio-density-space\)/s);
   assert.match(css, /\.eio-grid\s*\{[^}]*gap:\s*var\(--eio-density-gap\)/s);
   assert.match(css, /--eio-theme-bg-image:\s*none/);

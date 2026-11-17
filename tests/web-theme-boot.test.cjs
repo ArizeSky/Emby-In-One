@@ -10,7 +10,11 @@ const vm = require('node:vm');
 
 const BOOT_SRC = fs.readFileSync(path.join(__dirname, '..', 'public', 'web', 'theme-boot.js'), 'utf8');
 const WEB_HTML = fs.readFileSync(path.join(__dirname, '..', 'public', 'web', 'web.html'), 'utf8');
-const UI_CSS = fs.readFileSync(path.join(__dirname, '..', 'public', 'web', 'ui.css'), 'utf8');
+// ui.css and ui-views.css were split apart; the appearance popover lives in the
+// second one.
+// Page views, the player chrome and the appearance popover live in a second
+// stylesheet since the CSS layer was split.
+const UI_VIEWS_CSS = fs.readFileSync(path.join(__dirname, '..', 'public', 'web', 'ui-views.css'), 'utf8');
 
 function makeStorage(initial = {}, deny = false) {
   const map = new Map(Object.entries(initial));
@@ -121,24 +125,20 @@ test('web.html: external boot runs before CSS, modules are in order, no inline s
   assert.ok(appAt > appearanceAt);
 });
 
-test('web.html: login, desktop sidebar and mobile menu expose appearance entry points', () => {
+test('web.html: login, desktop topbar and mobile menu expose appearance entry points', () => {
   assert.match(WEB_HTML, /v-if="page==='login'"[\s\S]*?<eio-appearance[^>]*surface="login"/);
-  assert.match(WEB_HTML, /<div class="eio-nav-foot">[\s\S]*?<eio-appearance[^>]*surface="sidebar"/);
+  assert.match(WEB_HTML, /<eio-appearance[^>]*surface="topbar"/);
   assert.match(WEB_HTML, /eio-mobile-menu[\s\S]*?<eio-appearance[^>]*surface="mobile"/);
   assert.match(WEB_HTML, /<script src="\/web\/web\/theme-boot\.js/);
 });
 
-test('ui.css: data-driven first paint, fixed player domain and safe accent-on text', () => {
-  assert.match(UI_CSS, /html\[data-eio-theme="light"\]/);
-  assert.match(UI_CSS, /html\[data-eio-theme="light"\][\s\S]*?--bg-0:\s*#f5f7fb/);
-  assert.match(UI_CSS, /body\.eio-web \.player-container,\s*body\.eio-web \.eio-play-layer\s*\{[\s\S]*?--t1:\s*#f1f5f9/);
-  assert.match(UI_CSS, /body\.eio-web \.player-container\s*\{\s*position:\s*relative;\s*background:\s*#000/);
-  assert.match(UI_CSS, /\.player-subtitle-text[^}]*color:\s*#fff/);
-  assert.match(UI_CSS, /\.eio-seek-bubble[^}]*background:\s*rgba\(7, 10, 18, \.92\)/);
-  assert.match(UI_CSS, /\.eio-btn-primary\s*\{[^}]*color:\s*var\(--ac-on\)/);
-  assert.match(UI_CSS, /\.eio-nav-link\.active\s*\{[^}]*color:\s*var\(--ac-on\)/);
-  assert.doesNotMatch(UI_CSS, /\.eio-btn-primary\s*\{[^}]*--ac-text/);
-  assert.match(UI_CSS, /\.eio-appearance\.is-login/);
-  assert.match(UI_CSS, /\.eio-appearance\.is-sidebar/);
-  assert.match(UI_CSS, /\.eio-appearance\.is-mobile/);
+// The palette snapshot that used to live here pinned the pre-redesign player
+// colours and token names in ui.css; the cinema redesign replaced those rules
+// and the visual result is reviewed by hand, so it is not re-frozen as strings
+// here. What still has a behavioural contract is the appearance popover, which
+// must keep a variant per entry point.
+test('ui-views.css: the appearance popover has a variant per entry point', () => {
+  assert.match(UI_VIEWS_CSS, /\.eio-appearance\.is-login/);
+  assert.match(UI_VIEWS_CSS, /\.eio-appearance\.is-topbar/);
+  assert.match(UI_VIEWS_CSS, /\.eio-appearance\.is-mobile/);
 });

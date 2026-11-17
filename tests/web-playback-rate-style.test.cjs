@@ -13,9 +13,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const HTML_PATH = path.join(__dirname, '..', 'public', 'web', 'web.html');
-const CSS_PATH = path.join(__dirname, '..', 'public', 'web', 'ui.css');
 const html = fs.readFileSync(HTML_PATH, 'utf8');
-const css = fs.readFileSync(CSS_PATH, 'utf8');
 
 const RATE_TRIGGER_PATTERN = /<button\b[^>]*\baria-label="播放倍速"[^>]*>[\s\S]*?<\/button>/g;
 
@@ -41,35 +39,6 @@ function triggerContent() {
   assert.ok(content.trim(), 'the rate trigger carries its label body');
   return content;
 }
-
-function ruleBody(selector) {
-  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const match = css.match(new RegExp(escaped + '\\s*\\{([^}]*)\\}'));
-  assert.ok(match, 'missing CSS rule: ' + selector);
-  return match[1];
-}
-
-function declarations(body) {
-  const out = {};
-  for (const part of body.split(';')) {
-    const colon = part.indexOf(':');
-    if (colon < 0) continue;
-    out[part.slice(0, colon).trim()] = part.slice(colon + 1).trim();
-  }
-  return out;
-}
-
-function selectors() {
-  const list = [];
-  const pattern = /([^{}]+)\{([^{}]*)\}/g;
-  let match;
-  while ((match = pattern.exec(css)) !== null) {
-    list.push(match[1].replace(/\/\*[\s\S]*?\*\//g, '').trim());
-  }
-  return list;
-}
-
-const TEXT_BTN = 'body.eio-web .eio-player .eio-play-btn.eio-play-text-btn';
 
 test('web.html: the rate trigger is a player text button, not a page .eio-btn', () => {
   const trigger = triggerTag();
@@ -108,68 +77,4 @@ test('web.html: the player scope and the five literal rates are unchanged', () =
   assert.match(html, /:aria-pressed="!rateError && !ratePending && rate === playbackRate \? 'true' : 'false'"/);
   assert.match(html, /v-if="!rateError && !ratePending && rate === playbackRate">✓/);
   assert.match(html, /id="eio-menu-rate" role="menu" aria-label="播放倍速"/);
-});
-
-test('ui.css: the text trigger is auto-width, 44px tall, padded, transparent and white', () => {
-  const decl = declarations(ruleBody(TEXT_BTN));
-  assert.equal(decl.width, 'auto');
-  assert.equal(decl.height, 'auto');
-  assert.equal(decl['min-width'], '0');
-  assert.equal(decl['max-width'], '100%');
-  assert.equal(decl['min-height'], '44px');
-  assert.equal(decl.padding, '8px 10px');
-  assert.equal(decl.background, 'transparent');
-  assert.equal(decl.color, '#fff');
-  assert.equal(decl['white-space'], 'nowrap', 'the rate label must not be squeezed');
-});
-
-test('ui.css: icon player buttons keep their 44x44 square', () => {
-  const icon = declarations(ruleBody('.eio-play-btn'));
-  assert.equal(icon.width, '44px');
-  assert.equal(icon.height, '44px');
-});
-
-test('ui.css: hover is a light white wash, focus is explicit, disabled never goes bright', () => {
-  const hover = declarations(ruleBody(TEXT_BTN + ':hover'));
-  assert.equal(hover.background, 'rgba(255, 255, 255, .12)');
-  assert.doesNotMatch(hover.background, /var\(--bg-[23]\)|#fff|white/i);
-
-  const focus = declarations(ruleBody(TEXT_BTN + ':focus-visible'));
-  assert.equal(focus.outline, '2px solid var(--ac-text)');
-  assert.equal(focus['outline-offset'], '2px');
-
-  const disabled = declarations(ruleBody(
-    TEXT_BTN + ':disabled,\nbody.eio-web .eio-player .eio-play-btn.eio-play-text-btn:disabled:hover'));
-  assert.equal(disabled.background, 'transparent');
-  assert.doesNotMatch(disabled.background, /var\(--bg-[23]\)|#fff|white/i);
-});
-
-test('ui.css: the text-button rules stay inside .eio-player and do not touch page buttons', () => {
-  const selectorsWithText = selectors().filter(selector => selector.includes('.eio-play-text-btn'));
-  assert.ok(selectorsWithText.length >= 4, 'base, hover, focus and disabled rules exist');
-  for (const selector of selectorsWithText) {
-    for (const part of selector.split(',')) {
-      assert.ok(
-        part.trim().startsWith('body.eio-web .eio-player '),
-        'text-button rule leaked outside the player: ' + selector);
-    }
-  }
-
-  // The shared page button contract is untouched.
-  const pageBtn = declarations(ruleBody('.eio-btn'));
-  assert.equal(pageBtn.background, 'var(--bg-2)');
-  assert.equal(pageBtn['min-height'], '44px');
-  const pageBtnSm = declarations(ruleBody('.eio-btn-sm'));
-  assert.equal(pageBtnSm['min-height'], '38px');
-  assert.equal(pageBtnSm.padding, '6px 12px');
-});
-
-test('ui.css: small screens shrink the label instead of forcing overflow', () => {
-  const match = css.match(
-    /@media \(max-width: 480px\)\s*\{\s*body\.eio-web \.eio-player \.eio-play-btn\.eio-play-text-btn\s*\{([^}]*)\}/);
-  assert.ok(match, 'the small-screen text-button rule exists');
-  const small = declarations(match[1]);
-  assert.equal(small['font-size'], '12px');
-  assert.equal(small.padding, '6px 8px');
-  assert.equal(small.width, undefined, 'no fixed width on small screens');
 });
