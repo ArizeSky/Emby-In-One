@@ -214,7 +214,15 @@ cleanup() {
     return
   fi
   warn "安装失败，正在回滚..."
-  rm -f /tmp/emby-in-one-install-$$* 2>/dev/null || true
+  # 只删本次真正创建的文件。TMP_FILE 由 mktemp 生成随机名，不能再用
+  # /tmp/emby-in-one-install-$$* 这类 $$ 前缀 glob：$$ 可预测，pid 复用时会误删
+  # 其它进程的文件。TMP_FILE 要到下载前才赋值，而 trap 更早装好，所以必须用
+  # :- 兜底，避免 set -e 下 cleanup 因未定义变量自己失败、回滚半途而废。
+  if [[ -n "${TMP_FILE:-}" ]]; then
+    # download_verified 的下载中间文件是 "${TMP_FILE}.download.<pid>"；
+    # 校验失败会经 error/exit 直接进 cleanup，必须一并清掉。
+    rm -f "${TMP_FILE}" "${TMP_FILE}".download.* 2>/dev/null || true
+  fi
   if [[ "$IS_UPGRADE" == true ]]; then
     # 已有安装: 只恢复本次动过的文件，绝不删除 config/data/log
     if [[ -f "${PROJECT_DIR}/emby-in-one.bak" ]]; then
@@ -281,7 +289,12 @@ mkdir -p "${PROJECT_DIR}"/{config,data,log}
 
 # ── 下载二进制（下载后校验 sha256） ──
 info "正在下载 ${BINARY_NAME}..."
-TMP_FILE="/tmp/emby-in-one-install-$$"
+# mktemp 生成不可预测的名字：/tmp 是共享可写目录，固定的 ...-$$ 可以被本地其它
+# 用户预先创建（同名文件或符号链接）抢占，也能在下载与校验之间被替换内容。
+# 模板必须以 X 序列结尾（GNU 接受 ...XXXX.sh 这种后缀写法，BSD mktemp 不接受）。
+# mktemp 会先建一个 0600 空文件，download_verified 用 curl -o 直接覆盖它、
+# 判据是 curl 的退出码，不看文件是否存在/大小。
+TMP_FILE=$(mktemp /tmp/emby-in-one-install.XXXXXX) || error "无法创建临时文件（/tmp 不可写？），已中止安装"
 if ! download_verified "${DOWNLOAD_URL}" "${TMP_FILE}" --progress-bar; then
   error "下载失败！\n  请检查版本 ${VERSION_TAG} 和架构 ${ARCH} 是否存在该 release。\n  下载地址: ${DOWNLOAD_URL}"
 fi
@@ -461,25 +474,51 @@ EOF
 fi
 
 # ── 启动服务 ──
+# 启动失败必须真的回滚并以非零码退出：_ROLLBACK_NEEDED 只在确认服务已经跑起来
+# 之后才置 false。否则 error() -> exit 1 会绕过回滚语义，脚本以 0 退出，
+# 用户以为装好了，而本次的 emby-in-one.bak 与 unit 备份都被当成"成功"丢掉。
 if command -v systemctl &>/dev/null; then
-  systemctl start "${SERVICE_NAME}"
-  sleep 2
-  if systemctl is-active --quiet "${SERVICE_NAME}"; then
-    info "服务已成功启动！"
-  else
-    warn "服务可能没有正常运行，请输入: systemctl status ${SERVICE_NAME} 检查原因。"
+  # start 自身失败不在这里退出：交给下面的有界轮询统一判定并打印诊断
+  systemctl start "${SERVICE_NAME}" || true
+  _SERVICE_STARTED=false
+  # 最多轮询约 10 秒（每秒一次）：Type=simple 的服务在 systemctl start 返回之后
+  # 仍可能立刻退出，只查一次 is-active 会漏掉这种情况。
+  for ((_try = 0; _try < 10; _try++)); do
+    if systemctl is-active --quiet "${SERVICE_NAME}"; then
+      _SERVICE_STARTED=true
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$_SERVICE_STARTED" != true ]]; then
+    # 只打印 unit 状态与最近日志行；不读 config.yaml，避免把管理员口令带进日志
+    warn "服务未能启动，最近状态:"
+    systemctl status "${SERVICE_NAME}" --no-pager -l 2>&1 | tail -n 20 || true
+    error "服务启动失败，已回滚到安装前的状态。\n  请手动检查: systemctl status ${SERVICE_NAME}"
   fi
+  info "服务已成功启动！"
 else
   cd "${PROJECT_DIR}"
+  _SERVICE_PID=""
+  _SERVICE_OWNER="root"
   # 非 systemd 环境同样尽量降权运行
   if command -v runuser &>/dev/null; then
     nohup runuser -u "${SERVICE_USER}" -- ./emby-in-one > "${PROJECT_DIR}/log/stdout.log" 2>&1 &
-    info "服务已在后台以 ${SERVICE_USER} 身份启动 (PID: $!)"
+    _SERVICE_PID=$!
+    _SERVICE_OWNER="${SERVICE_USER}"
   else
     nohup ./emby-in-one > "${PROJECT_DIR}/log/stdout.log" 2>&1 &
+    _SERVICE_PID=$!
     warn "未找到 runuser，服务以 root 身份在后台启动"
-    info "服务已在后台启动 (PID: $!)"
   fi
+  # 后台进程可能起完就崩，必须确认 PID 还活着；两条启动分支共用这段检查。
+  sleep 3
+  if ! kill -0 "${_SERVICE_PID}" 2>/dev/null; then
+    warn "服务进程启动后已退出，最近日志:"
+    tail -n 20 "${PROJECT_DIR}/log/stdout.log" 2>/dev/null || true
+    error "服务启动失败，已回滚到安装前的状态 (PID: ${_SERVICE_PID})"
+  fi
+  info "服务已在后台以 ${_SERVICE_OWNER} 身份启动 (PID: ${_SERVICE_PID})"
 fi
 
 _ROLLBACK_NEEDED=false

@@ -24,11 +24,22 @@
  *   - install.sh verifies the Docker repo GPG key fingerprint before trusting
  *     the mirror's key, and installs the compose binary via
  *     temp-file → same-source sha256 → atomic same-directory rename.
+ *   - Every temp file under /tmp comes from mktemp. A predictable name can be
+ *     pre-created or symlinked by another local user, and the installer asset it
+ *     holds is executed by bash as root; cleanup therefore deletes exactly the
+ *     paths this run created instead of a $$-prefixed glob.
+ *   - A failed service start rolls back and exits non-zero. The old flow checked
+ *     is-active once, warned, and then cleared _ROLLBACK_NEEDED anyway, so a dead
+ *     service still ended with exit 0 and the backups were discarded as "success".
+ *   - Docker source replacement is staged inside PROJECT_DIR (stage → back up →
+ *     move into place), so a failed build/start restores the previous tree
+ *     instead of leaving deleted sources and no way back.
  */
 
 const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
@@ -279,4 +290,170 @@ test('install.sh: existing Dockerfile/compose are preserved on re-install', () =
   // The writers take an explicit destination now.
   assert.match(install, /write_runtime_dockerfile_to\(\) \{\n  local dest="\$1"/);
   assert.match(install, /write_runtime_compose_to\(\) \{\n  local dest="\$1"/);
+});
+
+/* ── temp-file names (S-2) ───────────────────────────────────────────────── */
+
+test('scripts: temp files use mktemp, never a predictable /tmp name', () => {
+  // A fixed name under /tmp can be pre-created (or symlinked) by any local user,
+  // and the installer asset it holds is executed by bash as root. The name must
+  // be unguessable, which also makes the download window unattractive.
+  // Comments may quote the old pattern, so only code lines are checked.
+  for (const [name, text] of [['emby-in-one-cli.sh', cli], ['release-install.sh', releaseInstall]]) {
+    assert.doesNotMatch(codeLines(text).join('\n'), /\/tmp\/[A-Za-z0-9._-]+-\$\$/, name + ' still derives a /tmp path from $$');
+  }
+  assert.doesNotMatch(
+    codeLines(releaseInstall).join('\n'),
+    /rm -f \/tmp\/[A-Za-z0-9._-]+-\$\$\*/,
+    'cleanup still globs a $$-prefixed temp name',
+  );
+
+  assert.match(cli, /tmp_script=\$\(mktemp \/tmp\/emby-in-one-release-install\.XXXXXX\)/);
+  assert.match(cli, /tmp_file=\$\(mktemp \/tmp\/emby-in-one-update\.XXXXXX\)/);
+  assert.match(releaseInstall, /TMP_FILE=\$\(mktemp \/tmp\/emby-in-one-install\.XXXXXX\)/);
+});
+
+test('release-install cleanup: removes only this run\'s temp files', () => {
+  const cleanup = releaseInstall.slice(releaseInstall.indexOf('cleanup() {'), releaseInstall.indexOf('trap cleanup EXIT'));
+  assert.ok(cleanup.length > 0, 'cleanup() body not found');
+  // mktemp already reserves the name, so there is nothing to pattern-match, and
+  // download_verified\'s intermediate file is derived from it.
+  assert.match(cleanup, /\[\[ -n "\$\{TMP_FILE:-\}" \]\]/);
+  assert.match(cleanup, /rm -f "\$\{TMP_FILE\}" "\$\{TMP_FILE\}"\.download\.\*/);
+});
+
+/* ── release-install.sh: a failed start must roll back (S-3a) ────────────── */
+
+test('release-install: service start failure rolls back instead of exiting 0', () => {
+  const start = releaseInstall.slice(releaseInstall.indexOf('# ── 启动服务 ──'));
+  assert.ok(start.length > 0, 'service start block not found');
+
+  // The old behaviour: one is-active check, then a warn, then the success flag
+  // was cleared anyway, so the trap cleanup skipped the rollback and the script
+  // exited 0 on a dead service.
+  assert.doesNotMatch(start, /服务可能没有正常运行/);
+
+  // Bounded polling: Type=simple units can exit right after start returns.
+  assert.match(start, /for \(\(_try = 0; _try < 10; _try\+\+\)\)/);
+  assert.match(start, /error "服务启动失败，已回滚到安装前的状态/);
+  // Non-systemd branch verifies the backgrounded PID is still alive.
+  assert.match(start, /kill -0 "\$\{_SERVICE_PID\}"/);
+
+  const flagIdx = start.indexOf('_ROLLBACK_NEEDED=false');
+  const failIdx = start.indexOf('error "服务启动失败，已回滚到安装前的状态');
+  assert.ok(flagIdx > failIdx, 'the rollback flag must be cleared only after a confirmed start');
+});
+
+/* ── emby-in-one-cli.sh: staged, restorable source replacement (S-3b) ────── */
+
+test('cli docker upgrade: source replacement is staged and restorable', () => {
+  const fn = cli.slice(cli.indexOf('download_and_install_docker() {'), cli.indexOf('download_and_install_binary() {'));
+  assert.ok(fn.length > 0, 'download_and_install_docker() body not found');
+
+  // The old flow deleted the operator\'s source before copying the new one, so a
+  // failed build left neither the old tree nor a way to retry.
+  assert.doesNotMatch(fn, /rm -rf "\$\{PROJECT_DIR:\?\}\/\$\{item\}"/);
+
+  // Phase 1 stages, phase 2 backs up, phase 3 moves into place — all inside
+  // PROJECT_DIR, so every mv is a same-filesystem rename.
+  assert.match(fn, /stage_dir=\$\(mktemp -d "\$\{PROJECT_DIR\}\/\.eio-src-staging\.XXXXXX"\)/);
+  assert.match(fn, /backup_dir=\$\(mktemp -d "\$\{PROJECT_DIR\}\/\.eio-src-backup\.XXXXXX"\)/);
+  assert.match(fn, /mv "\$\{PROJECT_DIR\}\/\$\{item\}" "\$\{backup_dir\}\/\$\{item\}"/);
+  assert.match(fn, /mv "\$\{stage_dir\}\/\$\{item\}" "\$\{PROJECT_DIR\}\/\$\{item\}"/);
+  // The backup and staging trees must never enter the build context.
+  assert.match(read('.dockerignore'), /^\.eio-\*/m);
+
+  // Both failure paths restore the old sources and say so.
+  const buildFail = fn.slice(fn.indexOf('if ! ( cd "\$\{PROJECT_DIR\}" && compose_cmd build --no-cache ); then'));
+  assert.ok(buildFail.length > 0, 'build failure branch not found');
+  assert.match(buildFail, /restore_docker_sources/);
+  assert.match(buildFail, /已回退到更新前的源码/);
+  assert.match(buildFail, /启动容器失败，已回退源码/);
+  // The build runs in a subshell, so the CLI\'s working directory is untouched.
+  assert.match(fn, /\( cd "\$\{PROJECT_DIR\}" && compose_cmd build --no-cache \)/);
+  // The downloaded source package survives a failed build for diagnosis/retry.
+  assert.ok(
+    fn.lastIndexOf('rm -rf "\$\{tmp_dir\}"') > fn.indexOf('启动容器失败，已回退源码'),
+    'the new source package must not be deleted on the failure path',
+  );
+});
+
+/* ── emby-in-one-cli.sh: staged replacement really restores (S-3b) ──────── */
+
+// Extracts one shell function up to its column-0 terminator. These bodies never
+// contain a closing brace at column 0, so the first '\n}\n' ends the function.
+function shellFunction(text, header) {
+  const start = text.indexOf(header);
+  assert.ok(start > -1, header + ' not found');
+  const end = text.indexOf('\n}\n', start);
+  assert.ok(end > start, header + ' has no terminator');
+  return text.slice(start, end + 3);
+}
+
+// Runs the real download_and_install_docker() against a throwaway project tree
+// with curl/verify_download/compose stubbed out. Static assertions cannot tell
+// a broken restore loop from a working one; this executes it.
+test('cli docker upgrade: a failed build restores the previous source tree', { skip: !hasBash && 'bash not available on this host' }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eio-cli-sim-'));
+  const project = path.join(dir, 'project');
+  const build = path.join(dir, 'build', 'emby-in-one');
+  const fixture = path.join(dir, 'fixture.tar.gz');
+  try {
+    // The fake release archive: the tree a real update would install.
+    for (const sub of ['cmd', 'internal', 'public']) fs.mkdirSync(path.join(build, sub), { recursive: true });
+    const files = {
+      'cmd/main.go': 'NEW-MAIN',
+      'internal/x.go': 'NEW-INTERNAL',
+      'public/index.html': 'NEW-INDEX',
+      'go.mod': 'NEW-MOD',
+      Dockerfile: 'FROM scratch',
+      // Deliberately absent: emby-in-one-cli.sh. The success path copies it to
+      // /usr/local/bin/emby-in-one, which a test must never touch.
+    };
+    for (const [rel, body] of Object.entries(files)) fs.writeFileSync(path.join(build, rel), body + '\n');
+    const tar = spawnSync('tar', ['-czf', fixture, '-C', path.join(dir, 'build'), 'emby-in-one'], { encoding: 'utf8' });
+    assert.equal(tar.status, 0, 'tar failed: ' + (tar.stderr || ''));
+
+    // The operator's current tree, which a failed build must leave intact.
+    for (const sub of ['cmd', 'internal', 'public']) fs.mkdirSync(path.join(project, sub), { recursive: true });
+    fs.writeFileSync(path.join(project, 'cmd', 'main.go'), 'OLD-MAIN\n');
+    fs.writeFileSync(path.join(project, 'internal', 'x.go'), 'OLD-INTERNAL\n');
+    fs.writeFileSync(path.join(project, 'public', 'index.html'), 'OLD-INDEX\n');
+    fs.writeFileSync(path.join(project, 'go.mod'), 'OLD-MOD\n');
+
+    const fnPath = path.join(dir, 'fn.sh');
+    fs.writeFileSync(fnPath, shellFunction(cli, 'download_and_install_docker() {'));
+    const harness = path.join(dir, 'run.sh');
+    fs.writeFileSync(harness, [
+      'set -u',
+      'ROOT=' + dir,
+      'PROJECT_DIR=' + project,
+      'GITHUB_REPO=ArizeSky/Emby-In-One',
+      "RED=''; GREEN=''; YELLOW=''; CYAN=''; BLUE=''; MAGENTA=''; BOLD=''; DIM=''; NC=''",
+      'verify_download() { return 0; }',
+      'chown() { :; }',
+      'compose_cmd() { return 1; } # the rebuild fails',
+      'curl() { local dest="" prev=""; for a in "$@"; do if [ "$prev" = "-o" ]; then dest="$a"; fi; prev="$a"; done; [ -n "$dest" ] || return 1; cp "' + fixture + '" "$dest"; }',
+      'source ' + fnPath,
+      'download_and_install_docker 9.9.9',
+      'echo "RC=$?"',
+    ].join('\n'));
+
+    const run = spawnSync('bash', [harness], { encoding: 'utf8', env: { ...process.env, TMPDIR: dir } });
+    const out = (run.stdout || '') + (run.stderr || '');
+    assert.match(out, /RC=1/, 'a failed build must return non-zero:\n' + out);
+    assert.match(out, /已回退到更新前的源码/);
+
+    // The previous tree is back, byte for byte.
+    for (const [rel, body] of Object.entries({ 'cmd/main.go': 'OLD-MAIN', 'internal/x.go': 'OLD-INTERNAL', 'public/index.html': 'OLD-INDEX', 'go.mod': 'OLD-MOD' })) {
+      assert.equal(fs.readFileSync(path.join(project, rel), 'utf8'), body + '\n', rel + ' was not restored');
+    }
+    // No staging/backup debris, and the downloaded package survives for a retry.
+    assert.deepEqual(fs.readdirSync(project).filter((n) => n.startsWith('.eio-src-')), []);
+    const kept = /新源码包仍保留在 ([^，\s]+)/.exec(out);
+    assert.ok(kept && fs.existsSync(kept[1]), 'the downloaded source package must be kept for a retry');
+    fs.rmSync(kept[1], { recursive: true, force: true });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

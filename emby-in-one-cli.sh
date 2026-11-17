@@ -314,7 +314,14 @@ do_update() {
     echo -e "${CYAN}▶ 正在通过 release-install.sh 更新到 ${target}...${NC}"
     echo ""
     local tmp_script="" installer=""
-    tmp_script="/tmp/emby-in-one-release-install-$$.sh"
+    # mktemp 生成不可预测的名字：/tmp 是共享可写目录，固定的 ...-$$.sh 可以被本地
+    # 其它用户预先创建或用符号链接抢占，而这个文件随后会被 bash 以 root 执行。
+    # 模板必须以 X 序列结尾（后缀式 ...XXXX.sh 只有 GNU 接受，BSD mktemp 不接受）。
+    # mktemp 预建的 0600 空文件由 curl -o 直接覆盖，判据是 curl 的退出码。
+    if ! tmp_script=$(mktemp /tmp/emby-in-one-release-install.XXXXXX); then
+      echo -e "${RED}✘ 无法创建临时文件，已中止更新${NC}"
+      return 1
+    fi
     # 只执行经过校验的安装脚本：
     #   - Release 资产（与目标版本配套）走 verify_download，校验通过才执行；
     #   - raw.githubusercontent / 分支快照没有校验和，绝不自动执行；
@@ -524,14 +531,87 @@ download_and_install_docker() {
     return 1
   fi
 
-  # 替换源码（保留 config/ data/ log/ 用户数据）
+  # ── 替换源码（保留 config/ data/ log/ 用户数据）──
+  # 源码替换必须可回退：旧代码如果先被 rm -rf 掉，构建失败时用户既不能重试，
+  # 也无法退回上一版（镜像还是旧的）。改成三步，全部在 ${PROJECT_DIR} 内完成
+  # （同一文件系统，mv 才是原子重命名）：
+  #   1) 新源码先复制到暂存目录（旧文件原地不动）
+  #   2) 现有的 cmd/internal/third_party/public/go.mod 整体 mv 到备份目录（不删）
+  #   3) 暂存目录里的对应项 mv 到位
+  # 目录名用 .eio-src-* 前缀：.dockerignore 已排除 .eio-*，备份源码不会进构建上下文。
   echo -e "  ${DIM}更新项目文件...${NC}"
+  # 暂存/备份目录用 mktemp -d：名字不可预测，PID 复用也不会撞上上一轮遗留的目录。
+  local stage_dir="" backup_dir="" item
+
+  # 清掉本次的暂存/备份目录（本函数专用，不装全局 EXIT trap）
+  drop_docker_stage() {
+    rm -rf "${stage_dir}" 2>/dev/null || true
+    rm -rf "${backup_dir}" 2>/dev/null || true
+  }
+  # 把备份目录里的旧源码逐项搬回去（备份里没有的项跳过）；目标位置上已有的新源码
+  # 先挪进暂存目录，避免 mv 落进已存在的目录，该副本随后随暂存目录一起删除。
+  restore_docker_sources() {
+    local restore_item
+    for restore_item in cmd internal third_party public go.mod; do
+      if [[ -e "${PROJECT_DIR}/${restore_item}" ]]; then
+        mv "${PROJECT_DIR}/${restore_item}" "${stage_dir}/${restore_item}" 2>/dev/null || true
+      fi
+      if [[ -e "${backup_dir}/${restore_item}" ]]; then
+        mv "${backup_dir}/${restore_item}" "${PROJECT_DIR}/${restore_item}" 2>/dev/null || true
+      fi
+    done
+  }
+
+  if ! stage_dir=$(mktemp -d "${PROJECT_DIR}/.eio-src-staging.XXXXXX"); then
+    echo -e "${RED}✘ 无法创建源码暂存目录，已中止更新（现有文件未改动）${NC}"
+    rm -rf "${tmp_dir}"
+    return 1
+  fi
+  if ! backup_dir=$(mktemp -d "${PROJECT_DIR}/.eio-src-backup.XXXXXX"); then
+    echo -e "${RED}✘ 无法创建源码备份目录，已中止更新（现有文件未改动）${NC}"
+    rm -rf "${stage_dir}"
+    rm -rf "${tmp_dir}"
+    return 1
+  fi
+
+  # 阶段 1: 新源码先进暂存目录
   for item in cmd internal third_party public go.mod; do
-    rm -rf "${PROJECT_DIR:?}/${item}"
     if [[ -e "${src_dir}/${item}" ]]; then
-      cp -r "${src_dir}/${item}" "${PROJECT_DIR}/"
+      if ! cp -r "${src_dir}/${item}" "${stage_dir}/"; then
+        echo -e "${RED}✘ 复制新源码到暂存目录失败，已中止更新（现有文件未改动）${NC}"
+        drop_docker_stage
+        rm -rf "${tmp_dir}"
+        return 1
+      fi
     fi
   done
+
+  # 阶段 2: 旧源码整体搬进备份目录
+  for item in cmd internal third_party public go.mod; do
+    if [[ -e "${PROJECT_DIR}/${item}" ]]; then
+      if ! mv "${PROJECT_DIR}/${item}" "${backup_dir}/${item}"; then
+        echo -e "${RED}✘ 备份现有源码失败，已回退（源码未改动）${NC}"
+        restore_docker_sources
+        drop_docker_stage
+        rm -rf "${tmp_dir}"
+        return 1
+      fi
+    fi
+  done
+
+  # 阶段 3: 暂存目录里的新源码 mv 到位
+  for item in cmd internal third_party public go.mod; do
+    if [[ -e "${stage_dir}/${item}" ]]; then
+      if ! mv "${stage_dir}/${item}" "${PROJECT_DIR}/${item}"; then
+        echo -e "${RED}✘ 换入新源码失败，已回退到更新前的源码${NC}"
+        restore_docker_sources
+        drop_docker_stage
+        rm -rf "${tmp_dir}"
+        return 1
+      fi
+    fi
+  done
+
   for item in emby-in-one-cli.sh .dockerignore; do
     if [[ -e "${src_dir}/${item}" ]]; then
       cp -f "${src_dir}/${item}" "${PROJECT_DIR}/"
@@ -613,14 +693,36 @@ EOF
     echo -e "  ${DIM}已有 docker-compose.yml 保持不变；新模板已写入 docker-compose.yml.release 供比对${NC}"
   fi
 
-  rm -rf "${tmp_dir}"
-
-  # 重建镜像并启动
+  # 重建镜像并启动。构建/启动失败都不能留下"旧源码已删、镜像还是旧的、也没法重试"
+  # 的状态：失败时把备份源码原样搬回，并保留 ${tmp_dir}（新源码包）供排查与重试。
   echo -e "  ${DIM}构建 Docker 镜像（首次可能需要数分钟）...${NC}"
   # 容器以非 root (uid 1000) 运行，挂载目录必须可写
   chown -R 1000:1000 "${PROJECT_DIR}/config" "${PROJECT_DIR}/data" 2>/dev/null || true
-  cd "${PROJECT_DIR}" && compose_cmd build --no-cache || { echo -e "${RED}✘ 构建镜像失败${NC}"; return 1; }
-  compose_cmd up -d || { echo -e "${RED}✘ 启动容器失败${NC}"; return 1; }
+  # 构建放进子 shell：不把 CLI 的当前目录改到 ${PROJECT_DIR}
+  if ! ( cd "${PROJECT_DIR}" && compose_cmd build --no-cache ); then
+    # 构建失败：镜像没被替换，把旧源码逐项搬回、删掉暂存目录，${tmp_dir} 保留
+    restore_docker_sources
+    drop_docker_stage
+    echo -e "${RED}✘ 构建镜像失败，已回退到更新前的源码${NC}"
+    echo -e "${DIM}  新源码包仍保留在 ${tmp_dir}，排查后可重新执行更新${NC}"
+    return 1
+  fi
+
+  if ! ( cd "${PROJECT_DIR}" && compose_cmd up -d ); then
+    # 启动失败：源码照原样回退。但镜像已经用新源码重建过——--no-cache 覆盖了同名
+    # tag，旧镜像层在这里无法还原。这是本路径的已知限制（源码回退 + 明确报错），
+    # 镜像层面的回退需要重新获取旧 Release 源码包再构建。
+    restore_docker_sources
+    drop_docker_stage
+    echo -e "${RED}✘ 启动容器失败，已回退源码${NC}"
+    echo -e "${DIM}  注意: 镜像可能已被新源码重建，无法自动还原旧镜像；${NC}"
+    echo -e "${DIM}        如需旧版本，请重新下载旧 Release 源码包并构建${NC}"
+    return 1
+  fi
+
+  # 启动成功后才丢弃备份源码与下载的源码包
+  drop_docker_stage
+  rm -rf "${tmp_dir}"
 
   # 安全替换 CLI 脚本（原子操作）
   if [[ -f "${PROJECT_DIR}/emby-in-one-cli.sh" ]]; then
@@ -647,7 +749,13 @@ download_and_install_binary() {
   echo ""
   echo -e "${CYAN}▶ 正在下载 ${binary_name}...${NC}"
 
-  local tmp_file="/tmp/emby-in-one-update-$$"
+  local tmp_file
+  # mktemp: 二进制同样不能落在可预测的 /tmp/emby-in-one-update-$$ 上（可被抢占，
+  # 或在校验通过之后被替换成别的文件）。模板结尾必须是 X 序列（BSD 兼容）。
+  if ! tmp_file=$(mktemp /tmp/emby-in-one-update.XXXXXX); then
+    echo -e "${RED}[错误] 无法创建临时文件，已中止更新${NC}"
+    return 1
+  fi
   if ! curl -fSL --max-time 120 --progress-bar -o "${tmp_file}" "${download_url}" 2>&1; then
     rm -f "${tmp_file}"
     echo -e "${RED}[错误] 下载失败，请检查版本号 ${version_tag} 是否存在${NC}"
@@ -674,9 +782,10 @@ download_and_install_binary() {
     echo -e "${DIM}  已备份旧版本到 emby-in-one.bak${NC}"
   fi
 
-  # 安装新二进制
+  # 安装新二进制。mktemp 建出来的文件是 0600，mv 之后必须显式给 755，
+  # 否则二进制的权限会从原来的 0755 退化成 0700（等价于 root-only）。
   mv "${tmp_file}" "${PROJECT_DIR}/emby-in-one"
-  chmod +x "${PROJECT_DIR}/emby-in-one"
+  chmod 755 "${PROJECT_DIR}/emby-in-one"
   echo -e "${GREEN}✔ 二进制文件已更新${NC}"
 
   # 更新 CLI 脚本（安全原子替换，避免覆盖运行中脚本）
