@@ -151,6 +151,13 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 		collected, incomplete = a.fetchItemsAcrossUpstreams(r.Context(), reqCtx, "/Items", query, nil)
 	}
 	collected = a.parentalVisibleResults(r, collected)
+	// Series identity completion has to happen before any episode signature is
+	// computed (design §3.1/§3.4); without it a direct episode search sees the
+	// same episode twice.
+	seriesResolution := a.ensureEpisodeSeriesIdentities(r.Context(), reqCtx, collected, requestCatalogBudget(reqCtx))
+	if !seriesResolution.ParentFactsComplete {
+		incomplete = true
+	}
 	merged := a.mergedItemsPayload(collected, a.clientFacingUserIDFor(r))
 	items := asItems(merged)
 	if !a.parentalResponseReady(w, r, merged) {
@@ -304,6 +311,11 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		dropHiddenLibraryViews(results, hidden)
 	}
 	results = a.parentalVisibleResults(r, results)
+	reqCtx := requestContextFrom(r.Context())
+	seriesResolution := a.ensureEpisodeSeriesIdentities(r.Context(), reqCtx, results, requestCatalogBudget(reqCtx))
+	if !seriesResolution.ParentFactsComplete {
+		incomplete = true
+	}
 	merged := a.mergedItemsPayload(results, a.clientFacingUserIDFor(r))
 	if !a.parentalResponseReady(w, r, merged) {
 		return
@@ -391,6 +403,11 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 	results = a.parentalVisibleResults(r, results)
 	for i := range results {
 		results[i].Items = a.parentalFilterServerItems(r, a.Upstream.ClientByID(results[i].ServerID), results[i].Items)
+	}
+	reqCtx := requestContextFrom(r.Context())
+	seriesResolution := a.ensureEpisodeSeriesIdentities(r.Context(), reqCtx, results, requestCatalogBudget(reqCtx))
+	if !seriesResolution.ParentFactsComplete {
+		incomplete = true
 	}
 	allItems := a.mergeRoundRobinItems(results, a.clientFacingUserIDFor(r))
 	if err := sortLatestItems(allItems, r.URL.Query()); err != nil {

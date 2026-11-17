@@ -139,7 +139,8 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 	writeJSON(w, http.StatusOK, map[string]any{"Items": toAnySlice(results), "TotalRecordCount": len(results), "StartIndex": 0})
 }
 func (a *App) handleShowsSeasons(w http.ResponseWriter, r *http.Request) {
-	resolved, routeStatus := a.resolveRouteForRequest(requestContextFrom(r.Context()), r.PathValue("seriesId"))
+	reqCtx := requestContextFrom(r.Context())
+	resolved, routeStatus := a.resolveRouteForRequest(reqCtx, r.PathValue("seriesId"))
 	if routeStatus != 0 {
 		writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
 		return
@@ -147,7 +148,14 @@ func (a *App) handleShowsSeasons(w http.ResponseWriter, r *http.Request) {
 	if !a.requireServerAccess(w, r, resolved) {
 		return
 	}
-	instances := a.collectAllowedInstances(requestContextFrom(r.Context()), resolved)
+	// Complete the route series' identity before the candidate server set is
+	// collected: a copy only provider ids reveal would otherwise be missing from
+	// the season merge (design §3.1).
+	seriesResolution := a.ensureSeriesRouteIdentity(r.Context(), reqCtx, r.PathValue("seriesId"), requestCatalogBudget(reqCtx))
+	if refreshed, status := a.resolveRouteForRequest(reqCtx, r.PathValue("seriesId")); status == 0 {
+		resolved = refreshed
+	}
+	instances := a.collectAllowedInstances(reqCtx, resolved)
 	cfg := a.ConfigStore.Snapshot()
 	// The whole page is one write unit: the merge loop mints a mapping per
 	// season and the output loop rewrites each item, so per-ID commits would put
@@ -224,12 +232,18 @@ func (a *App) handleShowsSeasons(w http.ResponseWriter, r *http.Request) {
 		entry.Item["Id"] = preservedID
 		items = append(items, entry.Item)
 	}
+	// Unconfirmed parent facts leave the list partial: copies are not guessed
+	// together, and the incomplete-results marker says so.
+	if !seriesResolution.ParentFactsComplete {
+		availability.incomplete = true
+	}
 	batch.commit()
 	a.writeAvailableShowItems(w, r, items, availability)
 }
 
 func (a *App) handleShowsEpisodes(w http.ResponseWriter, r *http.Request) {
-	resolved, routeStatus := a.resolveRouteForRequest(requestContextFrom(r.Context()), r.PathValue("seriesId"))
+	reqCtx := requestContextFrom(r.Context())
+	resolved, routeStatus := a.resolveRouteForRequest(reqCtx, r.PathValue("seriesId"))
 	if routeStatus != 0 {
 		writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
 		return
@@ -237,7 +251,14 @@ func (a *App) handleShowsEpisodes(w http.ResponseWriter, r *http.Request) {
 	if !a.requireServerAccess(w, r, resolved) {
 		return
 	}
-	instances := a.collectAllowedInstances(requestContextFrom(r.Context()), resolved)
+	// Complete the route series' identity before the candidate server set is
+	// collected: a copy only provider ids reveal would otherwise be missing from
+	// the episode merge (design §3.1).
+	seriesResolution := a.ensureSeriesRouteIdentity(r.Context(), reqCtx, r.PathValue("seriesId"), requestCatalogBudget(reqCtx))
+	if refreshed, status := a.resolveRouteForRequest(reqCtx, r.PathValue("seriesId")); status == 0 {
+		resolved = refreshed
+	}
+	instances := a.collectAllowedInstances(reqCtx, resolved)
 	cfg := a.ConfigStore.Snapshot()
 	// Same write unit as the seasons page: one commit for the whole list, issued
 	// before the response (see handleShowsSeasons).
@@ -315,6 +336,11 @@ func (a *App) handleShowsEpisodes(w http.ResponseWriter, r *http.Request) {
 		rewriteResponseIDsInto(entry.Item, entry.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r), batch)
 		entry.Item["Id"] = preservedID
 		items = append(items, entry.Item)
+	}
+	// Unconfirmed parent facts leave the list partial: copies are not guessed
+	// together, and the incomplete-results marker says so.
+	if !seriesResolution.ParentFactsComplete {
+		availability.incomplete = true
 	}
 	batch.commit()
 	a.writeAvailableShowItems(w, r, items, availability)

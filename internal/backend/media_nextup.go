@@ -33,6 +33,13 @@ func (a *App) handleShowsNextUp(w http.ResponseWriter, r *http.Request) {
 		if !a.requireServerAccess(w, r, resolved) {
 			return
 		}
+		// Complete the route series' identity before the candidate server set is
+		// collected, so a copy only provider ids reveal contributes its next
+		// episode (design §3.1).
+		seriesResolution := a.ensureSeriesRouteIdentity(r.Context(), reqCtx, seriesID, requestCatalogBudget(reqCtx))
+		if refreshed, status := a.resolveRouteForRequest(reqCtx, seriesID); status == 0 {
+			resolved = refreshed
+		}
 		instances := a.collectAllowedInstances(reqCtx, resolved)
 		originalIDs := map[string]struct{}{}
 		for _, inst := range instances {
@@ -58,9 +65,15 @@ func (a *App) handleShowsNextUp(w http.ResponseWriter, r *http.Request) {
 				if !a.strictSanitizedUserDataItems(w, r, filtered) {
 					return
 				}
+				if !seriesResolution.ParentFactsComplete {
+					markIncompleteResultsHeader(w)
+				}
 				a.writeParentalItemsResponse(w, r, paginateItems(filtered, r.URL.Query()))
 				return
 			}
+		}
+		if !seriesResolution.ParentFactsComplete {
+			markIncompleteResultsHeader(w)
 		}
 		a.writeParentalItemsResponse(w, r, paginateItems(nil, r.URL.Query()))
 		return

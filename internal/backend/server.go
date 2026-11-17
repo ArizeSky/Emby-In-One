@@ -56,6 +56,16 @@ type App struct {
 	// the App. Raw prefixes are cloned on the way out, so merge/parental code
 	// cannot poison later requests.
 	catalogSnapshots catalogSnapshotStore
+	// catalogBrowse holds the frozen listing rounds a client pages through
+	// (C-5). The zero value is ready to use: no goroutine, bounded memory, and
+	// an expired round is simply gone.
+	catalogBrowse catalogBrowseStore
+	// seriesMetadata caches verified parent-series identity facts and conclusive
+	// provider-id copy discoveries for this process (design §3.2). The zero value
+	// is ready to use: it is bounded, owns no goroutine and is safe for
+	// concurrent use. It never grants access on its own — every hit is used only
+	// for a server this request may already query.
+	seriesMetadata seriesMetadataCache
 	// adminMutationMu serializes every handler that reads, validates and then
 	// persists the config or the UA library, so two admin writes cannot each
 	// base their change on a stale snapshot and overwrite one another.
