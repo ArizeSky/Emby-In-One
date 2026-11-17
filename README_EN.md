@@ -1,6 +1,6 @@
 # Emby-In-One
 
-> **Current candidate: [V1.4.4-rc6 (Pre-release)](https://github.com/ArizeSky/Emby-In-One/releases/tag/V1.4.4-rc6) · Stable: V1.4.3**
+> **Next candidate: V1.4.4-rc6 (not released yet; this section is updated when it ships) · Stable: V1.4.3 · Latest published candidate: V1.4.4-rc5**
 
 [![License: GPL v3](https://img.shields.io/github/license/ArizeSky/Emby-In-One?color=blue)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.23+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
@@ -78,7 +78,7 @@ Choose one route. For an existing deployment, check its directory and ports firs
 | **Method 3: Docker source build** | Code changes or custom image builds | Yes |
 | **Method 4: Run Go source** | Development and debugging | Yes |
 
-> **Version selection:** Stable: **V1.4.3**; candidate: **V1.4.4-rc6**. The binary installer defaults to the latest stable Release; select prereleases explicitly. See the [changelog](Update.md) for parental-control limitations.
+> **Version selection:** Stable: **V1.4.3**; **V1.4.4-rc6 is in preparation and not released yet**, so the latest installable candidate remains **V1.4.4-rc5**. The binary installer defaults to the latest stable Release; select prereleases explicitly. See the [changelog](Update.md) for parental-control limitations.
 
 ### Method 1: Release Binary One-Click Install (Primary Recommendation)
 
@@ -89,7 +89,7 @@ curl -fsSL -o release-install.sh https://raw.githubusercontent.com/ArizeSky/Emby
 sudo bash release-install.sh
 ```
 
-To install or upgrade to rc6, select the candidate explicitly:
+Once rc6 is released, select that candidate explicitly (the tag does not exist yet, so the command fails before then):
 
 ```bash
 sudo bash release-install.sh V1.4.4-rc6
@@ -101,7 +101,7 @@ The script initializes `/opt/emby-in-one/{config,data,log}`, generates a random 
 
 ### Method 2: Prebuilt Docker Image (No Local Compilation)
 
-**`ghcr.io/arizesky/emby-in-one:v1.4.4-rc6`** is published for **linux/amd64 and linux/arm64**. Docker selects the matching architecture automatically.
+**`ghcr.io/arizesky/emby-in-one:v1.4.4-rc6`** ships with that Release for **linux/amd64 and linux/arm64**; Docker selects the matching architecture automatically. **The image is not published yet** — until then use the verified `v1.4.4-rc4` index digest (see the [Docker guide](DOCKER_EN.md)).
 
 Get the current repository's installation tools and explicitly select image mode:
 
