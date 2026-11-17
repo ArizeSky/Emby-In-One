@@ -610,11 +610,23 @@
               this._noteFault('EIO_BATCH_RECLAIM_FAILED', null, 0);
             }
           }
+          /* The failed item's own reservation is the one charge no caller can
+           * recover: unlike acquire(), this failure reports no token, so leaving
+           * it reserved would strand the bytes for good. The record was never
+           * published, so the core CAS either retires it here or refuses and the
+           * charge honestly stays in the report. */
+          var ownCharged = spec.size;
+          try {
+            var ownReclaim = this._controller.reclaimUnused(reservations[recordIndex].token);
+            if (ownReclaim && ownReclaim.ok === true) ownCharged = 0;
+          } catch (error) {
+            this._noteFault('EIO_BATCH_RECLAIM_FAILED', null, 0);
+          }
           this._refusedCount += 1;
           return failure(bindCode, 'batch owned bind failed after the reservation charge', {
             bytes: total,
             fault: true,
-            chargedBytes: spec.size
+            chargedBytes: ownCharged
           });
         }
         records.push(makeRecord(this, spec, {
