@@ -149,7 +149,18 @@ createApp({
         const err = new Error('HTTP ' + r.status + ': invalid JSON response'); err.status = r.status; throw err;
       }
     },
-    async checkAuth() { try { const s = await this.api('/admin/api/status'); if(!s || s.error) { this.logout(); return; } this.isLoggedIn = true; this.refresh(); this.refreshClientInfo(); } catch(e) { /* api() already logs out on 401; a transient failure (server restart, network blip) keeps the stored token so a refresh can retry */ } },
+    // 启动自检的迟到响应不能把已经退出的界面重新打开：clearSession（登出、401
+    // 过期、改密强退）都会递增 sessionEpoch，发起时记下代次、返回后比对，变了就
+    // 整份丢弃——否则先登出、后收到启动时那个 200，isLoggedIn 会被置回 true。
+    async checkAuth() {
+      const epoch = this.sessionEpoch;
+      try {
+        const s = await this.api('/admin/api/status');
+        if (this.sessionEpoch !== epoch) return;
+        if (!s || s.error) { this.logout(); return; }
+        this.isLoggedIn = true; this.refresh(); this.refreshClientInfo();
+      } catch(e) { /* api() already logs out on 401; a transient failure (server restart, network blip) keeps the stored token so a refresh can retry */ }
+    },
     async doLogin() { try {
       const r = await fetch('/Users/AuthenticateByName', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({Username:this.loginForm.user, Pw:this.loginForm.pass}) });
       if(!r.ok) throw new Error(); const data = await r.json();

@@ -20,6 +20,10 @@ function adminHarness(options = {}) {
   // init (an internal api() option must never reach the network layer).
   const alerts = [];
   const timers = [];
+  // A reply marked __deferred stays pending until the test settles it, which is how
+  // a late 200 (the response of a request issued before the session ended) is
+  // reproduced.
+  const deferred = [];
   const reply = options.reply || (() => ({}));
   let appOptions;
 
@@ -45,6 +49,18 @@ function adminHarness(options = {}) {
       const result = reply(String(url), opts);
       if (result && result.__networkError) { reject(new TypeError('Failed to fetch')); return; }
       if (result && result.__delay) return; // only an abort settles a delayed reply
+      if (result && result.__deferred) {
+        deferred.push({
+          resolve: (payload = {}) => resolve({
+            ok: true,
+            status: 200,
+            headers: { get: () => null },
+            json: async () => payload,
+            text: async () => JSON.stringify(payload),
+          }),
+        });
+        return;
+      }
       const status = result && result.__status ? result.__status : 200;
       const payload = result && Object.prototype.hasOwnProperty.call(result, '__body') ? result.__body : result;
       const bodyText = typeof payload === 'string' ? payload : JSON.stringify(payload);
@@ -80,7 +96,7 @@ function adminHarness(options = {}) {
   }
   vm2.$nextTick = fn => Promise.resolve().then(() => fn && fn());
   vm2.$refs = {};
-  return { vm: vm2, options: appOptions, seen, alerts, timers, context };
+  return { vm: vm2, options: appOptions, seen, alerts, timers, deferred, context };
 }
 
 test('page switch aborts the in-flight refresh', async () => {
@@ -1289,4 +1305,26 @@ test('editing a user with a blank username aborts instead of reporting success',
   assert.deepStrictEqual(h.alerts, ['用户名不能为空']);
   assert.strictEqual(h.seen.length, 0, 'a blank username must not reach the server');
   assert.strictEqual(vm.showUserModal, true, 'the dialog must stay open so the name can be fixed');
+});
+// The startup self-check has no signal of its own: a 200 that arrives after the
+// session ended used to set isLoggedIn back to true and re-render the panel for a
+// user who had already logged out.
+test('a late status response cannot re-open a logged-out panel', async () => {
+  const h = adminHarness({ reply: () => ({ __deferred: true }) });
+  const vm = h.vm;
+  vm.isLoggedIn = true;
+
+  const pending = vm.checkAuth();
+  await Promise.resolve();
+  // The operator logs out while the startup status request is still in flight.
+  vm.logout();
+  assert.strictEqual(vm.isLoggedIn, false, 'logout must end the session immediately');
+  assert.strictEqual(h.deferred.length >= 1, true, 'the status request was never issued');
+
+  h.deferred[0].resolve({ username: 'admin' });
+  await pending;
+
+  assert.strictEqual(vm.isLoggedIn, false, 'a late 200 must not restore the session');
+  // A cross-realm array never deep-equals [], so compare the length.
+  assert.strictEqual(vm.upstreamList.length, 0, 'a late 200 must not repopulate the panel');
 });
