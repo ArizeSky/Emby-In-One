@@ -75,7 +75,9 @@ func rewriteResponseIDsInto(value any, serverID string, idStore *IDStore, proxyS
 				continue
 			case "SessionId", "PlaySessionId":
 				if text, ok := raw.(string); ok && text != "" {
-					typed[key] = batch.GetOrCreateVirtualID(text, serverID)
+					// Sessions are the only identity class a client drops after one use,
+					// so they carry a life cycle instead of a permanent row each.
+					typed[key] = batch.GetOrCreateSessionVirtualID(text, serverID)
 				}
 				continue
 			case "ImageTags", "BackdropImageTags", "ParentBackdropImageTags", "ImageBlurHashes":

@@ -324,6 +324,13 @@ func (a *App) Run() error {
 				return
 			case <-ticker.C:
 				a.IDStore.evictExpiredStreamState()
+				// SessionId/PlaySessionId mappings are minted per play attempt and
+				// never resolved again, so without this the table only grows.
+				if removed, err := a.IDStore.CleanupSessionMappings(0); err != nil {
+					a.Logger.Warnf("ID store: session mapping cleanup failed: %v", err)
+				} else if removed > 0 {
+					a.Logger.Infof("ID store: reclaimed %d stale session mapping(s)", removed)
+				}
 				a.loginLimiter.cleanup()
 				if a.PlaybackLimiter != nil {
 					a.PlaybackLimiter.Cleanup()

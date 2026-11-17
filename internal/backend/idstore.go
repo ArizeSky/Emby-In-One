@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -37,6 +38,23 @@ type idEntry struct {
 	// client has to write it itself (or carry it in its own batch). Guarded by
 	// IDStore.mu like every other field of the entry.
 	persisted bool
+	// Kind separates the two identity classes. Resource mappings (items,
+	// containers, users) are IDs a client keeps and may present after any restart,
+	// so they are never reclaimed. Session mappings are the SessionId/PlaySessionId
+	// values a play attempt mints: clients mint a new one per attempt and forget
+	// them, so without a life cycle they are the rows that grow without bound.
+	// Guarded by IDStore.mu. A resource reference always wins over a session one,
+	// because the same upstream string must never lose durability once an item ID
+	// points at it.
+	Kind string
+	// lastSeen is the Unix second this entry last resolved, kept for session
+	// entries only. ResolveVirtualID takes just the read lock and runs on every
+	// request, so this value is atomic instead of lock-guarded.
+	lastSeen atomic.Int64
+	// lastSeenPersisted is the last_seen value id_mappings currently holds. The
+	// collector refreshes a stale row at most once per stale window instead of
+	// rewriting it on every resolve. Guarded by IDStore.mu.
+	lastSeenPersisted int64
 }
 
 type activeStreamEntry struct {
@@ -106,7 +124,9 @@ func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore
         CREATE TABLE IF NOT EXISTS id_mappings (
             virtual_id TEXT PRIMARY KEY,
             original_id TEXT NOT NULL,
-            server_id TEXT NOT NULL
+            server_id TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'resource',
+            last_seen INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_original ON id_mappings(original_id, server_id);
         CREATE TABLE IF NOT EXISTS id_additional_instances (
@@ -117,6 +137,12 @@ func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore
         );
         CREATE INDEX IF NOT EXISTS idx_additional_virtual ON id_additional_instances(virtual_id);
     `); err != nil {
+		_ = closeSQLite(db)
+		return nil, err
+	}
+	// CREATE TABLE IF NOT EXISTS leaves an existing table alone, so a database
+	// written before the mapping life cycle existed still needs the two columns.
+	if err := ensureIDMappingLifecycleColumns(db); err != nil {
 		_ = closeSQLite(db)
 		return nil, err
 	}
@@ -156,7 +182,7 @@ func (s *IDStore) load() error {
 	if s.db == nil {
 		return nil
 	}
-	stmt, err := s.db.prepare(`SELECT virtual_id, original_id, server_id FROM id_mappings`)
+	stmt, err := s.db.prepare(`SELECT virtual_id, original_id, server_id, kind, last_seen FROM id_mappings`)
 	if err != nil {
 		return err
 	}
@@ -173,7 +199,16 @@ func (s *IDStore) load() error {
 		originalID := stmt.columnText(1)
 		serverID := stmt.columnText(2)
 		// Everything read back from id_mappings is durable by definition.
-		s.virtualToOriginal[virtualID] = &idEntry{OriginalID: originalID, ServerID: serverID, OtherInstances: []AdditionalInstance{}, persisted: true}
+		entry := &idEntry{
+			OriginalID:        originalID,
+			ServerID:          serverID,
+			OtherInstances:    []AdditionalInstance{},
+			Kind:              normaliseIDKind(stmt.columnText(3)),
+			lastSeenPersisted: stmt.columnInt64(4),
+			persisted:         true,
+		}
+		entry.lastSeen.Store(entry.lastSeenPersisted)
+		s.virtualToOriginal[virtualID] = entry
 		s.originalToVirtual[compositeKey(originalID, serverID)] = virtualID
 	}
 
@@ -219,7 +254,7 @@ func compositeKey(originalID, serverID string) string {
 // mode. The commit still runs under the store lock, because the rows it writes are
 // serialized from the live entries at that moment.
 const (
-	sqliteInsertIDMapping          = `INSERT OR IGNORE INTO id_mappings (virtual_id, original_id, server_id) VALUES (?, ?, ?)`
+	sqliteInsertIDMapping          = `INSERT OR IGNORE INTO id_mappings (virtual_id, original_id, server_id, kind, last_seen) VALUES (?, ?, ?, ?, ?)`
 	sqliteInsertAdditionalInstance = `INSERT OR IGNORE INTO id_additional_instances (virtual_id, original_id, server_id) VALUES (?, ?, ?)`
 )
 
@@ -231,6 +266,11 @@ type idBatchRow struct {
 	virtualID  string
 	originalID string
 	serverID   string
+	// kind and lastSeen are serialized from the live entry at commit time, so a
+	// promotion that happened while the batch was open is written correctly.
+	// Additional-instance rows have no life cycle and leave them zero.
+	kind     string
+	lastSeen int64
 }
 
 // idWriteBatch defers the durable half of GetOrCreateVirtualID and
@@ -267,7 +307,7 @@ func (s *IDStore) beginWriteBatch() *idWriteBatch {
 
 // GetOrCreateVirtualID is the batched form of IDStore.GetOrCreateVirtualID.
 func (b *idWriteBatch) GetOrCreateVirtualID(originalID, serverID string) string {
-	return b.store.getOrCreateVirtualID(originalID, serverID, b)
+	return b.store.getOrCreateVirtualID(originalID, serverID, idKindResource, b)
 }
 
 // AssociateAdditionalInstance is the batched form of the store method.
@@ -344,7 +384,7 @@ func (s *IDStore) commitBatch(pending []idBatchRow) {
 			continue
 		}
 		if !entry.persisted {
-			row := idBatchRow{virtualID: virtualID, originalID: entry.OriginalID, serverID: entry.ServerID}
+			row := idBatchRow{virtualID: virtualID, originalID: entry.OriginalID, serverID: entry.ServerID, kind: entry.Kind, lastSeen: entry.lastSeen.Load()}
 			rows = append(rows, row)
 			primaryRows = append(primaryRows, row)
 		}
@@ -373,7 +413,9 @@ func (s *IDStore) commitBatch(pending []idBatchRow) {
 		return
 	}
 	for _, row := range primaryRows {
-		s.virtualToOriginal[row.virtualID].persisted = true
+		entry := s.virtualToOriginal[row.virtualID]
+		entry.persisted = true
+		entry.lastSeenPersisted = row.lastSeen
 	}
 }
 
@@ -409,13 +451,14 @@ func (s *IDStore) writeBatchRows(rows []idBatchRow) error {
 // which would drop those references. The caller must hold the connection write
 // lock.
 func (s *IDStore) persistPrimaryRow(row idBatchRow) error {
-	if err := s.db.execParams(sqliteInsertIDMapping, row.virtualID, row.originalID, row.serverID); err != nil {
+	kind := row.effectiveKind()
+	if err := s.db.execParams(sqliteInsertIDMapping, row.virtualID, row.originalID, row.serverID, kind, row.lastSeen); err != nil {
 		return err
 	}
 	if s.db.changes() > 0 {
 		return nil
 	}
-	originalID, serverID, found, err := s.primaryMappingValues(row.virtualID)
+	originalID, serverID, storedKind, storedLastSeen, found, err := s.primaryMappingValues(row.virtualID)
 	if err != nil {
 		return err
 	}
@@ -423,32 +466,39 @@ func (s *IDStore) persistPrimaryRow(row idBatchRow) error {
 	case !found:
 		// The row vanished between the INSERT and this read (a second connection on
 		// the same file); writing it again is safe and idempotent.
-		return s.db.execParams(sqliteInsertIDMapping, row.virtualID, row.originalID, row.serverID)
-	case originalID == row.originalID && serverID == row.serverID:
+		return s.db.execParams(sqliteInsertIDMapping, row.virtualID, row.originalID, row.serverID, kind, row.lastSeen)
+	case originalID == row.originalID && serverID == row.serverID && storedKind == kind && storedLastSeen >= row.lastSeen:
 		return nil
 	default:
-		return s.db.execParams(`UPDATE id_mappings SET original_id = ?, server_id = ? WHERE virtual_id = ?`,
-			row.originalID, row.serverID, row.virtualID)
+		// kind is part of the update: a session mapping that was promoted to a
+		// resource one has to stop being collectable in the durable row, not only in
+		// memory. A fresher last_seen already on disk is never moved backwards.
+		lastSeen := row.lastSeen
+		if storedLastSeen > lastSeen {
+			lastSeen = storedLastSeen
+		}
+		return s.db.execParams(`UPDATE id_mappings SET original_id = ?, server_id = ?, kind = ?, last_seen = ? WHERE virtual_id = ?`,
+			row.originalID, row.serverID, kind, lastSeen, row.virtualID)
 	}
 }
 
 // primaryMappingValues reads the durable primary row of one virtual ID. The
 // caller must hold the connection write lock, so the read sees exactly the row
 // this writer just left behind.
-func (s *IDStore) primaryMappingValues(virtualID string) (originalID, serverID string, found bool, err error) {
-	stmt, err := s.db.prepare(`SELECT original_id, server_id FROM id_mappings WHERE virtual_id = ?`)
+func (s *IDStore) primaryMappingValues(virtualID string) (originalID, serverID, kind string, lastSeen int64, found bool, err error) {
+	stmt, err := s.db.prepare(`SELECT original_id, server_id, kind, last_seen FROM id_mappings WHERE virtual_id = ?`)
 	if err != nil {
-		return "", "", false, err
+		return "", "", "", 0, false, err
 	}
 	defer stmt.finalize()
 	if err := stmt.bindAll(virtualID); err != nil {
-		return "", "", false, err
+		return "", "", "", 0, false, err
 	}
 	hasRow, err := stmt.step()
 	if err != nil || !hasRow {
-		return "", "", false, err
+		return "", "", "", 0, false, err
 	}
-	return stmt.columnText(0), stmt.columnText(1), true, nil
+	return stmt.columnText(0), stmt.columnText(1), normaliseIDKind(stmt.columnText(2)), stmt.columnInt64(3), true, nil
 }
 
 // logPersistFailure reports a mapping that could not be written, keeping the
@@ -466,8 +516,10 @@ func (s *IDStore) logPersistFailure(row idBatchRow, err error) {
 	s.logger.Warnf("idstore: persist mapping %s -> %s@%s: %v", row.virtualID, row.originalID, row.serverID, err)
 }
 
+// GetOrCreateVirtualID mints or looks up a resource mapping: the identity classes
+// that a client may keep across restarts (items, containers, users).
 func (s *IDStore) GetOrCreateVirtualID(originalID, serverID string) string {
-	return s.getOrCreateVirtualID(originalID, serverID, nil)
+	return s.getOrCreateVirtualID(originalID, serverID, idKindResource, nil)
 }
 
 // getOrCreateVirtualID mints and registers a mapping. A nil batch writes the row
@@ -478,7 +530,7 @@ func (s *IDStore) GetOrCreateVirtualID(originalID, serverID string) string {
 // batch commits before its caller responds, and an entry that is still waiting for
 // another request's commit is pushed through this caller's batch (or written
 // synchronously when this caller has none).
-func (s *IDStore) getOrCreateVirtualID(originalID, serverID string, batch *idWriteBatch) string {
+func (s *IDStore) getOrCreateVirtualID(originalID, serverID, kind string, batch *idWriteBatch) string {
 	if originalID == "" {
 		return originalID
 	}
@@ -486,6 +538,13 @@ func (s *IDStore) getOrCreateVirtualID(originalID, serverID string, batch *idWri
 	defer s.mu.Unlock()
 	key := compositeKey(originalID, serverID)
 	if existing, ok := s.originalToVirtual[key]; ok {
+		// A resource reference promotes a session mapping: the same upstream string
+		// is now an item ID a client may present after any restart, so the row must
+		// stop being collectable. The reverse never happens.
+		entry := s.virtualToOriginal[existing]
+		if entry != nil {
+			s.observeEntryKindLocked(entry, kind)
+		}
 		// The mapping may have been minted by another request's batch that has not
 		// committed yet, and the memory index already answers for it. Returning it
 		// untouched would let this caller's response carry an ID that exists only in
@@ -494,8 +553,11 @@ func (s *IDStore) getOrCreateVirtualID(originalID, serverID string, batch *idWri
 		return existing
 	}
 	virtualID := randomHex(16)
-	row := idBatchRow{virtualID: virtualID, originalID: originalID, serverID: serverID}
-	entry := &idEntry{OriginalID: originalID, ServerID: serverID, OtherInstances: []AdditionalInstance{}}
+	entry := &idEntry{OriginalID: originalID, ServerID: serverID, OtherInstances: []AdditionalInstance{}, Kind: kind}
+	if kind == idKindSession {
+		entry.lastSeen.Store(time.Now().Unix())
+	}
+	row := idBatchRow{virtualID: virtualID, originalID: originalID, serverID: serverID, kind: entry.Kind, lastSeen: entry.lastSeen.Load()}
 	// Persist first: a mapping that only ever lives in memory turns every client-held
 	// virtual ID for this item into a 404 after a restart. Without a batch the row is
 	// written before the in-memory maps are touched, so the durable store is updated
@@ -506,10 +568,11 @@ func (s *IDStore) getOrCreateVirtualID(originalID, serverID string, batch *idWri
 		entry.persisted = true
 	} else if batch != nil && batch.enqueue(row) {
 		// commitBatch writes the row from the live entry and marks it persisted.
-	} else if err := s.db.writeParams(sqliteInsertIDMapping, virtualID, originalID, serverID); err != nil {
+	} else if err := s.db.writeParams(sqliteInsertIDMapping, virtualID, originalID, serverID, row.kind, row.lastSeen); err != nil {
 		s.logPersistFailure(row, err)
 	} else {
 		entry.persisted = true
+		entry.lastSeenPersisted = row.lastSeen
 	}
 	s.virtualToOriginal[virtualID] = entry
 	s.originalToVirtual[key] = virtualID
@@ -531,7 +594,7 @@ func (s *IDStore) persistEntryLocked(virtualID string, batch *idWriteBatch) {
 		entry.persisted = true
 		return
 	}
-	row := idBatchRow{virtualID: virtualID, originalID: entry.OriginalID, serverID: entry.ServerID}
+	row := idBatchRow{virtualID: virtualID, originalID: entry.OriginalID, serverID: entry.ServerID, kind: entry.Kind, lastSeen: entry.lastSeen.Load()}
 	if batch != nil && batch.enqueue(row) {
 		return
 	}
@@ -540,6 +603,7 @@ func (s *IDStore) persistEntryLocked(virtualID string, batch *idWriteBatch) {
 		return
 	}
 	entry.persisted = true
+	entry.lastSeenPersisted = row.lastSeen
 }
 
 func (s *IDStore) AssociateAdditionalInstance(virtualID, originalID, serverID string) {
@@ -619,6 +683,13 @@ func (s *IDStore) ResolveVirtualID(virtualID string) *ResolvedID {
 	entry, ok := s.virtualToOriginal[virtualID]
 	if !ok {
 		return nil
+	}
+	// A session mapping is only collectable when it stops being used, and this is
+	// the only place that observes use: an active play attempt keeps resolving its
+	// SessionId/PlaySessionId while the row would otherwise age out. The write is
+	// atomic, so the read lock is enough.
+	if entry.Kind == idKindSession {
+		entry.lastSeen.Store(time.Now().Unix())
 	}
 	return &ResolvedID{
 		OriginalID:     entry.OriginalID,
@@ -744,11 +815,14 @@ func (s *IDStore) RemoveByServerID(serverID string) error {
 	for _, virtualID := range virtualIDs {
 		entry := s.virtualToOriginal[virtualID]
 		next := &idEntry{
-			OriginalID:     entry.OriginalID,
-			ServerID:       entry.ServerID,
-			OtherInstances: append([]AdditionalInstance(nil), entry.OtherInstances...),
-			persisted:      entry.persisted,
+			OriginalID:        entry.OriginalID,
+			ServerID:          entry.ServerID,
+			OtherInstances:    append([]AdditionalInstance(nil), entry.OtherInstances...),
+			Kind:              entry.Kind,
+			lastSeenPersisted: entry.lastSeenPersisted,
+			persisted:         entry.persisted,
 		}
+		next.lastSeen.Store(entry.lastSeen.Load())
 		if entry.ServerID == serverID {
 			survivors := make([]AdditionalInstance, 0, len(entry.OtherInstances))
 			for _, other := range entry.OtherInstances {
@@ -849,8 +923,13 @@ func (s *IDStore) RemoveByServerID(serverID string) error {
 					}
 					continue
 				}
+				kind, lastSeen := idKindResource, int64(0)
+				if next := nextEntries[group.virtualID]; next != nil {
+					kind, lastSeen = next.Kind, next.lastSeen.Load()
+				}
 				if err := s.persistPrimaryRow(idBatchRow{
 					virtualID: group.virtualID, originalID: group.route.OriginalID, serverID: group.route.ServerID,
+					kind: kind, lastSeen: lastSeen,
 				}); err != nil {
 					return err
 				}
