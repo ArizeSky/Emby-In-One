@@ -9,10 +9,11 @@ import (
 )
 
 // TestCatalogSnapshotTailReachable is the end-to-end shape of the problem: a
-// stock upstream has more candidates than one scan round, so the first narrow
-// client request returns a partial prefix and the follow-up request for a high
-// StartIndex must continue the same snapshot instead of claiming the library
-// ends at the first round.
+// stock upstream has more candidates than one scan round, so the first client
+// request returns a partial prefix. C-5 froze that prefix as one browse round, so
+// the tail is no longer reachable by silently continuing the same listing: an
+// explicit refresh extends the raw scan prefix into a new round, and the high
+// offset is then served from that new round.
 func TestCatalogSnapshotTailReachable(t *testing.T) {
 	const total = 6001
 	movies := make([]map[string]any, total)
@@ -54,6 +55,25 @@ func TestCatalogSnapshotTailReachable(t *testing.T) {
 			t.Fatalf("upstream item requests after first proxy request=%d, want 1", got)
 		}
 
+		// Explicit refresh: a new round whose raw prefix continues the scan.
+		refresh := doJSONRequest(t, handler, http.MethodGet, itemsPath+"?Limit=20", nil, token)
+		if refresh.Code != http.StatusOK {
+			t.Fatalf("refresh status=%d body=%s", refresh.Code, refresh.Body.String())
+		}
+		var refreshPayload map[string]any
+		if err := json.Unmarshal(refresh.Body.Bytes(), &refreshPayload); err != nil {
+			t.Fatalf("decode refresh response: %v", err)
+		}
+		if refreshTotal, ok := totalRecordCount(refreshPayload); !ok || refreshTotal != total {
+			t.Fatalf("refresh total=%d ok=%v, want the complete %d", refreshTotal, ok, total)
+		}
+		if refresh.Header().Get("X-EIO-Results-Incomplete") != "" {
+			t.Fatalf("refresh still marked incomplete: headers=%v", refresh.Header())
+		}
+		if got := upstreamItems.Load(); got != 2 {
+			t.Fatalf("upstream item requests after refresh=%d, want 2", got)
+		}
+
 		second := doJSONRequest(t, handler, http.MethodGet, itemsPath+"?StartIndex=5000&Limit=20", nil, token)
 		if second.Code != http.StatusOK {
 			t.Fatalf("second request status=%d body=%s", second.Code, second.Body.String())
@@ -74,7 +94,7 @@ func TestCatalogSnapshotTailReachable(t *testing.T) {
 			t.Fatalf("second request still marked incomplete: headers=%v payload=%v", second.Header(), secondPayload["EioIncompleteResults"])
 		}
 		if got := upstreamItems.Load(); got != 2 {
-			t.Fatalf("upstream item requests after continuation=%d, want 2", got)
+			t.Fatalf("the tail page re-scanned the upstream: requests=%d, want 2", got)
 		}
 
 		firstIDs := make(map[string]struct{}, len(firstItems))

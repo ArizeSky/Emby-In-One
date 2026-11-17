@@ -415,6 +415,14 @@ func TestUserItemsFilterPaginationAndTotalCount(t *testing.T) {
 			favoriteLocally(t, handler, app, userToken, app.IDStore.GetOrCreateVirtualID(original, serverID))
 		}
 
+		// A frozen round is created by the listing's first page; the offset page
+		// below is served from it.
+		prime := doJSONRequest(t, handler, http.MethodGet,
+			"/Users/"+app.Auth.ProxyUserID()+"/Items?Filters=IsFavorite&SortBy=SortName&SortOrder=Ascending&Limit=2",
+			nil, userToken)
+		if prime.Code != http.StatusOK {
+			t.Fatalf("first page status = %d body=%s", prime.Code, prime.Body.String())
+		}
 		rr := doJSONRequest(t, handler, http.MethodGet,
 			"/Users/"+app.Auth.ProxyUserID()+"/Items?Filters=IsFavorite&SortBy=SortName&SortOrder=Ascending&StartIndex=2&Limit=2",
 			nil, userToken)

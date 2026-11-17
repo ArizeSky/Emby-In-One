@@ -123,8 +123,11 @@ func (a *App) browsePolicyDigest(reqCtx *RequestContext) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-// catalogBrowseWindow reads the requested page window. A missing limit keeps
-// the existing "everything from the offset" behaviour of paginateItems.
+// catalogBrowseWindow reads the page window the client asked for. It must be
+// called on the request's original query, because the listing handlers rewrite
+// StartIndex/Limit before scanning (requestMergedCandidateSet sets StartIndex=0
+// and a large scan limit). A missing limit keeps the historical "everything from
+// the offset" behaviour of paginateItems.
 func catalogBrowseWindow(query url.Values) (start, limit int) {
 	if raw := firstQueryValue(query, "StartIndex"); raw != "" {
 		if value, err := strconv.Atoi(raw); err == nil && value >= 0 {
@@ -148,13 +151,18 @@ func (a *App) catalogBrowseRequest(reqCtx *RequestContext, path string, query ur
 	}
 }
 
-// stripBrowsePersonalState removes the upstream account's personal fields from a
-// frozen item. A round is shared by the whole request and reused across pages,
-// so it must never carry one user's UserData; the overlay re-applies the
-// requesting user's state on every page.
-func stripBrowsePersonalState(items []map[string]any) []map[string]any {
+// freezeBrowseItems removes the upstream account's personal state from a frozen
+// item while keeping an empty UserData placeholder. Deleting the key would make
+// the privacy overlay skip the item entirely (it only rebuilds an existing
+// block), which returns no personal state at all; an empty block is rebuilt from
+// this user's local record on every page. Admins pass through and keep the
+// upstream block, exactly as they do without rounds.
+func freezeBrowseItems(items []map[string]any, strip bool) []map[string]any {
+	if !strip {
+		return items
+	}
 	for _, item := range items {
-		delete(item, "UserData")
+		item["UserData"] = map[string]any{}
 	}
 	return items
 }

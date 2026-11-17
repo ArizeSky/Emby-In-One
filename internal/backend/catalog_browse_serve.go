@@ -23,6 +23,10 @@ type catalogBrowseListing struct {
 	Query url.Values
 	// RoundID is the id the client sent, if any.
 	RoundID string
+	// Start and Limit are the client's page window, captured before the handler
+	// rewrites the query for scanning.
+	Start int
+	Limit int
 	// Build is the fresh-round collector.
 	Build catalogBrowseBuild
 }
@@ -42,7 +46,7 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	if request.Owner == "" || request.Query == "" {
 		return false
 	}
-	start, limit := catalogBrowseWindow(listing.Query)
+	start, limit := listing.Start, listing.Limit
 
 	// A client that presents a round must be answered from that round or not at
 	// all: falling back to a fresh page would move members under the reader.
@@ -75,10 +79,11 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	if !ok {
 		return true
 	}
-	// A round is shared by every page of this listing, so it must not carry the
-	// display copy's personal state; the overlay re-applies the requesting
-	// user's UserData on each served page.
-	snapshot, err := a.catalogBrowse.Put(request, stripBrowsePersonalState(items), incomplete, "")
+	// A round is read only by its owner, but a restricted user's page must not
+	// carry the shared account's personal values: the block is emptied here and
+	// rebuilt from this user's local record on every served page.
+	stripPersonal := a.responsePrivacyMode(r) != privacyPassThrough
+	snapshot, err := a.catalogBrowse.Put(request, freezeBrowseItems(items, stripPersonal), incomplete, "")
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"kind":            "catalog-browse-capacity",
@@ -104,6 +109,28 @@ func (a *App) writeCatalogBrowseView(w http.ResponseWriter, r *http.Request, vie
 	payload := writeCatalogBrowsePage(w, view)
 	if !a.strictSanitizedUserDataItems(w, r, view.Items) {
 		return
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+// serveItemsListing answers one listing request from a frozen browse round when
+// rounds are available for this request, and otherwise from the historical
+// build-then-paginate path (an app without an authenticated owner context, e.g.
+// a minimal test app, keeps exactly the previous behaviour).
+func (a *App) serveItemsListing(w http.ResponseWriter, r *http.Request, listing catalogBrowseListing) {
+	if a.serveCatalogBrowseListing(w, r, listing) {
+		return
+	}
+	items, incomplete, ok := listing.Build()
+	if !ok {
+		return
+	}
+	if !a.strictSanitizedUserDataItems(w, r, items) {
+		return
+	}
+	payload := paginateItems(items, listing.Query)
+	if incomplete {
+		markIncompleteResults(w, payload)
 	}
 	writeJSON(w, http.StatusOK, payload)
 }

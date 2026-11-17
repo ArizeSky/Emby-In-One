@@ -36,7 +36,7 @@ func TestCatalogBrowseRoundServesFrozenMembersAcrossPages(t *testing.T) {
 	store := newBrowseTestStore(&now)
 	req := catalogBrowseRequest{Owner: "owner-a", Query: "query-a", Policy: "policy-a"}
 	items := browseTestItems(120)
-	stripBrowsePersonalState(items)
+	freezeBrowseItems(items, true)
 	created, err := store.Put(req, items, false, "")
 	if err != nil {
 		t.Fatalf("put: %v", err)
@@ -52,8 +52,8 @@ func TestCatalogBrowseRoundServesFrozenMembersAcrossPages(t *testing.T) {
 	if first.Total != 120 || len(first.Items) != 50 || first.StartIndex != 0 {
 		t.Fatalf("first page = total %d items %d start %d", first.Total, len(first.Items), first.StartIndex)
 	}
-	if _, ok := first.Items[0]["UserData"]; ok {
-		t.Fatal("a frozen round must not carry personal state")
+	if block, ok := first.Items[0]["UserData"].(map[string]any); !ok || len(block) != 0 {
+		t.Fatalf("a frozen round must not carry personal state, got %#v", first.Items[0]["UserData"])
 	}
 
 	// A later scan may report different candidates; the frozen round must not move.
@@ -156,9 +156,14 @@ func TestCatalogBrowseRoundRefusesWhenNothingIsStorable(t *testing.T) {
 	if _, err := store.Put(catalogBrowseRequest{Owner: "o", Query: "q"}, browseTestItems(5), false, ""); err == nil {
 		t.Fatal("a round that cannot hold one item must be refused")
 	}
-	store = newBrowseTestStore(&now)
-	if _, err := store.Put(catalogBrowseRequest{Owner: "o", Query: "q"}, nil, false, ""); err == nil {
-		t.Fatal("an empty round must be refused")
+	// An empty listing is a real answer, not a capacity failure.
+	emptyStore := newBrowseTestStore(&now)
+	empty, err := emptyStore.Put(catalogBrowseRequest{Owner: "o", Query: "q"}, nil, false, "")
+	if err != nil || empty == nil {
+		t.Fatalf("empty round: %v", err)
+	}
+	if view, status := emptyStore.Lookup(empty.id, catalogBrowseRequest{Owner: "o", Query: "q"}, 0, 10); status != catalogBrowseOK || view.Total != 0 || len(view.Items) != 0 {
+		t.Fatalf("empty round page = status %v total %d", status, view.Total)
 	}
 }
 

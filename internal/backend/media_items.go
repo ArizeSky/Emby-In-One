@@ -61,6 +61,10 @@ func (a *App) parentalAllow(r *http.Request, item map[string]any) bool {
 
 func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 	query := cloneValues(r.URL.Query())
+	// The browse-round id is our own paging state: consume it here so it can never
+	// reach an upstream, and never ignore it on a path that cannot serve a round.
+	roundID := takeCatalogBrowseID(query)
+	browseStart, browseLimit := catalogBrowseWindow(query)
 	if catalogHasRandomSort(query) {
 		if err := validateCatalogSort(query); err != nil {
 			writeCatalogSortError(w, err)
@@ -70,6 +74,12 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 	batchQuery := hasBatchIDQuery(query)
 	searchQuery := strings.TrimSpace(queryValue(query, "SearchTerm")) != ""
 	if !batchQuery && !searchQuery && !catalogHasRandomSort(query) {
+		if roundID != "" {
+			// This branch is a transparent proxy, not a catalog listing: it cannot
+			// serve a frozen round, so say so instead of returning a live page.
+			writeCatalogBrowseError(w, catalogBrowseRequired)
+			return
+		}
 		a.handleFallbackProxy(w, r)
 		return
 	}
@@ -109,90 +119,84 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 		globalTimeout = 15 * time.Second
 	}
 
-	var collected []upstreamItemsResult
-	var incomplete bool
-	if localFilter {
-		collected, incomplete = a.fetchLocalFilterCandidates(r, query, "/Items", "", filter)
-	} else if batchQuery {
-		// Batch IDs are the complete candidate set, but StartIndex/Limit are still
-		// applied once after merging. Do not let an upstream page this set first.
-		scanQuery := cloneValues(query)
-		prepareUpstreamCatalogRandom(scanQuery)
-		setQueryValue(scanQuery, "StartIndex", "0")
-		setQueryValue(scanQuery, "Limit", strconv.Itoa(maxBatchIDCount))
-		tasks := make([]upstreamTask, len(clients))
-		for i, client := range clients {
-			c := client
-			tasks[i] = upstreamTask{
-				index: i,
-				fn: func(bgCtx context.Context) upstreamItemsResult {
-					translated := translateBatchIDQueryForServer(scanQuery, c.ID, a.IDStore)
-					if translated.Err != nil {
-						return upstreamItemsResult{Err: translated.Err}
-					}
-					if translated.Empty {
-						return upstreamItemsResult{ServerID: c.ID, Complete: true}
-					}
-					payload, err := c.RequestJSON(bgCtx, reqCtx, a.Identity, http.MethodGet, "/Items", translated.Query, nil)
-					if err != nil {
-						return upstreamItemsResult{Err: err}
-					}
-					return upstreamItemsResult{ServerID: c.ID, Items: asItems(payload), Complete: true}
-				},
+	// Collection only happens for a new round. A page of an existing round is
+	// answered from its frozen members, so a slow or unstable upstream cannot
+	// move entries under a reader who is already paging (design §4.1).
+	build := func() ([]map[string]any, bool, bool) {
+		var collected []upstreamItemsResult
+		var incomplete bool
+		if localFilter {
+			collected, incomplete = a.fetchLocalFilterCandidates(r, query, "/Items", "", filter)
+		} else if batchQuery {
+			// Batch IDs are the complete candidate set, but StartIndex/Limit are still
+			// applied once after merging. Do not let an upstream page this set first.
+			scanQuery := cloneValues(query)
+			prepareUpstreamCatalogRandom(scanQuery)
+			setQueryValue(scanQuery, "StartIndex", "0")
+			setQueryValue(scanQuery, "Limit", strconv.Itoa(maxBatchIDCount))
+			tasks := make([]upstreamTask, len(clients))
+			for i, client := range clients {
+				c := client
+				tasks[i] = upstreamTask{
+					index: i,
+					fn: func(bgCtx context.Context) upstreamItemsResult {
+						translated := translateBatchIDQueryForServer(scanQuery, c.ID, a.IDStore)
+						if translated.Err != nil {
+							return upstreamItemsResult{Err: translated.Err}
+						}
+						if translated.Empty {
+							return upstreamItemsResult{ServerID: c.ID, Complete: true}
+						}
+						payload, err := c.RequestJSON(bgCtx, reqCtx, a.Identity, http.MethodGet, "/Items", translated.Query, nil)
+						if err != nil {
+							return upstreamItemsResult{Err: err}
+						}
+						return upstreamItemsResult{ServerID: c.ID, Items: asItems(payload), Complete: true}
+					},
+				}
 			}
+			var report aggregationReport
+			collected, report = a.aggregateUpstreamsWithReport(r.Context(), aggregationConfig{
+				gracePeriod:   time.Duration(cfg.Timeouts.SearchGracePeriod) * time.Millisecond,
+				globalTimeout: globalTimeout,
+			}, tasks)
+			incomplete = report.Incomplete
+		} else {
+			collected, incomplete = a.fetchItemsAcrossUpstreams(r.Context(), reqCtx, "/Items", query, nil)
 		}
-		var report aggregationReport
-		collected, report = a.aggregateUpstreamsWithReport(r.Context(), aggregationConfig{
-			gracePeriod:   time.Duration(cfg.Timeouts.SearchGracePeriod) * time.Millisecond,
-			globalTimeout: globalTimeout,
-		}, tasks)
-		incomplete = report.Incomplete
-	} else {
-		collected, incomplete = a.fetchItemsAcrossUpstreams(r.Context(), reqCtx, "/Items", query, nil)
-	}
-	collected = a.parentalVisibleResults(r, collected)
-	// Series identity completion has to happen before any episode signature is
-	// computed (design §3.1/§3.4); without it a direct episode search sees the
-	// same episode twice.
-	seriesResolution := a.ensureEpisodeSeriesIdentities(r.Context(), reqCtx, collected, requestCatalogBudget(reqCtx))
-	if !seriesResolution.ParentFactsComplete {
-		incomplete = true
-	}
-	merged := a.mergedItemsPayload(collected, a.clientFacingUserIDFor(r))
-	items := asItems(merged)
-	if !a.parentalResponseReady(w, r, merged) {
-		return
-	}
-	incomplete = incomplete || w.Header().Get("X-EIO-Results-Incomplete") == "true"
-	if localFilter {
-		kept, recency := a.filterItemsByLocalUserState(r, items, filter)
-		localItemSort(kept, r.URL.Query(), recency)
-		if !a.strictSanitizedUserDataItems(w, r, kept) {
-			return
+		collected = a.parentalVisibleResults(r, collected)
+		// Series identity completion has to happen before any episode signature is
+		// computed (design §3.1/§3.4); without it a direct episode search sees the
+		// same episode twice.
+		seriesResolution := a.ensureEpisodeSeriesIdentities(r.Context(), reqCtx, collected, requestCatalogBudget(reqCtx))
+		if !seriesResolution.ParentFactsComplete {
+			incomplete = true
 		}
-		payload := paginateItems(kept, r.URL.Query())
-		if incomplete {
-			markIncompleteResults(w, payload)
+		merged := a.mergedItemsPayload(collected, a.clientFacingUserIDFor(r))
+		items := asItems(merged)
+		if !a.parentalResponseReady(w, r, merged) {
+			return nil, false, false
 		}
-		writeJSON(w, http.StatusOK, payload)
-		return
+		incomplete = incomplete || w.Header().Get("X-EIO-Results-Incomplete") == "true"
+		if localFilter {
+			kept, recency := a.filterItemsByLocalUserState(r, items, filter)
+			localItemSort(kept, query, recency)
+			return kept, incomplete, true
+		}
+		if err := sortCatalogItems(items, query); err != nil {
+			writeCatalogSortError(w, err)
+			return nil, false, false
+		}
+		return items, incomplete, true
 	}
-	if err := sortCatalogItems(items, r.URL.Query()); err != nil {
-		writeCatalogSortError(w, err)
-		return
-	}
-	if !a.strictSanitizedUserDataItems(w, r, items) {
-		return
-	}
-	payload := paginateItems(items, r.URL.Query())
-	if incomplete {
-		markIncompleteResults(w, payload)
-	}
-	writeJSON(w, http.StatusOK, payload)
+	a.serveItemsListing(w, r, catalogBrowseListing{Path: "/Items", Query: query, RoundID: roundID, Start: browseStart, Limit: browseLimit, Build: build})
 }
 
 func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 	query := cloneValues(r.URL.Query())
+	// Our own paging state: consumed here, never forwarded to an upstream.
+	roundID := takeCatalogBrowseID(query)
+	browseStart, browseLimit := catalogBrowseWindow(query)
 	if catalogHasRandomSort(query) {
 		if err := validateCatalogSort(query); err != nil {
 			writeCatalogSortError(w, err)
@@ -243,6 +247,12 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 				raw = append(raw, result.Items...)
 			}
 			payload = map[string]any{"Items": toAnySlice(raw), "TotalRecordCount": len(raw)}
+		} else if roundID != "" {
+			// This branch forwards the client's own page window to one upstream, so
+			// it cannot answer from a frozen round. Say so instead of silently
+			// returning a page from a different membership.
+			writeCatalogBrowseError(w, catalogBrowseRequired)
+			return
 		} else {
 			var err error
 			payload, err = resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Users/"+resolved.Client.clientUserID()+"/Items", query, nil)
@@ -271,12 +281,14 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if localFilter {
-			kept, recency := a.filterItemsByLocalUserState(r, items, filter)
-			localItemSort(kept, r.URL.Query(), recency)
-			if !a.strictSanitizedUserDataItems(w, r, kept) {
-				return
+			// The local-state filter already had to read every candidate of this
+			// container, so the resulting list is exactly what a frozen round holds.
+			build := func() ([]map[string]any, bool, bool) {
+				kept, recency := a.filterItemsByLocalUserState(r, items, filter)
+				localItemSort(kept, query, recency)
+				return kept, incomplete || w.Header().Get("X-EIO-Results-Incomplete") == "true", true
 			}
-			a.writeItemsResponse(w, paginateItems(kept, r.URL.Query()), incomplete || w.Header().Get("X-EIO-Results-Incomplete") == "true")
+			a.serveItemsListing(w, r, catalogBrowseListing{Path: "/Users/{user}/Items", Query: query, RoundID: roundID, Start: browseStart, Limit: browseLimit, Build: build})
 			return
 		}
 		if !a.strictSanitizedUserDataItems(w, r, items) {
@@ -287,74 +299,67 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 	}
 	filter, localFilter := a.prepareLocalUserFilter(w, r, query)
 	if !localFilter {
-		if err := validateCatalogSort(r.URL.Query()); err != nil {
+		if err := validateCatalogSort(query); err != nil {
 			writeCatalogSortError(w, err)
 			return
 		}
 		ensureCatalogSortFields(query)
-	}
-	if !localFilter {
 		requestMergedCandidateSet(query)
 	}
-	var results []upstreamItemsResult
-	var incomplete bool
-	if localFilter {
-		results, incomplete = a.fetchLocalFilterCandidates(r, query, "/Users/%s/Items", "", filter)
-	} else {
-		results, incomplete = a.fetchItemsAcrossUpstreams(r.Context(), requestContextFrom(r.Context()), "/Users/%s/Items", query, nil)
-	}
-	// Root-level listings include the library views themselves; some clients
-	// browse the root through this endpoint instead of /Users/{id}/Views, so
-	// hidden libraries must be dropped here too. Content items are never
-	// touched — dropHiddenLibraryViews matches on the library item types only.
-	if hidden := a.hiddenLibrariesFor(requestContextFrom(r.Context())); len(hidden) > 0 {
-		dropHiddenLibraryViews(results, hidden)
-	}
-	results = a.parentalVisibleResults(r, results)
-	reqCtx := requestContextFrom(r.Context())
-	seriesResolution := a.ensureEpisodeSeriesIdentities(r.Context(), reqCtx, results, requestCatalogBudget(reqCtx))
-	if !seriesResolution.ParentFactsComplete {
-		incomplete = true
-	}
-	merged := a.mergedItemsPayload(results, a.clientFacingUserIDFor(r))
-	if !a.parentalResponseReady(w, r, merged) {
-		return
-	}
-	incomplete = incomplete || w.Header().Get("X-EIO-Results-Incomplete") != ""
-	if items, ok := merged["Items"].([]any); ok {
-		asMaps := make([]map[string]any, 0, len(items))
-		for _, item := range items {
-			if m, ok := item.(map[string]any); ok {
-				asMaps = append(asMaps, m)
+	// Root-level listings must honor the user's parental ceiling too: a
+	// restricted user must not see an over-ceiling item just because they
+	// browsed the root instead of a library (plan §8.4). Sparse DTOs are
+	// confirmed through the unified filter, not treated as unrated.
+	build := func() ([]map[string]any, bool, bool) {
+		var results []upstreamItemsResult
+		var incomplete bool
+		if localFilter {
+			results, incomplete = a.fetchLocalFilterCandidates(r, query, "/Users/%s/Items", "", filter)
+		} else {
+			results, incomplete = a.fetchItemsAcrossUpstreams(r.Context(), requestContextFrom(r.Context()), "/Users/%s/Items", query, nil)
+		}
+		// Root-level listings include the library views themselves; some clients
+		// browse the root through this endpoint instead of /Users/{id}/Views, so
+		// hidden libraries must be dropped here too. Content items are never
+		// touched — dropHiddenLibraryViews matches on the library item types only.
+		if hidden := a.hiddenLibrariesFor(requestContextFrom(r.Context())); len(hidden) > 0 {
+			dropHiddenLibraryViews(results, hidden)
+		}
+		results = a.parentalVisibleResults(r, results)
+		reqCtx := requestContextFrom(r.Context())
+		seriesResolution := a.ensureEpisodeSeriesIdentities(r.Context(), reqCtx, results, requestCatalogBudget(reqCtx))
+		if !seriesResolution.ParentFactsComplete {
+			incomplete = true
+		}
+		merged := a.mergedItemsPayload(results, a.clientFacingUserIDFor(r))
+		if !a.parentalResponseReady(w, r, merged) {
+			return nil, false, false
+		}
+		incomplete = incomplete || w.Header().Get("X-EIO-Results-Incomplete") != ""
+		asMaps := make([]map[string]any, 0)
+		if items, ok := merged["Items"].([]any); ok {
+			asMaps = make([]map[string]any, 0, len(items))
+			for _, item := range items {
+				if m, ok := item.(map[string]any); ok {
+					asMaps = append(asMaps, m)
+				}
 			}
 		}
-		// Root-level listings must honor the user's parental ceiling too: a
-		// restricted user must not see an over-ceiling item just because they
-		// browsed the root instead of a library (plan §8.4). Sparse DTOs are
-		// confirmed through the unified filter, not treated as unrated.
 		if localFilter {
 			kept, recency := a.filterItemsByLocalUserState(r, asMaps, filter)
-			localItemSort(kept, r.URL.Query(), recency)
-			if !a.strictSanitizedUserDataItems(w, r, kept) {
-				return
-			}
-			a.writeItemsResponse(w, paginateItems(kept, r.URL.Query()), incomplete)
-			return
+			localItemSort(kept, query, recency)
+			return kept, incomplete, true
 		}
 		if incomplete {
 			a.warnTruncatedMerge(len(asMaps))
 		}
-		if err := sortCatalogItems(asMaps, r.URL.Query()); err != nil {
+		if err := sortCatalogItems(asMaps, query); err != nil {
 			writeCatalogSortError(w, err)
-			return
+			return nil, false, false
 		}
-		if !a.strictSanitizedUserDataItems(w, r, asMaps) {
-			return
-		}
-		a.writeItemsResponse(w, paginateItems(asMaps, r.URL.Query()), incomplete)
-		return
+		return asMaps, incomplete, true
 	}
-	a.writeItemsResponse(w, merged, incomplete)
+	a.serveItemsListing(w, r, catalogBrowseListing{Path: "/Users/{user}/Items", Query: query, RoundID: roundID, Start: browseStart, Limit: browseLimit, Build: build})
 }
 
 func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {

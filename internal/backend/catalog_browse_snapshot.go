@@ -238,7 +238,10 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 		kept = append(kept, deepCloneMap(item))
 		bytes += size
 	}
-	if len(kept) == 0 {
+	// An empty member set is a legitimate listing (an empty library, a filter
+	// that matches nothing). It is published as an empty round; only a set that
+	// exists but does not fit the byte budget is a capacity problem.
+	if truncated && len(kept) == 0 {
 		return nil, errCatalogBrowseCapacity
 	}
 	if truncated {
