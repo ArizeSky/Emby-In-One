@@ -53,10 +53,34 @@ type streamEntry struct {
 	// response did not prove an identity, so event matching falls back to the
 	// conservative contradiction rule in acceptsNewAttempt.
 	ReservedPlaySessionID string
+
+	// anchor is the last state worth giving this unit back to: the most recent
+	// state in which a claim was live (Claim non-empty and ClaimVersion ==
+	// Version), plus the pending state that reserved the unit before it ever
+	// started. A takeover freezes the claim it finds, so the takeover's own
+	// snapshot describes the attempt that was interrupted — not necessarily the
+	// one that should resume. Consecutive failed takeovers overwrite each other's
+	// snapshots, and restoring the latest one would restore a negotiation that
+	// never played. Carrying the anchor in the reservation and refreshing it on
+	// every accepted claim keeps the restore pointed at the last real owner.
+	//
+	// It is a snapshot owned by this entry, never mutated in place; reservations
+	// keep the pointer they were given, so a later takeover or a successful start
+	// cannot rewrite a release that is already in flight.
+	anchor *playbackSlotSnapshot
 }
 
 func (e *streamEntry) liveClaim() bool {
 	return !e.Claim.empty() && e.ClaimVersion == e.Version
+}
+
+// rememberAnchor records the entry's current state as the state a future failed
+// takeover must restore. It is called on every ownership transition that gives
+// the unit a claim which is valid at the unit's current version, and when a
+// pending reservation first creates the unit (so taking that pending unit over
+// and failing can still give it back).
+func (e *streamEntry) rememberAnchor() {
+	e.anchor = snapshotStreamEntry(e)
 }
 
 // acceptsNewAttempt reports whether identity may take over a frozen claim.
@@ -102,12 +126,13 @@ func (e *streamEntry) reservationProvesOtherAttempt(identity playbackSessionIden
 	return e.boundReservation() && !e.reservedFor(identity)
 }
 
-// playbackSlotSnapshot is the complete state a unit held before a PlaybackInfo
-// reservation took it over. Restoring it is what makes a failed takeover
-// harmless: the takeover replaced the item, bumped the version and cleared the
-// virtual PlaySessionId, so the previous attempt's claim (ClaimVersion) became
-// frozen and its Progress events were rejected. Writing back only Reserved
-// would not revive that claim, because ClaimVersion != Version still.
+// playbackSlotSnapshot is one complete state of a unit: the state an anchor
+// holds, and therefore the state a failed takeover writes back. Restoring it is
+// what makes a failed takeover harmless: the takeover replaced the item, bumped
+// the version and cleared the virtual PlaySessionId, so the previous attempt's
+// claim (ClaimVersion) became frozen and its Progress events were rejected.
+// Writing back only Reserved would not revive that claim, because ClaimVersion
+// != Version still.
 type playbackSlotSnapshot struct {
 	version               uint64
 	itemID                string
@@ -132,7 +157,7 @@ func snapshotStreamEntry(entry *streamEntry) *playbackSlotSnapshot {
 	}
 }
 
-// restoreTo writes the pre-takeover state back onto entry.
+// restoreTo writes the anchor state back onto entry.
 //
 // Restoring Version is the load-bearing part: it makes the previous attempt's
 // claim live again (ClaimVersion == Version), so its Progress events refresh the
@@ -162,8 +187,11 @@ func (s *playbackSlotSnapshot) restoreTo(entry *streamEntry) {
 // limiter is absent, and releasing it is a no-op.
 //
 // restore is set when this reservation took over an existing unit instead of
-// creating one; releasing such a reservation writes the snapshot back rather
-// than deleting the unit (see ReleaseReservation).
+// creating one, and is that unit's anchor: the last state that actually held a
+// valid claim, not the transient state this takeover found. Releasing such a
+// reservation writes the anchor back rather than deleting the unit, so a chain
+// of failed takeovers restores the attempt that was really playing (see
+// ReleaseReservation and streamEntry.anchor).
 type playbackSlotReservation struct {
 	userID   string
 	serverID string
@@ -252,9 +280,11 @@ func (l *PlaybackLimiter) dropExpiredLocked(key streamKey, now time.Time) *strea
 // capacity check only runs for a user who does not already hold the unit, and
 // expired units are removed first.
 //
-// Taking a unit over also captures the state it replaces, so that a failed
-// negotiation can give the unit back instead of deleting another attempt's slot
-// (P1-3).
+// Taking a unit over also carries the unit's anchor — the last state that
+// actually held a valid claim — in the reservation, so that a failed negotiation
+// can give the unit back to the attempt that was really playing instead of
+// deleting another attempt's slot (P1-3) or rebuilding an interrupted negotiation
+// that never started.
 func (l *PlaybackLimiter) TryReserve(userID, serverID, itemID string, maxConcurrent int) (playbackSlotReservation, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -268,11 +298,16 @@ func (l *PlaybackLimiter) TryReserve(userID, serverID, itemID string, maxConcurr
 	now := time.Now()
 	key := streamKey{UserID: userID, ServerID: serverID}
 	if entry := l.dropExpiredLocked(key, now); entry != nil {
-		// Taking the unit over freezes the attempt that holds it. Snapshot its
-		// state first: if this negotiation fails, releasing the reservation must
-		// put that attempt back instead of deleting a unit it is still playing on
-		// (P1-3).
-		snapshot := snapshotStreamEntry(entry)
+		// Taking the unit over freezes the attempt that holds it. If a claim is
+		// live right now, that attempt is the one a failed release must give the
+		// unit back to, so refresh the anchor from it. Otherwise the unit already
+		// belongs to an earlier, pending takeover: keep that anchor instead of
+		// snapshotting this negotiation's own predecessor, which never played.
+		// A hand-built unit may have no anchor yet; the current state is then the
+		// best available fallback and matches the single-takeover behaviour.
+		if entry.liveClaim() || entry.anchor == nil {
+			entry.rememberAnchor()
+		}
 		version := l.bumpVersionLocked()
 		entry.Version = version
 		entry.ItemID = itemID
@@ -281,14 +316,20 @@ func (l *PlaybackLimiter) TryReserve(userID, serverID, itemID string, maxConcurr
 		// The new reservation has not returned a PlaySessionId yet; the previous
 		// attempt's binding must not survive into it.
 		entry.ReservedPlaySessionID = ""
-		return playbackSlotReservation{userID: userID, serverID: serverID, version: version, restore: snapshot}, true
+		return playbackSlotReservation{userID: userID, serverID: serverID, version: version, restore: entry.anchor}, true
 	}
 
 	if l.activeCountLocked(serverID, now) >= maxConcurrent {
 		return playbackSlotReservation{}, false
 	}
 	version := l.bumpVersionLocked()
-	l.streams[key] = &streamEntry{ItemID: itemID, LastHeartbeat: now, Version: version, Reserved: true}
+	entry := &streamEntry{ItemID: itemID, LastHeartbeat: now, Version: version, Reserved: true}
+	// This reservation created the unit, so its own failure release deletes it.
+	// The anchor still describes the pending reservation: if a later takeover
+	// fails before this one ever starts, the unit goes back to this reservation
+	// instead of disappearing.
+	entry.rememberAnchor()
+	l.streams[key] = entry
 	return playbackSlotReservation{userID: userID, serverID: serverID, version: version}, true
 }
 
@@ -367,6 +408,10 @@ func (l *PlaybackLimiter) EnsureStreamSlot(userID string, serverID string, itemI
 				entry.ClaimVersion = version
 			}
 			entry.Reserved = false
+			// The claim is live at the unit's version again (possibly after the
+			// same play session moved to another item): this is the state a later
+			// failed takeover must restore.
+			entry.rememberAnchor()
 			return previousVersion, true
 		}
 
@@ -386,6 +431,7 @@ func (l *PlaybackLimiter) EnsureStreamSlot(userID string, serverID string, itemI
 				entry.ClaimVersion = entry.Version
 				entry.LastHeartbeat = now
 				entry.Reserved = false
+				entry.rememberAnchor()
 			}
 			return previousVersion, true
 		}
@@ -418,6 +464,9 @@ func (l *PlaybackLimiter) EnsureStreamSlot(userID string, serverID string, itemI
 				entry.ClaimVersion = version
 			}
 		}
+		if !identity.empty() {
+			entry.rememberAnchor()
+		}
 		return previousVersion, true
 	}
 
@@ -430,6 +479,7 @@ func (l *PlaybackLimiter) EnsureStreamSlot(userID string, serverID string, itemI
 		entry.Claim = identity
 		entry.ClaimVersion = version
 	}
+	entry.rememberAnchor()
 	l.streams[key] = entry
 	return 0, true
 }
@@ -461,11 +511,13 @@ func (l *PlaybackLimiter) BindReservationPlaySession(reservation playbackSlotRes
 //
 // A reservation that created its unit deletes it: nothing was playing before and
 // nothing will play now. A reservation that took an existing unit over restores
-// the state it replaced instead. Deleting that unit made a failure in a *new*
-// negotiation erase the capacity slot of the attempt that is still playing, so
-// the user stopped being counted and later Progress events were treated as
-// untracked until the next PlaybackInfo — a silent bypass of the concurrency
-// limit (P1-3).
+// the unit's anchor instead — the last state that actually held a valid claim.
+// Deleting that unit made a failure in a *new* negotiation erase the capacity
+// slot of the attempt that is still playing, so the user stopped being counted
+// and later Progress events were treated as untracked until the next
+// PlaybackInfo — a silent bypass of the concurrency limit (P1-3). Restoring the
+// takeover's own transient snapshot instead froze the original claim as soon as
+// two negotiations overlapped (acceptance §3).
 //
 // The version check is what makes the restore idempotent and conservative. After
 // a restore the entry carries the snapshot's version again, which never equals
@@ -475,11 +527,14 @@ func (l *PlaybackLimiter) BindReservationPlaySession(reservation playbackSlotRes
 // current owner — or the heartbeat timeout — decides the unit's fate, and a
 // restore never resurrects or overwrites a newer attempt.
 //
-// A chain of takeovers therefore restores one step per release, in whatever
-// order the failures arrive. A middle release whose unit was already taken over
-// again is a no-op and cannot restore its step; the unit then keeps the later
-// takeover's snapshot state (still counted, claim frozen) until the heartbeat
-// timeout, which is the conservative outcome.
+// A chain of takeovers therefore restores the last attempt that actually held a
+// valid claim, in whatever order the failures arrive, instead of unwinding one
+// step per release. A middle release whose unit was already taken over again is
+// a no-op and cannot restore its step; the last release writes back the anchor
+// its takeover carried, which is the last really playing owner — negotiations
+// that never started are skipped rather than restored over it. When the later
+// takeover did start playing, its version no longer matches the failed
+// reservation, so the release stays a no-op and the new owner keeps the unit.
 func (l *PlaybackLimiter) ReleaseReservation(reservation playbackSlotReservation) bool {
 	if l == nil || !reservation.valid() {
 		return false
@@ -492,8 +547,8 @@ func (l *PlaybackLimiter) ReleaseReservation(reservation playbackSlotReservation
 	if !ok || entry.Version != reservation.version {
 		return false
 	}
-	if snapshot := reservation.restore; snapshot != nil {
-		snapshot.restoreTo(entry)
+	if anchor := reservation.restore; anchor != nil {
+		anchor.restoreTo(entry)
 		return true
 	}
 	delete(l.streams, key)
@@ -569,6 +624,7 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 		entry.ItemID = itemID
 		entry.ClaimVersion = version
 		entry.LastHeartbeat = now
+		entry.rememberAnchor()
 		verdict.Accepted = true
 		return verdict
 	}
@@ -608,6 +664,9 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 			entry.Reserved = false
 		}
 		entry.LastHeartbeat = now
+		// A start that was accepted is the new effective owner: a later failed
+		// takeover must restore this state, not the attempt it replaced.
+		entry.rememberAnchor()
 		verdict.Accepted = true
 		return verdict
 
@@ -616,6 +675,7 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 			if !identity.empty() && entry.Claim.matches(identity) {
 				entry.LastHeartbeat = now
 				entry.Reserved = false
+				entry.rememberAnchor()
 				verdict.Accepted = true
 				return verdict
 			}
@@ -645,6 +705,7 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 			entry.ClaimVersion = entry.Version
 			entry.Reserved = false
 		}
+		entry.rememberAnchor()
 		verdict.Accepted = true
 		return verdict
 

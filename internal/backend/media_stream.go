@@ -186,7 +186,8 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 	snapshot := client.resolveIdentitySnapshot(reqCtx, a.Identity, nil)
 	// A HEAD probe is forwarded as HEAD (review B-2): the mux "GET" pattern also
 	// serves HEAD, and asking the upstream for GET made it stream the whole item
-	// only for net/http to discard the body.
+	// only for net/http to discard the body. r.Method is threaded into every
+	// manual redirect hop below for the same reason (acceptance §5).
 	resp, err := client.StreamMethodWithIdentity(r.Context(), reqCtx, r.Method, upstreamPath, query, snapshot, reqHeaders)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -253,7 +254,7 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 					writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream redirect without a target"})
 					return
 				}
-				followed, ferr := client.fetchMediaRedirectTarget(r.Context(), reqCtx, target, snapshot, streamRequestHeaders(r), resp.Request)
+				followed, ferr := client.fetchMediaRedirectTarget(r.Context(), reqCtx, r.Method, target, snapshot, streamRequestHeaders(r), resp.Request)
 				if ferr != nil {
 					if errors.Is(ferr, context.Canceled) || errors.Is(ferr, context.DeadlineExceeded) {
 						return
@@ -291,7 +292,7 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 					writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream redirect without a target"})
 					return
 				}
-				followed, ferr := client.fetchMediaRedirectTarget(r.Context(), reqCtx, target, snapshot, streamRequestHeaders(r), resp.Request)
+				followed, ferr := client.fetchMediaRedirectTarget(r.Context(), reqCtx, r.Method, target, snapshot, streamRequestHeaders(r), resp.Request)
 				if ferr != nil {
 					if errors.Is(ferr, context.Canceled) || errors.Is(ferr, context.DeadlineExceeded) {
 						return

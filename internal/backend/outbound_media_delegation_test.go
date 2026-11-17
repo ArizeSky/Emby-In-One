@@ -166,7 +166,7 @@ func TestMediaGatewayCannotExtendCredentialDelegation(t *testing.T) {
 					t.Fatal(parseErr)
 				}
 				resp.Body.Close()
-				resp, err = c.fetchMediaRedirectTarget(context.Background(), nil, target.String(), snapshot, nil, resp.Request)
+				resp, err = c.fetchMediaRedirectTarget(context.Background(), nil, http.MethodGet, target.String(), snapshot, nil, resp.Request)
 			}
 		default:
 			resp, err = c.Stream(context.Background(), nil, nil, "/Videos/item/stream.mp4", nil)
