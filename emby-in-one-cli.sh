@@ -540,40 +540,60 @@ download_and_install_docker() {
   #   3) 暂存目录里的对应项 mv 到位
   # 目录名用 .eio-src-* 前缀：.dockerignore 已排除 .eio-*，备份源码不会进构建上下文。
   echo -e "  ${DIM}更新项目文件...${NC}"
-  # 暂存/备份目录用 mktemp -d：名字不可预测，PID 复用也不会撞上上一轮遗留的目录。
-  local stage_dir="" backup_dir="" item
+  # 三个目录都用 mktemp -d：名字不可预测，PID 复用也不会撞上上一轮遗留的目录。
+  # discard_dir 是回退时的落点——不能再用暂存目录，因为它可能已不可写；
+  # 更不能直接 mv 旧源码到「还留着新源码的原位置」，那会把旧目录塞进新目录里。
+  local stage_dir="" backup_dir="" discard_dir="" item
   # 本次真正做过的动作，回退只认这两份清单。按"目标位置有没有东西"猜是错的：
   # 阶段 2 中途失败时，还没搬走的那几项仍然躺在 PROJECT_DIR 里且是**旧源码**，
-  # 把它们当成新源码挪进暂存目录再删，就等于把旧源码删了。
+  # 把它们当成新源码挪走再删，就等于把旧源码删了。
   local backed_up=() installed=()
+  local restore_failed=false
 
-  # 清掉本次的暂存/备份目录（本函数专用，不装全局 EXIT trap）。备份目录只在
-  # 空的时候才删：里面还有东西说明回退没做完，删掉就是又丢一次旧源码。
+  # 成功后：三个目录都属于本次运行，直接删。
   drop_docker_stage() {
-    rm -rf "${stage_dir}" 2>/dev/null || true
+    rm -rf "${stage_dir}" "${discard_dir}" "${backup_dir}" 2>/dev/null || true
+  }
+  # 失败后：暂存/丢弃目录可以删，备份目录只在**空**的时候删——里面还有东西说明
+  # 旧源码没搬回去，删掉就是再丢一次。
+  rollback_cleanup() {
+    rm -rf "${stage_dir}" "${discard_dir}" 2>/dev/null || true
+    [[ "${restore_failed}" == true ]] && return 0 # restore_docker_sources 已经报过
     [[ -n "${backup_dir}" ]] || return 0
     rmdir "${backup_dir}" 2>/dev/null && return 0
     echo -e "${YELLOW}⚠ 回退未完成，未恢复的旧源码保留在 ${backup_dir}，请人工确认后再删除${NC}"
     return 0
   }
-  # 两步回退：先把本批换进去的新源码移回暂存目录（随后随暂存目录删除），再把
-  # 备份目录里的旧源码搬回原位。两份清单都为空时什么也不做。
+  # 回退本次真正动过的项：先把新源码挪进丢弃目录（空目录，mv 绝不会嵌套），
+  # 再把备份的旧源码搬回原位。任何一步失败都置 restore_failed=true 并保留备份，
+  # 调用方据此如实报错，而不是在旧源码还埋着的时候说"已回退"。
   restore_docker_sources() {
-    local restore_item
-    for restore_item in "${installed[@]:-}"; do
+    local restore_item touched=()
+    for restore_item in "${backed_up[@]:-}" "${installed[@]:-}"; do
+      [[ -n "${restore_item}" ]] || continue
+      case " ${touched[*]-} " in *" ${restore_item} "*) continue ;; esac
+      touched+=("${restore_item}")
+    done
+    for restore_item in "${touched[@]:-}"; do
       [[ -n "${restore_item}" ]] || continue
       if [[ -e "${PROJECT_DIR}/${restore_item}" ]]; then
-        mv "${PROJECT_DIR}/${restore_item}" "${stage_dir}/${restore_item}" 2>/dev/null || true
+        if ! mv "${PROJECT_DIR}/${restore_item}" "${discard_dir}/${restore_item}" 2>/dev/null; then
+          restore_failed=true
+          echo -e "${RED}  ✘ 无法移走 ${PROJECT_DIR}/${restore_item}，其旧源码仍在备份目录${NC}"
+          continue
+        fi
       fi
-    done
-    for restore_item in "${backed_up[@]:-}"; do
-      [[ -n "${restore_item}" ]] || continue
       if [[ -e "${backup_dir}/${restore_item}" ]]; then
-        mv "${backup_dir}/${restore_item}" "${PROJECT_DIR}/${restore_item}" 2>/dev/null || true
+        if ! mv "${backup_dir}/${restore_item}" "${PROJECT_DIR}/${restore_item}" 2>/dev/null; then
+          restore_failed=true
+        fi
       fi
     done
+    if [[ "${restore_failed}" == true ]]; then
+      echo -e "${RED}✘ 回退未能完成，旧源码仍在 ${backup_dir}，请人工恢复后再重试更新${NC}"
+    fi
+    return 0
   }
-
   if ! stage_dir=$(mktemp -d "${PROJECT_DIR}/.eio-src-staging.XXXXXX"); then
     echo -e "${RED}✘ 无法创建源码暂存目录，已中止更新（现有文件未改动）${NC}"
     rm -rf "${tmp_dir}"
@@ -585,13 +605,19 @@ download_and_install_docker() {
     rm -rf "${tmp_dir}"
     return 1
   fi
+  if ! discard_dir=$(mktemp -d "${PROJECT_DIR}/.eio-src-discard.XXXXXX"); then
+    echo -e "${RED}✘ 无法创建源码回退暂存目录，已中止更新（现有文件未改动）${NC}"
+    rm -rf "${stage_dir}" "${backup_dir}"
+    rm -rf "${tmp_dir}"
+    return 1
+  fi
 
   # 阶段 1: 新源码先进暂存目录
   for item in cmd internal third_party public go.mod; do
     if [[ -e "${src_dir}/${item}" ]]; then
       if ! cp -r "${src_dir}/${item}" "${stage_dir}/"; then
         echo -e "${RED}✘ 复制新源码到暂存目录失败，已中止更新（现有文件未改动）${NC}"
-        drop_docker_stage
+        rollback_cleanup
         rm -rf "${tmp_dir}"
         return 1
       fi
@@ -604,7 +630,7 @@ download_and_install_docker() {
       if ! mv "${PROJECT_DIR}/${item}" "${backup_dir}/${item}"; then
         echo -e "${RED}✘ 备份现有源码失败，正在回退到更新前的源码${NC}"
         restore_docker_sources
-        drop_docker_stage
+        rollback_cleanup
         rm -rf "${tmp_dir}"
         return 1
       fi
@@ -618,7 +644,7 @@ download_and_install_docker() {
       if ! mv "${stage_dir}/${item}" "${PROJECT_DIR}/${item}"; then
         echo -e "${RED}✘ 换入新源码失败，已回退到更新前的源码${NC}"
         restore_docker_sources
-        drop_docker_stage
+        rollback_cleanup
         rm -rf "${tmp_dir}"
         return 1
       fi
@@ -716,7 +742,7 @@ EOF
   if ! ( cd "${PROJECT_DIR}" && compose_cmd build --no-cache ); then
     # 构建失败：镜像没被替换，把旧源码逐项搬回、删掉暂存目录，${tmp_dir} 保留
     restore_docker_sources
-    drop_docker_stage
+    rollback_cleanup
     echo -e "${RED}✘ 构建镜像失败，已回退到更新前的源码${NC}"
     echo -e "${DIM}  新源码包仍保留在 ${tmp_dir}，排查后可重新执行更新${NC}"
     return 1
@@ -727,7 +753,7 @@ EOF
     # tag，旧镜像层在这里无法还原。这是本路径的已知限制（源码回退 + 明确报错），
     # 镜像层面的回退需要重新获取旧 Release 源码包再构建。
     restore_docker_sources
-    drop_docker_stage
+    rollback_cleanup
     echo -e "${RED}✘ 启动容器失败，已回退源码${NC}"
     echo -e "${DIM}  注意: 镜像可能已被新源码重建，无法自动还原旧镜像；${NC}"
     echo -e "${DIM}        如需旧版本，请重新下载旧 Release 源码包并构建${NC}"

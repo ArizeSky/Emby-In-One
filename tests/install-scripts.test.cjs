@@ -586,3 +586,117 @@ test('release-install: a service that dies right after start is not a success', 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+// Parking the new copy is the step that makes room for the old one. When it fails, the
+// old directory must not be moved onto a path that still holds the new one: mv would
+// nest it (cmd/cmd) and the backup would look restored while the old sources are
+// buried inside the new tree.
+test('cli docker upgrade: a rollback that cannot park the new tree keeps the backup', { skip: !hasBash && 'bash not available on this host' }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eio-cli-nest-'));
+  const project = path.join(dir, 'project');
+  const build = path.join(dir, 'build', 'emby-in-one');
+  const fixture = path.join(dir, 'fixture.tar.gz');
+  try {
+    for (const rel of ['cmd/main.go', 'internal/x.go', 'public/index.html', 'third_party/notes.txt', 'go.mod', 'Dockerfile']) {
+      fs.mkdirSync(path.dirname(path.join(build, rel)), { recursive: true });
+      fs.writeFileSync(path.join(build, rel), 'NEW\n');
+    }
+    const tar = spawnSync('tar', ['-czf', fixture, '-C', path.join(dir, 'build'), 'emby-in-one'], { encoding: 'utf8' });
+    assert.equal(tar.status, 0, 'tar failed: ' + (tar.stderr || ''));
+
+    const old = { 'cmd/main.go': 'OLD-MAIN', 'internal/x.go': 'OLD-INTERNAL', 'public/index.html': 'OLD-INDEX', 'third_party/notes.txt': 'OLD-THIRD', 'go.mod': 'OLD-MOD' };
+    for (const rel of Object.keys(old)) fs.mkdirSync(path.dirname(path.join(project, rel)), { recursive: true });
+    for (const [rel, body] of Object.entries(old)) fs.writeFileSync(path.join(project, rel), body + '\n');
+
+    const fnPath = path.join(dir, 'fn.sh');
+    fs.writeFileSync(fnPath, shellFunction(cli, 'download_and_install_docker() {'));
+    const harness = path.join(dir, 'run.sh');
+    fs.writeFileSync(harness, [
+      'set -u',
+      'ROOT=' + dir,
+      'PROJECT_DIR=' + project,
+      'GITHUB_REPO=ArizeSky/Emby-In-One',
+      "RED=''; GREEN=''; YELLOW=''; CYAN=''; BLUE=''; MAGENTA=''; BOLD=''; DIM=''; NC=''",
+      'verify_download() { return 0; }',
+      'chown() { :; }',
+      'compose_cmd() { return 1; }',
+      'curl() { local dest="" prev=""; for a in "$@"; do if [ "$prev" = "-o" ]; then dest="$a"; fi; prev="$a"; done; [ -n "$dest" ] || return 1; cp "' + fixture + '" "$dest"; }',
+      '# The build fails, and the rollback cannot park the new cmd/: moving it into the',
+      '# discard directory is refused, which is the state that used to produce cmd/cmd.',
+      'mv() { case "$1:$2" in */project/cmd:*/.eio-src-staging.*/cmd|*/project/cmd:*/.eio-src-discard.*/cmd) echo "simulated park failure" >&2; return 1;; esac; command mv "$@"; }',
+      'source ' + fnPath,
+      'download_and_install_docker 9.9.9',
+      'echo "RC=$?"',
+    ].join('\n'));
+
+    const run = spawnSync('bash', [harness], { encoding: 'utf8', env: { ...process.env, TMPDIR: dir } });
+    const out = (run.stdout || '') + (run.stderr || '');
+    assert.match(out, /RC=1/);
+
+    // The old tree is NOT nested inside the new one.
+    assert.ok(!fs.existsSync(path.join(project, 'cmd', 'cmd')), 'the old cmd/ was nested inside the new one');
+    // The un-restorable old source is still in the backup directory, not deleted.
+    const backups = fs.readdirSync(project).filter((n) => n.startsWith('.eio-src-backup.'));
+    assert.equal(backups.length, 1, 'the backup directory holding the old source must be kept');
+    assert.equal(
+      fs.readFileSync(path.join(project, backups[0], 'cmd', 'main.go'), 'utf8'),
+      'OLD-MAIN\n',
+      'the old source must still be recoverable from the kept backup',
+    );
+    assert.match(out, /回退未能完成/, 'the script must report the incomplete rollback:\n' + out);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+// The success path must not go through the rollback bookkeeping: the backup directory
+// is full of the old sources by design, so treating "non-empty backup" as a failed
+// rollback printed a warning and left a full copy of the previous source tree behind.
+test('cli docker upgrade: a successful update leaves no staging debris and no warning', { skip: !hasBash && 'bash not available on this host' }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eio-cli-ok-'));
+  const project = path.join(dir, 'project');
+  const build = path.join(dir, 'build', 'emby-in-one');
+  const fixture = path.join(dir, 'fixture.tar.gz');
+  try {
+    for (const rel of ['cmd/main.go', 'internal/x.go', 'public/index.html', 'go.mod', 'Dockerfile']) {
+      fs.mkdirSync(path.dirname(path.join(build, rel)), { recursive: true });
+      fs.writeFileSync(path.join(build, rel), 'NEW\n');
+    }
+    const tar = spawnSync('tar', ['-czf', fixture, '-C', path.join(dir, 'build'), 'emby-in-one'], { encoding: 'utf8' });
+    assert.equal(tar.status, 0, 'tar failed: ' + (tar.stderr || ''));
+
+    for (const rel of ['cmd/main.go', 'internal/x.go', 'public/index.html', 'go.mod']) {
+      fs.mkdirSync(path.dirname(path.join(project, rel)), { recursive: true });
+      fs.writeFileSync(path.join(project, rel), 'OLD\n');
+    }
+
+    const fnPath = path.join(dir, 'fn.sh');
+    fs.writeFileSync(fnPath, shellFunction(cli, 'download_and_install_docker() {'));
+    const harness = path.join(dir, 'run.sh');
+    fs.writeFileSync(harness, [
+      'set -u',
+      'ROOT=' + dir,
+      'PROJECT_DIR=' + project,
+      'GITHUB_REPO=ArizeSky/Emby-In-One',
+      "RED=''; GREEN=''; YELLOW=''; CYAN=''; BLUE=''; MAGENTA=''; BOLD=''; DIM=''; NC=''",
+      'verify_download() { return 0; }',
+      'chown() { :; }',
+      'compose_cmd() { return 0; }',
+      'curl() { local dest="" prev=""; for a in "$@"; do if [ "$prev" = "-o" ]; then dest="$a"; fi; prev="$a"; done; [ -n "$dest" ] || return 1; cp "' + fixture + '" "$dest"; }',
+      'source ' + fnPath,
+      'download_and_install_docker 9.9.9',
+      'echo "RC=$?"',
+    ].join('\n'));
+
+    const run = spawnSync('bash', [harness], { encoding: 'utf8', env: { ...process.env, TMPDIR: dir } });
+    const out = (run.stdout || '') + (run.stderr || '');
+    assert.match(out, /RC=0/, 'a successful update must return zero:\n' + out);
+    assert.doesNotMatch(out, /回退未完成|回退未能完成/, 'a successful update must not warn about a rollback:\n' + out);
+    assert.equal(fs.readFileSync(path.join(project, 'cmd', 'main.go'), 'utf8'), 'NEW\n');
+    assert.deepEqual(
+      fs.readdirSync(project).filter((n) => n.startsWith('.eio-src-')),
+      [],
+      'a successful update must delete its staging, backup and discard directories',
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
