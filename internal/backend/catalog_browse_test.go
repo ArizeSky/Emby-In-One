@@ -284,3 +284,98 @@ func TestWriteCatalogBrowseErrorUsesConflictKinds(t *testing.T) {
 		}
 	}
 }
+
+// TestCatalogBrowseRoundRejectsChangedContentViewAndAliasFamily pins the two
+// extra identities a round records (R8): the upstream account behind each
+// server, and the alias family of every frozen member. Either one changing is a
+// changed round, not a silently re-scanned page.
+func TestCatalogBrowseRoundRejectsChangedContentViewAndAliasFamily(t *testing.T) {
+	now := time.Unix(8000, 0)
+	store := newBrowseTestStore(&now)
+	var recorded []string
+	aliasA := func(memberIDs []string) string {
+		recorded = memberIDs
+		return "alias-a"
+	}
+	base := catalogBrowseRequest{Owner: "owner-a", Query: "query-a", Policy: "policy-a", View: "view-a", Alias: aliasA}
+	created, err := store.Put(base, browseTestItems(4), false, "")
+	if err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	// The digest is recorded over every kept member, not over the requested page.
+	if len(recorded) != 4 {
+		t.Fatalf("alias digest saw %d members, want the 4 frozen ones", len(recorded))
+	}
+
+	changedView := catalogBrowseRequest{Owner: "owner-a", Query: "query-a", Policy: "policy-a", View: "view-b", Alias: aliasA}
+	if _, status := store.Lookup(created.id, changedView, 0, 10); status != catalogBrowseChanged {
+		t.Fatalf("replaced upstream account status = %v, want changed", status)
+	}
+	changedAlias := catalogBrowseRequest{Owner: "owner-a", Query: "query-a", Policy: "policy-a", View: "view-a",
+		Alias: func([]string) string { return "alias-b" }}
+	if _, status := store.Lookup(created.id, changedAlias, 0, 10); status != catalogBrowseChanged {
+		t.Fatalf("merged alias family status = %v, want changed", status)
+	}
+	if view, status := store.Lookup(created.id, base, 0, 10); status != catalogBrowseOK || view.Total != 4 {
+		t.Fatalf("unchanged round status = %v total = %d", status, view.Total)
+	}
+	// A caller that does not recompute the alias digest is not refused for it:
+	// collections from before R8 and unit callers keep working.
+	legacy := catalogBrowseRequest{Owner: "owner-a", Query: "query-a", Policy: "policy-a", View: "view-a"}
+	if _, status := store.Lookup(created.id, legacy, 0, 10); status != catalogBrowseOK {
+		t.Fatalf("round without an alias recomputation status = %v", status)
+	}
+}
+
+// TestBrowseContentViewDigestIgnoresOnlineState pins R8: the content view is the
+// server→upstream-account pair. Dropping offline is temporary state and keeps
+// every round; answering as a different upstream user replaces the account and
+// changes the digest at once.
+func TestBrowseContentViewDigestIgnoresOnlineState(t *testing.T) {
+	upstream := newBrowseUpstream("user-a")
+	server := upstream.start(t)
+
+	withTempAppConfig(t, singleUpstreamConfig(server.URL), func(app *App, handler http.Handler) {
+		client := app.Upstream.ClientByID(app.Upstream.Clients()[0].ID)
+		before := app.browseContentViewDigest([]string{client.ID})
+		if before == "" {
+			t.Fatal("empty content view digest")
+		}
+		if got := app.browseContentViewDigest([]string{client.ID, client.ID}); got != before {
+			t.Fatal("duplicate servers must not change the content view")
+		}
+		client.setOffline("temporary")
+		if got := app.browseContentViewDigest([]string{client.ID}); got != before {
+			t.Fatal("temporary offline state must not change the content view")
+		}
+		client.setOnline("new-account-token", "different-upstream-user")
+		if got := app.browseContentViewDigest([]string{client.ID}); got == before {
+			t.Fatal("a replaced upstream account must change the content view")
+		}
+	})
+}
+
+// TestBrowseAliasFamilyDigestIgnoresUnrelatedMembers pins the other half of R8:
+// only the recorded members are recomputed, so content that merely appears
+// cannot invalidate a round, while two members becoming one family must.
+func TestBrowseAliasFamilyDigestIgnoresUnrelatedMembers(t *testing.T) {
+	upstream := newBrowseUpstream("user-a")
+	server := upstream.start(t)
+
+	withTempAppConfig(t, singleUpstreamConfig(server.URL), func(app *App, handler http.Handler) {
+		serverID := app.Upstream.Clients()[0].ID
+		first := app.IDStore.GetOrCreateVirtualID("m1", serverID)
+		second := app.IDStore.GetOrCreateVirtualID("m2", serverID)
+		before := app.browseAliasFamilyDigest([]string{first, second})
+
+		app.IDStore.GetOrCreateVirtualID("m3", serverID)
+		if got := app.browseAliasFamilyDigest([]string{first, second}); got != before {
+			t.Fatal("new content must not change the alias families of frozen members")
+		}
+
+		app.IDStore.AssociateAdditionalInstance(first, "m2", serverID)
+		if got := app.browseAliasFamilyDigest([]string{first, second}); got == before {
+			t.Fatal("members that became one alias family must change the digest")
+		}
+	})
+}

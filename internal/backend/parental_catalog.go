@@ -32,39 +32,91 @@ func (a *App) writeMergedParentalResponse(w http.ResponseWriter, r *http.Request
 	a.writeParentalItemsResponse(w, r, payload)
 }
 
-func (a *App) handleRestrictedContainerItems(w http.ResponseWriter, r *http.Request, resolved *routeResolution, query url.Values, filter userStateFilter, localFilter bool) {
-	requestMergedCandidateSet(query)
-	// The shared scanner performs the one translation from the original virtual IDs.
-	if genre := firstQueryValue(r.URL.Query(), "GenreIds", "genreIds", "genreids"); genre != "" {
-		setQueryValue(query, "GenreIds", genre)
-	}
-	s := a.parentalSessionFor(r)
-	rows, complete, truncated, err := a.fetchMergedItemsFromUpstream(r.Context(), requestContextFrom(r.Context()), resolved.Client, "/Users/%s/Items", query, nil, s.catalog)
-	if err != nil || (len(rows) == 0 && (!complete || truncated)) {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Failed to load item candidates"})
-		return
-	}
-	items := a.parentalFilterServerItems(r, resolved.Client, rows)
-	a.rewriteItems(items, resolved.ServerID, a.clientFacingUserIDFor(r))
-	if localFilter {
-		var recency map[string]int64
-		items, recency = a.filterItemsByLocalUserState(r, items, filter)
-		localItemSort(items, r.URL.Query(), recency)
-	}
-	if catalogHasRandomSort(r.URL.Query()) {
-		if err := sortCatalogItems(items, r.URL.Query()); err != nil {
-			writeCatalogSortError(w, err)
-			return
+// containerClients resolves the readable instances of one container. A container
+// is scoped to the route's server and its verified copies, never to every
+// aggregated server: another library must not answer for this ParentId.
+func (a *App) containerClients(reqCtx *RequestContext, resolved *routeResolution) []*UpstreamClient {
+	instances := a.collectAllowedInstances(reqCtx, resolved)
+	clients := make([]*UpstreamClient, 0, len(instances))
+	seen := make(map[string]bool, len(instances))
+	for _, instance := range instances {
+		if instance.Client == nil || seen[instance.ServerID] {
+			continue
 		}
+		seen[instance.ServerID] = true
+		clients = append(clients, instance.Client)
 	}
-	if !a.strictSanitizedUserDataItems(w, r, items) {
-		return
+	if len(clients) == 0 && resolved != nil && resolved.Client != nil {
+		clients = append(clients, resolved.Client)
 	}
-	payload := paginateItems(items, r.URL.Query())
-	if !complete || truncated {
-		markIncompleteResults(w, payload)
+	return clients
+}
+
+// containerBrowseBuild collects the bounded candidate set of one container (a
+// library or any other ParentId) and returns the frozen member list of a browse
+// round. The client's page window is never forwarded upstream: the round holds
+// the container's candidates and every page is cut from it, so a later scan or a
+// newly added item cannot move entries under a reader.
+//
+// Parental visibility, the local user-state filter, the private-account
+// UserData overlay and the virtual-ID rewrite all keep their existing order; a
+// partial candidate set stays incomplete instead of becoming an exact total.
+func (a *App) containerBrowseBuild(w http.ResponseWriter, r *http.Request, resolved *routeResolution, query url.Values, filter userStateFilter, localFilter bool) catalogBrowseBuild {
+	original := r.URL.Query()
+	return func() ([]map[string]any, bool, bool) {
+		if localFilter {
+			// The local positive set already had to name every candidate of this
+			// container, so the round freezes exactly what the user may page through.
+			results, partial := a.fetchLocalFilterCandidates(r, query, "/Users/%s/Items", resolved.ServerID, filter)
+			items := make([]map[string]any, 0, len(results))
+			for _, result := range results {
+				items = append(items, result.Items...)
+			}
+			items = a.parentalFilterServerItems(r, resolved.Client, items)
+			a.rewriteItems(items, resolved.ServerID, a.clientFacingUserIDFor(r))
+			if !a.parentalResponseReady(w, r, nil) {
+				return nil, false, false
+			}
+			partial = partial || incompleteResultsMarked(w)
+			kept, recency := a.filterItemsByLocalUserState(r, items, filter)
+			localItemSort(kept, query, recency)
+			return kept, partial, true
+		}
+		// The shared scanner performs the one translation from the original virtual
+		// taxonomy ids, so the container query must still carry the virtual value.
+		if genre := firstQueryValue(original, "GenreIds", "genreIds", "genreids"); genre != "" {
+			setQueryValue(query, "GenreIds", genre)
+		}
+		requestMergedCandidateSet(query)
+		reqCtx := requestContextFrom(r.Context())
+		clients := a.containerClients(reqCtx, resolved)
+		results, incomplete := a.fetchItemsFromClients(r.Context(), reqCtx, clients, "/Users/%s/Items", query, nil, nil)
+		usable := false
+		for i := range results {
+			if results[i].Err != nil && len(results[i].Items) == 0 {
+				continue
+			}
+			usable = true
+			results[i].Items = a.parentalFilterServerItems(r, a.Upstream.ClientByID(results[i].ServerID), results[i].Items)
+		}
+		if !usable {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Failed to load item candidates"})
+			return nil, false, false
+		}
+		merged := a.mergedItemsPayload(results, a.clientFacingUserIDFor(r))
+		if !a.parentalResponseReady(w, r, merged) {
+			return nil, false, false
+		}
+		incomplete = incomplete || incompleteResultsMarked(w)
+		items := asItems(merged)
+		// The client's order is applied to the frozen members, not to one upstream
+		// page: the scan window is not the page window.
+		if err := sortCatalogItems(items, query); err != nil {
+			writeCatalogSortError(w, err)
+			return nil, false, false
+		}
+		return items, incomplete, true
 	}
-	a.writeParentalItemsResponse(w, r, payload)
 }
 
 func (a *App) recordShowDisplaySource(item map[string]any, virtualID, serverID string) {

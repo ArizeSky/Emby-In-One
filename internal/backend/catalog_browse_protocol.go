@@ -88,12 +88,10 @@ func browseOwnerDigest(reqCtx *RequestContext) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-// browsePolicyDigest covers everything that decides which members may be shown.
-// Upstream online state is deliberately not part of it: a server that is
-// briefly offline must not invalidate a round that was built while it was
-// readable.
-func (a *App) browsePolicyDigest(reqCtx *RequestContext) string {
-	var sb strings.Builder
+// browsePolicyServers lists every aggregated server this request may use. Only
+// the aggregation switch and the account grant decide membership, never the
+// temporary online state.
+func (a *App) browsePolicyServers(reqCtx *RequestContext) []string {
 	cfg := a.ConfigStore.Snapshot()
 	servers := make([]string, 0, len(cfg.Upstream))
 	for _, upstream := range cfg.Upstream {
@@ -102,7 +100,16 @@ func (a *App) browsePolicyDigest(reqCtx *RequestContext) string {
 		}
 	}
 	sort.Strings(servers)
-	sb.WriteString(strings.Join(servers, ","))
+	return servers
+}
+
+// browsePolicyDigest covers everything that decides which members may be shown.
+// Upstream online state is deliberately not part of it: a server that is
+// briefly offline must not invalidate a round that was built while it was
+// readable.
+func (a *App) browsePolicyDigest(reqCtx *RequestContext) string {
+	var sb strings.Builder
+	sb.WriteString(strings.Join(a.browsePolicyServers(reqCtx), ","))
 	sb.WriteByte('\n')
 	hidden := a.hiddenLibrariesFor(reqCtx)
 	hiddenKeys := make([]string, 0, len(hidden))
@@ -142,13 +149,96 @@ func catalogBrowseWindow(query url.Values) (start, limit int) {
 	return start, limit
 }
 
-// catalogBrowseRequest builds the identity a round must match.
-func (a *App) catalogBrowseRequest(reqCtx *RequestContext, path string, query url.Values) catalogBrowseRequest {
+// catalogBrowseRequest builds the identity a round must match. servers names the
+// servers the frozen members were read from; an empty list means every server
+// this request may use.
+func (a *App) catalogBrowseRequest(reqCtx *RequestContext, path string, query url.Values, servers []string) catalogBrowseRequest {
+	if len(servers) == 0 {
+		servers = a.browsePolicyServers(reqCtx)
+	}
 	return catalogBrowseRequest{
 		Owner:  browseOwnerDigest(reqCtx),
 		Query:  browseQueryDigest(path, query),
 		Policy: a.browsePolicyDigest(reqCtx),
+		View:   a.browseContentViewDigest(servers),
+		Alias:  a.browseAliasFamilyDigest,
 	}
+}
+
+// browseRouteViewServers names the servers one container or show listing reads
+// from: the resolved route and its verified copies. Aggregation and grant
+// decide membership, never the temporary online flag, so a server that drops
+// offline keeps the rounds built while it was readable.
+func (a *App) browseRouteViewServers(reqCtx *RequestContext, resolved *routeResolution) []string {
+	if resolved == nil {
+		return nil
+	}
+	servers := make([]string, 0, 1+len(resolved.OtherInstances))
+	seen := make(map[string]bool, 1+len(resolved.OtherInstances))
+	add := func(serverID string) {
+		if serverID == "" || seen[serverID] || !a.canUseAggregatedServer(reqCtx, serverID) {
+			return
+		}
+		seen[serverID] = true
+		servers = append(servers, serverID)
+	}
+	add(resolved.ServerID)
+	for _, other := range resolved.OtherInstances {
+		add(other.ServerID)
+	}
+	sort.Strings(servers)
+	return servers
+}
+
+// browseContentViewDigest covers the content view a round was frozen under: for
+// every server it reads, which upstream account (clientUserID) answered.
+//
+// The temporary online flag is deliberately excluded — a server that drops
+// offline and returns as the same account keeps its rounds — while replacing
+// the upstream account (a re-login as a different user) changes the digest and
+// invalidates every round collected under the old account immediately. This is
+// a recorded-and-recomputed fact, not a fixed TTL.
+func (a *App) browseContentViewDigest(serverIDs []string) string {
+	pairs := make([]string, 0, len(serverIDs))
+	seen := make(map[string]bool, len(serverIDs))
+	for _, serverID := range serverIDs {
+		if serverID == "" || seen[serverID] {
+			continue
+		}
+		seen[serverID] = true
+		account := ""
+		if client := a.Upstream.ClientByID(serverID); client != nil {
+			account = client.clientUserID()
+		}
+		pairs = append(pairs, serverID+"\x00"+account)
+	}
+	sort.Strings(pairs)
+	sum := sha256.Sum256([]byte(strings.Join(pairs, "\n")))
+	return hex.EncodeToString(sum[:16])
+}
+
+// browseAliasFamilyDigest is the alias-family view of a round's members: the
+// deterministic representative of every member's family. Members that were
+// separate when the round was frozen and are one logical entry now change a
+// representative, which refuses the round instead of showing the same entry
+// twice. Entries that merely appear later never enter this digest: only the
+// recorded members are recomputed, so adding unrelated content cannot
+// invalidate a round.
+func (a *App) browseAliasFamilyDigest(memberIDs []string) string {
+	parts := make([]string, 0, len(memberIDs))
+	for _, id := range memberIDs {
+		if id == "" {
+			continue
+		}
+		group := id
+		if a.IDStore != nil {
+			group = a.IDStore.aliasGroupID(id)
+		}
+		parts = append(parts, id+"\x00"+group)
+	}
+	sort.Strings(parts)
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\n")))
+	return hex.EncodeToString(sum[:16])
 }
 
 // freezeBrowseItems removes the upstream account's personal state from a frozen
@@ -184,6 +274,14 @@ func writeCatalogBrowsePage(w http.ResponseWriter, view catalogBrowseView) map[s
 		markIncompleteResults(w, payload)
 	}
 	return payload
+}
+
+// incompleteResultsMarked reports whether a collector already marked its own
+// response partial. The marker lives on the response because the parental
+// filter reports it out of band, and a frozen round has to carry it into every
+// later page instead of turning a lower bound into an exact total.
+func incompleteResultsMarked(w http.ResponseWriter) bool {
+	return w.Header().Get("X-EIO-Results-Incomplete") == "true"
 }
 
 // writeCatalogBrowseError reports a round that can no longer be served. The

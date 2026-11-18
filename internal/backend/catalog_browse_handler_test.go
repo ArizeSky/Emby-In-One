@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -261,6 +262,222 @@ func TestCatalogBrowseRoundRejectsForeignQueryAndUnknownRound(t *testing.T) {
 			"/Items?EioBrowseId="+url.QueryEscape(roundID), nil, token)
 		if proxyPath.Code != http.StatusConflict {
 			t.Fatalf("proxy path with a round status = %d, body=%s", proxyPath.Code, proxyPath.Body.String())
+		}
+	})
+}
+
+// TestReviewSixOrdinaryParentBrowseRound is R7 acceptance A. The common
+// single-library ParentId entry point is a library browse: its first page has to
+// publish a frozen round, and the continuation page is served from that round
+// without reading the upstream again.
+func TestReviewSixOrdinaryParentBrowseRound(t *testing.T) {
+	upstream := newBrowseUpstream("user-a")
+	upstream.setList([]map[string]any{browseMovie("m1", "First"), browseMovie("m2", "Second")})
+	server := upstream.start(t)
+
+	withTempAppConfig(t, singleUpstreamConfig(server.URL), func(app *App, handler http.Handler) {
+		token := loginToken(t, handler, "secret")
+		parent := app.IDStore.GetOrCreateVirtualID("library", app.Upstream.Clients()[0].ID)
+		listing := "/Users/" + app.Auth.ProxyUserID() + "/Items?ParentId=" + url.QueryEscape(parent)
+
+		first := doJSONRequest(t, handler, http.MethodGet, listing+"&Limit=1&StartIndex=0", nil, token)
+		if first.Code != http.StatusOK {
+			t.Fatalf("first page status = %d, body=%s", first.Code, first.Body.String())
+		}
+		firstPayload := browseItemsPayload(t, first.Body.Bytes())
+		roundID, _ := firstPayload["EioBrowseId"].(string)
+		if roundID == "" {
+			t.Fatalf("ordinary library page has no frozen browse round: %s", first.Body.String())
+		}
+		if header := first.Header().Get(catalogBrowseHeaderID); header != roundID {
+			t.Fatalf("round header = %q, body id = %q", header, roundID)
+		}
+		if got := browseItemNames(firstPayload); !reflect.DeepEqual(got, []string{"First"}) {
+			t.Fatalf("first page names = %v, want [First]", got)
+		}
+		// The total is the frozen member count, never the size of the page an
+		// upstream would have cut for this window.
+		if total, _ := numericInt(firstPayload["TotalRecordCount"]); total != 2 {
+			t.Fatalf("first page total = %v, want the 2 frozen members", firstPayload["TotalRecordCount"])
+		}
+		scans := upstream.listScans()
+		if scans == 0 {
+			t.Fatal("the first page never read the library")
+		}
+
+		// New content appears between the two pages; it must not join the round.
+		upstream.setList([]map[string]any{
+			browseMovie("m1", "First"), browseMovie("m2", "Second"), browseMovie("m3", "Third"),
+		})
+
+		second := doJSONRequest(t, handler, http.MethodGet,
+			listing+"&Limit=1&StartIndex=1&EioBrowseId="+url.QueryEscape(roundID), nil, token)
+		if second.Code != http.StatusOK {
+			t.Fatalf("continuation status = %d, body=%s", second.Code, second.Body.String())
+		}
+		secondPayload := browseItemsPayload(t, second.Body.Bytes())
+		if got := browseItemNames(secondPayload); !reflect.DeepEqual(got, []string{"Second"}) {
+			t.Fatalf("continuation page = %v, want [Second]", got)
+		}
+		if total, _ := numericInt(secondPayload["TotalRecordCount"]); total != 2 {
+			t.Fatalf("continuation total = %v, want the frozen 2", secondPayload["TotalRecordCount"])
+		}
+		if got := upstream.listScans(); got != scans {
+			t.Fatalf("the continuation page re-scanned the upstream: %d -> %d", scans, got)
+		}
+		if upstream.browseIDParamSeen() {
+			t.Fatal("the browse round id was forwarded to an upstream")
+		}
+	})
+}
+
+// TestReviewSixRandomParentCannotIgnoreBrowseID is R7 acceptance B. A random or
+// restricted ParentId page that presents a round id is answered from that round
+// or refused; it may never silently return a fresh dynamic page. A round-less
+// request still publishes the round its continuations use.
+func TestReviewSixRandomParentCannotIgnoreBrowseID(t *testing.T) {
+	rated := func(id, name string) map[string]any {
+		movie := browseMovie(id, name)
+		movie["OfficialRating"] = "PG"
+		return movie
+	}
+	upstream := newBrowseUpstream("user-a")
+	upstream.setList([]map[string]any{rated("m1", "First"), rated("m2", "Second")})
+	server := upstream.start(t)
+
+	withTempAppConfig(t, singleUpstreamConfig(server.URL), func(app *App, handler http.Handler) {
+		parent := app.IDStore.GetOrCreateVirtualID("library", app.Upstream.Clients()[0].ID)
+		base := "/Users/" + app.Auth.ProxyUserID() + "/Items?ParentId=" + url.QueryEscape(parent) +
+			"&SortBy=Random&RandomSeed=42"
+		unknownURL := base + "&Limit=2&StartIndex=0&EioBrowseId=does-not-exist"
+		assertRefused := func(label, token string) {
+			t.Helper()
+			rr := doJSONRequest(t, handler, http.MethodGet, unknownURL, nil, token)
+			if rr.Code != http.StatusConflict {
+				t.Fatalf("%s: random ParentId page with an unknown round = %d, body=%s; want 409", label, rr.Code, rr.Body.String())
+			}
+			body := browseItemsPayload(t, rr.Body.Bytes())
+			kind, _ := body["kind"].(string)
+			if !strings.HasPrefix(kind, "catalog-browse-") || body["retryable"] != false || body["restartRequired"] != true {
+				t.Fatalf("%s: round error body = %#v", label, body)
+			}
+			if upstream.listScans() != 0 {
+				t.Fatalf("%s: an unknown round fell back to a live library scan", label)
+			}
+		}
+
+		// The administrator and a restricted user take the same round path.
+		assertRefused("admin", loginToken(t, handler, "secret"))
+		_, childToken := review23User(t, app)
+		assertRefused("restricted", childToken)
+
+		// Without a round id the restricted listing is served and publishes the
+		// round, so its continuation can page on without another scan.
+		first := doJSONRequest(t, handler, http.MethodGet, base+"&Limit=2&StartIndex=0", nil, childToken)
+		if first.Code != http.StatusOK {
+			t.Fatalf("restricted ParentId page status = %d, body=%s", first.Code, first.Body.String())
+		}
+		firstPayload := browseItemsPayload(t, first.Body.Bytes())
+		roundID, _ := firstPayload["EioBrowseId"].(string)
+		if roundID == "" {
+			t.Fatalf("restricted ParentId page has no frozen browse round: %s", first.Body.String())
+		}
+		if total, _ := numericInt(firstPayload["TotalRecordCount"]); total != 2 {
+			t.Fatalf("restricted page total = %v, want the 2 frozen members", firstPayload["TotalRecordCount"])
+		}
+		scans := upstream.listScans()
+		second := doJSONRequest(t, handler, http.MethodGet,
+			base+"&Limit=1&StartIndex=1&EioBrowseId="+url.QueryEscape(roundID), nil, childToken)
+		if second.Code != http.StatusOK {
+			t.Fatalf("restricted continuation status = %d, body=%s", second.Code, second.Body.String())
+		}
+		if got := browseItemNames(browseItemsPayload(t, second.Body.Bytes())); len(got) != 1 {
+			t.Fatalf("restricted continuation page = %v, want one member", got)
+		}
+		if got := upstream.listScans(); got != scans {
+			t.Fatalf("the restricted continuation page re-scanned the upstream: %d -> %d", scans, got)
+		}
+	})
+}
+
+// TestReviewSixBrowsePolicyAfterContentViewChange is R8 acceptance C. A round
+// records which upstream account answered for each server; replacing that
+// account invalidates the round immediately, with no TTL wait.
+func TestReviewSixBrowsePolicyAfterContentViewChange(t *testing.T) {
+	upstream := newBrowseUpstream("user-a")
+	upstream.setList([]map[string]any{browseMovie("m1", "First"), browseMovie("m2", "Second")})
+	server := upstream.start(t)
+
+	withTempAppConfig(t, singleUpstreamConfig(server.URL), func(app *App, handler http.Handler) {
+		token := loginToken(t, handler, "secret")
+		serverID := app.Upstream.Clients()[0].ID
+		parent := app.IDStore.GetOrCreateVirtualID("library", serverID)
+		listing := "/Users/" + app.Auth.ProxyUserID() + "/Items?ParentId=" + url.QueryEscape(parent)
+
+		first := doJSONRequest(t, handler, http.MethodGet, listing+"&Limit=2&StartIndex=0", nil, token)
+		roundID, _ := browseItemsPayload(t, first.Body.Bytes())["EioBrowseId"].(string)
+		if roundID == "" {
+			t.Fatalf("no round id: %s", first.Body.String())
+		}
+		scans := upstream.listScans()
+
+		// Clients() returns snapshots, so the live client is addressed by id: the
+		// same server now answers as a different upstream user.
+		app.Upstream.ClientByID(serverID).setOnline("new-account-token", "different-upstream-user")
+
+		again := doJSONRequest(t, handler, http.MethodGet,
+			listing+"&Limit=2&StartIndex=1&EioBrowseId="+url.QueryEscape(roundID), nil, token)
+		if again.Code != http.StatusConflict {
+			t.Fatalf("round after the upstream account changed = %d, body=%s; want 409", again.Code, again.Body.String())
+		}
+		if kind := browseItemsPayload(t, again.Body.Bytes())["kind"]; kind != "catalog-browse-changed" {
+			t.Fatalf("changed content view kind = %v", kind)
+		}
+		if got := upstream.listScans(); got != scans {
+			t.Fatalf("a changed content view turned into a live scan: %d -> %d", scans, got)
+		}
+	})
+}
+
+// TestReviewSixBrowseAfterAliasFamilyMerge is R8 acceptance D. Two frozen
+// members that turn out to be one logical entry cannot both stay in the round,
+// so the next page is refused instead of showing that entry twice.
+func TestReviewSixBrowseAfterAliasFamilyMerge(t *testing.T) {
+	upstream := newBrowseUpstream("user-a")
+	upstream.setList([]map[string]any{browseMovie("m1", "First"), browseMovie("m2", "Second")})
+	server := upstream.start(t)
+
+	withTempAppConfig(t, singleUpstreamConfig(server.URL), func(app *App, handler http.Handler) {
+		token := loginToken(t, handler, "secret")
+		serverID := app.Upstream.Clients()[0].ID
+		parent := app.IDStore.GetOrCreateVirtualID("library", serverID)
+		firstID := app.IDStore.GetOrCreateVirtualID("m1", serverID)
+		listing := "/Users/" + app.Auth.ProxyUserID() + "/Items?ParentId=" + url.QueryEscape(parent)
+
+		first := doJSONRequest(t, handler, http.MethodGet, listing+"&Limit=2&StartIndex=0", nil, token)
+		firstPayload := browseItemsPayload(t, first.Body.Bytes())
+		roundID, _ := firstPayload["EioBrowseId"].(string)
+		if roundID == "" {
+			t.Fatalf("no round id: %s", first.Body.String())
+		}
+		if names := browseItemNames(firstPayload); !reflect.DeepEqual(names, []string{"First", "Second"}) {
+			t.Fatalf("frozen members = %v, want [First Second]", names)
+		}
+		scans := upstream.listScans()
+
+		// The second member is verified to be another copy of the first one.
+		app.IDStore.AssociateAdditionalInstance(firstID, "m2", serverID)
+
+		second := doJSONRequest(t, handler, http.MethodGet,
+			listing+"&Limit=1&StartIndex=1&EioBrowseId="+url.QueryEscape(roundID), nil, token)
+		if second.Code != http.StatusConflict {
+			t.Fatalf("round after an alias family merged = %d, body=%s; want 409", second.Code, second.Body.String())
+		}
+		if kind := browseItemsPayload(t, second.Body.Bytes())["kind"]; kind != "catalog-browse-changed" {
+			t.Fatalf("merged alias family kind = %v", kind)
+		}
+		if got := upstream.listScans(); got != scans {
+			t.Fatalf("a merged alias family turned into a live scan: %d -> %d", scans, got)
 		}
 	})
 }

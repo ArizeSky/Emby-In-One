@@ -10,6 +10,13 @@ import (
 
 func (a *App) fetchShowPages(ctx context.Context, reqCtx *RequestContext, inst seriesInstance, path string, query url.Values, budget *catalogRequestBudget, page func([]map[string]any)) ([]map[string]any, error) {
 	query = cloneValues(query)
+	// The browse round id is local paging state and must never reach an upstream.
+	// It also means this page already belongs to a frozen round: re-reading the
+	// series here would move nothing, it would only duplicate a scan the round
+	// owns, so the listing handler answers from the round instead.
+	if takeCatalogBrowseID(query) != "" {
+		return []map[string]any{}, errShowBrowseRoundPresent
+	}
 	setQueryValue(query, "Limit", "200")
 	setQueryValue(query, "EnableTotalRecordCount", "true")
 	query.Del("StartIndex")
@@ -91,19 +98,45 @@ type showEpisodeSourceAvailability struct {
 	Reason           string
 }
 
+// writeAvailableShowItems serves one season or episode page.
+//
+// A show list is a bounded container, so the page is cut from a frozen browse
+// round: a request that presents our round id is answered from that round or
+// refused (409), never from a live page, and a round-less request freezes the
+// round its continuations will use. The round holds the merged, parental-filtered
+// members, so a later upstream scan cannot add, drop or reorder an entry.
 func (a *App) writeAvailableShowItems(w http.ResponseWriter, r *http.Request, items []map[string]any, state showListAvailability) {
-	if state.incomplete && !state.confirmed {
+	query := cloneValues(r.URL.Query())
+	// The round id is our own paging state: it never travels upstream and it
+	// decides the response below.
+	roundID := takeCatalogBrowseID(query)
+	if roundID == "" && state.incomplete && !state.confirmed {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"kind": "show-list-unavailable", "message": "No upstream could confirm the show list; please retry"})
 		return
 	}
-	if !a.strictSanitizedUserDataItems(w, r, items) {
+	// Sparse list DTOs may omit the rating fields entirely; the unified filter
+	// confirms missing ratings (with parent inheritance) instead of reading
+	// "absent" as "unrated" (plan §8.3/§8.4).
+	if !a.parentalResponseReady(w, r, nil) {
 		return
 	}
-	payload := paginateItems(items, r.URL.Query())
-	if state.incomplete {
-		markIncompleteResults(w, payload)
+	incomplete := state.incomplete
+	if roundID == "" && incompleteResultsMarked(w) {
+		incomplete = true
 	}
-	if a.parentalResponseReady(w, r, payload) {
-		writeJSON(w, http.StatusOK, payload)
-	}
+	start, limit := catalogBrowseWindow(query)
+	reqCtx := requestContextFrom(r.Context())
+	resolved, _ := a.resolveRouteForRequest(reqCtx, r.PathValue("seriesId"))
+	a.serveItemsListing(w, r, catalogBrowseListing{
+		Path:        showBrowsePath(r.URL.Path),
+		Query:       query,
+		RoundID:     roundID,
+		Start:       start,
+		Limit:       limit,
+		ViewServers: a.browseRouteViewServers(reqCtx, resolved),
+		Build: func() ([]map[string]any, bool, bool) {
+			return items, incomplete, true
+		},
+		BuildOnMiss: true,
+	})
 }

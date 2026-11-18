@@ -54,11 +54,37 @@ const (
 	catalogBrowseRequired
 )
 
+// catalogBrowseAliasDigest recomputes the alias-family digest of a round's
+// member ids. The store owns no ID store, so the caller passes the
+// recomputation and the store only compares it with the digest recorded when the
+// round was frozen.
+type catalogBrowseAliasDigest func(memberIDs []string) string
+
 // catalogBrowseRequest is the identity a caller must present to reuse a round.
 type catalogBrowseRequest struct {
 	Owner  string
 	Query  string
 	Policy string
+	// View is the content-view digest: which upstream account (clientUserID)
+	// answered for each server the round was frozen from. Temporary online state
+	// is excluded on purpose, but replacing the upstream account changes it, so
+	// every round built under the previous account is invalidated immediately.
+	View string
+	// Alias recomputes the alias-family digest of the frozen members, so two
+	// entries that became one logical entry after the round was frozen cannot
+	// both appear inside the same round.
+	Alias catalogBrowseAliasDigest
+}
+
+// browseMemberIDs lists the frozen member ids a round would recompute a digest
+// from. It is the same set at freeze time (the kept members) and at lookup time
+// (the stored members), which is what makes the comparison meaningful.
+func browseMemberIDs(items []map[string]any) []string {
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, itemID(item))
+	}
+	return ids
 }
 
 // catalogBrowseView is one frozen page.
@@ -77,6 +103,8 @@ type catalogBrowseSnapshot struct {
 	owner         string
 	query         string
 	policy        string
+	view          string
+	alias         string
 	items         []map[string]any
 	bytes         int64
 	incomplete    bool
@@ -259,11 +287,17 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 	}
 
 	s.seq++
+	alias := ""
+	if req.Alias != nil {
+		alias = req.Alias(browseMemberIDs(kept))
+	}
 	snap := &catalogBrowseSnapshot{
 		id:            randomHex(16),
 		owner:         req.Owner,
 		query:         req.Query,
 		policy:        req.Policy,
+		view:          req.View,
+		alias:         alias,
 		items:         kept,
 		bytes:         bytes,
 		incomplete:    incomplete,
@@ -304,6 +338,9 @@ func (s *catalogBrowseStore) setImplicitLocked(req catalogBrowseRequest, id stri
 }
 
 // matchLocked validates one resolved snapshot against the caller's identity.
+// A round is only served while the caller's permissions, its content view and
+// its alias families still describe the frozen members; anything else is a
+// changed round, never a silently re-scanned page.
 func (s *catalogBrowseStore) matchLocked(snap *catalogBrowseSnapshot, req catalogBrowseRequest, now time.Time) catalogBrowseStatus {
 	if !now.Before(snap.expiresAt) {
 		s.dropLocked(snap.id)
@@ -312,7 +349,10 @@ func (s *catalogBrowseStore) matchLocked(snap *catalogBrowseSnapshot, req catalo
 	if snap.owner != req.Owner || snap.query != req.Query {
 		return catalogBrowseMismatch
 	}
-	if snap.policy != req.Policy {
+	if snap.policy != req.Policy || snap.view != req.View {
+		return catalogBrowseChanged
+	}
+	if req.Alias != nil && snap.alias != req.Alias(browseMemberIDs(snap.items)) {
 		return catalogBrowseChanged
 	}
 	return catalogBrowseOK

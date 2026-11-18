@@ -98,7 +98,12 @@ func TestThirdReviewUnconfirmedCatalogMustNotClaimCompleteEmpty(t *testing.T) {
 	})
 }
 
-func TestThirdReviewUnrestrictedParentPaginationKeepsTotal(t *testing.T) {
+// TestThirdReviewUnrestrictedParentPaginationFreezesRound replaces the old
+// "forward the upstream total" contract on the ordinary ParentId path: that
+// branch is now a frozen browse round, so the total is the frozen member count
+// and an upstream that claims more rows than it returned makes the round a lower
+// bound, never an exact total.
+func TestThirdReviewUnrestrictedParentPaginationFreezesRound(t *testing.T) {
 	up := thirdReviewUpstream(t, func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"Items": []any{map[string]any{"Id": "a", "Type": "Movie"}, map[string]any{"Id": "b", "Type": "Movie"}}, "TotalRecordCount": 100, "StartIndex": 0})
 	})
@@ -107,9 +112,17 @@ func TestThirdReviewUnrestrictedParentPaginationKeepsTotal(t *testing.T) {
 		parent := a.IDStore.GetOrCreateVirtualID("library", a.Upstream.Clients()[0].ID)
 		rr := doJSONRequest(t, h, "GET", "/Users/"+a.ConfigStore.Snapshot().Server.ID+"/Items?ParentId="+parent+"&Limit=2", nil, tok)
 		payload := thirdReviewPayload(t, rr)
-		total, _ := numericInt(payload["TotalRecordCount"])
-		if rr.Code != 200 || total != 100 {
-			t.Errorf("unrestricted page total changed: status=%d total=%d body=%s", rr.Code, total, rr.Body.String())
+		round, _ := payload["EioBrowseId"].(string)
+		if rr.Code != 200 || round == "" {
+			t.Fatalf("unrestricted parent page is not a frozen round: status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		if total, _ := numericInt(payload["TotalRecordCount"]); total != 2 {
+			t.Errorf("frozen total = %d, want the 2 members the round holds: body=%s", total, rr.Body.String())
+		}
+		// The upstream claimed 100 rows but returned two, so the round is a lower
+		// bound and must say so on the body and the header.
+		if payload["EioIncompleteResults"] != true || rr.Header().Get("X-EIO-Results-Incomplete") != "true" {
+			t.Errorf("short upstream scan was not marked incomplete: body=%s header=%q", rr.Body.String(), rr.Header().Get("X-EIO-Results-Incomplete"))
 		}
 	})
 }

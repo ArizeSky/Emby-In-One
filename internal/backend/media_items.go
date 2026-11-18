@@ -233,68 +233,27 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		// scopes the query to the requested container, but it no longer decides which
 		// of that container's items the user sees.
 		filter, localFilter := a.prepareLocalUserFilter(w, r, query)
-		if a.parentalSessionFor(r).restricted() || catalogHasRandomSort(r.URL.Query()) {
-			a.handleRestrictedContainerItems(w, r, resolved, query, filter, localFilter)
-			return
+		if !localFilter {
+			// The page is ordered locally from the frozen members, so the scan has
+			// to carry every field the requested sort reads.
+			ensureCatalogSortFields(query)
 		}
-		var payload any
-		var incomplete bool
-		if localFilter {
-			results, partial := a.fetchLocalFilterCandidates(r, query, "/Users/%s/Items", resolved.ServerID, filter)
-			incomplete = partial
-			var raw []map[string]any
-			for _, result := range results {
-				raw = append(raw, result.Items...)
-			}
-			payload = map[string]any{"Items": toAnySlice(raw), "TotalRecordCount": len(raw)}
-		} else if roundID != "" {
-			// This branch forwards the client's own page window to one upstream, so
-			// it cannot answer from a frozen round. Say so instead of silently
-			// returning a page from a different membership.
-			writeCatalogBrowseError(w, catalogBrowseRequired)
-			return
-		} else {
-			var err error
-			payload, err = resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Users/"+resolved.Client.clientUserID()+"/Items", query, nil)
-			if err != nil {
-				writeJSON(w, http.StatusBadGateway, map[string]any{"message": err.Error()})
-				return
-			}
-		}
-		items := a.parentalFilterServerItems(r, resolved.Client, asItems(payload))
-		a.rewriteItems(items, resolved.ServerID, a.clientFacingUserIDFor(r))
-		// Sparse list DTOs may omit the rating fields entirely; the unified
-		// filter confirms missing ratings (with parent inheritance) instead of
-		// reading "absent" as "unrated" (plan §8.3/§8.4).
-		if !a.parentalResponseReady(w, r, payload) {
-			return
-		}
-		if m, ok := payload.(map[string]any); ok {
-			m["Items"] = toAnySlice(items)
-			// Never turn this page's length into an exact total: the parental filter may
-			// have dropped items, so the length is a lower bound. Restricted users take
-			// handleRestrictedContainerItems before this branch, which is why this is
-			// defensive rather than live — keep the upstream total and mark the response
-			// partial, exactly like the Similar/ThemeMedia path does.
-			if a.parentalSessionFor(r).restricted() {
-				markIncompleteResults(w, m)
-			}
-		}
-		if localFilter {
-			// The local-state filter already had to read every candidate of this
-			// container, so the resulting list is exactly what a frozen round holds.
-			build := func() ([]map[string]any, bool, bool) {
-				kept, recency := a.filterItemsByLocalUserState(r, items, filter)
-				localItemSort(kept, query, recency)
-				return kept, incomplete || w.Header().Get("X-EIO-Results-Incomplete") == "true", true
-			}
-			a.serveItemsListing(w, r, catalogBrowseListing{Path: "/Users/{user}/Items", Query: query, RoundID: roundID, Start: browseStart, Limit: browseLimit, Build: build})
-			return
-		}
-		if !a.strictSanitizedUserDataItems(w, r, items) {
-			return
-		}
-		writeJSON(w, http.StatusOK, payload)
+		// A library (or any other ParentId) is a bounded candidate set. Its page is
+		// never forwarded upstream: the container is collected once, frozen into a
+		// browse round and paged from that round. A restricted user and a random sort
+		// take the same path, so presenting a round id can never be ignored and a
+		// round-less request publishes the round its continuations will use.
+		reqCtx := requestContextFrom(r.Context())
+		a.serveItemsListing(w, r, catalogBrowseListing{
+			Path:        "/Users/{user}/Items",
+			Query:       query,
+			RoundID:     roundID,
+			Start:       browseStart,
+			Limit:       browseLimit,
+			ViewServers: a.browseRouteViewServers(reqCtx, resolved),
+			Build:       a.containerBrowseBuild(w, r, resolved, query, filter, localFilter),
+			BuildOnMiss: true,
+		})
 		return
 	}
 	filter, localFilter := a.prepareLocalUserFilter(w, r, query)
@@ -364,6 +323,13 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 	query := cloneValues(r.URL.Query())
+	// Latest answers with a bare array and never publishes a round, so it cannot
+	// serve one either: a presented round id is refused instead of returning a
+	// live page, and our own paging state never travels upstream.
+	if takeCatalogBrowseID(query) != "" {
+		writeCatalogBrowseError(w, catalogBrowseRequired)
+		return
+	}
 	if err := validateCatalogSort(query); err != nil {
 		writeCatalogSortError(w, err)
 		return
@@ -605,7 +571,14 @@ func (a *App) fetchItemsAcrossUpstreams(ctx context.Context, reqCtx *RequestCont
 }
 
 func (a *App) fetchItemsAcrossUpstreamsWithGrace(ctx context.Context, reqCtx *RequestContext, pathTemplate string, query url.Values, body any, graceOverride *time.Duration) ([]upstreamItemsResult, bool) {
-	clients := a.allowedClients(reqCtx)
+	return a.fetchItemsFromClients(ctx, reqCtx, a.allowedClients(reqCtx), pathTemplate, query, body, graceOverride)
+}
+
+// fetchItemsFromClients collects one bounded candidate prefix per client. The
+// root listings use it with every allowed server and a container listing with
+// only the route's instances, so both share one budget, grace and completeness
+// contract instead of two paging behaviours.
+func (a *App) fetchItemsFromClients(ctx context.Context, reqCtx *RequestContext, clients []*UpstreamClient, pathTemplate string, query url.Values, body any, graceOverride *time.Duration) ([]upstreamItemsResult, bool) {
 	if len(clients) == 0 {
 		return nil, false
 	}
