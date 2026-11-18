@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -176,41 +177,102 @@ func episodeInventoryDigest(fields []string) string {
 
 // ————— what a scan proved ————————————————
 
-// episodeInventoryScanPublishable reports whether one show scan covered the whole
-// physical series with no effectiveness-reducing filter (design 6.2). A season
-// scope, a search, a user-state filter or a paging window can only describe a
+// episodeInventoryScanPublishable reports whether one show scan can prove the
+// whole physical series (design 6.2). The rule is a whitelist: only parameters
+// that provably cannot change which episodes belong to the series may accompany a
+// complete scan. Anything else — a season scope, an explicit id list, a search, a
+// user-state filter, a date or provider window, a paging window — can describe a
 // subset, so none of them may publish a complete inventory.
 func episodeInventoryScanPublishable(suffix string, query url.Values) bool {
-	if suffix != "Episodes" {
-		return false
-	}
-	for _, blocked := range []string{
-		"SeasonId", "SearchTerm", "NameStartsWith", "StartIndex", "Limit",
-		"Filters", "IsPlayed", "IsFavorite", "IsUnplayed", "IsResumable",
-		"ParentId", "GenreIds", "StudioIds", "PersonIds", "Years",
-	} {
-		if inventoryQueryHasValue(query, blocked) {
-			return false
-		}
-	}
-	return true
+	return episodeInventoryScanRefusal(suffix, query) == ""
 }
 
-// inventoryQueryHasValue reports whether a query carries a non-empty value for a
-// key, ignoring the key's casing: a client that spells a filter in another case
-// must not smuggle a partial scan past the completeness rule.
-func inventoryQueryHasValue(query url.Values, key string) bool {
+// episodeInventoryScanAllowedParams lists the query parameters that cannot narrow
+// the member set of a series' episode scan. UserId only decorates the response
+// with user state, Fields/EnableUserData select fields, SortBy/SortOrder order it,
+// EnableImages/ImageTypeLimit/EnableImageTypes select artwork and
+// EnableTotalRecordCount changes the envelope. The credential spellings are
+// identity, never a filter (and the upstream client replaces them with its own
+// authentication anyway).
+var episodeInventoryScanAllowedParams = map[string]struct{}{
+	"userid":                 {},
+	"fields":                 {},
+	"sortby":                 {},
+	"sortorder":              {},
+	"enableimages":           {},
+	"imagetypelimit":         {},
+	"enableimagetypes":       {},
+	"enableuserdata":         {},
+	"enabletotalrecordcount": {},
+	"api_key":                {},
+	"apikey":                 {},
+	"x-emby-token":           {},
+	"x-mediabrowser-token":   {},
+	"x-emby-client":          {},
+	"x-emby-client-version":  {},
+	"x-emby-device-id":       {},
+	"x-emby-device-name":     {},
+	"deviceid":               {},
+}
+
+// episodeInventoryScanRefusal returns the bounded reason a scan cannot prove the
+// whole series, or "" when it can. The reason names the offending parameter (a
+// short lowercase label, never arbitrary client text), so a refused publish is
+// diagnosable without logging the query. The chosen parameter is the
+// lexicographically smallest offender, so one query always yields one reason.
+func episodeInventoryScanRefusal(suffix string, query url.Values) string {
+	if suffix != "Episodes" {
+		return "filtered-scan:listing-" + boundedQueryParameterName(suffix)
+	}
+	offender := ""
 	for name, values := range query {
-		if !strings.EqualFold(name, key) {
+		if !inventoryQueryValuesPresent(values) {
+			// An empty parameter cannot narrow a scan.
 			continue
 		}
-		for _, value := range values {
-			if strings.TrimSpace(value) != "" {
-				return true
-			}
+		canonical := strings.ToLower(strings.TrimSpace(name))
+		if _, allowed := episodeInventoryScanAllowedParams[canonical]; allowed {
+			continue
+		}
+		if offender == "" || canonical < offender {
+			offender = canonical
+		}
+	}
+	if offender == "" {
+		return ""
+	}
+	return "filtered-scan:" + boundedQueryParameterName(offender)
+}
+
+// inventoryQueryValuesPresent reports whether one parameter carries any non-empty
+// value. The empty spelling a client uses to clear a filter is not a filter.
+func inventoryQueryValuesPresent(values []string) bool {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return true
 		}
 	}
 	return false
+}
+
+// boundedQueryParameterName keeps only a short lowercase label of a query
+// parameter, so a refusal reason is bounded and never echoes arbitrary client
+// input.
+func boundedQueryParameterName(name string) string {
+	out := make([]byte, 0, 32)
+	for i := 0; i < len(name) && len(out) < 32; i++ {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-', c == '_':
+			out = append(out, c)
+		case c >= 'A' && c <= 'Z':
+			out = append(out, c+'a'-'A')
+		}
+	}
+	if len(out) == 0 {
+		return "unknown"
+	}
+	return string(out)
 }
 
 // episodeInventoryMetadata keeps only the identity and visibility fields an
@@ -296,15 +358,16 @@ func (a *App) buildEpisodeInventoryEntries(serverID, seriesOriginalID string, ro
 }
 
 // publishScannedEpisodeInventory publishes one physical series' complete episode
-// scan. It runs on the request's own goroutine and adds no upstream request: the
-// caller already fetched the whole list (design 6.3). It returns whether a
-// complete inventory was published and, when not, the bounded reason.
+// scan. It runs on the request's own goroutine and adds exactly one bounded
+// ancestor read that proves the series' library attribution; the caller already
+// fetched the whole episode list (design 6.3). It returns whether a complete
+// inventory was published and, when not, the bounded reason.
 func (a *App) publishScannedEpisodeInventory(inst seriesInstance, query url.Values, rows []map[string]any) (bool, string) {
 	if a == nil || a.EpisodeInventory == nil {
 		return false, "store-unavailable"
 	}
-	if !episodeInventoryScanPublishable("Episodes", query) {
-		return false, "filtered-scan"
+	if reason := episodeInventoryScanRefusal("Episodes", query); reason != "" {
+		return false, reason
 	}
 	viewHash, err := episodeInventoryViewHash(inst.Client)
 	if err != nil {
@@ -319,11 +382,17 @@ func (a *App) publishScannedEpisodeInventory(inst seriesInstance, query url.Valu
 	if err != nil {
 		return false, boundedFailureClass(episodeInventoryFailureStore)
 	}
+	// One bounded ancestor read proves which library this generation belongs to.
+	// Its failure never blocks the publish: the generation is stored unverified and
+	// the count side answers unknown instead of guessing "not hidden".
+	libraryIDs, libraryVerified := a.resolveSeriesLibraryAncestry(context.Background(), inst.Client, inst.OriginalID)
 	if _, err := a.EpisodeInventory.publish(episodeInventoryPublish{
-		Key:          key,
-		RefreshEpoch: epoch,
-		Entries:      entries,
-		Now:          a.EpisodeInventory.clock(),
+		Key:             key,
+		RefreshEpoch:    epoch,
+		Entries:         entries,
+		LibraryIDs:      libraryIDs,
+		LibraryVerified: libraryVerified,
+		Now:             a.EpisodeInventory.clock(),
 	}); err != nil {
 		class := episodeInventoryFailureStore
 		if errors.Is(err, errEpisodeInventoryCapExceeded) {
@@ -364,9 +433,46 @@ const (
 // episodeInventoryRefreshTask is one physical series refresh. Identical
 // (server, series, view) keys merge, so several users rendering the same page
 // share one upstream scan.
+//
+// The requesting user set is owned by the task and guarded by mu: enqueue merges
+// under the queue lock and a refresh takes an immutable snapshot before it leaves
+// the lock, so no goroutine ever iterates a set another one is mutating and no
+// user store is queried while the queue lock is held (design 6.3).
 type episodeInventoryRefreshTask struct {
 	key   episodeInventoryKey
+	mu    sync.Mutex
 	users map[string]struct{}
+}
+
+// addUser merges one requesting user into the task. It only touches memory, so the
+// caller may hold the queue lock while calling it.
+func (t *episodeInventoryRefreshTask) addUser(userID string) {
+	if t == nil || userID == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.users == nil {
+		t.users = map[string]struct{}{}
+	}
+	t.users[userID] = struct{}{}
+}
+
+// userSnapshot returns an immutable, deterministic copy of the requesting users.
+// A refresh takes it once and then performs every authorization query outside the
+// lock; the copy is never written again.
+func (t *episodeInventoryRefreshTask) userSnapshot() []string {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	users := make([]string, 0, len(t.users))
+	for userID := range t.users {
+		users = append(users, userID)
+	}
+	sort.Strings(users)
+	return users
 }
 
 // episodeInventoryRefresher owns the refresh queue and its goroutines. It lives on
@@ -412,13 +518,16 @@ func (r *episodeInventoryRefresher) enqueue(userID string, key episodeInventoryK
 		return false
 	}
 	if running, ok := r.byKey[key.String()]; ok {
-		running.users[userID] = struct{}{}
+		// A merged request only touches the task's own memory, never a database or
+		// an upstream, while the queue lock is held.
+		running.addUser(userID)
 		return true
 	}
 	if len(r.pending) >= r.maxQueued {
 		return false
 	}
-	task := &episodeInventoryRefreshTask{key: key, users: map[string]struct{}{userID: {}}}
+	task := &episodeInventoryRefreshTask{key: key}
+	task.addUser(userID)
 	r.pending = append(r.pending, task)
 	r.byKey[key.String()] = task
 	r.startLocked()
@@ -489,8 +598,9 @@ func (r *episodeInventoryRefresher) run(task *episodeInventoryRefreshTask) {
 	if store.retryBlocked(key, r.clock()) {
 		return
 	}
-	// The local user who asked must still be allowed to read this source.
-	if !app.anyAllowedLocalUser(task.users, key.ServerID) {
+	// The local user who asked must still be allowed to read this source. The
+	// snapshot is taken under the task lock; the user store is queried outside it.
+	if !app.anyAllowedLocalUser(task.userSnapshot(), key.ServerID) {
 		return
 	}
 	client := app.upstreamClientFor(key.ServerID)
@@ -523,11 +633,17 @@ func (r *episodeInventoryRefresher) run(task *episodeInventoryRefreshTask) {
 		_ = store.recordFailure(key, episodeInventoryFailureInvalid, r.clock())
 		return
 	}
+	// One bounded ancestor read proves the library attribution of this generation.
+	// Its failure never blocks the publish: the generation is stored unverified and
+	// the count side answers unknown instead of guessing "not hidden".
+	libraryIDs, libraryVerified := app.resolveSeriesLibraryAncestry(ctx, client, key.SeriesOriginalID)
 	if _, publishErr := store.publish(episodeInventoryPublish{
-		Key:          key,
-		RefreshEpoch: epoch,
-		Entries:      entries,
-		Now:          r.clock(),
+		Key:             key,
+		RefreshEpoch:    epoch,
+		Entries:         entries,
+		LibraryIDs:      libraryIDs,
+		LibraryVerified: libraryVerified,
+		Now:             r.clock(),
 	}); publishErr != nil {
 		if errors.Is(publishErr, errEpisodeInventoryEpochChanged) {
 			return
@@ -576,9 +692,11 @@ func (a *App) localUserMayReadServer(userID, serverID string) bool {
 }
 
 // anyAllowedLocalUser reports whether at least one of the users that asked for this
-// refresh may still read the source.
-func (a *App) anyAllowedLocalUser(users map[string]struct{}, serverID string) bool {
-	for userID := range users {
+// refresh may still read the source. The caller passes an immutable snapshot
+// (task.userSnapshot()), so the user store is queried without holding any queue or
+// task lock.
+func (a *App) anyAllowedLocalUser(users []string, serverID string) bool {
+	for _, userID := range users {
 		if a.localUserMayReadServer(userID, serverID) {
 			return true
 		}

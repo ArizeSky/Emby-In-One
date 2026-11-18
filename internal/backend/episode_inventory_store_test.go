@@ -36,10 +36,13 @@ type episodeTestUpstream struct {
 	mu        sync.Mutex
 	items     []map[string]any
 	total     int
-	requests  int
-	block     chan struct{}
-	started   chan struct{}
-	announced bool
+	ancestors []map[string]any
+	// ancestryStatus, when non-zero, makes every ancestor read fail with it.
+	ancestryStatus int
+	requests       int
+	block          chan struct{}
+	started        chan struct{}
+	announced      bool
 }
 
 func newEpisodeTestUpstream(t *testing.T) *episodeTestUpstream {
@@ -67,6 +70,19 @@ func newEpisodeTestUpstream(t *testing.T) *episodeTestUpstream {
 				return
 			}
 		}
+		if strings.HasSuffix(r.URL.Path, "/Ancestors") {
+			upstream.mu.Lock()
+			ancestors := append([]map[string]any(nil), upstream.ancestors...)
+			status := upstream.ancestryStatus
+			upstream.mu.Unlock()
+			if status != 0 {
+				http.Error(w, "ancestry failed", status)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(toAnySlice(ancestors))
+			return
+		}
 		if !strings.HasPrefix(r.URL.Path, "/Shows/") {
 			http.NotFound(w, r)
 			return
@@ -89,6 +105,22 @@ func (u *episodeTestUpstream) setEpisodes(items []map[string]any, total int) {
 	defer u.mu.Unlock()
 	u.items = items
 	u.total = total
+}
+
+// setAncestors makes /Items/{id}/Ancestors return this chain. A nil list is a
+// successful, empty chain.
+func (u *episodeTestUpstream) setAncestors(ancestors []map[string]any) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.ancestors = ancestors
+}
+
+// setAncestryStatus makes every ancestor read fail with the given status, which is
+// how a test proves that a failed attribution stays explicitly unverified.
+func (u *episodeTestUpstream) setAncestryStatus(status int) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.ancestryStatus = status
 }
 
 // setBlocking makes the next request hang until its context is cancelled and
@@ -620,5 +652,146 @@ func TestEpisodeInventoryAuditRepairsStoredBytes(t *testing.T) {
 	}
 	if bytes, _ := reopened.stats(); bytes != head.StoredBytes {
 		t.Fatalf("audited total = %d, want %d", bytes, head.StoredBytes)
+	}
+}
+
+// TestEpisodeInventoryLibraryAttributionPersistsWithGeneration covers the storage
+// half of R11: the attribution proven by one scan is written with that generation,
+// survives a reopen, and is never inherited by a later generation that proved
+// nothing.
+func TestEpisodeInventoryLibraryAttributionPersistsWithGeneration(t *testing.T) {
+	harness := newEpisodeTestHarness(t)
+	episodes := linearEpisodes("season-1", 2)
+	key := harness.publish("series-1", episodes)
+	entries := harness.entriesFor(key, episodes)
+	epoch, err := harness.store.refreshEpoch(key)
+	if err != nil {
+		t.Fatalf("refreshEpoch: %v", err)
+	}
+	if _, err := harness.store.publish(episodeInventoryPublish{
+		Key:             key,
+		RefreshEpoch:    epoch,
+		Entries:         entries,
+		LibraryIDs:      []string{" lib-1 ", "lib-1", "lib-2"},
+		LibraryVerified: true,
+		Now:             harness.now.Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("publish with attribution: %v", err)
+	}
+	reopened, err := newEpisodeInventoryStore(harness.store.db, nil)
+	if err != nil {
+		t.Fatalf("reopen inventory store: %v", err)
+	}
+	snapshot, found, err := reopened.snapshot(key)
+	if err != nil || !found {
+		t.Fatalf("snapshot after reopen: found=%v err=%v", found, err)
+	}
+	if !snapshot.Head.LibraryVerified {
+		t.Fatalf("a verified attribution did not survive a reopen: %+v", snapshot.Head)
+	}
+	if len(snapshot.Head.LibraryIDs) != 2 || snapshot.Head.LibraryIDs[0] != "lib-1" || snapshot.Head.LibraryIDs[1] != "lib-2" {
+		t.Fatalf("stored library ids = %v, want the normalized [lib-1 lib-2]", snapshot.Head.LibraryIDs)
+	}
+
+	// A generation whose scan proved nothing must clear the attribution: a reader
+	// may never inherit "not hidden" from an older generation.
+	if _, err := reopened.publish(episodeInventoryPublish{
+		Key:          key,
+		RefreshEpoch: snapshot.Head.RefreshEpoch,
+		Entries:      entries,
+		Now:          harness.now.Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatalf("publish without attribution: %v", err)
+	}
+	cleared, found, err := harness.store.snapshot(key)
+	if err != nil || !found {
+		t.Fatalf("snapshot after unverified publish: found=%v err=%v", found, err)
+	}
+	if cleared.Head.LibraryVerified || len(cleared.Head.LibraryIDs) != 0 {
+		t.Fatalf("an unverified generation inherited attribution: %+v", cleared.Head)
+	}
+}
+
+// TestEpisodeInventorySchemaAddsLibraryColumnsToOldDatabase proves the upgrade
+// path of R11: a database written before library attribution existed gains the two
+// columns in place, keeps its rows, and reads the old head as unverified.
+func TestEpisodeInventorySchemaAddsLibraryColumnsToOldDatabase(t *testing.T) {
+	harness := newEpisodeTestHarness(t)
+	db := harness.store.db
+	key := episodeInventoryKey{ServerID: "server-a", SeriesOriginalID: "series-old", ViewHash: "view-old"}
+	if err := db.exec("DROP TABLE episode_inventory_heads"); err != nil {
+		t.Fatalf("drop heads: %v", err)
+	}
+	if err := db.exec(`
+		CREATE TABLE episode_inventory_heads (
+			server_id TEXT NOT NULL,
+			series_original_id TEXT NOT NULL,
+			source_view_hash TEXT NOT NULL,
+			active_generation INTEGER NOT NULL DEFAULT 0,
+			complete INTEGER NOT NULL DEFAULT 0,
+			completed_at INTEGER NOT NULL DEFAULT 0,
+			expires_at INTEGER NOT NULL DEFAULT 0,
+			last_attempt_at INTEGER NOT NULL DEFAULT 0,
+			retry_after INTEGER NOT NULL DEFAULT 0,
+			last_failure TEXT NOT NULL DEFAULT '',
+			refresh_epoch INTEGER NOT NULL DEFAULT 0,
+			stored_bytes INTEGER NOT NULL DEFAULT 0,
+			last_access_at INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (server_id, series_original_id, source_view_hash)
+		)
+	`); err != nil {
+		t.Fatalf("create pre-library heads table: %v", err)
+	}
+	if err := db.execParams(`
+		INSERT INTO episode_inventory_heads (
+			server_id, series_original_id, source_view_hash, active_generation,
+			complete, completed_at, expires_at, last_attempt_at, retry_after,
+			last_failure, refresh_epoch, stored_bytes, last_access_at
+		) VALUES (?, ?, ?, 1, 1, ?, ?, ?, 0, 'upstream', 2, 0, ?)
+	`, key.ServerID, key.SeriesOriginalID, key.ViewHash,
+		harness.now.UnixMilli(), harness.now.Add(episodeInventoryFreshWindow).UnixMilli(),
+		harness.now.UnixMilli(), harness.now.UnixMilli()); err != nil {
+		t.Fatalf("seed pre-library head: %v", err)
+	}
+	if err := db.execParams(`
+		INSERT INTO episode_inventory_entries (
+			server_id, series_original_id, source_view_hash, generation,
+			episode_original_id, season_original_id, season_number,
+			episode_number, virtual_item_id, metadata_json
+		) VALUES (?, ?, ?, 1, 'ep-old', 'season-1', 1, 1, ?, ?)
+	`, key.ServerID, key.SeriesOriginalID, key.ViewHash,
+		harness.episodeVirtual("ep-old", key.ServerID), `{"Type":"Episode","SeriesId":"series-old"}`); err != nil {
+		t.Fatalf("seed pre-library entry: %v", err)
+	}
+
+	reopened, err := newEpisodeInventoryStore(db, nil)
+	if err != nil {
+		t.Fatalf("upgrade inventory store: %v", err)
+	}
+	for _, column := range []string{"library_ids", "library_verified"} {
+		has, err := tableHasColumn(db, "episode_inventory_heads", column)
+		if err != nil || !has {
+			t.Fatalf("column %s was not added in place (has=%v err=%v)", column, has, err)
+		}
+	}
+	head, found, err := reopened.head(key)
+	if err != nil || !found {
+		t.Fatalf("old head after upgrade: found=%v err=%v", found, err)
+	}
+	if !head.Complete || head.ActiveGeneration != 1 || head.RefreshEpoch != 2 || head.LastFailure != "upstream" {
+		t.Fatalf("the upgrade changed the stored head: %+v", head)
+	}
+	if head.LibraryVerified || len(head.LibraryIDs) != 0 {
+		t.Fatalf("a pre-library head must upgrade as unverified: %+v", head)
+	}
+	snapshot, found, err := reopened.snapshot(key)
+	if err != nil || !found {
+		t.Fatalf("old generation after upgrade: found=%v err=%v", found, err)
+	}
+	if len(snapshot.Entries) != 1 || snapshot.Entries[0].EpisodeOriginalID != "ep-old" {
+		t.Fatalf("the upgrade lost the stored generation: %+v", snapshot.Entries)
+	}
+	if snapshot.Head.StoredBytes <= 0 {
+		t.Fatalf("the audit did not repair the upgraded head's stored bytes: %+v", snapshot.Head)
 	}
 }

@@ -4,32 +4,66 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 func TestEpisodeInventoryScanPublishable(t *testing.T) {
-	allowed := url.Values{"UserId": {"user-1"}, "Fields": {"ProviderIds"}}
-	if !episodeInventoryScanPublishable("Episodes", allowed) {
-		t.Fatalf("a plain whole-series episode query must be publishable")
+	// Only parameters that cannot change the member set may accompany a complete
+	// scan: decoration, ordering, field/artwork selection and the envelope flag.
+	for _, allowed := range []url.Values{
+		{},
+		{"UserId": {"user-1"}, "Fields": {"ProviderIds"}},
+		{"SortBy": {"SortName"}, "SortOrder": {"Ascending"}},
+		{
+			"EnableImages": {"true"}, "ImageTypeLimit": {"1"},
+			"EnableImageTypes": {"Primary"}, "EnableUserData": {"true"},
+			"EnableTotalRecordCount": {"true"},
+		},
+		{"Season": {""}}, // an empty value cannot narrow anything
+	} {
+		if !episodeInventoryScanPublishable("Episodes", allowed) {
+			t.Fatalf("a non-narrowing episode query must be publishable: %v", allowed)
+		}
 	}
 	for _, blocked := range []url.Values{
+		{"Season": {"1"}},
 		{"SeasonId": {"season-1"}},
+		{"Episode": {"2"}},
+		{"Ids": {"ep-1"}},
 		{"SearchTerm": {"episode"}},
+		{"NameStartsWith": {"S"}},
 		{"Filters": {"IsUnplayed"}},
 		{"IsPlayed": {"true"}},
 		{"IsFavorite": {"true"}},
 		{"IsUnplayed": {"true"}},
+		{"IsResumable": {"true"}},
 		{"Limit": {"20"}},
 		{"StartIndex": {"200"}},
 		{"ParentId": {"library-1"}},
+		{"GenreIds": {"genre-1"}},
+		{"StudioIds": {"studio-1"}},
+		{"PersonIds": {"person-1"}},
+		{"Years": {"2020"}},
+		{"MinDate": {"2020-01-01"}},
+		{"MaxDate": {"2021-01-01"}},
+		{"AnyProviderIdEquals": {"tmdb.42"}},
+		{"MinOfficialRating": {"PG-13"}},
+		{"IncludeItemTypes": {"Episode"}},
+		{"Recursive": {"true"}},
 		{"seasonid": {"season-1"}},
 	} {
 		if episodeInventoryScanPublishable("Episodes", blocked) {
-			t.Fatalf("a filtered scan was treated as complete: %v", blocked)
+			t.Fatalf("a narrowing scan was treated as complete: %v", blocked)
+		}
+		reason := episodeInventoryScanRefusal("Episodes", blocked)
+		if !strings.HasPrefix(reason, "filtered-scan:") {
+			t.Fatalf("refusal reason = %q, want a bounded filtered-scan reason for %v", reason, blocked)
 		}
 	}
-	if episodeInventoryScanPublishable("Seasons", allowed) {
+	if episodeInventoryScanPublishable("Seasons", url.Values{"UserId": {"user-1"}}) {
 		t.Fatalf("a season listing can never prove an episode inventory")
 	}
 }
@@ -42,7 +76,7 @@ func TestEpisodeInventoryFilteredScanPublishesNothing(t *testing.T) {
 	}}
 	instance := seriesInstance{OriginalID: "series-1", ServerID: "server-a", Client: harness.client}
 	published, reason := harness.app.publishScannedEpisodeInventory(instance, url.Values{"SeasonId": {"season-1"}}, rows)
-	if published || reason != "filtered-scan" {
+	if published || !strings.HasPrefix(reason, "filtered-scan") {
 		t.Fatalf("a season-scoped scan published an inventory (published=%v reason=%s)", published, reason)
 	}
 	if _, found, err := harness.store.head(episodeInventoryKey{ServerID: "server-a", SeriesOriginalID: "series-1", ViewHash: harness.viewHash()}); err != nil || found {
@@ -127,7 +161,7 @@ func TestEpisodeInventoryRefreshQueueCapAndIdenticalKeyMerge(t *testing.T) {
 	}
 	refresher.mu.Lock()
 	mergedPending := len(refresher.pending)
-	mergedUsers := len(refresher.byKey[firstKey.String()].users)
+	mergedUsers := len(refresher.byKey[firstKey.String()].userSnapshot())
 	refresher.mu.Unlock()
 	if mergedPending != episodeInventoryRefreshQueueLimit {
 		t.Fatalf("merged pending = %d, want %d", mergedPending, episodeInventoryRefreshQueueLimit)
@@ -214,5 +248,149 @@ func TestEpisodeInventoryRefreshCloseCancelsAndWaits(t *testing.T) {
 	}
 	if refresher.runningCount() != 0 {
 		t.Fatalf("a refresh task survived Close")
+	}
+}
+
+// TestEpisodeInventoryRefreshTaskUsersMergeSynchronized covers R1: every access to
+// the requesting user set goes through the task's own lock. Writers merge while
+// readers take the snapshot the refresh path uses, and the final snapshot must
+// still hold every requester, so the race fix does not lose the merge semantics.
+func TestEpisodeInventoryRefreshTaskUsersMergeSynchronized(t *testing.T) {
+	harness := newEpisodeTestHarness(t)
+	refresher := newEpisodeInventoryRefresher(harness.app)
+	defer refresher.close()
+	viewHash := harness.viewHash()
+	key := episodeInventoryKey{ServerID: "server-a", SeriesOriginalID: "series-race", ViewHash: viewHash}
+
+	// Fill the queue so a merge never starts the task and never reaches an
+	// upstream: this test is only about the user set.
+	refresher.mu.Lock()
+	for index := 0; index < episodeInventoryRefreshQueueLimit; index++ {
+		fillerKey := episodeInventoryKey{
+			ServerID:         "server-a",
+			SeriesOriginalID: "filler-" + intToString(index),
+			ViewHash:         viewHash,
+		}
+		filler := &episodeInventoryRefreshTask{key: fillerKey}
+		filler.addUser("filler")
+		refresher.pending = append(refresher.pending, filler)
+		refresher.byKey[fillerKey.String()] = filler
+	}
+	task := &episodeInventoryRefreshTask{key: key}
+	task.addUser("seed")
+	refresher.byKey[key.String()] = task
+	refresher.mu.Unlock()
+
+	const writers, readers, rounds = 8, 4, 200
+	users := make([]string, writers)
+	for index := range users {
+		users[index] = "user-" + intToString(index)
+	}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for _, userID := range users {
+		wg.Add(1)
+		go func(userID string) {
+			defer wg.Done()
+			<-start
+			for round := 0; round < rounds; round++ {
+				if !refresher.enqueue(userID, key) {
+					t.Errorf("a merged request was refused")
+					return
+				}
+			}
+		}(userID)
+	}
+	for reader := 0; reader < readers; reader++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for round := 0; round < rounds; round++ {
+				// The same snapshot method the refresh path uses.
+				_ = harness.app.anyAllowedLocalUser(task.userSnapshot(), "server-a")
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	snapshot := task.userSnapshot()
+	if len(snapshot) != writers+1 {
+		t.Fatalf("merged users = %v, want the seed plus %d requesters", snapshot, writers)
+	}
+	for index := 1; index < len(snapshot); index++ {
+		if snapshot[index-1] >= snapshot[index] {
+			t.Fatalf("snapshot is not sorted and unique: %v", snapshot)
+		}
+	}
+	for _, userID := range users {
+		if !containsString(snapshot, userID) {
+			t.Fatalf("requester %s was lost from the merged set: %v", userID, snapshot)
+		}
+	}
+}
+
+// TestEpisodeInventoryAnyAllowedLocalUserKeepsGrantSemantics pins the predicate the
+// refresh queue relies on: at least one requesting local user must still be allowed
+// to read the source, and its input is an immutable snapshot, not a live map.
+func TestEpisodeInventoryAnyAllowedLocalUserKeepsGrantSemantics(t *testing.T) {
+	harness := newEpisodeTestHarness(t)
+	allowed, err := harness.userStore.Create("allowed", "secret", []string{"server-a"})
+	if err != nil {
+		t.Fatalf("create allowed user: %v", err)
+	}
+	denied, err := harness.userStore.Create("denied", "secret", []string{"server-b"})
+	if err != nil {
+		t.Fatalf("create denied user: %v", err)
+	}
+	if !harness.app.anyAllowedLocalUser([]string{denied.ID, allowed.ID}, "server-a") {
+		t.Fatalf("an allowed requester was ignored because another one lost the grant")
+	}
+	if harness.app.anyAllowedLocalUser([]string{denied.ID}, "server-a") {
+		t.Fatalf("a user without the server grant was treated as allowed")
+	}
+	if harness.app.anyAllowedLocalUser(nil, "server-a") {
+		t.Fatalf("an empty requester set was treated as allowed")
+	}
+	if harness.app.anyAllowedLocalUser([]string{"missing"}, "server-a") {
+		t.Fatalf("an unknown local user was treated as allowed")
+	}
+}
+
+// TestEpisodeInventorySeasonNumberScanCannotReplaceSeriesInventory covers R10: a
+// response fetched for one numeric Season must never be published as the whole
+// series' new generation, and the active generation must survive untouched.
+func TestEpisodeInventorySeasonNumberScanCannotReplaceSeriesInventory(t *testing.T) {
+	harness := newEpisodeTestHarness(t)
+	key := harness.publish("series-1", []episodeTestEp{
+		{originalID: "ep-01", seasonOriginalID: "season-1", seasonNumber: 1, episodeNumber: 1},
+		{originalID: "ep-02", seasonOriginalID: "season-2", seasonNumber: 2, episodeNumber: 1},
+		{originalID: "ep-03", seasonOriginalID: "season-2", seasonNumber: 2, episodeNumber: 2},
+	})
+	instance := seriesInstance{OriginalID: "series-1", ServerID: "server-a", Client: harness.client}
+	rows := []map[string]any{{
+		"Id": "ep-01", "Type": "Episode", "SeriesId": "series-1", "SeasonId": "season-1",
+		"ParentIndexNumber": 1, "IndexNumber": 1,
+	}}
+	published, reason := harness.app.publishScannedEpisodeInventory(instance, url.Values{"Season": {"1"}}, rows)
+	if published {
+		t.Fatalf("season-scoped response replaced the complete series inventory: reason=%s", reason)
+	}
+	if !strings.HasPrefix(reason, "filtered-scan:season") {
+		t.Fatalf("refusal reason = %q, want it to name the Season parameter", reason)
+	}
+	// The refusal is decided from the query alone: no store write and no upstream
+	// read happen on the hot path of a filtered scan.
+	if calls := harness.upstream.requestCount(); calls != 0 {
+		t.Fatalf("a narrowing scan made %d upstream request(s)", calls)
+	}
+	snapshot, found, err := harness.store.snapshot(key)
+	if err != nil || !found {
+		t.Fatalf("snapshot: found=%v err=%v", found, err)
+	}
+	if snapshot.Head.ActiveGeneration != 1 || len(snapshot.Entries) != 3 {
+		t.Fatalf("active generation = %d with %d entries, want the untouched 3-episode generation 1",
+			snapshot.Head.ActiveGeneration, len(snapshot.Entries))
 	}
 }

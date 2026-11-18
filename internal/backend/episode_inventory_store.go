@@ -1,9 +1,9 @@
 // episode_inventory_store.go owns the shared, physical episode inventory: one
-// row per (server, physical series, content-view hash) head plus the episode
-// entries of its active generation. The inventory describes what an upstream
-// returned — never a viewer — so it is stored once per physical series and every
-// local user's unplayed count is computed against their own watch rows
-// (design 6.1).
+// row per (server, physical series, content-view hash) head — including the home
+// library attribution its own scan proved — plus the episode entries of its
+// active generation. The inventory describes what an upstream returned — never a
+// viewer — so it is stored once per physical series and every local user's
+// unplayed count is computed against their own watch rows (design 6.1).
 package backend
 
 import (
@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -27,6 +28,11 @@ const (
 	episodeInventoryHeadOverhead = 96
 	episodeInventoryMaxEpisodes  = 50000
 	episodeInventoryStageBytes   = 8 << 20
+	// A head stores the bounded library attribution its own scan proved: at most
+	// this many library-root IDs of at most this length, so a pathological
+	// ancestor chain cannot grow the attribution row.
+	episodeInventoryMaxLibraries    = 16
+	episodeInventoryMaxLibraryIDLen = 128
 )
 
 var (
@@ -82,6 +88,12 @@ type episodeInventoryHead struct {
 	RefreshEpoch     int64
 	StoredBytes      int64
 	LastAccessAt     int64
+	// LibraryIDs are the home-library roots the generation's own scan proved the
+	// physical series belongs to. LibraryVerified separates an empty attribution
+	// from an unproven one: only a verified generation may conclude that the
+	// series belongs to no hidden library (design 6.1).
+	LibraryIDs      []string
+	LibraryVerified bool
 }
 
 // freshAt reports whether the generation may be used as a currently exact
@@ -150,9 +162,9 @@ func newEpisodeInventoryStore(db *sqliteDB, logger *Logger) (*episodeInventorySt
 	return store, nil
 }
 
-// ensureSchema creates both tables and verifies their columns. A table that exists
-// with a missing column is an error, never silently repaired by dropping the data
-// it holds.
+// ensureSchema creates both tables, adds the additive columns an older database
+// lacks, and verifies every column. A table that exists with any other missing
+// column is an error, never silently repaired by dropping the data it holds.
 func (s *episodeInventoryStore) ensureSchema() error {
 	if err := s.db.exec(`
 		CREATE TABLE IF NOT EXISTS episode_inventory_heads (
@@ -169,6 +181,8 @@ func (s *episodeInventoryStore) ensureSchema() error {
 			refresh_epoch INTEGER NOT NULL DEFAULT 0,
 			stored_bytes INTEGER NOT NULL DEFAULT 0,
 			last_access_at INTEGER NOT NULL DEFAULT 0,
+			library_ids TEXT NOT NULL DEFAULT '',
+			library_verified INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (server_id, series_original_id, source_view_hash)
 		);
 		CREATE TABLE IF NOT EXISTS episode_inventory_entries (
@@ -190,6 +204,25 @@ func (s *episodeInventoryStore) ensureSchema() error {
 	`); err != nil {
 		return fmt.Errorf("episode inventory schema: %w", err)
 	}
+	// A database created before library attribution existed has to gain the two
+	// columns in place: CREATE TABLE IF NOT EXISTS leaves an existing table alone.
+	// The defaults are the honest values for a pre-existing row — its attribution
+	// was never proven, so it is unverified rather than "not hidden".
+	for _, column := range []struct{ name, ddl string }{
+		{"library_ids", "ALTER TABLE episode_inventory_heads ADD COLUMN library_ids TEXT NOT NULL DEFAULT ''"},
+		{"library_verified", "ALTER TABLE episode_inventory_heads ADD COLUMN library_verified INTEGER NOT NULL DEFAULT 0"},
+	} {
+		has, err := tableHasColumn(s.db, "episode_inventory_heads", column.name)
+		if err != nil {
+			return fmt.Errorf("episode inventory schema: probe episode_inventory_heads.%s: %w", column.name, err)
+		}
+		if has {
+			continue
+		}
+		if err := s.db.exec(column.ddl); err != nil {
+			return fmt.Errorf("episode inventory schema: add episode_inventory_heads.%s: %w", column.name, err)
+		}
+	}
 	required := []struct {
 		table   string
 		columns []string
@@ -198,7 +231,7 @@ func (s *episodeInventoryStore) ensureSchema() error {
 			"server_id", "series_original_id", "source_view_hash",
 			"active_generation", "complete", "completed_at", "expires_at",
 			"last_attempt_at", "retry_after", "last_failure", "refresh_epoch",
-			"stored_bytes", "last_access_at",
+			"stored_bytes", "last_access_at", "library_ids", "library_verified",
 		}},
 		{"episode_inventory_entries", []string{
 			"server_id", "series_original_id", "source_view_hash", "generation",
@@ -315,7 +348,8 @@ func (s *episodeInventoryStore) loadHeads() ([]episodeInventoryHead, error) {
 	stmt, err := s.db.prepare(`
 		SELECT server_id, series_original_id, source_view_hash, active_generation,
 		       complete, completed_at, expires_at, last_attempt_at, retry_after,
-		       last_failure, refresh_epoch, stored_bytes, last_access_at
+		       last_failure, refresh_epoch, stored_bytes, last_access_at,
+		       library_ids, library_verified
 		FROM episode_inventory_heads
 		ORDER BY server_id, series_original_id, source_view_hash
 	`)
@@ -337,6 +371,7 @@ func (s *episodeInventoryStore) loadHeads() ([]episodeInventoryHead, error) {
 }
 
 func scanInventoryHead(stmt *sqliteStmt) episodeInventoryHead {
+	libraryIDs, libraryVerified := decodeInventoryLibraryAttribution(stmt.columnText(13), stmt.columnInt(14) != 0)
 	return episodeInventoryHead{
 		Key: episodeInventoryKey{
 			ServerID:         stmt.columnText(0),
@@ -353,7 +388,81 @@ func scanInventoryHead(stmt *sqliteStmt) episodeInventoryHead {
 		RefreshEpoch:     stmt.columnInt64(10),
 		StoredBytes:      stmt.columnInt64(11),
 		LastAccessAt:     stmt.columnInt64(12),
+		LibraryIDs:       libraryIDs,
+		LibraryVerified:  libraryVerified,
 	}
+}
+
+// normalizeInventoryLibraryIDs keeps one generation's bounded, deduplicated
+// library attribution. It never invents an ID and never grows the head row beyond
+// the caps; an unverified attribution is dropped by the caller instead.
+func normalizeInventoryLibraryIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	kept := make([]string, 0, len(ids))
+	seen := map[string]struct{}{}
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" || len(id) > episodeInventoryMaxLibraryIDLen {
+			continue
+		}
+		if _, duplicate := seen[id]; duplicate {
+			continue
+		}
+		seen[id] = struct{}{}
+		kept = append(kept, id)
+		if len(kept) >= episodeInventoryMaxLibraries {
+			break
+		}
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	sort.Strings(kept)
+	return kept
+}
+
+// encodeInventoryLibraryIDs stores the attribution of one generation as JSON. The
+// column is empty when nothing was proven, which is distinct from a verified empty
+// list (there is no such thing: verified requires at least one library root).
+func encodeInventoryLibraryIDs(ids []string) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(ids)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+// decodeInventoryLibraryAttribution reads one head row's attribution. A corrupt
+// or empty ID list is unverified: the count side must answer unknown, never
+// "not in a hidden library" (design 6.1).
+func decodeInventoryLibraryAttribution(raw string, verified bool) ([]string, bool) {
+	if !verified {
+		return nil, false
+	}
+	ids := decodeInventoryLibraryIDs(raw)
+	if len(ids) == 0 {
+		return nil, false
+	}
+	return ids, true
+}
+
+// decodeInventoryLibraryIDs parses the stored JSON list. A value this writer never
+// produced is treated as absent, not as a reason to fail the head read.
+func decodeInventoryLibraryIDs(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var ids []string
+	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+		return nil
+	}
+	return normalizeInventoryLibraryIDs(ids)
 }
 
 // loadHead reads one head row. The caller holds the connection read lock.
@@ -361,7 +470,8 @@ func (s *episodeInventoryStore) loadHead(key episodeInventoryKey) (episodeInvent
 	stmt, err := s.db.prepare(`
 		SELECT server_id, series_original_id, source_view_hash, active_generation,
 		       complete, completed_at, expires_at, last_attempt_at, retry_after,
-		       last_failure, refresh_epoch, stored_bytes, last_access_at
+		       last_failure, refresh_epoch, stored_bytes, last_access_at,
+		       library_ids, library_verified
 		FROM episode_inventory_heads
 		WHERE server_id = ? AND series_original_id = ? AND source_view_hash = ?
 	`)
@@ -520,7 +630,12 @@ type episodeInventoryPublish struct {
 	Key          episodeInventoryKey
 	RefreshEpoch int64
 	Entries      []episodeInventoryEntry
-	Now          time.Time
+	// LibraryIDs/LibraryVerified are the library attribution this scan proved.
+	// They are stored with the generation head, so a reader can tell "not in a
+	// hidden library" from "not proven" without another upstream read.
+	LibraryIDs      []string
+	LibraryVerified bool
+	Now             time.Time
 }
 
 // encodeInventoryEntries validates and encodes the entries of one generation. Only
@@ -576,6 +691,11 @@ func (s *episodeInventoryStore) publish(pub episodeInventoryPublish) (episodeInv
 	if bytes > episodeInventoryStageBytes {
 		return episodeInventoryHead{}, fmt.Errorf("%w: %d staged bytes", errEpisodeInventoryCapExceeded, bytes)
 	}
+	// Attribution belongs to the generation its own scan proved. An unverified
+	// scan records no IDs at all, so a reader can never mistake "unknown" for
+	// "belongs to no hidden library" (design 6.1).
+	libraryIDs := normalizeInventoryLibraryIDs(pub.LibraryIDs)
+	libraryVerified := pub.LibraryVerified && len(libraryIDs) > 0
 	completedAt := pub.Now
 	if completedAt.IsZero() {
 		completedAt = s.clock()
@@ -586,13 +706,15 @@ func (s *episodeInventoryStore) publish(pub episodeInventoryPublish) (episodeInv
 		return episodeInventoryHead{}, err
 	}
 	head := episodeInventoryHead{
-		Key:           pub.Key,
-		Complete:      true,
-		CompletedAt:   completedAt.UnixMilli(),
-		ExpiresAt:     completedAt.Add(episodeInventoryFreshWindow).UnixMilli(),
-		LastAttemptAt: completedAt.UnixMilli(),
-		LastAccessAt:  completedAt.UnixMilli(),
-		StoredBytes:   bytes,
+		Key:             pub.Key,
+		Complete:        true,
+		CompletedAt:     completedAt.UnixMilli(),
+		ExpiresAt:       completedAt.Add(episodeInventoryFreshWindow).UnixMilli(),
+		LastAttemptAt:   completedAt.UnixMilli(),
+		LastAccessAt:    completedAt.UnixMilli(),
+		StoredBytes:     bytes,
+		LibraryIDs:      libraryIDs,
+		LibraryVerified: libraryVerified,
 	}
 	err = s.db.withWriteTx(func() error {
 		current, found, err := s.loadHead(pub.Key)
@@ -622,7 +744,7 @@ func (s *episodeInventoryStore) publish(pub episodeInventoryPublish) (episodeInv
 				return err
 			}
 		}
-		if err := s.writeHeadComplete(pub.Key, generation, observed, bytes, completedAt); err != nil {
+		if err := s.writeHeadComplete(pub.Key, generation, observed, bytes, completedAt, libraryIDs, libraryVerified); err != nil {
 			return err
 		}
 		head.ActiveGeneration = generation
@@ -645,15 +767,20 @@ func (s *episodeInventoryStore) publish(pub episodeInventoryPublish) (episodeInv
 
 // writeHeadComplete switches the head to a freshly published generation inside the
 // caller's transaction.
-func (s *episodeInventoryStore) writeHeadComplete(key episodeInventoryKey, generation, epoch, bytes int64, completedAt time.Time) error {
+func (s *episodeInventoryStore) writeHeadComplete(key episodeInventoryKey, generation, epoch, bytes int64, completedAt time.Time, libraryIDs []string, libraryVerified bool) error {
 	completedMs := completedAt.UnixMilli()
 	expiresMs := completedAt.Add(episodeInventoryFreshWindow).UnixMilli()
+	verified := 0
+	if libraryVerified {
+		verified = 1
+	}
 	return s.db.execParams(`
 		INSERT INTO episode_inventory_heads (
 			server_id, series_original_id, source_view_hash, active_generation,
 			complete, completed_at, expires_at, last_attempt_at, retry_after,
-			last_failure, refresh_epoch, stored_bytes, last_access_at
-		) VALUES (?, ?, ?, ?, 1, ?, ?, ?, 0, '', ?, ?, ?)
+			last_failure, refresh_epoch, stored_bytes, last_access_at,
+			library_ids, library_verified
+		) VALUES (?, ?, ?, ?, 1, ?, ?, ?, 0, '', ?, ?, ?, ?, ?)
 		ON CONFLICT(server_id, series_original_id, source_view_hash) DO UPDATE SET
 			active_generation = excluded.active_generation,
 			complete = 1,
@@ -664,10 +791,13 @@ func (s *episodeInventoryStore) writeHeadComplete(key episodeInventoryKey, gener
 			last_failure = '',
 			refresh_epoch = excluded.refresh_epoch,
 			stored_bytes = excluded.stored_bytes,
-			last_access_at = excluded.last_access_at
+			last_access_at = excluded.last_access_at,
+			library_ids = excluded.library_ids,
+			library_verified = excluded.library_verified
 	`,
 		key.ServerID, key.SeriesOriginalID, key.ViewHash, generation,
-		completedMs, expiresMs, completedMs, epoch, bytes, completedMs)
+		completedMs, expiresMs, completedMs, epoch, bytes, completedMs,
+		encodeInventoryLibraryIDs(libraryIDs), verified)
 }
 
 // reserve makes room for one generation of need bytes, evicting the
