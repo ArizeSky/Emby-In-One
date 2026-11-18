@@ -588,6 +588,63 @@ func TestSeriesIdentityRouteDiscoveryIncludesProviderCopy(t *testing.T) {
 	})
 }
 
+func TestReviewSixDiscoveryDoesNotStopAtTwoKnownCopies(t *testing.T) {
+	left, middle, right := newSeriesIdentityUpstream("user-a"), newSeriesIdentityUpstream("user-b"), newSeriesIdentityUpstream("user-c")
+	seriesA := map[string]any{"Id": "series-a", "Type": "Series", "Name": "Same", "ProductionYear": 2020, "ProviderIds": map[string]any{"Tvdb": "42"}}
+	seriesB := map[string]any{"Id": "series-b", "Type": "Series", "Name": "Same", "ProductionYear": 2020, "ProviderIds": map[string]any{"Tvdb": "42"}}
+	seriesC := map[string]any{"Id": "series-c", "Type": "Series", "Name": "Same", "ProductionYear": 2020, "ProviderIds": map[string]any{"Tvdb": "42"}}
+	left.series["series-a"] = seriesA
+	middle.series["series-b"] = seriesB
+	right.discovered = []map[string]any{seriesC}
+	s1, s2, s3 := left.start(t), middle.start(t), right.start(t)
+	config := dualUpstreamConfig(s1.URL, s2.URL) + fmt.Sprintf("  - name: C\n    url: %q\n    username: u3\n    password: p3\n", s3.URL)
+	withTempAppConfig(t, config, func(a *App, _ http.Handler) {
+		first := seriesIdentityServerID(t, a, "user-a")
+		second := seriesIdentityServerID(t, a, "user-b")
+		peer := seriesIdentityServerID(t, a, "user-c")
+		v := a.IDStore.GetOrCreateVirtualID("series-a", first)
+		a.IDStore.AssociateAdditionalInstance(v, "series-b", second)
+		result := a.ensureSeriesRouteIdentity(context.Background(), seriesIdentityAdminContext(), v, newCatalogRequestBudget())
+		found := false
+		for _, instance := range a.IDStore.PhysicalInstances(v) {
+			if instance.ServerID == peer && instance.OriginalID == "series-c" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("third copy was never discovered despite complete=true: %+v", result)
+		}
+	})
+}
+
+func TestSeriesDiscoveryEvidenceSkipsRepeatedPeerScan(t *testing.T) {
+	first := newSeriesIdentityUpstream("user-a")
+	second := newSeriesIdentityUpstream("user-b")
+	first.series["series-a"] = s7Movie("series-a", "Series", "The Show", 2020, map[string]any{"Tmdb": "42"})
+	firstServer, secondServer := first.start(t), second.start(t)
+
+	withTempAppConfig(t, twoUpstreamConfig(firstServer.URL, secondServer.URL), func(app *App, _ http.Handler) {
+		firstServerID := seriesIdentityServerID(t, app, "user-a")
+		virtualSeries := app.IDStore.GetOrCreateVirtualID("series-a", firstServerID)
+		firstResolution := app.ensureSeriesRouteIdentity(context.Background(), seriesIdentityAdminContext(), virtualSeries, newCatalogRequestBudget())
+		if !firstResolution.ParentFactsComplete || !firstResolution.DiscoveryComplete {
+			t.Fatalf("first resolution = %#v, want a conclusive search with no copy on the peer", firstResolution)
+		}
+		if queries := second.discoveryQueries(); len(queries) != 1 {
+			t.Fatalf("peer discovery queries = %d, want 1", len(queries))
+		}
+		// The same family and content view must reuse the stored negative
+		// evidence instead of asking the peer again (review R6).
+		secondResolution := app.ensureSeriesRouteIdentity(context.Background(), seriesIdentityAdminContext(), virtualSeries, newCatalogRequestBudget())
+		if !secondResolution.DiscoveryComplete || secondResolution.Reason != "ok" {
+			t.Fatalf("second resolution = %#v, want the cached conclusive search", secondResolution)
+		}
+		if queries := second.discoveryQueries(); len(queries) != 1 {
+			t.Fatalf("peer discovery queries = %d after a cached resolution, want still 1", len(queries))
+		}
+	})
+}
+
 func TestSeriesIdentityLinksSeriesRowsAlreadyInResponse(t *testing.T) {
 	withTempAppConfig(t, "server:\n  port: 8096\n  name: TestServer\nadmin:\n  username: admin\n  password: secret\nupstream: []\n", func(app *App, _ http.Handler) {
 		results := []upstreamItemsResult{

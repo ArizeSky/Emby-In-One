@@ -433,6 +433,61 @@ func TestEpisodeUnplayedCrossServerDuplicateCountsOnce(t *testing.T) {
 	}
 }
 
+func TestReviewSixDiscoveryRequiredForExactCount(t *testing.T) {
+	h := newEpisodeTestHarness(t)
+	series := countHarnessSeries(t, h, "series-1", []int{1}, "season-1")
+	second := &UpstreamClient{ID: "server-b", BaseURL: h.upstream.server.URL, httpClient: h.client.httpClient}
+	second.setOnline("tok-b", "user-b")
+	h.app.Upstream.clients = append(h.app.Upstream.clients, second)
+	if result := countSeries(t, h, "user-1", series); result.Known {
+		t.Fatalf("unknown peer discovery nevertheless reports an exact total: %+v", result)
+	}
+}
+
+func TestEpisodeUnplayedSourceRangeRequiresScopeValidEvidence(t *testing.T) {
+	h := newEpisodeTestHarness(t)
+	series := countHarnessSeries(t, h, "series-1", []int{1, 2}, "season-1")
+	second := &UpstreamClient{ID: "server-b", BaseURL: h.upstream.server.URL, httpClient: h.client.httpClient}
+	second.setOnline("tok-b", "user-b")
+	h.app.Upstream.clients = append(h.app.Upstream.clients, second)
+
+	familyDigest := seriesDiscoveryFamilyDigest([]seriesDiscoveryFamilyMember{{
+		serverID:   "server-a",
+		originalID: "series-1",
+		viewDigest: seriesIdentityViewDigest(h.app, h.client),
+	}})
+	storeEvidence := func(peer *UpstreamClient) {
+		now := time.Now()
+		evidence := seriesDiscoveryEvidence{
+			Complete:    true,
+			Reason:      seriesDiscoveryReasonOK,
+			CompletedAt: now,
+		}
+		evidence.Scope = seriesDiscoveryEvidenceScope(familyDigest, peer.ID, seriesIdentityViewDigest(h.app, peer))
+		h.app.seriesMetadata.storeDiscovery(seriesDiscoveryEvidenceKey(evidence.Scope), evidence, now)
+	}
+	storeEvidence(second)
+	if result := countSeries(t, h, "user-1", series); !result.Known || result.Total != 2 || result.Unplayed != 2 {
+		t.Fatalf("a proven negative peer conclusion did not make the count exact: %+v", result)
+	}
+	// The peer switches upstream account: the old proof must not be reused.
+	second.setOnline("tok-b2", "user-b2")
+	if result := countSeries(t, h, "user-1", series); result.Known {
+		t.Fatalf("a switched peer account reused stale discovery evidence: %+v", result)
+	}
+	storeEvidence(second)
+	if result := countSeries(t, h, "user-1", series); !result.Known {
+		t.Fatalf("refreshed evidence did not make the count exact: %+v", result)
+	}
+	// A newly authorized online server has no proof at all.
+	third := &UpstreamClient{ID: "server-c", BaseURL: h.upstream.server.URL, httpClient: h.client.httpClient}
+	third.setOnline("tok-c", "user-c")
+	h.app.Upstream.clients = append(h.app.Upstream.clients, third)
+	if result := countSeries(t, h, "user-1", series); result.Known {
+		t.Fatalf("a newly authorized server was treated as proven without discovery: %+v", result)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Unknown states: the count is withheld, never zero (design 6.6).
 // ---------------------------------------------------------------------------

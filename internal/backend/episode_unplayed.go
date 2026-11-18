@@ -9,6 +9,7 @@ package backend
 import (
 	"context"
 	"sort"
+	"time"
 )
 
 // episodeCountKind names the two containers N-4 can answer.
@@ -37,6 +38,13 @@ func unknownEpisodeUnplayed(reason string, err error) episodeUnplayedResult {
 	return episodeUnplayedResult{Reason: reason, Err: err}
 }
 
+// Reasons that name an unproven source range (review R9). They are bounded
+// labels: no upstream text and no server identity.
+const (
+	episodeUnplayedReasonDiscoveryRequired   = "discovery-required"
+	episodeUnplayedReasonDiscoveryIncomplete = "discovery-incomplete"
+)
+
 // containerPlayed reports the container-level Played flag this result proves: every
 // visible episode is played and the set is not empty. An unknown or empty set
 // never claims the whole container is watched.
@@ -63,6 +71,13 @@ type episodeInventorySource struct {
 	key       episodeInventoryKey
 	client    *UpstreamClient
 	seasonIDs map[string]struct{}
+	// libraryIDs is the library ancestry the generation proved for this series and
+	// libraryVerified says whether that is real evidence. A series whose ancestry
+	// was never proven is not "in no hidden library": when the viewer hides a
+	// library on this server, an unproven attribution makes the visible set
+	// unknown instead of silently counting the episodes as visible (review R11).
+	libraryIDs      []string
+	libraryVerified bool
 }
 
 // episodeInventoryGroup is one logical episode: every physical copy of it, deduped
@@ -91,25 +106,19 @@ func (a *App) episodeUnplayedFor(ctx context.Context, reqCtx *RequestContext, us
 	if sources == nil {
 		return failure
 	}
-	snapshots := make([]episodeInventorySnapshot, 0, len(sources))
-	for _, source := range sources {
-		snapshot, found, err := a.EpisodeInventory.snapshot(source.key)
-		if err != nil {
-			return unknownEpisodeUnplayed("inventory-read-failed", err)
-		}
-		if !found {
-			a.enqueueEpisodeInventoryRefresh(userID, source.key)
-			return unknownEpisodeUnplayed("inventory-missing", nil)
-		}
-		if !snapshot.Head.freshAt(a.EpisodeInventory.clock()) {
-			a.enqueueEpisodeInventoryRefresh(userID, source.key)
-			return unknownEpisodeUnplayed("inventory-stale", nil)
-		}
-		snapshots = append(snapshots, snapshot)
+	snapshots, failure := a.episodeInventorySnapshotSources(userID, sources)
+	if snapshots == nil {
+		return failure
 	}
 	groups, unproven := a.episodeInventoryGroups(reqCtx, sources, snapshots, kind)
 	if unproven != "" {
 		return unknownEpisodeUnplayed(unproven, nil)
+	}
+	// A complete inventory of every known source is not yet an exact total: a
+	// copy on an authorized server the request never discovered is missing from
+	// the source set. The source range has to be proven as well (review R9).
+	if reason := a.episodeInventorySourceRange(ctx, reqCtx, targetVirtualID, kind, sources, time.Now()); reason != "" {
+		return unknownEpisodeUnplayed(reason, nil)
 	}
 	watched, err := a.countWatchedGroups(userID, groups)
 	if err != nil {
@@ -117,6 +126,35 @@ func (a *App) episodeUnplayedFor(ctx context.Context, reqCtx *RequestContext, us
 	}
 	total := len(groups)
 	return episodeUnplayedResult{Known: true, Total: total, Watched: watched, Unplayed: total - watched}
+}
+
+// episodeInventorySnapshotSources reads the fresh snapshot of every source and
+// records the library ancestry that generation proved on the source itself, so the
+// visibility decision can tell "this episode is not in a hidden library" from "we
+// never proved which library it belongs to".
+func (a *App) episodeInventorySnapshotSources(userID string, sources []episodeInventorySource) ([]episodeInventorySnapshot, episodeUnplayedResult) {
+	if a == nil || a.EpisodeInventory == nil {
+		return nil, unknownEpisodeUnplayed("unavailable", nil)
+	}
+	snapshots := make([]episodeInventorySnapshot, 0, len(sources))
+	for index := range sources {
+		snapshot, found, err := a.EpisodeInventory.snapshot(sources[index].key)
+		if err != nil {
+			return nil, unknownEpisodeUnplayed("inventory-read-failed", err)
+		}
+		if !found {
+			a.enqueueEpisodeInventoryRefresh(userID, sources[index].key)
+			return nil, unknownEpisodeUnplayed("inventory-missing", nil)
+		}
+		if !snapshot.Head.freshAt(a.EpisodeInventory.clock()) {
+			a.enqueueEpisodeInventoryRefresh(userID, sources[index].key)
+			return nil, unknownEpisodeUnplayed("inventory-stale", nil)
+		}
+		sources[index].libraryIDs = snapshot.Head.LibraryIDs
+		sources[index].libraryVerified = snapshot.Head.LibraryVerified
+		snapshots = append(snapshots, snapshot)
+	}
+	return snapshots, episodeUnplayedResult{}
 }
 
 // episodeInventorySources resolves the expected physical sources of one container.
@@ -207,6 +245,76 @@ func (a *App) episodeInventoryServerUsable(reqCtx *RequestContext, serverID stri
 	return a.canUseAggregatedServer(reqCtx, serverID)
 }
 
+// episodeInventoryCandidateClients lists the servers whose episodes this user
+// could see: online, authorized and aggregation-enabled. It applies the same
+// combined predicate episodeInventoryServerUsable uses, so an offline, excluded
+// or aggregation-disabled server can never keep the count unknown on its own.
+func (a *App) episodeInventoryCandidateClients(reqCtx *RequestContext) []*UpstreamClient {
+	if a == nil || a.Upstream == nil {
+		return nil
+	}
+	online := a.Upstream.OnlineClients()
+	candidates := make([]*UpstreamClient, 0, len(online))
+	for _, client := range online {
+		if client == nil || client.ID == "" {
+			continue
+		}
+		if !a.episodeInventoryServerUsable(reqCtx, client.ID) {
+			continue
+		}
+		candidates = append(candidates, client)
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID < candidates[j].ID })
+	return candidates
+}
+
+// episodeInventorySourceRange proves that the count depends on every source the
+// user can see. Each candidate server is either one of the fresh sources above,
+// or carries scope-valid discovery evidence that it holds no copy of this
+// series. A missing proof requests at most one bounded copy search and answers
+// unknown; it never turns a partial candidate set into an exact total.
+func (a *App) episodeInventorySourceRange(ctx context.Context, reqCtx *RequestContext, targetVirtualID string, kind episodeCountKind, sources []episodeInventorySource, now time.Time) string {
+	candidates := a.episodeInventoryCandidateClients(reqCtx)
+	if len(candidates) == 0 {
+		return ""
+	}
+	sourceServers := make(map[string]struct{}, len(sources))
+	members := make([]seriesDiscoveryFamilyMember, 0, len(sources))
+	for _, source := range sources {
+		sourceServers[source.key.ServerID] = struct{}{}
+		members = append(members, seriesDiscoveryFamilyMember{
+			serverID:   source.key.ServerID,
+			originalID: source.key.SeriesOriginalID,
+			viewDigest: seriesIdentityViewDigest(a, source.client),
+		})
+	}
+	familyDigest := seriesDiscoveryFamilyDigest(members)
+	uncovered, withoutEvidence := 0, 0
+	for _, client := range candidates {
+		if _, covered := sourceServers[client.ID]; covered {
+			continue
+		}
+		evidence, found := a.lookupSeriesDiscoveryEvidence(familyDigest, client, now)
+		if found && evidence.Complete && !evidence.HasCopy {
+			continue
+		}
+		uncovered++
+		if !found || (evidence.Complete && evidence.HasCopy) {
+			// No proof at all, or a proven copy that is not in the family (its
+			// inventory cannot be counted): both need a fresh bounded search.
+			withoutEvidence++
+		}
+	}
+	if uncovered == 0 {
+		return ""
+	}
+	if withoutEvidence > 0 {
+		a.prefetchSeriesDiscovery(ctx, reqCtx, targetVirtualID, kind, sources)
+		return episodeUnplayedReasonDiscoveryRequired
+	}
+	return episodeUnplayedReasonDiscoveryIncomplete
+}
+
 // episodeInventoryGroups applies hidden-library, parental and season-parent
 // filtering, then reduces the physical entries to logical episodes with the same
 // identity judgement the merge path uses.
@@ -276,10 +384,29 @@ func (a *App) episodeInventoryEntryVisible(entry episodeInventoryEntry, source e
 	if series, _ := entry.Metadata["SeriesId"].(string); series != source.key.SeriesOriginalID {
 		return false, ""
 	}
-	if library, _ := entry.Metadata["LibraryId"].(string); library != "" && len(hidden) > 0 {
-		if libraries, ok := hidden[source.key.ServerID]; ok {
-			if _, isHidden := libraries[library]; isHidden {
+	if len(hidden) > 0 {
+		if libraries, ok := hidden[source.key.ServerID]; ok && len(libraries) > 0 {
+			// A standard episode DTO carries no LibraryId, so the entry's own field is
+			// only a hint. The generation's verified ancestry is the authority, and an
+			// unproven ancestry is unknown — counting it as visible would report an
+			// exact number for a visible set the proxy never established (review R11).
+			if !source.libraryVerified {
+				return false, "library-attribution"
+			}
+			hiddenAncestry := false
+			for _, library := range source.libraryIDs {
+				if _, isHidden := libraries[library]; isHidden {
+					hiddenAncestry = true
+					break
+				}
+			}
+			if hiddenAncestry {
 				return false, ""
+			}
+			if library, _ := entry.Metadata["LibraryId"].(string); library != "" {
+				if _, isHidden := libraries[library]; isHidden {
+					return false, ""
+				}
 			}
 		}
 	}
