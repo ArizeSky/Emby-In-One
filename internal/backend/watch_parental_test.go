@@ -169,7 +169,12 @@ func TestParentalContainerFiltersBeforePagination(t *testing.T) {
 		u, token := review23User(t, a)
 		parent := a.IDStore.GetOrCreateVirtualID("library", a.Upstream.Clients()[0].ID)
 		for _, suffix := range []string{"", "&SearchTerm=partial"} {
-			rr := doJSONRequest(t, h, "GET", "/Users/"+u.ID+"/Items?ParentId="+parent+"&Limit=1&StartIndex=1"+suffix, nil, token)
+			path := "/Users/" + u.ID + "/Items?ParentId=" + parent + "&Limit=1" + suffix
+			first := doJSONRequest(t, h, "GET", path, nil, token)
+			if first.Code != http.StatusOK {
+				t.Fatalf("container first page: %d %s", first.Code, first.Body.String())
+			}
+			rr := doJSONRequest(t, h, "GET", path+"&StartIndex=1", nil, token)
 			payload := thirdReviewPayload(t, rr)
 			rows := asItems(payload)
 			total, _ := numericInt(payload["TotalRecordCount"])

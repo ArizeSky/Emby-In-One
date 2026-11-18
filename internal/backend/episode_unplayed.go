@@ -102,23 +102,9 @@ func (a *App) episodeUnplayedFor(ctx context.Context, reqCtx *RequestContext, us
 	if kind != episodeCountSeries && kind != episodeCountSeason {
 		return unknownEpisodeUnplayed("unsupported-container", nil)
 	}
-	sources, failure := a.episodeInventorySources(reqCtx, targetVirtualID, kind)
-	if sources == nil {
-		return failure
-	}
-	snapshots, failure := a.episodeInventorySnapshotSources(userID, sources)
-	if snapshots == nil {
-		return failure
-	}
-	groups, unproven := a.episodeInventoryGroups(reqCtx, sources, snapshots, kind)
-	if unproven != "" {
-		return unknownEpisodeUnplayed(unproven, nil)
-	}
-	// A complete inventory of every known source is not yet an exact total: a
-	// copy on an authorized server the request never discovered is missing from
-	// the source set. The source range has to be proven as well (review R9).
-	if reason := a.episodeInventorySourceRange(ctx, reqCtx, targetVirtualID, kind, sources, time.Now()); reason != "" {
-		return unknownEpisodeUnplayed(reason, nil)
+	groups, proof := a.proveEpisodeInventoryGroups(ctx, reqCtx, userID, targetVirtualID, kind)
+	if !proof.Known {
+		return proof
 	}
 	watched, err := a.countWatchedGroups(userID, groups)
 	if err != nil {
@@ -126,6 +112,33 @@ func (a *App) episodeUnplayedFor(ctx context.Context, reqCtx *RequestContext, us
 	}
 	total := len(groups)
 	return episodeUnplayedResult{Known: true, Total: total, Watched: watched, Unplayed: total - watched}
+}
+
+// proveEpisodeInventoryGroups supplies the same visible set to the count and to
+// explicit played/unplayed writes.
+func (a *App) proveEpisodeInventoryGroups(ctx context.Context, reqCtx *RequestContext, userID, targetVirtualID string, kind episodeCountKind) ([]*episodeInventoryGroup, episodeUnplayedResult) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, unknownEpisodeUnplayed("canceled", ctx.Err())
+	}
+	sources, failure := a.episodeInventorySources(reqCtx, targetVirtualID, kind)
+	if sources == nil {
+		return nil, failure
+	}
+	snapshots, failure := a.episodeInventorySnapshotSources(userID, sources)
+	if snapshots == nil {
+		return nil, failure
+	}
+	groups, unproven := a.episodeInventoryGroups(reqCtx, sources, snapshots, kind)
+	if unproven != "" {
+		return nil, unknownEpisodeUnplayed(unproven, nil)
+	}
+	// A complete inventory of every known source is not yet an exact total: a
+	// copy on an authorized server the request never discovered is missing from
+	// the source set. The source range has to be proven as well (review R9).
+	if reason := a.episodeInventorySourceRange(ctx, reqCtx, targetVirtualID, kind, sources, time.Now()); reason != "" {
+		return nil, unknownEpisodeUnplayed(reason, nil)
+	}
+	return groups, episodeUnplayedResult{Known: true, Total: len(groups)}
 }
 
 // episodeInventorySnapshotSources reads the fresh snapshot of every source and
@@ -149,6 +162,14 @@ func (a *App) episodeInventorySnapshotSources(userID string, sources []episodeIn
 		if !snapshot.Head.freshAt(a.EpisodeInventory.clock()) {
 			a.enqueueEpisodeInventoryRefresh(userID, sources[index].key)
 			return nil, unknownEpisodeUnplayed("inventory-stale", nil)
+		}
+		// Older generations may reference an ID that never reached SQLite.
+		a.IDStore.mu.RLock()
+		durable := a.IDStore.inventoryIDsDurableLocked(sources[index].key.ServerID, snapshot.Entries)
+		a.IDStore.mu.RUnlock()
+		if !durable {
+			a.enqueueEpisodeInventoryRefresh(userID, sources[index].key)
+			return nil, unknownEpisodeUnplayed("inventory-identity-unconfirmed", nil)
 		}
 		sources[index].libraryIDs = snapshot.Head.LibraryIDs
 		sources[index].libraryVerified = snapshot.Head.LibraryVerified
@@ -245,27 +266,21 @@ func (a *App) episodeInventoryServerUsable(reqCtx *RequestContext, serverID stri
 	return a.canUseAggregatedServer(reqCtx, serverID)
 }
 
-// episodeInventoryCandidateClients lists the servers whose episodes this user
-// could see: online, authorized and aggregation-enabled. It applies the same
-// combined predicate episodeInventoryServerUsable uses, so an offline, excluded
-// or aggregation-disabled server can never keep the count unknown on its own.
-func (a *App) episodeInventoryCandidateClients(reqCtx *RequestContext) []*UpstreamClient {
-	if a == nil || a.Upstream == nil {
-		return nil
+// episodeInventoryCandidateServers includes offline authorized servers. A server
+// missing from the live pool still needs discovery evidence before an exact count.
+func (a *App) episodeInventoryCandidateServers(reqCtx *RequestContext) []string {
+	if a.ConfigStore != nil {
+		return a.browsePolicyServers(reqCtx)
 	}
-	online := a.Upstream.OnlineClients()
-	candidates := make([]*UpstreamClient, 0, len(online))
-	for _, client := range online {
-		if client == nil || client.ID == "" {
-			continue
+	var servers []string
+	if a.Upstream != nil {
+		for _, client := range a.Upstream.Clients() {
+			if a.episodeInventoryServerUsable(reqCtx, client.ID) {
+				servers = append(servers, client.ID)
+			}
 		}
-		if !a.episodeInventoryServerUsable(reqCtx, client.ID) {
-			continue
-		}
-		candidates = append(candidates, client)
 	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID < candidates[j].ID })
-	return candidates
+	return servers
 }
 
 // episodeInventorySourceRange proves that the count depends on every source the
@@ -274,7 +289,7 @@ func (a *App) episodeInventoryCandidateClients(reqCtx *RequestContext) []*Upstre
 // series. A missing proof requests at most one bounded copy search and answers
 // unknown; it never turns a partial candidate set into an exact total.
 func (a *App) episodeInventorySourceRange(ctx context.Context, reqCtx *RequestContext, targetVirtualID string, kind episodeCountKind, sources []episodeInventorySource, now time.Time) string {
-	candidates := a.episodeInventoryCandidateClients(reqCtx)
+	candidates := a.episodeInventoryCandidateServers(reqCtx)
 	if len(candidates) == 0 {
 		return ""
 	}
@@ -290,16 +305,17 @@ func (a *App) episodeInventorySourceRange(ctx context.Context, reqCtx *RequestCo
 	}
 	familyDigest := seriesDiscoveryFamilyDigest(members)
 	uncovered, withoutEvidence := 0, 0
-	for _, client := range candidates {
-		if _, covered := sourceServers[client.ID]; covered {
+	for _, serverID := range candidates {
+		if _, covered := sourceServers[serverID]; covered {
 			continue
 		}
+		client := a.upstreamClientFor(serverID)
 		evidence, found := a.lookupSeriesDiscoveryEvidence(familyDigest, client, now)
 		if found && evidence.Complete && !evidence.HasCopy {
 			continue
 		}
 		uncovered++
-		if !found || (evidence.Complete && evidence.HasCopy) {
+		if client != nil && client.IsOnline() && (!found || (evidence.Complete && evidence.HasCopy)) {
 			// No proof at all, or a proven copy that is not in the family (its
 			// inventory cannot be counted): both need a fresh bounded search.
 			withoutEvidence++

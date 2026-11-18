@@ -340,7 +340,7 @@ func (a *App) finishStoppedSession(r *http.Request, virtualItemID, serverID stri
 	verdict := a.applySessionEvent(r, serverID, virtualItemID, identity, playbackEventStopped)
 	outcome := progressCommitIgnored
 	if recordProgress {
-		outcome = a.recordSessionWatchProgress(r, virtualItemID, body, serverID, playbackEventStopped, identity, strictAttemptID)
+		outcome = a.recordSessionWatchProgress(r, virtualItemID, body, serverID, playbackEventStopped, identity, strictAttemptID, false)
 		if outcome == progressCommitWritten {
 			verdict.LocalProgress = true
 		}
@@ -356,11 +356,12 @@ func (a *App) finishStoppedSession(r *http.Request, virtualItemID, serverID stri
 // independently; only the local persistence is retryable, so the answer is a
 // retryable 502 instead of a 204 that pretends the position was saved (design
 // §5.5).
-func writeLocalProgressFailure(w http.ResponseWriter) {
+func writeLocalProgressFailure(w http.ResponseWriter, outcome progressCommitOutcome) {
 	writeJSON(w, http.StatusBadGateway, map[string]any{
-		"message":   "the final playback position could not be stored; retry the stop",
-		"kind":      "watch-progress-write-failed",
-		"retryable": true,
+		"message":            "the final playback position could not be stored",
+		"kind":               "watch-progress-write-failed",
+		"retryable":          outcome == progressCommitWriteFailed,
+		"localProgressSaved": false,
 	})
 }
 
@@ -575,8 +576,8 @@ func (a *App) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Request
 	}
 	verdict, outcome := a.finishStoppedSession(r, virtualItemID, serverID, body, identity, "", true)
 	a.recordUpstreamActivityEvent(r, activityEvent, serverID, virtualItemID, body, playbackEventStopped, confirmed, verdict)
-	if outcome == progressCommitWriteFailed {
-		writeLocalProgressFailure(w)
+	if outcome.writeFailed() {
+		writeLocalProgressFailure(w, outcome)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -714,24 +715,23 @@ func (a *App) handleUserItemUserData(w http.ResponseWriter, r *http.Request) {
 			playedValue = &played
 		}
 	}
+	reqCtx := requestContextFrom(r.Context())
+	localPlayed := a.WatchStore != nil && reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role != "admin" && playedValue != nil
+	var set containerPlaybackSet
+	if localPlayed {
+		var ok bool
+		set, ok = a.verifyContainerPlayed(w, r, reqCtx, reqCtx.ProxyUser.UserID, virtualItemID)
+		if !ok {
+			return
+		}
+	}
 	status, payload, err := a.forwardJSONOrNoContent(r, resolved.Client, http.MethodPost, fmt.Sprintf("/Users/%s/Items/%s/UserData", resolved.Client.clientUserID(), resolved.OriginalID), nil, body)
 	if err != nil {
 		a.writeUserdataForwardError(w, err)
 		return
 	}
-	// Dual-write: record played status to WatchStore for non-admin users. This runs
-	// only after the upstream accepted the change, matching handleFavoriteItemAdd and
-	// handleFavoriteItemRemove. Writing first left the local state permanently ahead of
-	// the upstream whenever the forward failed — and MarkPlayed inserts a skeleton row
-	// (server_index = 0) even for an item that was never watched.
-	if a.WatchStore != nil {
-		if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role != "admin" && playedValue != nil {
-			// A Series/Season decision applies to the visible episodes, not only to
-			// the container row the overlay never reads (design §6.5).
-			if !a.applyContainerPlayed(w, r, reqCtx, reqCtx.ProxyUser.UserID, virtualItemID, *playedValue) {
-				return
-			}
-		}
+	if localPlayed && !a.applyContainerPlayed(w, reqCtx.ProxyUser.UserID, virtualItemID, *playedValue, set) {
+		return
 	}
 	if payload == nil {
 		if status == 0 {

@@ -165,6 +165,10 @@ func TestLibraryDetailDiscoversOtherCopyAndPagesCompleteEpisodes(t *testing.T) {
 		if len(mapping.OtherInstances) != 1 || mapping.OtherInstances[0].OriginalID != "series-b" {
 			t.Fatalf("copies: %#v", mapping)
 		}
+		firstPage := doJSONRequest(t, handler, "GET", "/Shows/"+series+"/Episodes?Limit=1", nil, token)
+		if firstPage.Code != http.StatusOK {
+			t.Fatalf("show first page: %d %s", firstPage.Code, firstPage.Body.String())
+		}
 		rr = doJSONRequest(t, handler, "GET", "/Shows/"+series+"/Episodes?StartIndex=2&Limit=2", nil, token)
 		var page map[string]any
 		_ = json.Unmarshal(rr.Body.Bytes(), &page)

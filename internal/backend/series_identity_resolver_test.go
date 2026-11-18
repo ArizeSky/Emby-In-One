@@ -349,10 +349,17 @@ func TestSeriesIdentityJudgementTable(t *testing.T) {
 				want:  1,
 			},
 			{
-				name:  "strong evidence conflict is not bridged by a middle copy",
+				name:  "different provider namespaces can be joined by a verified middle copy",
 				left:  s7Movie("x", "Series", "The Show", 2020, map[string]any{"Tmdb": "42"}),
 				right: s7Movie("y", "Series", "The Show", 2020, map[string]any{"Tmdb": "42", "Imdb": "tt111"}),
 				third: s7Movie("z", "Series", "The Show", 2020, map[string]any{"Imdb": "tt111"}),
+				want:  1,
+			},
+			{
+				name:  "strong evidence conflict is not bridged by a middle copy",
+				left:  s7Movie("x", "Series", "The Show", 2020, map[string]any{"Tmdb": "42", "Tvdb": "10"}),
+				right: s7Movie("y", "Series", "The Show", 2020, map[string]any{"Tmdb": "42", "Imdb": "tt111"}),
+				third: s7Movie("z", "Series", "The Show", 2020, map[string]any{"Imdb": "tt111", "Tvdb": "11"}),
 				want:  2,
 			},
 		}

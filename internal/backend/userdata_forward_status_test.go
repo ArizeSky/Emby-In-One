@@ -16,6 +16,10 @@ func TestUserdataForwardKeepsUpstreamStatus(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok-a", "User": map[string]any{"Id": "user-a"}})
 			return
 		}
+		if r.Method == http.MethodGet && r.URL.Path == "/Users/user-a/Items/item-a" {
+			writeJSON(w, http.StatusOK, map[string]any{"Id": "item-a", "Type": "Movie"})
+			return
+		}
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/Users/user-a/Items/item-a/UserData":
 			// 404/409/422 on purpose: 401/403 would trigger the upstream

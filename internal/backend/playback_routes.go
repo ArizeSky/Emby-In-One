@@ -45,7 +45,7 @@ func (a *App) handleStrictActiveEncodings(w http.ResponseWriter, r *http.Request
 		writeJSON(w, 409, map[string]any{"kind": "playback-session-unavailable"})
 		return
 	}
-	release, ok := a.beginStrictPlaybackCleanup(w, r, *req.Playback)
+	release, ok := a.beginStrictPlaybackCleanup(w, r, *req.Playback, nil)
 	if !ok {
 		return
 	}

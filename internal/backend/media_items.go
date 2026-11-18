@@ -209,50 +209,15 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 	}
 	parentID := firstQueryValue(query, "ParentId", "parentId", "parentid")
 	if parentID != "" && parentID != "0" && parentID != "root" {
-		resolved, routeStatus := a.resolveRouteForRequest(requestContextFrom(r.Context()), parentID)
-		if routeStatus != 0 {
-			writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
-			return
-		}
-		setQueryValue(query, "ParentId", resolved.OriginalID)
-		query.Del("parentId")
-		query.Del("parentid")
-		// Drilling into a genre sends GenreIds=<virtual genre id>. The upstream has
-		// no idea what that id is, silently ignores the filter and returns the whole
-		// library, so every genre looked identical. Translate it per upstream and
-		// answer empty when the id belongs to a different server.
-		if translated, ok := a.translateTaxonomyIDs(firstQueryValue(query, "GenreIds", "genreIds", "genreids"), resolved.ServerID); ok {
-			setQueryValue(query, "GenreIds", translated)
-			query.Del("genreIds")
-			query.Del("genreids")
-		} else if firstQueryValue(query, "GenreIds", "genreIds", "genreids") != "" {
-			writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
-			return
-		}
-		// A user-state filter is answered from the local record: the upstream still
-		// scopes the query to the requested container, but it no longer decides which
-		// of that container's items the user sees.
-		filter, localFilter := a.prepareLocalUserFilter(w, r, query)
-		if !localFilter {
-			// The page is ordered locally from the frozen members, so the scan has
-			// to carry every field the requested sort reads.
-			ensureCatalogSortFields(query)
-		}
-		// A library (or any other ParentId) is a bounded candidate set. Its page is
-		// never forwarded upstream: the container is collected once, frozen into a
-		// browse round and paged from that round. A restricted user and a random sort
-		// take the same path, so presenting a round id can never be ignored and a
-		// round-less request publishes the round its continuations will use.
-		reqCtx := requestContextFrom(r.Context())
 		a.serveItemsListing(w, r, catalogBrowseListing{
 			Path:        "/Users/{user}/Items",
 			Query:       query,
 			RoundID:     roundID,
 			Start:       browseStart,
 			Limit:       browseLimit,
-			ViewServers: a.browseRouteViewServers(reqCtx, resolved),
-			Build:       a.containerBrowseBuild(w, r, resolved, query, filter, localFilter),
-			BuildOnMiss: true,
+			ViewServers: a.browseContainerViewServers(requestContextFrom(r.Context()), parentID),
+			RelatedIDs:  []string{parentID},
+			Build:       a.buildUserContainerBrowse(w, r, parentID, query),
 		})
 		return
 	}

@@ -32,6 +32,10 @@ func TestUserDataDualWriteHappensAfterForward(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok-a", "User": map[string]any{"Id": "user-a"}})
 			return
 		}
+		if r.Method == http.MethodGet && r.URL.Path == "/Users/user-a/Items/item-a" {
+			writeJSON(w, http.StatusOK, map[string]any{"Id": "item-a", "Type": "Movie"})
+			return
+		}
 		if r.Method == http.MethodPost && r.URL.Path == "/Users/user-a/Items/item-a/UserData" {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
@@ -70,6 +74,10 @@ func TestUserDataDualWriteStillHappensOnSuccess(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName" {
 			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok-a", "User": map[string]any{"Id": "user-a"}})
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/Users/user-a/Items/item-a" {
+			writeJSON(w, http.StatusOK, map[string]any{"Id": "item-a", "Type": "Movie"})
 			return
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/Users/user-a/Items/item-a/UserData" {
@@ -115,6 +123,10 @@ func TestUserDataFailedForwardDoesNotCreateSkeletonRecord(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName" {
 			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok-a", "User": map[string]any{"Id": "user-a"}})
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/Users/user-a/Items/item-a" {
+			writeJSON(w, http.StatusOK, map[string]any{"Id": "item-a", "Type": "Movie"})
 			return
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/Users/user-a/Items/item-a/UserData" {

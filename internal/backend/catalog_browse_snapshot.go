@@ -370,7 +370,7 @@ func (s *catalogBrowseStore) pageOfLocked(snap *catalogBrowseSnapshot, start, li
 		start = total
 	}
 	end := total
-	if limit > 0 && start+limit < end {
+	if limit > 0 && limit < end-start {
 		end = start + limit
 	}
 	return catalogBrowseView{

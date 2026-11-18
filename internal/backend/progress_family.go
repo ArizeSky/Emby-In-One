@@ -1,53 +1,33 @@
 package backend
 
-// B-1: the logical item behind a public ID.
-//
-// The progress owner must decide ownership per media item, not per published ID.
-// Two IDs the ID store verified as the same item (the same upstream copy
-// republished, an additional-instance alias, or the two sides C-1 united) have
-// one local progress record, so one playback of them cannot be overwritten by the
-// other's stale events (design §5.4).
-//
-// The representative is deterministic and never client-facing: IDStore.aliasGroupID
-// already uses the same "smallest verified alias" rule to group explicit played
-// writes, so both paths agree on which IDs collapse into one logical item.
+// lockFamily pins the IDStore family through the local change. The lock
+// order is IDStore, tracker, WatchStore, SQLite.
+func (t *progressOwnerTracker) lockFamily() func() {
+	if t.identities != nil {
+		t.identities.mu.RLock()
+	}
+	t.mu.Lock()
+	return func() {
+		t.mu.Unlock()
+		if t.identities != nil {
+			t.identities.mu.RUnlock()
+		}
+	}
+}
 
-// progressFamily returns the verified alias family of one item: the canonical
-// representative first, then the other published IDs of the same logical item.
-// It returns nil when the ID store knows no alias, which keeps the plain
-// per-ID ownership for every item without one.
-//
-// It is only called from the progress owner, under its commit lock, so a merge
-// that happens during a commit cannot slip between the ownership check and the
-// store write.
-func (a *App) progressFamily(itemID string) []string {
-	if a == nil || a.IDStore == nil || itemID == "" {
+// familyLocked returns the canonical representative first, then the rest of
+// the family. Production callers hold the IDStore identity lease.
+func (t *progressOwnerTracker) familyLocked(itemID string) []string {
+	if t.identities == nil {
 		return nil
 	}
-	canonical := a.IDStore.aliasGroupID(itemID)
-	if canonical == "" {
-		return nil
-	}
-	aliases := a.IDStore.AliasVirtualIDs(itemID)
-	if len(aliases) <= 1 && canonical == itemID {
-		return nil
-	}
-	members := make([]string, 0, len(aliases)+2)
-	seen := make(map[string]struct{}, len(aliases)+2)
-	add := func(id string) {
-		if id == "" {
-			return
+	aliases := t.identities.aliasVirtualIDsLocked(itemID)
+	minimum := 0
+	for i := 1; i < len(aliases); i++ {
+		if aliases[i] < aliases[minimum] {
+			minimum = i
 		}
-		if _, ok := seen[id]; ok {
-			return
-		}
-		seen[id] = struct{}{}
-		members = append(members, id)
 	}
-	add(canonical)
-	add(itemID)
-	for _, alias := range aliases {
-		add(alias)
-	}
-	return members
+	aliases[0], aliases[minimum] = aliases[minimum], aliases[0]
+	return aliases
 }

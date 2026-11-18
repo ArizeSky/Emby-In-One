@@ -94,7 +94,14 @@ func TestClientScopedAndLatestRandomUseLocalOrder(t *testing.T) {
 		_, child := review23User(t, app)
 		for _, token := range []string{admin, child} {
 			for _, route := range []string{"/Items?ParentId=" + parent, "/Items/Latest?ParentId=" + parent, "/Items/Latest?Unused=true"} {
-				target := "/Users/" + app.Auth.ProxyUserID() + route + "&sortBy=Random&randomSeed=scoped&limit=3&startIndex=2"
+				base := "/Users/" + app.Auth.ProxyUserID() + route + "&sortBy=Random&randomSeed=scoped&limit=3"
+				if route == "/Items?ParentId="+parent {
+					first := doJSONRequest(t, handler, "GET", base, nil, token)
+					if first.Code != http.StatusOK {
+						t.Fatalf("scoped random first page: %d %s", first.Code, first.Body.String())
+					}
+				}
+				target := base + "&startIndex=2"
 				rr := doJSONRequest(t, handler, "GET", target, nil, token)
 				if rr.Code != 200 {
 					t.Fatalf("%s: %d %s", target, rr.Code, rr.Body.String())

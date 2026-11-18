@@ -86,6 +86,10 @@ func TestShowListKeepsEarlierPagesAfterLaterPageFailure(t *testing.T) {
 	withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
 		token := loginToken(t, handler, "secret")
 		series := app.IDStore.GetOrCreateVirtualID("series-a", app.Upstream.Clients()[0].ID)
+		first := doJSONRequest(t, handler, "GET", "/Shows/"+series+"/Episodes?Limit=1", nil, token)
+		if first.Code != http.StatusOK {
+			t.Fatalf("show first page: %d %s", first.Code, first.Body.String())
+		}
 		rr := doJSONRequest(t, handler, "GET", "/Shows/"+series+"/Episodes?StartIndex=198&Limit=5", nil, token)
 		var payload map[string]any
 		if rr.Code != 200 || json.Unmarshal(rr.Body.Bytes(), &payload) != nil {

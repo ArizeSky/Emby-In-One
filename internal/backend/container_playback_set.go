@@ -18,6 +18,7 @@ package backend
 import (
 	"net/http"
 	"sort"
+	"strings"
 )
 
 // containerPlaybackSet is the episode set one container action applies to.
@@ -37,22 +38,16 @@ type containerPlaybackSet struct {
 // containerPlaybackSetFor resolves the visible episode set of one container for
 // one viewer. It performs no writes.
 func (a *App) containerPlaybackSetFor(r *http.Request, reqCtx *RequestContext, userID, virtualItemID string) containerPlaybackSet {
-	kind := a.containerEpisodeKindFor(r, reqCtx, userID, virtualItemID)
+	kind, verified := a.containerEpisodeKindFor(r, reqCtx, userID, virtualItemID)
+	if !verified {
+		return containerPlaybackSet{Result: unknownEpisodeUnplayed("item-type-unconfirmed", nil)}
+	}
 	if kind == "" {
-		return containerPlaybackSet{}
+		return containerPlaybackSet{Result: episodeUnplayedResult{Known: true}}
 	}
-	sources, failure := a.episodeInventorySources(reqCtx, virtualItemID, kind)
-	if sources == nil {
-		a.enqueueContainerEpisodeRefresh(userID, virtualItemID, kind, reqCtx)
-		return containerPlaybackSet{Kind: kind, Result: failure}
-	}
-	snapshots, failure := a.episodeInventorySnapshotSources(userID, sources)
-	if snapshots == nil {
-		return containerPlaybackSet{Kind: kind, Result: failure}
-	}
-	groups, unproven := a.episodeInventoryGroups(reqCtx, sources, snapshots, kind)
-	if unproven != "" {
-		return containerPlaybackSet{Kind: kind, Result: unknownEpisodeUnplayed(unproven, nil)}
+	groups, proof := a.proveEpisodeInventoryGroups(r.Context(), reqCtx, userID, virtualItemID, kind)
+	if !proof.Known {
+		return containerPlaybackSet{Kind: kind, Result: proof}
 	}
 	aliases := make([]string, 0, len(groups))
 	seen := make(map[string]struct{}, len(groups))
@@ -66,113 +61,82 @@ func (a *App) containerPlaybackSetFor(r *http.Request, reqCtx *RequestContext, u
 		}
 	}
 	sort.Strings(aliases)
-	return containerPlaybackSet{Kind: kind, Aliases: aliases, Result: episodeUnplayedResult{Known: true, Total: len(groups)}}
+	return containerPlaybackSet{Kind: kind, Aliases: aliases, Result: proof}
 }
 
-// containerEpisodeKindFor reports whether the target is a Series or a Season.
-//
-// Three sources answer it, in increasing cost: the viewer's own watched row, the
-// shared inventory (a collected series proves its own type), and one bounded
-// upstream read of the item. A missing inventory is never read as "not a
-// container": that would silently keep the container-only write this fix exists
-// to remove.
-func (a *App) containerEpisodeKindFor(r *http.Request, reqCtx *RequestContext, userID, virtualItemID string) episodeCountKind {
-	if a == nil || a.IDStore == nil || virtualItemID == "" || a.EpisodeInventory == nil {
-		return ""
+// containerEpisodeKindFor distinguishes a verified leaf from an item whose
+// type is unknown. Containers can also be identified by inventory or season ownership.
+func (a *App) containerEpisodeKindFor(r *http.Request, reqCtx *RequestContext, userID, virtualItemID string) (episodeCountKind, bool) {
+	if a == nil || a.IDStore == nil || virtualItemID == "" {
+		return "", false
 	}
 	if a.WatchStore != nil {
-		if progress, err := a.WatchStore.GetProgress(userID, virtualItemID); err == nil && progress != nil {
-			if kind, ok := containerEpisodeKind(progress.ItemType); ok {
-				return kind
+		if progress, err := a.WatchStore.GetProgress(userID, virtualItemID); err == nil && progress != nil && progress.ItemType != "" {
+			kind, _ := containerEpisodeKind(progress.ItemType)
+			return kind, true
+		}
+	}
+	for _, instance := range a.IDStore.PhysicalInstances(virtualItemID) {
+		if !a.episodeInventoryServerUsable(reqCtx, instance.ServerID) {
+			continue
+		}
+		if len(a.IDStore.resourceParentIDs("season", instance.ServerID, instance.OriginalID)) > 0 {
+			return episodeCountSeason, true
+		}
+		if a.EpisodeInventory != nil {
+			if source, _ := a.episodeInventorySourceFor(instance.ServerID, instance.OriginalID); source != nil {
+				if _, found, err := a.EpisodeInventory.head(source.key); err == nil && found {
+					return episodeCountSeries, true
+				}
 			}
 		}
 	}
-	instance := a.IDStore.ResolveVirtualID(virtualItemID)
-	if instance == nil {
-		return ""
+	resolved, status := a.resolveRouteForRequest(reqCtx, virtualItemID)
+	if status != 0 {
+		return "", false
 	}
-	if len(a.IDStore.resourceParentIDs("season", instance.ServerID, instance.OriginalID)) > 0 {
-		return episodeCountSeason
-	}
-	// A series' inventory is keyed by its physical ID, so a collected copy proves
-	// the type without any request.
-	if sources, _ := a.episodeInventorySources(reqCtx, virtualItemID, episodeCountSeries); sources != nil {
-		for _, source := range sources {
-			if _, found, err := a.EpisodeInventory.snapshot(source.key); err == nil && found {
-				return episodeCountSeries
-			}
-		}
-	}
-	if r == nil || !a.canUseAggregatedServer(reqCtx, instance.ServerID) {
-		return ""
-	}
-	client := a.Upstream.ClientByID(instance.ServerID)
-	if client == nil || !client.IsOnline() {
-		return ""
-	}
-	scratch := &WatchProgress{ProxyUserID: userID, VirtualItemID: virtualItemID, ServerID: instance.ServerID, OriginalItemID: instance.OriginalID}
-	a.enrichWatchProgressMetadata(r, reqCtx, scratch, instance.OriginalID, instance.ServerID)
+	scratch := &WatchProgress{ProxyUserID: userID, VirtualItemID: virtualItemID, ServerID: resolved.ServerID, OriginalItemID: resolved.OriginalID}
+	a.enrichWatchProgressMetadata(r, reqCtx, scratch, resolved.OriginalID, resolved.ServerID)
 	kind, _ := containerEpisodeKind(scratch.ItemType)
-	return kind
+	return kind, strings.TrimSpace(scratch.ItemType) != ""
 }
 
-// enqueueContainerEpisodeRefresh asks the shared inventory for the container's
-// episodes after a missing or unprovable set, so the client's retry can succeed
-// without waiting for a browse.
-func (a *App) enqueueContainerEpisodeRefresh(userID, virtualItemID string, kind episodeCountKind, reqCtx *RequestContext) {
-	if a == nil || a.EpisodeInventory == nil {
-		return
-	}
-	sources, failure := a.episodeInventorySources(reqCtx, virtualItemID, kind)
-	if sources == nil {
-		_ = failure
-		return
-	}
-	for _, source := range sources {
-		a.enqueueEpisodeInventoryRefresh(userID, source.key)
-	}
-}
-
-// applyContainerPlayed writes one explicit played decision for a container.
-//
-// It returns true when the caller may answer success. A container whose visible
-// episode set cannot be proven returns false with a retryable error already
-// written: the container row is deliberately not written either, because it is
-// derived from the episodes and a half-applied action is exactly the state this
-// fix removes.
-func (a *App) applyContainerPlayed(w http.ResponseWriter, r *http.Request, reqCtx *RequestContext, userID, virtualItemID string, played bool) bool {
-	if a.WatchStore == nil {
-		return true
-	}
+// verifyContainerPlayed checks the set before forwarding an explicit change.
+func (a *App) verifyContainerPlayed(w http.ResponseWriter, r *http.Request, reqCtx *RequestContext, userID, virtualItemID string) (containerPlaybackSet, bool) {
 	set := a.containerPlaybackSetFor(r, reqCtx, userID, virtualItemID)
+	if set.Result.Known {
+		return set, true
+	}
+	if a.Logger != nil {
+		a.Logger.Warnf("mark-played on %s (%s) needs a provable episode set: %s", virtualItemID, set.Kind, set.Result.Reason)
+	}
+	writeJSON(w, http.StatusBadGateway, map[string]any{
+		"message":   "the media type or episode set is not verified yet; retry the request",
+		"kind":      "watch-container-write-failed",
+		"retryable": true,
+	})
+	return set, false
+}
+
+// applyContainerPlayed persists the verified decision after the upstream accepts it.
+func (a *App) applyContainerPlayed(w http.ResponseWriter, userID, virtualItemID string, played bool, set containerPlaybackSet) bool {
+	var err error
 	if set.Kind == "" {
-		if err := a.WatchStore.MarkPlayed(userID, virtualItemID, played); err != nil && a.Logger != nil {
-			a.Logger.Warnf("WatchStore MarkPlayed error: %s", redactURLInError(err))
-		}
+		err = a.WatchStore.MarkPlayed(userID, virtualItemID, played)
+	} else {
+		aliases := append(set.Aliases, a.IDStore.AliasVirtualIDs(virtualItemID)...)
+		err = a.WatchStore.MarkPlayedAliases(userID, aliases, played)
+	}
+	if err == nil {
 		return true
 	}
-	if !set.Result.Known {
-		if a.Logger != nil {
-			a.Logger.Warnf("mark-played on %s (%s) needs a provable episode set: %s", virtualItemID, set.Kind, set.Result.Reason)
-		}
-		writeJSON(w, http.StatusBadGateway, map[string]any{
-			"message":   "the episode set of this container is not verified yet; retry the request",
-			"kind":      "watch-container-write-failed",
-			"retryable": true,
-		})
-		return false
+	if a.Logger != nil {
+		a.Logger.Warnf("WatchStore MarkPlayed error: %s", redactURLInError(err))
 	}
-	aliases := append(append([]string(nil), set.Aliases...), a.IDStore.AliasVirtualIDs(virtualItemID)...)
-	if err := a.WatchStore.MarkPlayedAliases(userID, aliases, played); err != nil {
-		if a.Logger != nil {
-			a.Logger.Warnf("WatchStore MarkPlayed container error: %s", redactURLInError(err))
-		}
-		writeJSON(w, http.StatusBadGateway, map[string]any{
-			"message":   "the container played state could not be stored; retry the request",
-			"kind":      "watch-container-write-failed",
-			"retryable": true,
-		})
-		return false
-	}
-	return true
+	writeJSON(w, http.StatusBadGateway, map[string]any{
+		"message":   "the played state could not be stored; retry the request",
+		"kind":      "watch-container-write-failed",
+		"retryable": true,
+	})
+	return false
 }

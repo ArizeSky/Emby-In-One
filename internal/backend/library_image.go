@@ -139,15 +139,11 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 	writeJSON(w, http.StatusOK, map[string]any{"Items": toAnySlice(results), "TotalRecordCount": len(results), "StartIndex": 0})
 }
 func (a *App) handleShowsSeasons(w http.ResponseWriter, r *http.Request) {
+	a.serveShowBrowse(w, r, a.collectShowSeasons)
+}
+
+func (a *App) collectShowSeasons(r *http.Request, resolved *routeResolution) ([]map[string]any, showListAvailability) {
 	reqCtx := requestContextFrom(r.Context())
-	resolved, routeStatus := a.resolveRouteForRequest(reqCtx, r.PathValue("seriesId"))
-	if routeStatus != 0 {
-		writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
-		return
-	}
-	if !a.requireServerAccess(w, r, resolved) {
-		return
-	}
 	// Complete the route series' identity before the candidate server set is
 	// collected: a copy only provider ids reveal would otherwise be missing from
 	// the season merge (design §3.1).
@@ -238,19 +234,15 @@ func (a *App) handleShowsSeasons(w http.ResponseWriter, r *http.Request) {
 		availability.incomplete = true
 	}
 	batch.commit()
-	a.writeAvailableShowItems(w, r, items, availability)
+	return items, availability
 }
 
 func (a *App) handleShowsEpisodes(w http.ResponseWriter, r *http.Request) {
+	a.serveShowBrowse(w, r, a.collectShowEpisodes)
+}
+
+func (a *App) collectShowEpisodes(r *http.Request, resolved *routeResolution) ([]map[string]any, showListAvailability) {
 	reqCtx := requestContextFrom(r.Context())
-	resolved, routeStatus := a.resolveRouteForRequest(reqCtx, r.PathValue("seriesId"))
-	if routeStatus != 0 {
-		writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
-		return
-	}
-	if !a.requireServerAccess(w, r, resolved) {
-		return
-	}
 	// Complete the route series' identity before the candidate server set is
 	// collected: a copy only provider ids reveal would otherwise be missing from
 	// the episode merge (design §3.1).
@@ -343,7 +335,7 @@ func (a *App) handleShowsEpisodes(w http.ResponseWriter, r *http.Request) {
 		availability.incomplete = true
 	}
 	batch.commit()
-	a.writeAvailableShowItems(w, r, items, availability)
+	return items, availability
 }
 
 func (a *App) handleSearchHints(w http.ResponseWriter, r *http.Request) {

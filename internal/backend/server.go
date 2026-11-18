@@ -219,7 +219,7 @@ func NewApp() (*App, error) {
 	// the verified alias family is an ownership fact, so the tracker resolves it
 	// itself (under its commit lock) instead of the handlers passing one selected
 	// ID (B-1, design §5.4).
-	app.sessionEvents.family = app.progressFamily
+	app.sessionEvents.identities = app.IDStore
 	// The refresh queue is App-owned: it never outlives Close and never triggers a
 	// login or a reconnect.
 	if episodeInventory != nil {

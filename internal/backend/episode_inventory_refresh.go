@@ -327,7 +327,6 @@ func (a *App) buildEpisodeInventoryEntries(serverID, seriesOriginalID string, ro
 		return nil, errEpisodeInventoryUnavailable
 	}
 	batch := a.IDStore.beginWriteBatch()
-	defer batch.commit()
 	entries := make([]episodeInventoryEntry, 0, len(rows))
 	for _, item := range rows {
 		originalID, _ := item["Id"].(string)
@@ -342,19 +341,73 @@ func (a *App) buildEpisodeInventoryEntries(serverID, seriesOriginalID string, ro
 			return nil, fmt.Errorf("%w: %s does not belong to the scanned series", errEpisodeInventoryInvalid, originalID)
 		}
 		seasonID, _ := item["SeasonId"].(string)
+		virtualID := batch.GetOrCreateVirtualID(originalID, serverID)
+		// Also persist any existing additional-instance association the entry relies on.
+		batch.enqueue(idBatchRow{virtualID: virtualID})
 		entries = append(entries, episodeInventoryEntry{
 			EpisodeOriginalID: originalID,
 			SeasonOriginalID:  strings.TrimSpace(seasonID),
 			SeasonNumber:      episodeInventoryCoordinate(item, "ParentIndexNumber"),
 			EpisodeNumber:     episodeInventoryCoordinate(item, "IndexNumber"),
-			VirtualItemID:     batch.GetOrCreateVirtualID(originalID, serverID),
+			VirtualItemID:     virtualID,
 			Metadata:          episodeInventoryMetadata(item),
 		})
 		if len(entries) > episodeInventoryMaxEpisodes {
 			return nil, fmt.Errorf("%w: more than %d episodes", errEpisodeInventoryCapExceeded, episodeInventoryMaxEpisodes)
 		}
 	}
+	if err := batch.commit(); err != nil {
+		return nil, fmt.Errorf("%w: %w", errEpisodeInventoryUnavailable, err)
+	}
 	return entries, nil
+}
+
+func episodeInventoryBuildFailure(err error) string {
+	if errors.Is(err, errEpisodeInventoryUnavailable) {
+		return episodeInventoryFailureStore
+	}
+	if errors.Is(err, errEpisodeInventoryCapExceeded) {
+		return episodeInventoryFailureBudget
+	}
+	return episodeInventoryFailureInvalid
+}
+
+// publishEpisodeInventory protects the referenced IDs against concurrent removal
+// or rehoming until the inventory transaction finishes.
+func (a *App) publishEpisodeInventory(pub episodeInventoryPublish) (episodeInventoryHead, error) {
+	store := a.IDStore
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	if !store.inventoryIDsDurableLocked(pub.Key.ServerID, pub.Entries) {
+		return episodeInventoryHead{}, errEpisodeInventoryUnavailable
+	}
+	return a.EpisodeInventory.publish(pub)
+}
+
+// inventoryIDsDurableLocked checks the persisted public ID and its physical
+// source. The caller holds the IDStore read lock.
+func (s *IDStore) inventoryIDsDurableLocked(serverID string, entries []episodeInventoryEntry) bool {
+	for _, entry := range entries {
+		mapped := s.virtualToOriginal[entry.VirtualItemID]
+		if mapped == nil || !mapped.persisted {
+			return false
+		}
+		physical := AdditionalInstance{OriginalID: entry.EpisodeOriginalID, ServerID: serverID}
+		if mapped.OriginalID == physical.OriginalID && mapped.ServerID == physical.ServerID {
+			continue
+		}
+		found := false
+		for _, instance := range mapped.OtherInstances {
+			if instance == physical {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }
 
 // publishScannedEpisodeInventory publishes one physical series' complete episode
@@ -375,7 +428,7 @@ func (a *App) publishScannedEpisodeInventory(inst seriesInstance, query url.Valu
 	}
 	entries, err := a.buildEpisodeInventoryEntries(inst.ServerID, inst.OriginalID, rows)
 	if err != nil {
-		return false, boundedFailureClass("invalid")
+		return false, episodeInventoryBuildFailure(err)
 	}
 	key := episodeInventoryKey{ServerID: inst.ServerID, SeriesOriginalID: inst.OriginalID, ViewHash: viewHash}
 	epoch, err := a.EpisodeInventory.refreshEpoch(key)
@@ -386,7 +439,7 @@ func (a *App) publishScannedEpisodeInventory(inst seriesInstance, query url.Valu
 	// Its failure never blocks the publish: the generation is stored unverified and
 	// the count side answers unknown instead of guessing "not hidden".
 	libraryIDs, libraryVerified := a.resolveSeriesLibraryAncestry(context.Background(), inst.Client, inst.OriginalID)
-	if _, err := a.EpisodeInventory.publish(episodeInventoryPublish{
+	if _, err := a.publishEpisodeInventory(episodeInventoryPublish{
 		Key:             key,
 		RefreshEpoch:    epoch,
 		Entries:         entries,
@@ -630,14 +683,14 @@ func (r *episodeInventoryRefresher) run(task *episodeInventoryRefreshTask) {
 	}
 	entries, buildErr := app.buildEpisodeInventoryEntries(key.ServerID, key.SeriesOriginalID, rows)
 	if buildErr != nil {
-		_ = store.recordFailure(key, episodeInventoryFailureInvalid, r.clock())
+		_ = store.recordFailure(key, episodeInventoryBuildFailure(buildErr), r.clock())
 		return
 	}
 	// One bounded ancestor read proves the library attribution of this generation.
 	// Its failure never blocks the publish: the generation is stored unverified and
 	// the count side answers unknown instead of guessing "not hidden".
 	libraryIDs, libraryVerified := app.resolveSeriesLibraryAncestry(ctx, client, key.SeriesOriginalID)
-	if _, publishErr := store.publish(episodeInventoryPublish{
+	if _, publishErr := app.publishEpisodeInventory(episodeInventoryPublish{
 		Key:             key,
 		RefreshEpoch:    epoch,
 		Entries:         entries,

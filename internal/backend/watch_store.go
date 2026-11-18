@@ -118,11 +118,17 @@ func NewWatchStore(db *sqliteDB, logger *Logger) (*WatchStore, error) {
 // over any earlier explicit unplayed decision (design 6.5). Position-only and
 // metadata-only reports never touch played_revision.
 func (ws *WatchStore) RecordProgress(p *WatchProgress) error {
+	return ws.recordProgressWithAliases(p, nil)
+}
+
+func (ws *WatchStore) recordProgressWithAliases(p *WatchProgress, aliases []string) error {
 	if p.Played {
 		// Resolve the alias family before taking the store lock: aliasFamily takes
 		// the read lock itself, and recordProgressCompleting runs with the write
 		// lock held and an open transaction (taking it again would deadlock).
-		aliases := ws.aliasFamily(p.VirtualItemID)
+		if aliases == nil {
+			aliases = ws.aliasFamily(p.VirtualItemID)
+		}
 		ws.mu.Lock()
 		defer ws.mu.Unlock()
 		return ws.recordProgressCompleting(p, time.Now().UnixMilli(), aliases)

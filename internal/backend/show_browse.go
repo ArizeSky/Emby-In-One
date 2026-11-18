@@ -1,26 +1,40 @@
 package backend
 
-import (
-	"errors"
-	"strings"
-)
+import "net/http"
 
-// errShowBrowseRoundPresent reports that the request carried one of our browse
-// round ids. The page is answered from the frozen round by the listing handler,
-// so the upstream scan is skipped entirely; this error is never written out.
-var errShowBrowseRoundPresent = errors.New("show list is served from a frozen browse round")
-
-// showBrowsePath names a season or episode listing in the round's query digest.
-// The route series id is a client-facing virtual id and differs per copy
-// discovery, so the digest uses the route template instead of the raw path: a
-// continuation page is the same listing even after identity completion.
-func showBrowsePath(path string) string {
-	switch {
-	case strings.HasSuffix(path, "/Seasons"):
-		return "/Shows/{seriesId}/Seasons"
-	case strings.HasSuffix(path, "/Episodes"):
-		return "/Shows/{seriesId}/Episodes"
-	default:
-		return path
-	}
+// serveShowBrowse looks up continuation pages before it resolves or scans an
+// upstream. The concrete series path is part of the round's query identity.
+func (a *App) serveShowBrowse(w http.ResponseWriter, r *http.Request, collect func(*http.Request, *routeResolution) ([]map[string]any, showListAvailability)) {
+	query := cloneValues(r.URL.Query())
+	roundID := takeCatalogBrowseID(query)
+	start, limit := catalogBrowseWindow(query)
+	related := []string{r.PathValue("seriesId"), firstQueryValue(query, "SeasonId")}
+	a.serveItemsListing(w, r, catalogBrowseListing{
+		Path:       r.URL.Path,
+		Query:      query,
+		RoundID:    roundID,
+		Start:      start,
+		Limit:      limit,
+		RelatedIDs: related,
+		Build: func() ([]map[string]any, bool, bool) {
+			reqCtx := requestContextFrom(r.Context())
+			resolved, status := a.resolveRouteForRequest(reqCtx, r.PathValue("seriesId"))
+			if status != 0 {
+				writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
+				return nil, false, false
+			}
+			if !a.requireServerAccess(w, r, resolved) {
+				return nil, false, false
+			}
+			items, state := collect(r, resolved)
+			if state.incomplete && !state.confirmed {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"kind": "show-list-unavailable", "message": "No upstream could confirm the show list; please retry"})
+				return nil, false, false
+			}
+			if !a.parentalResponseReady(w, r, nil) {
+				return nil, false, false
+			}
+			return items, state.incomplete || incompleteResultsMarked(w), true
+		},
+	})
 }

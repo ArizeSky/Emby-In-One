@@ -52,6 +52,35 @@ func (a *App) containerClients(reqCtx *RequestContext, resolved *routeResolution
 	return clients
 }
 
+// buildUserContainerBrowse resolves and translates the upstream query only for
+// a new round. Continuations use the original virtual ParentId in their key.
+func (a *App) buildUserContainerBrowse(w http.ResponseWriter, r *http.Request, parentID string, requested url.Values) catalogBrowseBuild {
+	return func() ([]map[string]any, bool, bool) {
+		reqCtx := requestContextFrom(r.Context())
+		resolved, status := a.resolveRouteForRequest(reqCtx, parentID)
+		if status != 0 {
+			// Preserve the ordinary client-facing empty result for an unavailable parent.
+			writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
+			return nil, false, false
+		}
+		query := cloneValues(requested)
+		setQueryValue(query, "ParentId", resolved.OriginalID)
+		genre := firstQueryValue(query, "GenreIds")
+		if genre != "" {
+			translated, ok := a.translateTaxonomyIDs(genre, resolved.ServerID)
+			if !ok {
+				return nil, false, true
+			}
+			setQueryValue(query, "GenreIds", translated)
+		}
+		filter, localFilter := a.prepareLocalUserFilter(w, r, query)
+		if !localFilter {
+			ensureCatalogSortFields(query)
+		}
+		return a.containerBrowseBuild(w, r, resolved, query, filter, localFilter)()
+	}
+}
+
 // containerBrowseBuild collects the bounded candidate set of one container (a
 // library or any other ParentId) and returns the frozen member list of a browse
 // round. The client's page window is never forwarded upstream: the round holds

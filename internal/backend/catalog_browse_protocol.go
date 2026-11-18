@@ -84,7 +84,7 @@ func browseOwnerDigest(reqCtx *RequestContext) string {
 			device = strings.TrimSpace(reqCtx.Headers.Get("X-Emby-Client"))
 		}
 	}
-	sum := sha256.Sum256([]byte(reqCtx.ProxyUser.UserID + "\x00" + device))
+	sum := sha256.Sum256([]byte(reqCtx.ProxyUser.UserID + "\x00" + reqCtx.ProxyToken + "\x00" + device))
 	return hex.EncodeToString(sum[:16])
 }
 
@@ -165,26 +165,16 @@ func (a *App) catalogBrowseRequest(reqCtx *RequestContext, path string, query ur
 	}
 }
 
-// browseRouteViewServers names the servers one container or show listing reads
-// from: the resolved route and its verified copies. Aggregation and grant
-// decide membership, never the temporary online flag, so a server that drops
-// offline keeps the rounds built while it was readable.
-func (a *App) browseRouteViewServers(reqCtx *RequestContext, resolved *routeResolution) []string {
-	if resolved == nil {
-		return nil
-	}
-	servers := make([]string, 0, 1+len(resolved.OtherInstances))
-	seen := make(map[string]bool, 1+len(resolved.OtherInstances))
-	add := func(serverID string) {
-		if serverID == "" || seen[serverID] || !a.canUseAggregatedServer(reqCtx, serverID) {
-			return
+// browseContainerViewServers lists authorized copies of the selected container.
+// An offline copy remains part of the round's content view.
+func (a *App) browseContainerViewServers(reqCtx *RequestContext, virtualID string) []string {
+	var servers []string
+	seen := map[string]bool{}
+	for _, copy := range a.IDStore.PhysicalInstances(virtualID) {
+		if !seen[copy.ServerID] && a.canUseAggregatedServer(reqCtx, copy.ServerID) {
+			seen[copy.ServerID] = true
+			servers = append(servers, copy.ServerID)
 		}
-		seen[serverID] = true
-		servers = append(servers, serverID)
-	}
-	add(resolved.ServerID)
-	for _, other := range resolved.OtherInstances {
-		add(other.ServerID)
 	}
 	sort.Strings(servers)
 	return servers
@@ -206,39 +196,52 @@ func (a *App) browseContentViewDigest(serverIDs []string) string {
 			continue
 		}
 		seen[serverID] = true
-		account := ""
+		view := ""
 		if client := a.Upstream.ClientByID(serverID); client != nil {
-			account = client.clientUserID()
+			view = seriesIdentityViewDigest(a, client)
 		}
-		pairs = append(pairs, serverID+"\x00"+account)
+		pairs = append(pairs, serverID+"\x00"+view)
 	}
 	sort.Strings(pairs)
 	sum := sha256.Sum256([]byte(strings.Join(pairs, "\n")))
 	return hex.EncodeToString(sum[:16])
 }
 
-// browseAliasFamilyDigest is the alias-family view of a round's members: the
-// deterministic representative of every member's family. Members that were
-// separate when the round was frozen and are one logical entry now change a
-// representative, which refuses the round instead of showing the same entry
-// twice. Entries that merely appear later never enter this digest: only the
-// recorded members are recomputed, so adding unrelated content cannot
-// invalidate a round.
+// browseAliasFamilyDigest includes every related public ID and its physical
+// mappings. A new copy can change the family while its representative stays put.
 func (a *App) browseAliasFamilyDigest(memberIDs []string) string {
-	parts := make([]string, 0, len(memberIDs))
+	if a.IDStore == nil {
+		return ""
+	}
+	store := a.IDStore
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+
+	seen := make(map[string]bool, len(memberIDs))
+	var families []string
 	for _, id := range memberIDs {
-		if id == "" {
+		if id == "" || seen[id] {
 			continue
 		}
-		group := id
-		if a.IDStore != nil {
-			group = a.IDStore.aliasGroupID(id)
+		var members []string
+		for _, alias := range store.aliasVirtualIDsLocked(id) {
+			seen[alias] = true
+			fields := []string{alias}
+			if entry := store.virtualToOriginal[alias]; entry != nil {
+				pairs := []string{episodeInventoryDigest([]string{entry.ServerID, entry.OriginalID})}
+				for _, copy := range entry.OtherInstances {
+					pairs = append(pairs, episodeInventoryDigest([]string{copy.ServerID, copy.OriginalID}))
+				}
+				sort.Strings(pairs)
+				fields = append(fields, pairs...)
+			}
+			members = append(members, episodeInventoryDigest(fields))
 		}
-		parts = append(parts, id+"\x00"+group)
+		sort.Strings(members)
+		families = append(families, episodeInventoryDigest(members))
 	}
-	sort.Strings(parts)
-	sum := sha256.Sum256([]byte(strings.Join(parts, "\n")))
-	return hex.EncodeToString(sum[:16])
+	sort.Strings(families)
+	return episodeInventoryDigest(families)
 }
 
 // freezeBrowseItems removes the upstream account's personal state from a frozen

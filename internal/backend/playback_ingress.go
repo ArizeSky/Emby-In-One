@@ -494,11 +494,13 @@ func (a *App) withStrictPlayback(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if operation := playbackCleanupOperation(r); operation != 0 && binding.CleanupConfirmed&operation != 0 {
-			body, ok := a.validateStrictCleanupReplay(w, r, binding)
+			reqCtx.Playback = &binding
+			r = r.WithContext(context.WithValue(r.Context(), requestContextKey{}, reqCtx))
+			event, ok := a.validateStrictCleanupReplay(w, r, binding)
 			if !ok {
 				return
 			}
-			if !a.retryPendingFinalProgress(w, r, binding, body) {
+			if !a.retryPendingFinalProgress(w, r, event) {
 				return
 			}
 			writeStrictPlaybackStopAcknowledged(w)

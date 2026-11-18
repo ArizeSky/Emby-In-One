@@ -80,13 +80,15 @@ func (s *playbackIdentityStore) beginCleanup(attempt string, owner playbackIdent
 	}, nil
 }
 
-func (a *App) beginStrictPlaybackCleanup(w http.ResponseWriter, r *http.Request, binding playbackIdentityBinding) (func(), bool) {
+func (a *App) beginStrictPlaybackCleanup(w http.ResponseWriter, r *http.Request, binding playbackIdentityBinding, event *strictPlaybackEvent) (func(), bool) {
 	release, err := a.PlaybackIdentities.beginCleanup(binding.AttemptID, binding.Owner, playbackCleanupOperation(r))
 	if err != nil {
 		if err == errPlaybackCleanupConfirmed {
 			// The handler already validated the body/route. Another sender may
 			// have confirmed this operation since the ingress took its snapshot.
-			writeStrictPlaybackStopAcknowledged(w)
+			if a.retryPendingFinalProgress(w, r, event) {
+				writeStrictPlaybackStopAcknowledged(w)
+			}
 		} else if err == ErrPlaybackIdentityStopping {
 			writeStrictPlaybackError(w, errStrictStopPending)
 		} else if err == ErrPlaybackIdentityAliasConflict {
@@ -112,7 +114,7 @@ func (a *App) confirmStrictPlaybackCleanup(r *http.Request, binding playbackIden
 	store.mu.Unlock()
 }
 
-func (a *App) validateStrictCleanupReplay(w http.ResponseWriter, r *http.Request, binding playbackIdentityBinding) (map[string]any, bool) {
+func (a *App) validateStrictCleanupReplay(w http.ResponseWriter, r *http.Request, binding playbackIdentityBinding) (*strictPlaybackEvent, bool) {
 	if playbackCleanupOperation(r) != 1 {
 		return nil, true
 	}
@@ -122,11 +124,12 @@ func (a *App) validateStrictCleanupReplay(w http.ResponseWriter, r *http.Request
 		writeStrictPlaybackError(w, strictPlaybackEventFailure(strictPlaybackKindBodyInvalid, "invalid repeated stop body", false))
 		return nil, false
 	}
-	if _, failure := a.strictPlaybackEventFor(binding, body, playbackEventStopped); failure != nil {
+	event, failure := a.strictPlaybackEventFor(binding, body, playbackEventStopped)
+	if failure != nil {
 		writeStrictPlaybackError(w, failure)
 		return nil, false
 	}
-	return body, true
+	return event, true
 }
 
 // retryPendingFinalProgress lets a repeated stop store the final position its
@@ -134,13 +137,14 @@ func (a *App) validateStrictCleanupReplay(w http.ResponseWriter, r *http.Request
 // this path, so nothing but the local write runs again: an attempt that committed
 // its position is closed and this is a no-op, while a failed one gets another of
 // its bounded attempts (design §5.5).
-func (a *App) retryPendingFinalProgress(w http.ResponseWriter, r *http.Request, binding playbackIdentityBinding, body map[string]any) bool {
-	if body == nil || a.sessionEvents == nil {
+func (a *App) retryPendingFinalProgress(w http.ResponseWriter, r *http.Request, event *strictPlaybackEvent) bool {
+	if event == nil || a.sessionEvents == nil {
 		return true
 	}
-	outcome := a.recordSessionWatchProgress(r, binding.VirtualItemID, body, binding.ServerID, playbackEventStopped, strictPlaybackSlotIdentity(binding), binding.AttemptID)
-	if outcome == progressCommitWriteFailed {
-		writeProgressUncommitted(w)
+	binding := event.Binding
+	outcome := a.recordSessionWatchProgress(r, binding.VirtualItemID, event.Local, binding.ServerID, playbackEventStopped, event.Identity, binding.AttemptID, true)
+	if outcome.writeFailed() {
+		writeProgressUncommitted(w, outcome)
 		return false
 	}
 	if outcome == progressCommitWritten {

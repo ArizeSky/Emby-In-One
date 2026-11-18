@@ -42,6 +42,15 @@ func newFilterStub(t *testing.T, items []map[string]any) *filterStubUpstream {
 				"TotalRecordCount": total,
 				"StartIndex":       0,
 			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/Users/user-a/Items/"):
+			id := strings.TrimPrefix(r.URL.Path, "/Users/user-a/Items/")
+			for _, item := range items {
+				if itemID(item) == id {
+					writeJSON(w, http.StatusOK, item)
+					return
+				}
+			}
+			http.NotFound(w, r)
 		case strings.HasSuffix(r.URL.Path, "/FavoriteItems/") || strings.Contains(r.URL.Path, "/FavoriteItems/"):
 			w.WriteHeader(http.StatusNoContent)
 		case strings.Contains(r.URL.Path, "/UserData"):

@@ -57,12 +57,12 @@ const (
 // writeProgressUncommitted answers a stop whose local final position could not be
 // stored. The upstream stop and the slot release are unaffected; the client may
 // resend the same stop, which retries only the local persistence.
-func writeProgressUncommitted(w http.ResponseWriter) {
+func writeProgressUncommitted(w http.ResponseWriter, outcome progressCommitOutcome) {
 	writeStrictPlaybackError(w, &strictPlaybackError{
 		Status:    http.StatusBadGateway,
 		Kind:      strictPlaybackKindProgressUncommitted,
-		Message:   "the final playback position could not be stored; retry the stop",
-		Retryable: true,
+		Message:   "the final playback position could not be stored",
+		Retryable: outcome == progressCommitWriteFailed,
 	})
 }
 
@@ -315,7 +315,7 @@ func (a *App) handleStrictSessionEvent(w http.ResponseWriter, r *http.Request, b
 		return
 	}
 	if kind == playbackEventStopped {
-		release, ok := a.beginStrictPlaybackCleanup(w, r, binding)
+		release, ok := a.beginStrictPlaybackCleanup(w, r, binding, event)
 		if !ok {
 			return
 		}
@@ -344,17 +344,17 @@ func (a *App) handleStrictSessionEvent(w http.ResponseWriter, r *http.Request, b
 	if kind == playbackEventStarted {
 		a.confirmSessionStart(event.Admission)
 	}
+	verdict, outcome := a.applyStrictPlaybackEvent(r, event)
 	if kind == playbackEventStopped {
 		a.confirmStrictPlaybackCleanup(r, binding)
 	}
-	verdict, outcome := a.applyStrictPlaybackEvent(r, event)
 	a.recordUpstreamActivityEvent(r, activityEvent, binding.ServerID, binding.VirtualItemID, event.Local, kind, true, verdict)
 	if kind == playbackEventStopped {
-		if outcome == progressCommitWriteFailed {
+		if outcome.writeFailed() {
 			// The stop happened upstream and the concurrency unit is released, but
 			// the local final position is not stored. The binding stays open so the
 			// client can retry the stop instead of losing the position (design §5.5).
-			writeProgressUncommitted(w)
+			writeProgressUncommitted(w, outcome)
 			return
 		}
 		a.retireStrictPlaybackBinding(binding)
@@ -391,7 +391,7 @@ func (a *App) applyStrictPlaybackEvent(r *http.Request, event *strictPlaybackEve
 		return playbackSessionVerdict{}, progressCommitIgnored
 	}
 	verdict := a.applySessionEvent(r, event.Binding.ServerID, event.Binding.VirtualItemID, event.Identity, event.Kind)
-	outcome := a.recordSessionWatchProgress(r, event.Binding.VirtualItemID, event.Local, event.Binding.ServerID, event.Kind, event.Identity, event.Binding.AttemptID)
+	outcome := a.recordSessionWatchProgress(r, event.Binding.VirtualItemID, event.Local, event.Binding.ServerID, event.Kind, event.Identity, event.Binding.AttemptID, false)
 	if outcome == progressCommitWritten {
 		verdict.LocalProgress = true
 	}
@@ -445,8 +445,8 @@ func (a *App) finishStrictPlaybackFailedForward(w http.ResponseWriter, r *http.R
 			writeJSON(w, status, preparationErrorBody(err))
 			return
 		}
-		if outcome == progressCommitWriteFailed {
-			writeProgressUncommitted(w)
+		if outcome.writeFailed() {
+			writeProgressUncommitted(w, outcome)
 			return
 		}
 		writeStrictPlaybackStopUnconfirmed(w)
@@ -460,8 +460,8 @@ func (a *App) finishStrictPlaybackFailedForward(w http.ResponseWriter, r *http.R
 func (a *App) finishStrictPlaybackWithoutUpstream(w http.ResponseWriter, r *http.Request, event *strictPlaybackEvent) {
 	if event.Kind == playbackEventStopped {
 		_, outcome := a.finishStoppedSession(r, event.Binding.VirtualItemID, event.Binding.ServerID, event.Local, event.Identity, event.Binding.AttemptID, true)
-		if outcome == progressCommitWriteFailed {
-			writeProgressUncommitted(w)
+		if outcome.writeFailed() {
+			writeProgressUncommitted(w, outcome)
 			return
 		}
 		writeStrictPlaybackStopUnconfirmed(w)

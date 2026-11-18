@@ -31,12 +31,8 @@ type catalogBrowseListing struct {
 	// members depend on. An empty list means every server this request may use
 	// (the root listings, which read all of them).
 	ViewServers []string
-	// BuildOnMiss freezes a fresh round for a request that presents no round id
-	// even at a non-zero offset. A bounded container (one library, one show) is
-	// read as exactly the candidate set a fresh round holds, so answering its
-	// offset page from that new round is honest; a client that pages without our
-	// id must not be refused on a listing whose candidate set is one container.
-	BuildOnMiss bool
+	// RelatedIDs are the parent IDs whose physical identity defines this listing.
+	RelatedIDs []string
 	// Build is the fresh-round collector.
 	Build catalogBrowseBuild
 }
@@ -53,6 +49,11 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 		return false
 	}
 	request := a.catalogBrowseRequest(reqCtx, listing.Path, listing.Query, listing.ViewServers)
+	if len(listing.RelatedIDs) > 0 {
+		request.Alias = func(members []string) string {
+			return a.browseAliasFamilyDigest(append(members, listing.RelatedIDs...))
+		}
+	}
 	if request.Owner == "" || request.Query == "" {
 		return false
 	}
@@ -70,21 +71,15 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 		return true
 	}
 
-	// A non-zero offset without a round belongs to a client that only sends
-	// StartIndex. Serve the implicit round of this owner+query; never scan again.
-	// A bounded container listing that has no implicit round yet freezes the one
-	// its page needs instead of refusing the offset, because one container is
-	// exactly the candidate set a fresh round holds.
+	// Non-zero offsets continue the active implicit round.
 	if start > 0 {
 		view, status := a.catalogBrowse.LookupImplicit(request, start, limit)
-		if status == catalogBrowseOK {
-			a.writeCatalogBrowseView(w, r, view)
-			return true
-		}
-		if !listing.BuildOnMiss {
+		if status != catalogBrowseOK {
 			writeCatalogBrowseError(w, status)
-			return true
+		} else {
+			a.writeCatalogBrowseView(w, r, view)
 		}
+		return true
 	}
 
 	if listing.Build == nil {

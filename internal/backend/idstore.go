@@ -355,9 +355,9 @@ func (b *idWriteBatch) enqueueRelation(row resourceParentRow) bool {
 // single row uses plain autocommit statements: wrapping one INSERT in
 // BEGIN/COMMIT costs more than it saves, and a response that minted one ID then
 // behaves exactly like the unbatched path.
-func (b *idWriteBatch) commit() {
+func (b *idWriteBatch) commit() error {
 	if b == nil || b.store == nil {
-		return
+		return nil
 	}
 	b.mu.Lock()
 	pending := b.pending
@@ -367,9 +367,9 @@ func (b *idWriteBatch) commit() {
 	b.closed = true
 	b.mu.Unlock()
 	if len(pending) == 0 && len(relations) == 0 {
-		return
+		return nil
 	}
-	b.store.commitBatch(pending, relations)
+	return b.store.commitBatch(pending, relations)
 }
 
 // commitBatch persists the identities one batch touched from their live in-memory
@@ -388,7 +388,7 @@ func (b *idWriteBatch) commit() {
 // Serializing and writing under the store lock is what keeps two committers and a
 // concurrent RemoveByServerID from interleaving: whoever writes last sees the live
 // entry, and INSERT OR IGNORE keeps the overlapping writes idempotent.
-func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRow) {
+func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRow) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -434,7 +434,7 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 		liveRelations = append(liveRelations, relation)
 	}
 	if len(rows) == 0 && len(liveRelations) == 0 {
-		return
+		return nil
 	}
 	if s.db == nil {
 		// Memory-only store: there is nothing to write, so stop asking the next
@@ -442,7 +442,7 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 		for _, row := range primaryRows {
 			s.virtualToOriginal[row.virtualID].persisted = true
 		}
-		return
+		return nil
 	}
 	if err := s.writeBatchRows(rows, liveRelations); err != nil {
 		// Same contract as the unbatched path: the mapping keeps resolving in this
@@ -459,7 +459,7 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 		if len(liveRelations) > 0 && s.logger != nil {
 			s.logger.Warnf("idstore: %d resource ownership edge(s) could not be persisted: %v", len(liveRelations), err)
 		}
-		return
+		return err
 	}
 	for _, row := range primaryRows {
 		entry := s.virtualToOriginal[row.virtualID]
@@ -469,6 +469,7 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 	for _, relation := range liveRelations {
 		s.markRelationDurableLocked(resourceRelationKey{relation.kind, relation.serverID, relation.resourceID}, relation.parentID)
 	}
+	return nil
 }
 
 // writeBatchRows persists the serialized rows of one batch: one transaction for
@@ -788,6 +789,10 @@ func (s *IDStore) ResolveByOriginalID(originalID string) *ResolvedID {
 func (s *IDStore) AliasVirtualIDs(virtualID string) []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.aliasVirtualIDsLocked(virtualID)
+}
+
+func (s *IDStore) aliasVirtualIDsLocked(virtualID string) []string {
 	seen := map[string]bool{virtualID: true}
 	queue := []string{virtualID}
 	for i := 0; i < len(queue); i++ {

@@ -64,26 +64,24 @@ func TestProgressOwnerRejectsAmbiguousReplayStop(t *testing.T) {
 // leaves one record and one owner.
 func TestProgressOwnerSharesOneAliasFamily(t *testing.T) {
 	tr := newSessionEventTracker()
-	family := map[string][]string{
-		"x":    {"group", "x", "y"},
-		"y":    {"group", "x", "y"},
-		"item": nil,
-	}
-	tr.family = func(id string) []string { return family[id] }
+	tr.identities = openIDStoreAt(t, t.TempDir())
+	x := tr.identities.GetOrCreateVirtualID("x", "server")
+	y := tr.identities.GetOrCreateVirtualID("y", "server")
 
 	first := playbackSessionIdentity{SessionID: "device-a", PlaySessionID: "play-a"}
 	second := playbackSessionIdentity{SessionID: "device-b", PlaySessionID: "play-b"}
-	tr.ConfirmStart(tr.AdmitStart("u", "x", first, ""))
-	tr.ConfirmStart(tr.AdmitStart("u", "y", second, ""))
+	tr.ConfirmStart(tr.AdmitStart("u", x, first, ""))
+	tr.ConfirmStart(tr.AdmitStart("u", y, second, ""))
+	tr.identities.AssociateAdditionalInstance(x, "y", "server")
 
 	writes := 0
-	if tr.WithCommit("u", "x", progressOwnerEvent{Kind: playbackEventProgress, Identity: first}, func() bool { writes++; return true }) {
+	if tr.WithCommit("u", x, progressOwnerEvent{Kind: playbackEventProgress, Identity: first}, func() bool { writes++; return true }) {
 		t.Fatal("an older playback of a verified alias wrote over the newer playback of its sibling")
 	}
 	if writes != 0 {
 		t.Fatalf("stale alias progress reached the store: writes=%d", writes)
 	}
-	if !tr.WithCommit("u", "y", progressOwnerEvent{Kind: playbackEventProgress, Identity: second}, func() bool { writes++; return true }) {
+	if !tr.WithCommit("u", y, progressOwnerEvent{Kind: playbackEventProgress, Identity: second}, func() bool { writes++; return true }) {
 		t.Fatal("the newer playback of the alias family lost its own progress")
 	}
 }
@@ -117,15 +115,19 @@ func TestProgressOwnerBoundsFailedFinalRetries(t *testing.T) {
 	ev := progressOwnerEvent{Kind: playbackEventStopped, Identity: identity}
 
 	for attempt := 1; attempt <= maxFinalWriteAttempts; attempt++ {
-		if got := tr.WithCommitOutcome("u", "item", ev, func() bool { return false }); got != progressCommitWriteFailed {
-			t.Fatalf("attempt %d: outcome = %v, want a retryable failure", attempt, got)
+		want := progressCommitWriteFailed
+		if attempt == maxFinalWriteAttempts {
+			want = progressCommitFinalAbandoned
+		}
+		if got := tr.WithCommitOutcome("u", "item", ev, func() bool { return false }); got != want {
+			t.Fatalf("attempt %d: outcome = %v, want %v", attempt, got, want)
 		}
 	}
 	if got := tr.finalWriteAbandons(); got != 1 {
 		t.Fatalf("the bounded retry drop was not counted: abandoned=%d", got)
 	}
-	if got := tr.WithCommitOutcome("u", "item", ev, func() bool { return true }); got != progressCommitIgnored {
-		t.Fatalf("a closed attempt still accepted a stop write: outcome=%v", got)
+	if got := tr.WithCommitOutcome("u", "item", ev, func() bool { return true }); got != progressCommitFinalAbandoned {
+		t.Fatalf("the closed attempt lost its terminal write failure: outcome=%v", got)
 	}
 }
 
@@ -146,6 +148,13 @@ func TestProgressOwnerAliasFamilyThroughHandlers(t *testing.T) {
 	f.progress(t, f.itemX, first, 900)
 	if got := f.storedPosition(t, f.itemX); got != before {
 		t.Fatalf("old session wrote after a newer start on its verified alias: %d -> %d", before, got)
+	}
+	f.stopped(t, f.itemY, second, 95000)
+	for _, id := range []string{f.itemX, f.itemY} {
+		row, err := f.app.WatchStore.GetProgress(f.userID, id)
+		if err != nil || row == nil || !row.Played {
+			t.Fatalf("completion missing on alias %s: row=%v err=%v", id, row, err)
+		}
 	}
 }
 

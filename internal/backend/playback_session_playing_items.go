@@ -102,7 +102,7 @@ func (a *App) handleStrictUserPlayingItem(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if !start {
-		release, ok := a.beginStrictPlaybackCleanup(w, r, binding)
+		release, ok := a.beginStrictPlaybackCleanup(w, r, binding, nil)
 		if !ok {
 			return
 		}

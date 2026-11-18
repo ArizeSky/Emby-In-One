@@ -582,12 +582,24 @@ func seriesClustersCompatible(left, right []*seriesIdentityMember) bool {
 	}
 	for _, leftMember := range left {
 		for _, rightMember := range right {
-			if _, conflict := providerIdentityMatch(leftMember.facts, rightMember.facts); conflict {
+			if seriesProviderConflict(leftMember.facts, rightMember.facts) {
 				return false
 			}
 		}
 	}
 	return true
+}
+
+// Each new link needs a shared provider or the existing name/year fallback.
+// Within a proven family, disjoint provider namespaces do not contradict one
+// another. Different values for the same provider do.
+func seriesProviderConflict(left, right dedupFacts) bool {
+	for provider, id := range left.providers {
+		if other, ok := right.providers[provider]; ok && other != id {
+			return true
+		}
+	}
+	return false
 }
 
 // registerSeriesFamilies links every confirmed family in the caller's single
@@ -618,14 +630,9 @@ func (r *seriesIdentityResolver) registerSeriesFamilies(clusters [][]*seriesIden
 	}
 }
 
-// discoverSeriesCopies searches every allowed server that is not part of a
-// known family for copies of that family (design §3.2.6). The known copy count
-// never decides completeness: two known copies do not prove a third server
-// holds none (review R6). Each conclusive peer search is stored as scoped
-// evidence, so a later request - and the unplayed count - can reuse the proof
-// without repeating the query. A candidate is only accepted after
-// movieSeriesMatch confirms it, so "any provider id is equal" is a discovery
-// hint and never an identity decision.
+// discoverSeriesCopies looks for provider matches on the remaining allowed peers.
+// When the family grows, its provider terms and the scope of negative evidence
+// change together. The next pass uses that expanded scope.
 func (r *seriesIdentityResolver) discoverSeriesCopies(targets []*seriesIdentityMember) {
 	if len(targets) == 0 || r.batch == nil {
 		return
@@ -636,117 +643,100 @@ func (r *seriesIdentityResolver) discoverSeriesCopies(targets []*seriesIdentityM
 		}
 		return targets[i].key.originalID < targets[j].key.originalID
 	})
-	if len(targets) > seriesIdentityDiscoverySeriesLimit {
-		targets = targets[:seriesIdentityDiscoverySeriesLimit]
-		r.truncated = true
-		r.discoveryIncomplete = true
-	}
-	handledFamilies := map[string]struct{}{}
-	attempts := 0
-	stopped := false
+	handled := map[string]bool{}
+	attempts, started := 0, 0
 	for _, target := range targets {
-		if stopped {
-			r.discoveryIncomplete = true
-			continue
-		}
-		family, familyServers := r.discoveryFamily(target)
-		if len(family) == 0 {
-			r.discoveryIncomplete = true
-			continue
-		}
-		familyDigest := seriesDiscoveryFamilyDigest(family)
-		if _, handled := handledFamilies[familyDigest]; handled {
-			// The same family scope was already covered by one search above.
-			continue
-		}
-		handledFamilies[familyDigest] = struct{}{}
-		peers := r.discoveryPeers(familyServers)
-		if len(peers) == 0 {
-			// Every allowed server already holds the family, so no other server
-			// can hide a copy from this request's authorization scope.
-			continue
-		}
-		familyFacts, familyFactsComplete := r.discoveryFamilyFacts(target, family)
-		if !familyFactsComplete {
-			r.discoveryIncomplete = true
-		}
-		terms := discoveryProviderTerms(familyFacts)
-		if len(terms) == 0 {
-			// Nothing exact to search with: the design only allows discovery by
-			// provider ids for now, and a title alone is not evidence.
-			r.noProviders = true
-			r.discoveryIncomplete = true
-			r.storeIncompleteDiscoveryEvidence(familyDigest, peers, seriesResolutionReasonNoProviders)
-			continue
-		}
-		pending := make([]*UpstreamClient, 0, len(peers))
-		for _, peer := range peers {
-			evidence, found := r.discoveryEvidence(familyDigest, peer)
-			switch {
-			case found && evidence.Complete && !evidence.HasCopy:
-				// A scoped negative conclusion proves this server holds no copy;
-				// no need to ask again inside its TTL.
-				continue
-			case found && !evidence.Complete:
-				// Keep the bounded reason of the failed attempt and suppress the
-				// immediate retry; it is never a completeness proof.
-				r.noteDiscoveryIncomplete(evidence.Reason)
+		newSearch := true
+		for {
+			family, servers := r.discoveryFamily(target)
+			digest := seriesDiscoveryFamilyDigest(family)
+			if handled[digest] {
+				break
 			}
+			if newSearch {
+				if started == seriesIdentityDiscoverySeriesLimit {
+					r.noteDiscoveryIncomplete(seriesResolutionReasonTruncated)
+					return
+				}
+				started++
+				newSearch = false
+			}
+			handled[digest] = true
+			if !r.discoverSeriesFamily(target, family, digest, r.discoveryPeers(servers), &attempts) {
+				break
+			}
+		}
+	}
+}
+
+// discoverSeriesFamily runs one pass for a fixed scope and returns true when
+// a newly linked copy requires a pass with the expanded family.
+func (r *seriesIdentityResolver) discoverSeriesFamily(target *seriesIdentityMember, family []seriesDiscoveryFamilyMember, digest string, peers []*UpstreamClient, attempts *int) bool {
+	if len(peers) == 0 {
+		return false
+	}
+	var pending []*UpstreamClient
+	for _, peer := range peers {
+		evidence, found := r.discoveryEvidence(digest, peer)
+		if found && !evidence.Complete {
+			r.noteDiscoveryIncomplete(evidence.Reason)
+			continue
+		}
+		if !found || evidence.HasCopy {
 			pending = append(pending, peer)
 		}
-		if len(pending) == 0 {
+	}
+	if len(pending) == 0 {
+		return false
+	}
+	facts, complete := r.discoveryFamilyFacts(target, family)
+	if !complete {
+		r.discoveryIncomplete = true
+	}
+	terms := discoveryProviderTerms(facts)
+	if len(terms) == 0 {
+		r.noteDiscoveryIncomplete(seriesResolutionReasonNoProviders)
+		r.storeIncompleteDiscoveryEvidence(digest, pending, seriesResolutionReasonNoProviders)
+		return false
+	}
+	query := discoveryProviderQuery(terms)
+	for i, peer := range pending {
+		if *attempts >= seriesIdentityDiscoveryAttemptLimit {
+			r.noteDiscoveryIncomplete(seriesResolutionReasonTruncated)
+			r.storeIncompleteDiscoveryEvidence(digest, pending[i:], seriesResolutionReasonTruncated)
+			return false
+		}
+		if !r.budget.tryAcquire() {
+			r.noteDiscoveryIncomplete(seriesResolutionReasonBudget)
+			r.storeIncompleteDiscoveryEvidence(digest, pending[i:], seriesResolutionReasonBudget)
+			return false
+		}
+		(*attempts)++
+		payload, err := peer.RequestJSON(r.ctx, r.reqCtx, r.app.Identity, http.MethodGet, "/Users/"+peer.clientUserID()+"/Items", query, nil)
+		if err != nil {
+			r.noteDiscoveryIncomplete(seriesResolutionReasonUpstream)
+			r.storeIncompleteDiscoveryEvidence(digest, []*UpstreamClient{peer}, seriesResolutionReasonUpstream)
 			continue
 		}
-		query := discoveryProviderQuery(terms)
-		for _, peer := range pending {
-			if attempts >= seriesIdentityDiscoveryAttemptLimit {
-				r.truncated = true
-				r.discoveryIncomplete = true
-				r.storeIncompleteDiscoveryEvidence(familyDigest, []*UpstreamClient{peer}, seriesResolutionReasonTruncated)
-				stopped = true
-				break
+		copyID, conclusive := r.registerDiscoveredCopies(target, peer, payload, facts)
+		if !conclusive {
+			r.noteDiscoveryIncomplete(seriesResolutionReasonTruncated)
+			r.storeIncompleteDiscoveryEvidence(digest, []*UpstreamClient{peer}, seriesResolutionReasonTruncated)
+			continue
+		}
+		evidence := seriesDiscoveryEvidence{Complete: complete, HasCopy: copyID != "", CopyOriginalID: copyID, Reason: seriesDiscoveryReasonOK}
+		if !complete {
+			evidence.Reason = r.reason()
+			if evidence.Reason == seriesResolutionReasonOK {
+				evidence.Reason = seriesResolutionReasonUpstream
 			}
-			if !r.budget.tryAcquire() {
-				r.budgetExhausted = true
-				r.discoveryIncomplete = true
-				r.storeIncompleteDiscoveryEvidence(familyDigest, []*UpstreamClient{peer}, seriesResolutionReasonBudget)
-				stopped = true
-				break
-			}
-			attempts++
-			payload, err := peer.RequestJSON(r.ctx, r.reqCtx, r.app.Identity, http.MethodGet, "/Users/"+peer.clientUserID()+"/Items", query, nil)
-			if err != nil {
-				r.upstreamFailed = true
-				r.discoveryIncomplete = true
-				r.storeIncompleteDiscoveryEvidence(familyDigest, []*UpstreamClient{peer}, seriesResolutionReasonUpstream)
-				continue
-			}
-			copyID, conclusive := r.registerDiscoveredCopies(target, peer, payload)
-			if !conclusive {
-				r.truncated = true
-				r.discoveryIncomplete = true
-				r.storeIncompleteDiscoveryEvidence(familyDigest, []*UpstreamClient{peer}, seriesResolutionReasonTruncated)
-				continue
-			}
-			evidence := seriesDiscoveryEvidence{
-				Complete: familyFactsComplete,
-				HasCopy:  copyID != "",
-				Reason:   seriesDiscoveryReasonOK,
-			}
-			if copyID != "" {
-				evidence.CopyOriginalID = copyID
-			}
-			if !familyFactsComplete {
-				// The peer answered conclusively, but the provider ids used for
-				// the query did not cover the whole family: not a proof.
-				evidence.Reason = r.reason()
-				if evidence.Reason == seriesResolutionReasonOK {
-					evidence.Reason = seriesResolutionReasonUpstream
-				}
-			}
-			r.storeDiscoveryEvidence(familyDigest, peer, evidence)
+		}
+		r.storeDiscoveryEvidence(digest, peer, evidence)
+		if copyID != "" {
+			return true
 		}
 	}
+	return false
 }
 
 func discoveryProviderQuery(terms []string) url.Values {
@@ -763,85 +753,58 @@ func discoveryProviderQuery(terms []string) url.Values {
 // and reports the confirmed copy (empty when the page proves none) together with
 // whether the page was conclusive. A full page or an envelope that still owes
 // rows is a truncated view, not proof that no further copy exists.
-func (r *seriesIdentityResolver) registerDiscoveredCopies(target *seriesIdentityMember, peer *UpstreamClient, payload any) (string, bool) {
-	items := asItems(payload)
-	conclusive := true
-	if block, ok := payload.(map[string]any); ok {
-		if _, has := block["Items"]; !has {
-			if _, hasLower := block["items"]; !hasLower {
-				// A non-exact result set cannot prove absence of copies.
-				conclusive = false
-			}
-		}
+func (r *seriesIdentityResolver) registerDiscoveredCopies(target *seriesIdentityMember, peer *UpstreamClient, payload any, familyFacts []dedupFacts) (string, bool) {
+	block, ok := payload.(map[string]any)
+	if !ok {
+		return "", false
 	}
-	if len(items) >= seriesIdentityDiscoveryPageSize {
+	raw, ok := block["Items"].([]any)
+	if !ok {
+		raw, ok = block["items"].([]any)
+	}
+	if !ok {
+		return "", false
+	}
+	items := asItems(raw)
+	conclusive := len(raw) == len(items) && len(items) < seriesIdentityDiscoveryPageSize
+	if total, hasTotal := totalRecordCount(payload); hasTotal && total != len(items) {
 		conclusive = false
 	}
-	if total, hasTotal := totalRecordCount(payload); hasTotal && total > len(items) {
-		conclusive = false
-	}
-	if !conclusive {
-		r.truncated = true
-	}
+
 	copyID := ""
-	for _, candidate := range items {
-		if id := r.registerDiscoveredCopy(target, peer, candidate); id != "" && copyID == "" {
-			copyID = id
+	var copyFacts dedupFacts
+	for _, item := range items {
+		id := strings.TrimSpace(itemText(item, "Id"))
+		facts := dedupFactsOf(item)
+		if id == "" || facts.typ != "Series" || len(facts.providers) == 0 {
+			conclusive = false
+			continue
 		}
-	}
-	return copyID, conclusive
-}
-
-// registerDiscoveredCopy links one confirmed copy and returns its physical ID,
-// or an empty string when the row is not a copy of this family. A row that was
-// already linked still counts as a confirmed copy.
-func (r *seriesIdentityResolver) registerDiscoveredCopy(target *seriesIdentityMember, peer *UpstreamClient, candidate map[string]any) string {
-	id, _ := candidate["Id"].(string)
-	id = strings.TrimSpace(id)
-	if id == "" {
-		return ""
-	}
-	if typ, _ := candidate["Type"].(string); typ != "Series" {
-		return ""
-	}
-	candidateFacts := dedupFactsOf(candidate)
-	if !movieSeriesMatch(target.facts, candidateFacts) {
-		return ""
-	}
-	// Re-check the whole known family instead of one representative: a new copy
-	// must not contradict strong evidence of any member (design §3.3).
-	familyFacts := r.familyFacts(target)
-	for _, known := range familyFacts {
-		if _, conflict := providerIdentityMatch(known, candidateFacts); conflict {
-			return ""
+		matched, conflict := false, false
+		for _, known := range familyFacts {
+			shared, _ := providerIdentityMatch(known, facts)
+			matched = matched || shared
+			conflict = conflict || seriesProviderConflict(known, facts)
 		}
-	}
-	for _, instance := range r.app.IDStore.PhysicalInstances(target.virtualID) {
-		if instance.ServerID == peer.ID && instance.OriginalID == id {
-			return id
+		if !matched || conflict {
+			continue
 		}
+		if copyID != "" && copyID != id {
+			// Multiple matching copies on one server have no unique attribution.
+			return "", false
+		}
+		copyID, copyFacts = id, facts
 	}
-	candidateVirtualID := r.batch.GetOrCreateVirtualID(id, peer.ID)
-	r.batch.AssociateAdditionalInstance(target.virtualID, id, peer.ID)
+	if copyID == "" || !conclusive {
+		return "", conclusive
+	}
+	candidateVirtualID := r.batch.GetOrCreateVirtualID(copyID, peer.ID)
+	r.batch.AssociateAdditionalInstance(target.virtualID, copyID, peer.ID)
 	r.batch.AssociateAdditionalInstance(candidateVirtualID, target.key.originalID, target.key.serverID)
-	r.knownFacts[seriesIdentityKey{serverID: peer.ID, originalID: id}] = candidateFacts
-	return id
-}
-
-// familyFacts returns the facts this resolution verified for the target's
-// known instances, falling back to the target itself when every member predates
-// this request.
-func (r *seriesIdentityResolver) familyFacts(target *seriesIdentityMember) []dedupFacts {
-	out := make([]dedupFacts, 0, 2)
-	for _, instance := range r.app.IDStore.PhysicalInstances(target.virtualID) {
-		if facts, ok := r.knownFacts[seriesIdentityKey{serverID: instance.ServerID, originalID: instance.OriginalID}]; ok {
-			out = append(out, facts)
-		}
-	}
-	if len(out) == 0 {
-		out = append(out, target.facts)
-	}
-	return out
+	key := seriesIdentityKey{serverID: peer.ID, originalID: copyID}
+	r.knownFacts[key] = copyFacts
+	r.app.seriesMetadata.store(seriesMetadataCacheKey(key, r.viewDigest(peer)), copyFacts, seriesMetadataCachePositive, r.now)
+	return copyID, true
 }
 
 func providerTerms(providers map[string]string) []string {
