@@ -215,6 +215,11 @@ func NewApp() (*App, error) {
 	if watchStore != nil {
 		watchStore.SetAliasResolver(idStore.AliasVirtualIDs)
 	}
+	// The progress owner decides per logical media item, not per published ID:
+	// the verified alias family is an ownership fact, so the tracker resolves it
+	// itself (under its commit lock) instead of the handlers passing one selected
+	// ID (B-1, design §5.4).
+	app.sessionEvents.family = app.progressFamily
 	// The refresh queue is App-owned: it never outlives Close and never triggers a
 	// login or a reconnect.
 	if episodeInventory != nil {

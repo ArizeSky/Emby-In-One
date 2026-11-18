@@ -112,19 +112,39 @@ func (a *App) confirmStrictPlaybackCleanup(r *http.Request, binding playbackIden
 	store.mu.Unlock()
 }
 
-func (a *App) validateStrictCleanupReplay(w http.ResponseWriter, r *http.Request, binding playbackIdentityBinding) bool {
+func (a *App) validateStrictCleanupReplay(w http.ResponseWriter, r *http.Request, binding playbackIdentityBinding) (map[string]any, bool) {
 	if playbackCleanupOperation(r) != 1 {
-		return true
+		return nil, true
 	}
 	payload, err := decodeOptionalJSON(r)
 	body, ok := asBodyMap(payload)
 	if err != nil || !ok {
 		writeStrictPlaybackError(w, strictPlaybackEventFailure(strictPlaybackKindBodyInvalid, "invalid repeated stop body", false))
-		return false
+		return nil, false
 	}
 	if _, failure := a.strictPlaybackEventFor(binding, body, playbackEventStopped); failure != nil {
 		writeStrictPlaybackError(w, failure)
+		return nil, false
+	}
+	return body, true
+}
+
+// retryPendingFinalProgress lets a repeated stop store the final position its
+// first attempt could not persist. The upstream cleanup is already confirmed on
+// this path, so nothing but the local write runs again: an attempt that committed
+// its position is closed and this is a no-op, while a failed one gets another of
+// its bounded attempts (design §5.5).
+func (a *App) retryPendingFinalProgress(w http.ResponseWriter, r *http.Request, binding playbackIdentityBinding, body map[string]any) bool {
+	if body == nil || a.sessionEvents == nil {
+		return true
+	}
+	outcome := a.recordSessionWatchProgress(r, binding.VirtualItemID, body, binding.ServerID, playbackEventStopped, strictPlaybackSlotIdentity(binding), binding.AttemptID)
+	if outcome == progressCommitWriteFailed {
+		writeProgressUncommitted(w)
 		return false
+	}
+	if outcome == progressCommitWritten {
+		a.retireStrictPlaybackBinding(binding)
 	}
 	return true
 }

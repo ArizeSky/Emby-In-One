@@ -41,10 +41,18 @@ import (
 // value, while an explicit 0 is a real position — rewind-to-start and the
 // end-of-playback reset both rely on it.
 func (a *App) recordSessionToWatchStore(r *http.Request, virtualItemID string, body map[string]any, serverID string, kind playbackEventKind, identity playbackSessionIdentity, strictAttemptID string) bool {
+	return a.recordSessionWatchProgress(r, virtualItemID, body, serverID, kind, identity, strictAttemptID) == progressCommitWritten
+}
+
+// recordSessionWatchProgress is the outcome-aware form of
+// recordSessionToWatchStore. A stop whose local write failed has to reach the
+// client as a retryable failure instead of an accepted stop, which is why the
+// ignored and failed cases are distinct (design §5.5).
+func (a *App) recordSessionWatchProgress(r *http.Request, virtualItemID string, body map[string]any, serverID string, kind playbackEventKind, identity playbackSessionIdentity, strictAttemptID string) progressCommitOutcome {
 	reqCtx := requestContextFrom(r.Context())
 	userID := playbackProgressUserID(r)
 	if reqCtx == nil || userID == "" {
-		return false
+		return progressCommitIgnored
 	}
 	ownerEvent := progressOwnerEvent{Kind: kind, Identity: identity, StrictAttemptID: strictAttemptID}
 	if a.WatchStore == nil || virtualItemID == "" || reqCtx.ProxyUser.Role == "admin" {
@@ -53,7 +61,7 @@ func (a *App) recordSessionToWatchStore(r *http.Request, virtualItemID string, b
 		// That keeps the upstream-activity gate's superseded-session decision, which
 		// must not depend on whether this deployment persists a watch store.
 		a.commitSessionProgress(userID, virtualItemID, ownerEvent, nil)
-		return false
+		return progressCommitIgnored
 	}
 
 	// Read the existing record first: it is the metadata window for enrichment
@@ -97,7 +105,7 @@ func (a *App) recordSessionToWatchStore(r *http.Request, virtualItemID string, b
 		update.enrichment = scratch
 	}
 
-	return a.commitSessionProgress(userID, virtualItemID, ownerEvent, func() bool {
+	return a.commitSessionProgressOutcome(userID, virtualItemID, ownerEvent, func() bool {
 		return a.applyPreparedWatchProgress(update)
 	})
 }
@@ -259,13 +267,30 @@ func (a *App) abortSessionStart(admission progressAdmission) {
 // succeeded. When the tracker is absent (a minimal App) the write keeps the
 // historical receive-order behaviour.
 func (a *App) commitSessionProgress(userID, itemID string, ev progressOwnerEvent, write func() bool) bool {
+	return a.commitSessionProgressOutcome(userID, itemID, ev, write) == progressCommitWritten
+}
+
+// commitSessionProgressOutcome is the outcome-aware form of
+// commitSessionProgress. It reports whether the event owned the item's progress
+// and whether the store write succeeded, and reports the tracker's own refusals
+// (capacity) and drops (bounded final-position retry) on the way.
+func (a *App) commitSessionProgressOutcome(userID, itemID string, ev progressOwnerEvent, write func() bool) progressCommitOutcome {
 	if a == nil || a.sessionEvents == nil || userID == "" || itemID == "" {
-		return runProgressWrite(write)
+		if runProgressWrite(write) {
+			return progressCommitWritten
+		}
+		return progressCommitWriteFailed
 	}
 	refused := a.sessionEvents.capacityRefusals()
-	committed := a.sessionEvents.WithCommit(userID, itemID, ev, write)
-	if a.Logger != nil && a.sessionEvents.capacityRefusals() != refused {
-		a.Logger.Debugf("progress-owner-capacity: no free progress-owner slot for item %s", itemID)
+	abandoned := a.sessionEvents.finalWriteAbandons()
+	outcome := a.sessionEvents.WithCommitOutcome(userID, itemID, ev, write)
+	if a.Logger != nil {
+		if a.sessionEvents.capacityRefusals() != refused {
+			a.Logger.Debugf("progress-owner-capacity: no free progress-owner slot for item %s", itemID)
+		}
+		if a.sessionEvents.finalWriteAbandons() != abandoned {
+			a.Logger.Warnf("progress-final-abandoned: the final position of item %s was not stored after %d attempts", itemID, maxFinalWriteAttempts)
+		}
 	}
-	return committed
+	return outcome
 }

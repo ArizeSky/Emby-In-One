@@ -336,17 +336,32 @@ func (a *App) applySessionEvent(r *http.Request, serverID, virtualItemID string,
 // to the heartbeat timeout instead of deleting it blindly. The two decisions are
 // independent: the slot release keeps its conservative rules, and the local
 // progress belongs to whoever owns that item (design §5.3).
-func (a *App) finishStoppedSession(r *http.Request, virtualItemID, serverID string, body map[string]any, identity playbackSessionIdentity, strictAttemptID string, recordProgress bool) playbackSessionVerdict {
+func (a *App) finishStoppedSession(r *http.Request, virtualItemID, serverID string, body map[string]any, identity playbackSessionIdentity, strictAttemptID string, recordProgress bool) (playbackSessionVerdict, progressCommitOutcome) {
 	verdict := a.applySessionEvent(r, serverID, virtualItemID, identity, playbackEventStopped)
+	outcome := progressCommitIgnored
 	if recordProgress {
-		if a.recordSessionToWatchStore(r, virtualItemID, body, serverID, playbackEventStopped, identity, strictAttemptID) {
+		outcome = a.recordSessionWatchProgress(r, virtualItemID, body, serverID, playbackEventStopped, identity, strictAttemptID)
+		if outcome == progressCommitWritten {
 			verdict.LocalProgress = true
 		}
 	}
 	if verdict.Tracked && !verdict.Release && a.Logger != nil {
 		a.Logger.Debugf("Stopped event for %s did not own the playback slot on server %s; slot kept until heartbeat expiry", virtualItemID, serverID)
 	}
-	return verdict
+	return verdict, outcome
+}
+
+// writeLocalProgressFailure reports a stop whose local final position could not
+// be stored. The playback itself ended and the concurrency unit is released
+// independently; only the local persistence is retryable, so the answer is a
+// retryable 502 instead of a 204 that pretends the position was saved (design
+// §5.5).
+func writeLocalProgressFailure(w http.ResponseWriter) {
+	writeJSON(w, http.StatusBadGateway, map[string]any{
+		"message":   "the final playback position could not be stored; retry the stop",
+		"kind":      "watch-progress-write-failed",
+		"retryable": true,
+	})
 }
 
 func (a *App) handleSessionPlaying(w http.ResponseWriter, r *http.Request) {
@@ -558,8 +573,12 @@ func (a *App) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Request
 	} else {
 		confirmed = true
 	}
-	verdict := a.finishStoppedSession(r, virtualItemID, serverID, body, identity, "", true)
+	verdict, outcome := a.finishStoppedSession(r, virtualItemID, serverID, body, identity, "", true)
 	a.recordUpstreamActivityEvent(r, activityEvent, serverID, virtualItemID, body, playbackEventStopped, confirmed, verdict)
+	if outcome == progressCommitWriteFailed {
+		writeLocalProgressFailure(w)
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -707,8 +726,10 @@ func (a *App) handleUserItemUserData(w http.ResponseWriter, r *http.Request) {
 	// (server_index = 0) even for an item that was never watched.
 	if a.WatchStore != nil {
 		if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role != "admin" && playedValue != nil {
-			if err := a.WatchStore.MarkPlayed(reqCtx.ProxyUser.UserID, virtualItemID, *playedValue); err != nil && a.Logger != nil {
-				a.Logger.Warnf("WatchStore MarkPlayed error: %s", redactURLInError(err))
+			// A Series/Season decision applies to the visible episodes, not only to
+			// the container row the overlay never reads (design §6.5).
+			if !a.applyContainerPlayed(w, r, reqCtx, reqCtx.ProxyUser.UserID, virtualItemID, *playedValue) {
+				return
 			}
 		}
 	}

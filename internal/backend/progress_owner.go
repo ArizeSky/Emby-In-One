@@ -42,6 +42,12 @@ const (
 	// the bound covers both.
 	maxProgressOwnerAttempts = 1024
 
+	// maxFinalWriteAttempts bounds how often one stop may retry its final
+	// position after the store refused the write (design §5.5). The item's
+	// ownership stays with the attempt between those attempts, so the bound is
+	// also the longest a failed final position can block a newer start's claim.
+	maxFinalWriteAttempts = 8
+
 	// progressOwnerIdleTTL expires an attempt whose last accepted event is
 	// older than this. A closed attempt freezes LastSeen when it stops, so its
 	// tombstone lives exactly this long and a later Progress never extends it.
@@ -91,12 +97,25 @@ func (s progressAttemptState) String() string {
 }
 
 // progressItemKey is the unit of local progress ownership: one local user and
-// one logical item. Alias-family merging is a later correction (C-1); until it
-// lands, the virtual item ID the event carries is the key.
+// one logical item. ItemID is the canonical representative of the item's
+// verified alias family (progressFamily), never the raw ID an event carried:
+// two published IDs the ID store proved to be the same media item must share one
+// ownership record, otherwise each of them can be taken over independently and
+// the older playback overwrites the newer one on its own alias (design §5.4).
 type progressItemKey struct {
 	UserID string
 	ItemID string
 }
+
+// progressFamilyFunc resolves the verified alias family of one item ID: the
+// canonical representative first, then every other published ID that is the same
+// logical item. It is nil for a tracker without an ID store (unit tests and a
+// minimal App), which keeps the plain per-ID behaviour.
+//
+// It is called under the tracker's commit lock on purpose: the family is an
+// ownership fact, so a merge that happens while an event is being committed must
+// not slip between the ownership check and the store write.
+type progressFamilyFunc func(itemID string) []string
 
 // progressAttemptID identifies one tracked attempt.
 type progressAttemptID uint64
@@ -121,6 +140,16 @@ type progressAttempt struct {
 	// Stopped records that this attempt already committed its final position.
 	// A failed write never sets it (design §5.5).
 	Stopped bool
+	// FinalPending records that the stop of this attempt owned the item but its
+	// store write failed, so the final position still owes a commit. The attempt
+	// stays open and the same stop may write it again; FinalFailures bounds that
+	// retry (design §5.5).
+	FinalPending bool
+	// FinalFailures counts the failed final-position writes of this attempt. When
+	// it reaches maxFinalWriteAttempts the attempt is closed anyway: the retry is
+	// bounded, and a store that keeps failing must not keep the item's ownership
+	// open forever.
+	FinalFailures int
 }
 
 func (a *progressAttempt) identified() bool {
@@ -183,7 +212,13 @@ type progressOwnerTracker struct {
 	// caller reports it as progress-owner-capacity; no protected owner is ever
 	// evicted to make room (design §5.4).
 	refused uint64
-	now     func() time.Time
+	// abandonedFinal counts final positions dropped because the bounded retry
+	// was exhausted. The caller reports it like a capacity refusal.
+	abandonedFinal uint64
+	now            func() time.Time
+	// family resolves the logical alias family of an item. nil keeps the plain
+	// per-ID ownership (see progressFamilyFunc).
+	family progressFamilyFunc
 }
 
 // sessionEventTracker is the historical name of the App field that holds the
@@ -244,6 +279,79 @@ func (t *progressOwnerTracker) ensureItemLocked(key progressItemKey) *progressIt
 	return item
 }
 
+// itemForLocked resolves the ownership key of one (user, item) and folds the
+// record of every alias-family member into that key. A family that grew after
+// two independent records were created therefore ends up with exactly one
+// record: the newer confirmed start owns it and the older attempt is
+// superseded, which is what makes a playback that started on one published ID
+// unable to overwrite a newer playback of the same media item on another.
+func (t *progressOwnerTracker) itemForLocked(userID, itemID string) (progressItemKey, *progressItemState) {
+	plain := progressItemKey{UserID: userID, ItemID: itemID}
+	if t.family == nil || itemID == "" {
+		return plain, t.items[plain]
+	}
+	family := t.family(itemID)
+	if len(family) == 0 || family[0] == "" || family[0] == itemID && len(family) == 1 {
+		return plain, t.items[plain]
+	}
+	key := progressItemKey{UserID: userID, ItemID: family[0]}
+	target := t.items[key]
+	for _, member := range family {
+		if member == "" || member == key.ItemID {
+			continue
+		}
+		source := progressItemKey{UserID: userID, ItemID: member}
+		if t.items[source] == nil {
+			continue
+		}
+		if target == nil {
+			target = &progressItemState{Attempts: map[progressAttemptID]*progressAttempt{}}
+			t.items[key] = target
+		}
+		t.absorbItemLocked(key, target, source)
+	}
+	return key, t.items[key]
+}
+
+// absorbItemLocked folds one alias member's ownership record into the family's
+// record. Attempts keep the admission and start order they were given; the newer
+// confirmed start becomes the owner of the merged item and the older one is
+// superseded, so neither can write over the other afterwards.
+func (t *progressOwnerTracker) absorbItemLocked(key progressItemKey, target *progressItemState, source progressItemKey) {
+	src := t.items[source]
+	if src == nil || src == target {
+		return
+	}
+	delete(t.items, source)
+	for id, att := range src.Attempts {
+		att.Item = key
+		target.Attempts[id] = att
+	}
+	if src.OwnerStartSeq > target.OwnerStartSeq {
+		target.OwnerStartSeq = src.OwnerStartSeq
+	}
+	candidates := make([]*progressAttempt, 0, 2)
+	if att := t.attempts[target.OwnerAttempt]; att != nil {
+		candidates = append(candidates, att)
+	}
+	if att := t.attempts[src.OwnerAttempt]; att != nil {
+		candidates = append(candidates, att)
+	}
+	best := newestProgressAttempt(candidates)
+	if best == nil {
+		return
+	}
+	for _, att := range candidates {
+		if att != best && att.State == progressAttemptStarted && attemptNewer(best, att) {
+			att.State = progressAttemptSuperseded
+		}
+	}
+	target.OwnerAttempt = best.ID
+	if best.StartSeq > target.OwnerStartSeq {
+		target.OwnerStartSeq = best.StartSeq
+	}
+}
+
 func (t *progressOwnerTracker) nextSeqLocked() uint64 {
 	t.nextSeq++
 	return t.nextSeq
@@ -289,6 +397,17 @@ func (t *progressOwnerTracker) setOwnerLocked(item *progressItemState, att *prog
 	if att.StartSeq > item.OwnerStartSeq {
 		item.OwnerStartSeq = att.StartSeq
 	}
+}
+
+// finalWriteAbandons reports how many final positions were dropped because the
+// bounded retry was exhausted.
+func (t *progressOwnerTracker) finalWriteAbandons() uint64 {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.abandonedFinal
 }
 
 func (t *progressOwnerTracker) capacityRefusals() uint64 {
@@ -406,19 +525,17 @@ func (t *progressOwnerTracker) AdmitStart(userID, itemID string, identity playba
 	now := t.nowLocked()
 	t.evictLocked(now)
 
-	key := progressItemKey{UserID: userID, ItemID: itemID}
-	if item := t.items[key]; item != nil {
-		if att := t.matchingStartAttemptLocked(item, identity, strictAttemptID); att != nil {
-			if att.acceptsStop() {
-				// Duplicate start of a live attempt: reuse it and its admission
-				// order.
-				att.LastSeen = now
-				return progressAdmission{item: key, attempt: att.ID, seq: att.AdmissionSeq, registered: att.AdmissionSeq != 0}
-			}
-			// The identity belongs to an attempt that already stopped or was
-			// superseded: a repeated start must not resurrect it.
-			return progressAdmission{item: key, attempt: att.ID}
+	key, item := t.itemForLocked(userID, itemID)
+	if att := t.matchingStartAttemptLocked(item, identity, strictAttemptID); att != nil {
+		if att.acceptsStop() {
+			// Duplicate start of a live attempt: reuse it and its admission
+			// order.
+			att.LastSeen = now
+			return progressAdmission{item: key, attempt: att.ID, seq: att.AdmissionSeq, registered: att.AdmissionSeq != 0}
 		}
+		// The identity belongs to an attempt that already stopped or was
+		// superseded: a repeated start must not resurrect it.
+		return progressAdmission{item: key, attempt: att.ID}
 	}
 	if len(t.attempts) >= maxProgressOwnerAttempts {
 		t.refused++
@@ -495,9 +612,17 @@ func (t *progressOwnerTracker) ConfirmStart(admission progressAdmission) {
 	if att.LastSeen.Before(now) {
 		att.LastSeen = now
 	}
-	item := t.items[att.Item]
+	// The alias family may have grown since admission. Canonicalizing here (under
+	// the same lock as the ownership decision) means a merge cannot leave this
+	// attempt on an abandoned key where its start order is invisible to the
+	// family's newer owner.
+	key, item := t.itemForLocked(att.Item.UserID, att.Item.ItemID)
 	if item == nil {
 		return
+	}
+	if _, ok := item.Attempts[att.ID]; !ok {
+		att.Item = key
+		item.Attempts[att.ID] = att
 	}
 	if att.StartSeq > item.OwnerStartSeq {
 		t.setOwnerLocked(item, att)
@@ -535,11 +660,16 @@ func (ev progressOwnerEvent) identified() bool {
 	return ev.StrictAttemptID != "" || !ev.Identity.empty()
 }
 
-// resolveAttemptLocked maps an event to the attempt it describes. The current
-// owner wins when it matches, so an event that is compatible with both the live
-// playback and an older attempt is attributed to the live one; otherwise an
-// exact identity match wins over a weak one, and a weak match is accepted only
-// when it is unique.
+// resolveAttemptLocked maps an event to the attempt it describes. An exact
+// identity match wins; a weak match (one identity field missing on either side)
+// is accepted only when it is unique among every attempt the item still
+// remembers.
+//
+// The current owner does not break that tie. Two compatible attempts are exactly
+// the same-device replay case, where the older playback's late event carries only
+// the shared SessionId; preferring the owner would attribute that event to the
+// new PlaySessionId and let it close or overwrite the live playback (design
+// §5.4).
 func (t *progressOwnerTracker) resolveAttemptLocked(item *progressItemState, ev progressOwnerEvent) *progressAttempt {
 	if item == nil {
 		return nil
@@ -555,19 +685,12 @@ func (t *progressOwnerTracker) resolveAttemptLocked(item *progressItemState, ev 
 	if ev.Identity.empty() {
 		return nil
 	}
-	owner := t.ownerAttemptLocked(item)
 	var same, weak []*progressAttempt
 	for _, att := range item.Attempts {
 		switch matchProgressIdentity(att.Identity, ev.Identity) {
 		case progressIdentitySame:
-			if att == owner {
-				return owner
-			}
 			same = append(same, att)
 		case progressIdentityWeak:
-			if att == owner {
-				return owner
-			}
 			weak = append(weak, att)
 		}
 	}
@@ -578,6 +701,26 @@ func (t *progressOwnerTracker) resolveAttemptLocked(item *progressItemState, ev 
 		return weak[0]
 	}
 	return nil
+}
+
+// stopMayWriteLocked reports whether a matched attempt may still commit the
+// item's final position. Closing the attempt (its playback ended) and writing the
+// position are two different facts: an attempt that lost the item to a newer
+// start — the start admitted first but confirmed last, or a family member whose
+// sibling started later — ended, but the position it carries is stale (design
+// §5.3).
+//
+// A live owner always may. Without a live owner, an attempt that carries the
+// newest confirmed start order may: its stop is then the only remaining evidence
+// of the final position.
+func (t *progressOwnerTracker) stopMayWriteLocked(item *progressItemState, att *progressAttempt) bool {
+	if item == nil || att == nil || !att.acceptsStop() {
+		return false
+	}
+	if item.OwnerAttempt == att.ID {
+		return true
+	}
+	return item.OwnerAttempt == 0 && att.StartSeq != 0 && att.StartSeq >= item.OwnerStartSeq
 }
 
 // commitWriteLocked runs the store write and, only when it succeeded, records
@@ -617,18 +760,45 @@ func runProgressWrite(write func() bool) bool {
 	return write()
 }
 
-// WithCommit runs one local progress commit for (userID, itemID) under the
-// tracker's single commit lock: the ownership check, the WatchStore write and
-// the LastSeen/tombstone bookkeeping cannot interleave with another event of
-// the same item (design §5.5). write must only touch the WatchStore — no HTTP,
+// progressCommitOutcome is what one local progress commit did. The three cases
+// are deliberately distinct: a stale event must stay a silent no-op, while a
+// store failure of an event that does own the item has to reach the client as a
+// retryable error instead of looking like an accepted stop (design §5.5).
+type progressCommitOutcome int
+
+const (
+	// progressCommitIgnored means the event did not own the item's local
+	// progress: it is stale, superseded, or not confirmed yet. Nothing was
+	// written and nothing will be.
+	progressCommitIgnored progressCommitOutcome = iota
+	// progressCommitWritten means the event owned the item and the store write
+	// succeeded, or there was nothing to write.
+	progressCommitWritten
+	// progressCommitWriteFailed means the event still owns the item but the
+	// store refused the write. The final position stays retryable.
+	progressCommitWriteFailed
+)
+
+// WithCommit is the boolean form of WithCommitOutcome: it reports whether the
+// event owned the item's progress and its write succeeded.
+func (t *progressOwnerTracker) WithCommit(userID, itemID string, ev progressOwnerEvent, write func() bool) bool {
+	return t.WithCommitOutcome(userID, itemID, ev, write) == progressCommitWritten
+}
+
+// WithCommitOutcome runs one local progress commit for (userID, itemID) under
+// the tracker's single commit lock: the ownership check, the WatchStore write and
+// the LastSeen/tombstone bookkeeping cannot interleave with another event of the
+// same item (design §5.5). write must only touch the WatchStore — no HTTP,
 // metadata or image work runs inside the lock.
 //
-// It returns true when the event owned the item's progress and the write
-// succeeded (or there was nothing to write). A nil write evaluates the decision
-// and advances the attempt lifecycle without touching the store.
-func (t *progressOwnerTracker) WithCommit(userID, itemID string, ev progressOwnerEvent, write func() bool) bool {
+// A nil write evaluates the decision and advances the attempt lifecycle without
+// touching the store.
+func (t *progressOwnerTracker) WithCommitOutcome(userID, itemID string, ev progressOwnerEvent, write func() bool) progressCommitOutcome {
 	if t == nil || userID == "" || itemID == "" {
-		return runProgressWrite(write)
+		if runProgressWrite(write) {
+			return progressCommitWritten
+		}
+		return progressCommitWriteFailed
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -636,16 +806,18 @@ func (t *progressOwnerTracker) WithCommit(userID, itemID string, ev progressOwne
 	now := t.nowLocked()
 	t.evictLocked(now)
 
-	key := progressItemKey{UserID: userID, ItemID: itemID}
-	item := t.items[key]
+	key, item := t.itemForLocked(userID, itemID)
 
 	if !ev.identified() {
 		// No identity at all: keep the historical receive-order behaviour while
 		// the item has no identified attempt, and never take over from one.
 		if item != nil && item.hasIdentified() {
-			return false
+			return progressCommitIgnored
 		}
-		return runProgressWrite(write)
+		if runProgressWrite(write) {
+			return progressCommitWritten
+		}
+		return progressCommitWriteFailed
 	}
 
 	att := t.resolveAttemptLocked(item, ev)
@@ -655,27 +827,27 @@ func (t *progressOwnerTracker) WithCommit(userID, itemID string, ev progressOwne
 		// that actually owns the item. A start whose confirmation lost the race
 		// to a newer start stays a start fact without touching the store.
 		if att == nil || !att.acceptsProgress() || att.StartSeq == 0 {
-			return false
+			return progressCommitIgnored
 		}
 		if item == nil || item.OwnerAttempt != att.ID {
-			return false
+			return progressCommitIgnored
 		}
-		wrote := t.commitWriteLocked(att, write)
-		if wrote {
+		if t.commitWriteLocked(att, write) {
 			att.observe(ev.Identity)
+			return progressCommitWritten
 		}
-		return wrote
+		return progressCommitWriteFailed
 
 	case playbackEventProgress:
 		if att != nil {
 			if !att.acceptsProgress() || item == nil || item.OwnerAttempt != att.ID {
-				return false
+				return progressCommitIgnored
 			}
-			wrote := t.commitWriteLocked(att, write)
-			if wrote {
+			if t.commitWriteLocked(att, write) {
 				att.observe(ev.Identity)
+				return progressCommitWritten
 			}
-			return wrote
+			return progressCommitWriteFailed
 		}
 		// Provisional recovery (design §5.4): the first authenticated progress
 		// of an item with no attempt history may establish a record, but only
@@ -683,53 +855,87 @@ func (t *progressOwnerTracker) WithCommit(userID, itemID string, ev progressOwne
 		// record cannot prove the order before the restart; it only guarantees
 		// that it is not taken over by another weak progress afterwards.
 		if item != nil && len(item.Attempts) > 0 {
-			return false
+			return progressCommitIgnored
 		}
 		if write == nil {
-			return true
+			return progressCommitWritten
 		}
 		if len(t.attempts) >= maxProgressOwnerAttempts {
 			t.refused++
-			return false
+			return progressCommitIgnored
 		}
 		provisional := t.registerAttemptLocked(key, ev.Identity, ev.StrictAttemptID, progressAttemptStarted, now)
 		item = t.ensureItemLocked(key)
 		t.setOwnerLocked(item, provisional)
-		return t.commitWriteLocked(provisional, write)
+		if t.commitWriteLocked(provisional, write) {
+			return progressCommitWritten
+		}
+		return progressCommitWriteFailed
 
 	case playbackEventStopped:
 		if att != nil {
 			if !att.acceptsStop() {
-				return false
+				return progressCommitIgnored
 			}
-			// Close the attempt before the write: no later event may extend the
-			// tombstone or move the final position, and the stop commits once.
-			att.State = progressAttemptStopping
-			wrote := t.commitStopWriteLocked(att, write)
-			att.State = progressAttemptClosed
-			att.LastSeen = now
-			return wrote
+			// The playback ended. Closing the attempt and writing its position are
+			// separate facts: an attempt that no longer owns the item closes, but
+			// its stale position must not land on the newer playback.
+			if !t.stopMayWriteLocked(item, att) {
+				att.State = progressAttemptClosed
+				att.LastSeen = now
+				return progressCommitIgnored
+			}
+			return t.commitStopLocked(att, write, now)
 		}
 		// No attempt matches this stop. It may still commit the final position
 		// once — an item the proxy never saw start, or a restart — but only
 		// while no active owner exists: a stale stop must never overwrite the
 		// position of the playback that runs now.
 		if owner := t.ownerAttemptLocked(item); owner != nil && owner.acceptsProgress() {
-			return false
+			return progressCommitIgnored
 		}
 		if len(t.attempts) >= maxProgressOwnerAttempts {
 			t.refused++
-			return false
+			return progressCommitIgnored
 		}
 		closed := t.registerAttemptLocked(key, ev.Identity, ev.StrictAttemptID, progressAttemptStopping, now)
-		wrote := t.commitStopWriteLocked(closed, write)
-		closed.State = progressAttemptClosed
-		closed.LastSeen = now
 		item = t.ensureItemLocked(key)
 		t.setOwnerLocked(item, closed)
-		return wrote
+		return t.commitStopLocked(closed, write, now)
 	}
-	return false
+	return progressCommitIgnored
+}
+
+// commitStopLocked runs the final-position write of one stopped attempt and
+// closes it only when that write succeeded.
+//
+// A failed write keeps the attempt open with FinalPending set, so the same stop
+// can commit the position again once the store recovers; the retry is bounded by
+// maxFinalWriteAttempts, after which the attempt is closed anyway and the drop is
+// counted. A stop that carries no position (the PlayingItems DELETE
+// compatibility path) has nothing to retry and closes immediately.
+func (t *progressOwnerTracker) commitStopLocked(att *progressAttempt, write func() bool, now time.Time) progressCommitOutcome {
+	att.State = progressAttemptStopping
+	if t.commitStopWriteLocked(att, write) {
+		att.State = progressAttemptClosed
+		att.FinalPending = false
+		att.LastSeen = now
+		return progressCommitWritten
+	}
+	att.FinalFailures++
+	att.FinalPending = true
+	att.LastSeen = now
+	if att.FinalFailures >= maxFinalWriteAttempts {
+		// Bounded: a store that keeps failing must not hold the item's ownership
+		// open forever. The drop is counted so the caller can report it.
+		att.State = progressAttemptClosed
+		att.FinalPending = false
+		t.abandonedFinal++
+		return progressCommitWriteFailed
+	}
+	// Still the item's owner, and the same stop may retry its position.
+	att.State = progressAttemptStarted
+	return progressCommitWriteFailed
 }
 
 // StartSession registers a legacy started playback for (user, item) without the
@@ -748,10 +954,10 @@ func (t *progressOwnerTracker) StartSession(userID, itemID, sessionID string) {
 	now := t.nowLocked()
 	t.evictLocked(now)
 
-	key := progressItemKey{UserID: userID, ItemID: itemID}
+	key, item := t.itemForLocked(userID, itemID)
 	identity := playbackSessionIdentity{SessionID: sessionID}
 	var att *progressAttempt
-	if item := t.items[key]; item != nil {
+	if item != nil {
 		att = t.matchingStartAttemptLocked(item, identity, "")
 	}
 	if att == nil {
@@ -783,7 +989,8 @@ func (t *progressOwnerTracker) AcceptEvent(userID, itemID, sessionID string) boo
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	item := t.items[progressItemKey{UserID: userID, ItemID: itemID}]
+	t.initLocked()
+	_, item := t.itemForLocked(userID, itemID)
 	if item == nil {
 		return true
 	}
