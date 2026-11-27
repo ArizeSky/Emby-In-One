@@ -2,11 +2,11 @@
 
 [README](README_EN.md) · [中文](DOCKER.md) · [Maintainer release policy (Chinese)](RELEASING.md)
 
-This guide distinguishes source features, Releases and images. **V1.4.4-rc6 is the pending candidate: its image and multi-platform digest are added here only after that Release is published. Until then the most recently verified image is rc4, and the examples below still pin the rc4 digest.** A GitHub Release does not guarantee a matching GHCR image; verify the intended version, platforms and digest before upgrading. Parental controls still require large-library, upstream-rate-limit and client-compatibility testing; see the [changelog](Update.md).
+This guide distinguishes source features, Releases and images. **V1.4.4-rc6 ships on 2026-11-27: its image and multi-platform digest are added here only after that Release's publish job completes. Until the digest is recorded, the most recently verified image is rc4, and the examples below still pin the rc4 digest.** A GitHub Release does not guarantee a matching GHCR image; verify the intended version, platforms and digest before upgrading. Parental controls still require large-library, upstream-rate-limit and client-compatibility testing; see the [changelog](Update.md).
 
 ## Managed installation and current release protection
 
-The current main branch supports `install.sh --mode source|image`; existing rc3 Release source assets do not contain the new manager. No mode still means source. Image mode requires `--image <published-tag-or-digest>`, pins the resolved digest, and never falls back to a source build. Source builds default to `dev` unless an exact trusted Git release identity is verified. For the published rc4 image (the rc6 tag becomes pullable once its Release is out), obtain the current tools and select image mode:
+The current main branch supports `install.sh --mode source|image`; existing rc3 Release source assets do not contain the new manager. No mode still means source. Image mode requires `--image <published-tag-or-digest>`, pins the resolved digest, and never falls back to a source build. Source builds default to `dev` unless an exact trusted Git release identity is verified. For the published rc4 image (the rc6 tag is pullable once its Release is out), obtain the current tools and select image mode:
 
 ```bash
 git clone https://github.com/ArizeSky/Emby-In-One.git
