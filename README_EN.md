@@ -64,6 +64,9 @@ Based on Go language, it implements a multi-server Emby aggregation proxy — me
 - **Full Control & Operations** — Built-in modern SSH CLI menu and Web admin panel; comes with persistent logs and SQLite ID mapping. SSH menu auto-detects Binary/Docker deployment mode, dispatching all operations to systemd or Docker Compose commands accordingly.
 - **Built-in Web Client** — Browse libraries, search, manage favorites and continue watching in your browser without installing a separate client. Supports seasons, multiple source versions and independent watch progress, following the regular user's permissions.
 - **Browser Playback & Subtitles** — Select media versions, audio tracks and text/ASS/PGS subtitles; supports resume, seeking, on-demand playback speeds, keyboard shortcuts, fullscreen and compatibility playback.
+- **External Playback (handoff)** — The detail page and the player menu can issue a short-lived single-file link for the selected version, to copy into a local player or to open in IINA on macOS. The link authorizes that one media file only, expires with logout or permission changes, and starting it never stops web playback.
+- **Playback Information Panel** — Expand "播放信息" inside the player to see the selected version and source node, the delivery path (original / compatibility / pending), the engine that actually loaded (native video / local MSE / local decoder), a confirmable fallback reason, container and codecs, bitrate, buffer and dual-cache applicability.
+- **Emby Client Compatibility** — Third-party clients can write played/unplayed through the standard `PlayedItems` / `PlayingItems` legacy routes, report progress and stop, and log out. Played state updates both the upstream account and the user's own local records. Clients can also read the aggregated root and `Items/Counts`; a count that cannot be proven complete answers an explicit incomplete marker instead of a lower bound.
 
 ---
 
