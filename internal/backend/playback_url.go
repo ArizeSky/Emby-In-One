@@ -36,6 +36,16 @@ import (
 // not an upstream field: the web app uses it to refuse the legacy fallback.
 const playbackDirectStreamUnavailableKey = "EioDirectStreamUnavailable"
 
+// playbackPathField is the MediaSource key that may carry an HTTP-protocol
+// upstream stream address. Like DirectStreamUrl it is rewritten to a local
+// resource URL, but it never takes part in the DirectStreamUrl fallback marker:
+// an unproven Path is simply dropped.
+const playbackPathField = "Path"
+
+// directStreamField is the MediaSource key that the legacy DirectStreamUrl
+// rewrite targets and that owns the fail-closed fallback marker.
+const directStreamField = "DirectStreamUrl"
+
 // playbackDirectStream is one MediaSource's planned DirectStreamUrl rewrite. It
 // is collected while the PlaybackInfo response is assembled and applied after
 // the whole candidate set is known, so registration is atomic.
@@ -43,6 +53,9 @@ type playbackDirectStream struct {
 	mediaSource map[string]any
 	serverID    string
 	originalID  string
+	// field is the MediaSource key the client-visible URL replaces. Empty means
+	// DirectStreamUrl; playbackPathField marks an HTTP-protocol Path mapping.
+	field string
 	// resourceURL is the validated upstream URL to register server-side. It is
 	// empty when the upstream URL cannot be mapped; the MediaSource then loses
 	// its DirectStreamUrl and is marked unavailable instead of being rebuilt.
@@ -55,6 +68,14 @@ type playbackDirectStream struct {
 	// routeRoot is the canonical upstream stream root ("Videos" or "Audio") the
 	// validated URL was served from, so the local route matches its shape.
 	routeRoot string
+}
+
+// clientField is the MediaSource key the client-visible resource URL replaces.
+func (p playbackDirectStream) clientField() string {
+	if p.field != "" {
+		return p.field
+	}
+	return directStreamField
 }
 
 // planPlaybackDirectStream validates an upstream DirectStreamUrl and prepares its
@@ -361,23 +382,27 @@ func (a *App) directStreamTimelineSession(plan playbackDirectStream, virtualItem
 }
 
 // applyPlaybackDirectStreams registers every mappable resource atomically and
-// writes the client-visible DirectStreamUrl of each planned source. A full
-// resource store fails closed with 503 and an unmappable upstream URL is
-// dropped: the old extension-only rebuild is deliberately not used, because a
-// fabricated /stream.<ext> route can select a different upstream endpoint than
-// the one the upstream actually issued.
+// writes the client-visible URL of each planned source. A full resource store
+// fails closed with 503 and an unmappable upstream URL is dropped: the old
+// extension-only rebuild is deliberately not used, because a fabricated
+// /stream.<ext> route can select a different upstream endpoint than the one the
+// upstream actually issued. Plan field selects the MediaSource key written: the
+// DirectStreamUrl rewrite keeps its fallback marker, an HTTP Path rewrite just
+// loses the field.
 func (a *App) applyPlaybackDirectStreams(w http.ResponseWriter, virtualItemID, proxyToken, timelineSession, userID string, plans []playbackDirectStream) bool {
 	if userID == "" {
 		for _, plan := range plans {
-			delete(plan.mediaSource, "DirectStreamUrl")
-			plan.mediaSource[playbackDirectStreamUnavailableKey] = true
+			dropPlaybackDirectStream(plan)
 		}
 		return true
 	}
 	for _, plan := range plans {
 		// Never trust an upstream-supplied marker: only this function decides
-		// whether the URL was rejected.
-		delete(plan.mediaSource, playbackDirectStreamUnavailableKey)
+		// whether the URL was rejected. A Path plan is not a media fallback and
+		// must not influence the marker.
+		if plan.clientField() == directStreamField {
+			delete(plan.mediaSource, playbackDirectStreamUnavailableKey)
+		}
 	}
 	entries := make([]streamResourceEntry, 0, len(plans))
 	order := make([]int, 0, len(plans))
@@ -414,13 +439,23 @@ func (a *App) applyPlaybackDirectStreams(w http.ResponseWriter, virtualItemID, p
 	}
 	for i, plan := range plans {
 		if id, ok := handles[i]; ok {
-			plan.mediaSource["DirectStreamUrl"] = streamResourceClientURL(plan.routeRoot, virtualItemID, id, plan.container, proxyToken)
+			plan.mediaSource[plan.clientField()] = streamResourceClientURL(plan.routeRoot, virtualItemID, id, plan.container, proxyToken)
 			continue
 		}
-		delete(plan.mediaSource, "DirectStreamUrl")
-		plan.mediaSource[playbackDirectStreamUnavailableKey] = true
+		dropPlaybackDirectStream(plan)
 	}
 	return true
+}
+
+// dropPlaybackDirectStream removes an unplayable upstream stream field. A
+// rejected DirectStreamUrl also sets the fail-closed marker the web client needs;
+// an HTTP Path that could not be proven to address this item's stream is only
+// removed, because it is never used as a fallback target.
+func dropPlaybackDirectStream(plan playbackDirectStream) {
+	delete(plan.mediaSource, plan.clientField())
+	if plan.clientField() == directStreamField {
+		plan.mediaSource[playbackDirectStreamUnavailableKey] = true
+	}
 }
 
 // streamResourceClientURL is the local route for a registered direct-stream

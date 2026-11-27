@@ -194,14 +194,22 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 					mediaSource["TranscodingUrl"] = proxyPath + "?" + queryValues.Encode()
 				}
 			}
-			// Rewrite MediaSource.Path for Http protocol and MediaStreams[].DeliveryUrl
-			if protocol, _ := mediaSource["Protocol"].(string); protocol == "Http" {
+			// An HTTP-protocol upstream may put an absolute stream address in
+			// Path; OpenList's /@emby API does, with its own shared api_key
+			// embedded. Replacing item IDs in that text (the previous behaviour)
+			// still returned the upstream host and credential to the client, so
+			// plan the address like DirectStreamUrl instead: a validated address
+			// becomes this proxy's own opaque resource URL for the same media,
+			// and an address that cannot be proven to belong to this item's
+			// stream on this upstream is dropped. Strict negotiation removes the
+			// HTTP Path at commit and a restricted viewer loses it in
+			// privacyPlaybackMediaSources, so only the ordinary pass-through path
+			// needs a plan here.
+			if protocol, _ := mediaSource["Protocol"].(string); protocol == "Http" && !isUserRestricted(r) && (reqCtx == nil || reqCtx.PlaybackNegotiation == nil) {
 				if msPath, ok := mediaSource["Path"].(string); ok && msPath != "" {
-					msPath = strings.ReplaceAll(msPath, inst.OriginalID, r.PathValue("itemId"))
-					if originalMSID != "" && originalMSID != inst.OriginalID {
-						msPath = strings.ReplaceAll(msPath, originalMSID, virtualMSID)
-					}
-					mediaSource["Path"] = msPath
+					plan := planPlaybackDirectStream(mediaSource, msPath, inst.Client, inst.OriginalID)
+					plan.field = playbackPathField
+					directStreams = append(directStreams, plan)
 				}
 			}
 			token := ""
