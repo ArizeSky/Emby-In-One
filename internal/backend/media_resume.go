@@ -134,8 +134,22 @@ func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *
 		if len(page) == 0 {
 			break
 		}
+		// A hidden item is answered before it can claim a seenItems/seenSeries
+		// slot: hiding one episode must not hide the next legitimate episode of
+		// the same series from Continue Watching (design E.2).
+		hidden, hideErr := a.localResumeHiddenRows(reqCtx.ProxyUser.UserID, page)
+		if hideErr != nil {
+			if a.Logger != nil {
+				a.Logger.Warnf("WatchStore resume hide read error: %s", redactURLInError(hideErr))
+			}
+			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Failed to read resume history"})
+			return
+		}
 		var candidates []WatchProgress
 		for i := range page {
+			if hidden[i] {
+				continue
+			}
 			if scope != nil && scope.kind == "Series" && groups.key(page[i].SeriesVirtualID) != groups.key(parentID) {
 				continue
 			}
@@ -215,6 +229,42 @@ func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *
 		markIncompleteResults(w, payload)
 	}
 	a.writeParentalItemsResponse(w, r, payload)
+}
+
+// localResumeHiddenRows reports which of one WatchStore resume page's candidates
+// the viewer explicitly hid from resume. It reads the whole page in one batch and
+// resolves each candidate through its alias family: an alias added after the hide
+// write still finds the decision, and a promoted primary copy keeps it. A read
+// failure is reported, never treated as "nothing is hidden": that would show
+// entries the viewer removed from Continue Watching.
+func (a *App) localResumeHiddenRows(userID string, rows []WatchProgress) ([]bool, error) {
+	hidden := make([]bool, len(rows))
+	if a.WatchStore == nil || len(rows) == 0 {
+		return hidden, nil
+	}
+	aliases := make([][]string, len(rows))
+	ids := make([]string, 0, len(rows))
+	seen := make(map[string]bool, len(rows))
+	for i := range rows {
+		family := append([]string{rows[i].VirtualItemID}, a.privacyAliases(rows[i].VirtualItemID)...)
+		aliases[i] = family
+		for _, id := range family {
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	preferences, err := a.WatchStore.GetItemPreferences(userID, ids)
+	if err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		preference := mergeItemPreferences(aliases[i], preferences)
+		hidden[i] = preference.known() && preference.HideFromResume
+	}
+	return hidden, nil
 }
 
 // enrichWatchItems fetches fresh metadata from upstream for a list of WatchProgress items,

@@ -60,6 +60,11 @@ func (a *App) privacyAliases(virtualID string) []string {
 // localUserState reads the merged record for one item across every alias.
 // (nil, nil) means "the user has never touched this item"; only an error
 // reports that the record cannot be answered at all.
+//
+// The per-item preference decision (HideFromResume) is merged in here as well:
+// it is a field of the same viewer's item state, and it must be readable even
+// when the item has no progress row at all (a hidden, never-played item) and
+// when the database predates the preference table (the row is simply absent).
 func (a *App) localUserState(userID string, item privacyItem) (*WatchProgress, error) {
 	if a.WatchStore == nil {
 		return nil, nil
@@ -72,7 +77,26 @@ func (a *App) localUserState(userID string, item privacyItem) (*WatchProgress, e
 	if err != nil {
 		return nil, err
 	}
-	return mergeWatchProgress(aliases, rows), nil
+	record := mergeWatchProgress(aliases, rows)
+	preferences, err := a.WatchStore.GetItemPreferences(userID, aliases)
+	if err != nil {
+		return nil, err
+	}
+	if preference := mergeItemPreferences(aliases, preferences); preference.known() {
+		if record == nil {
+			// A preference-only record: the alias itself carries the state the
+			// caller asked about, and no progress fields are invented.
+			record = &WatchProgress{ProxyUserID: userID}
+			if item.virtualID != "" {
+				record.VirtualItemID = item.virtualID
+			} else if len(aliases) > 0 {
+				record.VirtualItemID = aliases[0]
+			}
+		}
+		record.HideFromResume = preference.HideFromResume
+		record.HideRevision = preference.HideRevision
+	}
+	return record, nil
 }
 
 // mergeWatchProgress folds the rows of one alias family into the record the overlay
@@ -205,6 +229,14 @@ func rebuildUserDataBlock(block map[string]any, userID string, record *WatchProg
 		rebuilt["PlayCount"] = int64(0)
 	}
 	rebuilt["PlayedPercentage"] = durationPercentage(positionTicks, runtimeTicks, played)
+	// HideFromResume is an explicit local decision, not a default: it is only
+	// written when the user actually made one (including an explicit false), so a
+	// legacy record or a fresh item never carries a value the user did not set.
+	// It must survive an empty progress state, which is why it does not depend on
+	// the position fields above.
+	if record != nil && record.HideRevision > 0 {
+		rebuilt["HideFromResume"] = record.HideFromResume
+	}
 	// UnplayedItemCount is a recursive count: for a Series/Season it is the number
 	// of episodes this viewer has not watched. A leaf item never carries one, so
 	// the clean default is 0 here. Containers are handled by

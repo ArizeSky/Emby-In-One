@@ -93,7 +93,10 @@ func (a *App) buildUserContainerBrowse(w http.ResponseWriter, r *http.Request, p
 func (a *App) containerBrowseBuild(w http.ResponseWriter, r *http.Request, resolved *routeResolution, query url.Values, filter userStateFilter, localFilter bool) catalogBrowseBuild {
 	original := r.URL.Query()
 	return func() ([]map[string]any, bool, bool) {
-		if localFilter {
+		if localFilter && filter.contradictory() {
+			return []map[string]any{}, false, true
+		}
+		if localFilter && filter.positive() {
 			// The local positive set already had to name every candidate of this
 			// container, so the round freezes exactly what the user may page through.
 			results, partial := a.fetchLocalFilterCandidates(r, query, "/Users/%s/Items", resolved.ServerID, filter)
@@ -107,7 +110,11 @@ func (a *App) containerBrowseBuild(w http.ResponseWriter, r *http.Request, resol
 				return nil, false, false
 			}
 			partial = partial || incompleteResultsMarked(w)
-			kept, recency := a.filterItemsByLocalUserState(r, items, filter)
+			kept, recency, err := a.filterCatalogItemsByLocalState(r, items, filter)
+			if err != nil {
+				a.writeLocalWatchReadError(w, err)
+				return nil, false, false
+			}
 			localItemSort(kept, query, recency)
 			return kept, partial, true
 		}
@@ -138,6 +145,18 @@ func (a *App) containerBrowseBuild(w http.ResponseWriter, r *http.Request, resol
 		}
 		incomplete = incomplete || incompleteResultsMarked(w)
 		items := asItems(merged)
+		if localFilter {
+			// A pure-negative IsUnplayed filter keeps the directory candidates and
+			// removes this user's played aliases; the positive predicates were
+			// handled by the ID-driven branch above.
+			kept, recency, err := a.filterCatalogItemsByLocalState(r, items, filter)
+			if err != nil {
+				a.writeLocalWatchReadError(w, err)
+				return nil, false, false
+			}
+			localItemSort(kept, query, recency)
+			return kept, incomplete, true
+		}
 		// The client's order is applied to the frozen members, not to one upstream
 		// page: the scan window is not the page window.
 		if err := sortCatalogItems(items, query); err != nil {

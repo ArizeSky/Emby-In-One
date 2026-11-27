@@ -95,6 +95,31 @@ func (u *compatUpstream) handleItems(w http.ResponseWriter, r *http.Request) {
 		// Series copy-discovery probe: the fixture proves no further copy.
 		items = nil
 		total = 0
+	case firstQueryValue(query, "Ids", "ids") != "":
+		// A closed ID batch (local user-state collector or metadata enrichment):
+		// answer with the fixture items whose upstream ID was requested.
+		wanted := map[string]bool{}
+		for _, raw := range strings.Split(firstQueryValue(query, "Ids", "ids"), ",") {
+			if id := strings.TrimSpace(raw); id != "" {
+				wanted[id] = true
+			}
+		}
+		seen := map[string]bool{}
+		groups := make([][]map[string]any, 0, len(u.libraryItems)+2)
+		groups = append(groups, u.rootItems, u.rootLibraries)
+		for _, group := range u.libraryItems {
+			groups = append(groups, group)
+		}
+		for _, group := range groups {
+			for _, item := range group {
+				id := itemText(item, "Id")
+				if wanted[id] && !seen[id] {
+					seen[id] = true
+					items = append(items, item)
+				}
+			}
+		}
+		total = len(items)
 	case parentID != "":
 		items = append([]map[string]any(nil), u.libraryItems[parentID]...)
 		total = len(items)

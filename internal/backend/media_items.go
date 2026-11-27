@@ -86,13 +86,13 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 	batchQuery := hasBatchIDQuery(query)
 	searchQuery := strings.TrimSpace(queryValue(query, "SearchTerm")) != ""
 	if !batchQuery && !searchQuery && !catalogHasRandomSort(query) {
-		if roundID != "" {
-			// This branch is a transparent proxy, not a catalog listing: it cannot
-			// serve a frozen round, so say so instead of returning a live page.
-			writeCatalogBrowseError(w, catalogBrowseRequired)
-			return
-		}
-		a.handleFallbackProxy(w, r)
+		// An ordinary listing is classified before it is answered: a real
+		// virtual ParentId browses that container, a ParentId-free request is the
+		// merged whole-catalog browse, and an anchored or unknown target keeps the
+		// historical pass-through contract (design E.1).
+		a.serveOrdinaryItemsListing(w, r, catalogRootListing{
+			Query: query, RoundID: roundID, Start: browseStart, Limit: browseLimit,
+		})
 		return
 	}
 	if batchQuery {
@@ -135,13 +135,21 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 	// answered from its frozen members, so a slow or unstable upstream cannot
 	// move entries under a reader who is already paging (design §4.1).
 	build := func() ([]map[string]any, bool, bool) {
+		if localFilter && filter.contradictory() {
+			return []map[string]any{}, false, true
+		}
 		var collected []upstreamItemsResult
 		var incomplete bool
-		if localFilter {
+		switch {
+		case batchQuery && localFilter && filter.positive():
+			// A closed ID set still uses the ID-driven positive collector: the
+			// local records name the subset this user is filtering for (the
+			// historical batch contract is unchanged).
 			collected, incomplete = a.fetchLocalFilterCandidates(r, query, "/Items", "", filter)
-		} else if batchQuery {
+		case batchQuery:
 			// Batch IDs are the complete candidate set, but StartIndex/Limit are still
-			// applied once after merging. Do not let an upstream page this set first.
+			// applied once after merging. Do not let an upstream page this set first;
+			// a locally-answered filter is applied to the closed set afterwards.
 			scanQuery := cloneValues(query)
 			prepareUpstreamCatalogRandom(scanQuery)
 			setQueryValue(scanQuery, "StartIndex", "0")
@@ -173,7 +181,13 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 				globalTimeout: globalTimeout,
 			}, tasks)
 			incomplete = report.Incomplete
-		} else {
+		case localFilter && filter.positive():
+			// A positive local predicate names its candidates from the local records,
+			// so the ID-driven collector bounds the upstream work instead of a full
+			// search scan. A pure-negative IsUnplayed filter keeps the directory
+			// candidate set and excludes the played aliases afterwards.
+			collected, incomplete = a.fetchLocalFilterCandidates(r, query, "/Items", "", filter)
+		default:
 			collected, incomplete = a.fetchItemsAcrossUpstreams(r.Context(), reqCtx, "/Items", query, nil)
 		}
 		collected = a.parentalVisibleResults(r, collected)
@@ -191,7 +205,11 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 		}
 		incomplete = incomplete || w.Header().Get("X-EIO-Results-Incomplete") == "true"
 		if localFilter {
-			kept, recency := a.filterItemsByLocalUserState(r, items, filter)
+			kept, recency, err := a.filterCatalogItemsByLocalState(r, items, filter)
+			if err != nil {
+				a.writeLocalWatchReadError(w, err)
+				return nil, false, false
+			}
 			localItemSort(kept, query, recency)
 			return kept, incomplete, true
 		}
@@ -504,19 +522,11 @@ func (a *App) fetchItemsFromClients(ctx context.Context, reqCtx *RequestContext,
 	if len(clients) == 0 {
 		return nil, false
 	}
-	cfg := a.ConfigStore.Snapshot()
-	globalTimeout := time.Duration(cfg.Timeouts.Global) * time.Millisecond
-	if globalTimeout <= 0 {
-		globalTimeout = 15 * time.Second
-	}
 
 	// One shared request budget for the whole catalog query (plan §6.2): every
 	// page request against every server draws from it, so a large multi-server
 	// library cannot fan out into unbounded upstream traffic.
-	budget := newCatalogRequestBudget()
-	if reqCtx != nil && reqCtx.Parental != nil {
-		budget = reqCtx.Parental.catalog
-	}
+	budget := catalogFetchBudget(reqCtx)
 
 	tasks := make([]upstreamTask, len(clients))
 	for i, client := range clients {
@@ -525,24 +535,58 @@ func (a *App) fetchItemsFromClients(ctx context.Context, reqCtx *RequestContext,
 			index: i,
 			fn: func(bgCtx context.Context) upstreamItemsResult {
 				items, complete, truncated, err := a.fetchMergedItemsFromUpstream(bgCtx, reqCtx, c, pathTemplate, query, body, budget)
-				if errors.Is(err, errTaxonomyQueryNotTranslatable) || errors.Is(err, errBatchQueryNoItems) {
-					// A translated filter with no IDs for this upstream is a complete
-					// empty result, not an upstream failure.
-					return upstreamItemsResult{ServerID: c.ID, Complete: true}
-				}
-				if err != nil && len(items) > 0 {
-					// Keep a confirmed prefix if a later scan page failed; the report
-					// still marks this server incomplete.
-					return upstreamItemsResult{ServerID: c.ID, Items: items, Truncated: true}
-				}
-				if err != nil {
-					return upstreamItemsResult{Err: err, Complete: false}
-				}
-				return upstreamItemsResult{ServerID: c.ID, Items: items, Complete: complete, Truncated: truncated}
+				return catalogFetchResult(c, items, complete, truncated, err)
 			},
 		}
 	}
+	return a.runCatalogFetchTasks(ctx, reqCtx, clients, tasks, graceOverride)
+}
 
+// catalogFetchBudget returns the shared per-request upstream budget catalog
+// queries draw from (plan §6.2). A parental-restricted request already owns a
+// session budget, so its metadata confirmation and the scan compete for one
+// total instead of granting the catalog a second allowance.
+func catalogFetchBudget(reqCtx *RequestContext) *catalogRequestBudget {
+	if reqCtx != nil && reqCtx.Parental != nil && reqCtx.Parental.catalog != nil {
+		return reqCtx.Parental.catalog
+	}
+	return newCatalogRequestBudget()
+}
+
+// catalogFetchResult maps one upstream collector's outcome onto the shared
+// result shape. A translated filter that names no item on this server is a
+// complete empty answer, not a failure; a confirmed prefix survives a later
+// scan error but keeps the server incomplete.
+func catalogFetchResult(client *UpstreamClient, items []map[string]any, complete, truncated bool, err error) upstreamItemsResult {
+	if errors.Is(err, errTaxonomyQueryNotTranslatable) || errors.Is(err, errBatchQueryNoItems) {
+		// A translated filter with no IDs for this upstream is a complete
+		// empty result, not an upstream failure.
+		return upstreamItemsResult{ServerID: client.ID, Complete: true}
+	}
+	if err != nil && len(items) > 0 {
+		// Keep a confirmed prefix if a later scan page failed; the report
+		// still marks this server incomplete.
+		return upstreamItemsResult{ServerID: client.ID, Items: items, Truncated: true}
+	}
+	if err != nil {
+		return upstreamItemsResult{Err: err, Complete: false}
+	}
+	return upstreamItemsResult{ServerID: client.ID, Items: items, Complete: complete, Truncated: truncated}
+}
+
+// runCatalogFetchTasks executes per-server catalog collectors under the shared
+// grace period and global timeout and reports whether the merged candidate set
+// is incomplete. Every caller differs only in how one server's task is built,
+// so the timing and completeness contract lives here once.
+func (a *App) runCatalogFetchTasks(ctx context.Context, reqCtx *RequestContext, clients []*UpstreamClient, tasks []upstreamTask, graceOverride *time.Duration) ([]upstreamItemsResult, bool) {
+	if len(tasks) == 0 {
+		return nil, false
+	}
+	cfg := a.ConfigStore.Snapshot()
+	globalTimeout := time.Duration(cfg.Timeouts.Global) * time.Millisecond
+	if globalTimeout <= 0 {
+		globalTimeout = 15 * time.Second
+	}
 	grace := time.Duration(cfg.Timeouts.SearchGracePeriod) * time.Millisecond
 	if graceOverride != nil {
 		grace = *graceOverride

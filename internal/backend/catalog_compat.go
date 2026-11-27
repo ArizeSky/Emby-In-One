@@ -132,12 +132,20 @@ func (a *App) serveCatalogRootListing(w http.ResponseWriter, r *http.Request, li
 	// by dropHiddenLibraryViews: the counts endpoint below is the one that has to
 	// prove media rows of a hidden library are excluded.
 	build := func() ([]map[string]any, bool, bool) {
+		if localFilter && filter.contradictory() {
+			// IsPlayed and IsUnplayed can never both hold: answer the proven empty
+			// set without spending a single upstream request.
+			return []map[string]any{}, false, true
+		}
 		var results []upstreamItemsResult
 		var incomplete bool
-		if localFilter {
+		if localFilter && filter.positive() {
 			results, incomplete = a.fetchLocalFilterCandidates(r, query, "/Users/%s/Items", "", filter)
 		} else {
-			results, incomplete = a.fetchItemsAcrossUpstreams(r.Context(), requestContextFrom(r.Context()), "/Users/%s/Items", query, nil)
+			// A plain browse and the pure-negative IsUnplayed filter both need the
+			// visible directory candidate set; fetchRootListingCandidates scans a
+			// server with hidden libraries through its visible libraries only.
+			results, incomplete = a.fetchRootListingCandidates(r.Context(), requestContextFrom(r.Context()), query)
 		}
 		if hidden := a.hiddenLibrariesFor(requestContextFrom(r.Context())); len(hidden) > 0 {
 			dropHiddenLibraryViews(results, hidden)
@@ -148,7 +156,11 @@ func (a *App) serveCatalogRootListing(w http.ResponseWriter, r *http.Request, li
 		}
 		incompleteOut = incompleteOut || incompleteResultsMarked(w) || payloadMarksIncomplete(merged)
 		if localFilter {
-			kept, recency := a.filterItemsByLocalUserState(r, items, filter)
+			kept, recency, err := a.filterCatalogItemsByLocalState(r, items, filter)
+			if err != nil {
+				a.writeLocalWatchReadError(w, err)
+				return nil, false, false
+			}
 			localItemSort(kept, query, recency)
 			return kept, incompleteOut, true
 		}
@@ -365,7 +377,7 @@ func (a *App) fetchCatalogCountCandidates(ctx context.Context, reqCtx *RequestCo
 		tasks[i] = upstreamTask{
 			index: i,
 			fn: func(bgCtx context.Context) upstreamItemsResult {
-				return a.fetchCatalogCountCandidatesFromClient(bgCtx, reqCtx, c, query, serverHidden, budget)
+				return a.fetchCatalogScopedCandidatesFromClient(bgCtx, reqCtx, c, query, serverHidden, budget)
 			},
 		}
 	}
@@ -373,25 +385,21 @@ func (a *App) fetchCatalogCountCandidates(ctx context.Context, reqCtx *RequestCo
 	return results, report.Incomplete
 }
 
-// fetchCatalogCountCandidatesFromClient collects one server's candidates. When
-// the user hides libraries on that server, only the visible libraries are
-// queried recursively: media rows of a hidden library can then never enter the
-// count, which filtering the library cards alone cannot prove.
-func (a *App) fetchCatalogCountCandidatesFromClient(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, query url.Values, hidden map[string]struct{}, budget *catalogRequestBudget) upstreamItemsResult {
+// fetchCatalogScopedCandidatesFromClient collects one server's complete
+// user-visible raw candidate set for a whole-catalog query. It is shared by the
+// exact counts endpoint and the merged root listing, so both prove the same
+// thing: when the user hides libraries on that server, only the visible
+// libraries are queried recursively, and media rows of a hidden library can
+// never enter the candidate set.
+func (a *App) fetchCatalogScopedCandidatesFromClient(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, query url.Values, hidden map[string]struct{}, budget *catalogRequestBudget) upstreamItemsResult {
 	if client == nil {
-		return upstreamItemsResult{Err: errors.New("counts: upstream client is unavailable")}
+		return upstreamItemsResult{Err: errors.New("catalog: upstream client is unavailable")}
 	}
 	if len(hidden) == 0 {
 		items, complete, truncated, err := a.fetchMergedItemsFromUpstream(ctx, reqCtx, client, "/Users/%s/Items", query, nil, budget)
-		if err != nil {
-			if len(items) > 0 {
-				return upstreamItemsResult{ServerID: client.ID, Items: items, Truncated: true}
-			}
-			return upstreamItemsResult{ServerID: client.ID, Err: err}
-		}
-		return upstreamItemsResult{ServerID: client.ID, Items: items, Complete: complete, Truncated: truncated}
+		return catalogFetchResult(client, items, complete, truncated, err)
 	}
-	visible, err := a.catalogCountVisibleLibraries(ctx, reqCtx, client, hidden)
+	visible, err := a.catalogVisibleLibraries(ctx, reqCtx, client, hidden)
 	if err != nil {
 		return upstreamItemsResult{ServerID: client.ID, Err: err}
 	}
@@ -401,6 +409,13 @@ func (a *App) fetchCatalogCountCandidatesFromClient(ctx context.Context, reqCtx 
 		setQueryValue(libraryQuery, "ParentId", libraryID)
 		libraryItems, complete, truncated, fetchErr := a.fetchMergedItemsFromUpstream(ctx, reqCtx, client, "/Users/%s/Items", libraryQuery, nil, budget)
 		items = append(items, libraryItems...)
+		if errors.Is(fetchErr, errTaxonomyQueryNotTranslatable) || errors.Is(fetchErr, errBatchQueryNoItems) {
+			// The translated filter names nothing this library can contain (or
+			// nothing on this server at all). That is a complete empty answer for
+			// this library; the filter must never be dropped to scan the library
+			// unscoped.
+			continue
+		}
 		if fetchErr != nil || !complete || truncated {
 			return upstreamItemsResult{ServerID: client.ID, Items: items, Truncated: true}
 		}
@@ -408,12 +423,12 @@ func (a *App) fetchCatalogCountCandidatesFromClient(ctx context.Context, reqCtx 
 	return upstreamItemsResult{ServerID: client.ID, Items: items, Complete: true}
 }
 
-// catalogCountVisibleLibraries reads the server's library list and returns the
-// ones this user has not hidden, sorted so the scan order is deterministic. The
-// list read reuses the app's short-lived library cache; it is only needed when
+// catalogVisibleLibraries reads the server's library list and returns the ones
+// this user has not hidden, sorted so the scan order is deterministic. The list
+// read reuses the app's short-lived library cache; it is only needed when
 // something is hidden, and it is the only way to prove which media rows belong
 // to a hidden library.
-func (a *App) catalogCountVisibleLibraries(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, hidden map[string]struct{}) ([]string, error) {
+func (a *App) catalogVisibleLibraries(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, hidden map[string]struct{}) ([]string, error) {
 	libraries, err := a.fetchUpstreamLibraries(ctx, reqCtx, client, false)
 	if err != nil {
 		return nil, err

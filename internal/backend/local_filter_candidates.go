@@ -45,7 +45,10 @@ type localFilterTarget struct {
 // are not by themselves incomplete: they may be deleted, filtered or
 // inaccessible on that upstream, and their local state must be preserved.
 func (a *App) fetchLocalFilterCandidates(r *http.Request, query url.Values, pathTemplate, onlyServerID string, f userStateFilter) ([]upstreamItemsResult, bool) {
-	if a == nil || a.IDStore == nil || a.WatchStore == nil || r == nil || !f.active() || !isRegularProxyUser(r) {
+	// Only a positive local predicate names its candidates. IsUnplayed is a
+	// complement and must be answered from the visible directory instead (design
+	// E.3), so this ID-driven collector is never used for it.
+	if a == nil || a.IDStore == nil || a.WatchStore == nil || r == nil || !f.positive() || !isRegularProxyUser(r) {
 		return nil, false
 	}
 	reqCtx := requestContextFrom(r.Context())
@@ -183,8 +186,13 @@ func (a *App) localFilterStateRows(proxyUserID string, f userStateFilter) (map[s
 		rows, err = a.WatchStore.GetFavoriteItems(proxyUserID)
 	case f.resumable:
 		rows, err = a.WatchStore.GetResumableItems(proxyUserID)
-	default:
+	case f.played:
 		rows, err = a.WatchStore.GetPlayedItems(proxyUserID)
+	default:
+		// A pure-negative filter (IsUnplayed) has no positive local record set:
+		// the candidate set has to come from the visible directory instead, so
+		// there is nothing to read here (design E.3).
+		return map[string]WatchProgress{}, nil
 	}
 	if err != nil {
 		return nil, err

@@ -975,6 +975,25 @@ func (s *IDStore) RemoveByServerID(serverID string) error {
 					return err
 				}
 			}
+			// Per-item preference rows (HideFromResume) are keyed by virtual ID and
+			// carry no server column. A virtual identity that survives the removal
+			// keeps its record — that is what makes the decision derivable through
+			// the surviving aliases. Only an identity with no surviving copy is
+			// gone, and its now-unreachable rows follow the same cleanup.
+			hasPreferenceTable, err := tableExists(s.db, "user_item_preferences")
+			if err != nil {
+				return err
+			}
+			if hasPreferenceTable {
+				for _, group := range groups {
+					if !group.remove {
+						continue
+					}
+					if err := s.db.execParams(`DELETE FROM user_item_preferences WHERE virtual_item_id = ?`, group.virtualID); err != nil {
+						return err
+					}
+				}
+			}
 
 			for _, group := range groups {
 				if !group.primaryTarget {

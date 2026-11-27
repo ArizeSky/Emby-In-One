@@ -46,6 +46,11 @@ type userStateFilter struct {
 	favorite  bool
 	played    bool
 	resumable bool
+	// unplayed is the local complement of played: unplayed = every visible item
+	// minus the aliases this user has played. The local store only knows what
+	// the user touched, so a pure-negative filter needs the directory candidate
+	// set; it is never answered from the watch history itself.
+	unplayed bool
 	// passthrough keeps every filter value the proxy cannot answer locally; it stays
 	// in the upstream query so the client's intent is never silently dropped.
 	passthrough []string
@@ -55,7 +60,22 @@ type userStateFilter struct {
 }
 
 // active reports whether any part of the filter is answered locally.
-func (f userStateFilter) active() bool { return f.favorite || f.played || f.resumable }
+func (f userStateFilter) active() bool {
+	return f.favorite || f.played || f.resumable || f.unplayed
+}
+
+// positive reports whether the filter contains a positive local predicate whose
+// ID-driven candidate set can be collected from the local records. IsUnplayed is
+// a complement and never counts as a positive predicate.
+func (f userStateFilter) positive() bool {
+	return f.favorite || f.played || f.resumable
+}
+
+// contradictory reports a filter that can match nothing: an item is either
+// played or unplayed, never both.
+func (f userStateFilter) contradictory() bool {
+	return f.played && f.unplayed
+}
 
 // parseUserStateFilter reads the Filters query parameter. Contradictory or unknown
 // values are kept verbatim in passthrough.
@@ -84,6 +104,11 @@ func parseUserStateFilter(values url.Values) userStateFilter {
 				f.played = true
 			case filterIsResumable:
 				f.resumable = true
+			case filterIsUnplayed:
+				// The complement is computed locally from the visible directory
+				// candidates minus this user's played aliases; the shared account's
+				// IsUnplayed filter must never narrow the candidate set.
+				f.unplayed = true
 			default:
 				f.passthrough = append(f.passthrough, value)
 				if isUnlocalizedUserFilter(normalized) {
@@ -92,35 +117,20 @@ func parseUserStateFilter(values url.Values) userStateFilter {
 			}
 		}
 	}
-	// IsPlayed and IsUnplayed contradict each other. Leaving both upstream lets the
-	// upstream resolve them its own way; letting the local predicate decide would
-	// only fight the upstream answer.
-	if f.played && containsFilter(f.passthrough, filterIsUnplayed) {
-		f.played = false
-	}
 	return f
 }
 
 // isUnlocalizedUserFilter names the user-state filters the local store cannot
-// answer. IsUnplayed is a complement (unwatched = everything minus watched) and the
-// local records only hold what the user touched; Likes/Dislikes are not recorded at
-// all, and IsFavoriteOrLiked includes those likes.
+// answer. IsUnplayed is computed locally as a complement over the directory
+// candidate set; Likes/Dislikes are not recorded at all, and IsFavoriteOrLiked
+// includes those likes.
 func isUnlocalizedUserFilter(normalized string) bool {
 	switch normalized {
-	case filterIsUnplayed, "likes", "dislikes", "isfavoriteorliked":
+	case "likes", "dislikes", "isfavoriteorliked":
 		return true
 	default:
 		return false
 	}
-}
-
-func containsFilter(values []string, normalized string) bool {
-	for _, value := range values {
-		if strings.EqualFold(value, normalized) {
-			return true
-		}
-	}
-	return false
 }
 
 // stripFrom rewrites the Filters values in place, dropping the ones answered
@@ -239,6 +249,9 @@ func (a *App) localUserStateRows(proxyUserID string, f userStateFilter) map[stri
 }
 
 func satisfiesUserState(p WatchProgress, f userStateFilter) bool {
+	if f.contradictory() {
+		return false
+	}
 	if f.favorite && !p.IsFavorite {
 		return false
 	}
@@ -248,35 +261,101 @@ func satisfiesUserState(p WatchProgress, f userStateFilter) bool {
 	if f.resumable && !(p.PositionTicks > 0 && !p.Played) {
 		return false
 	}
+	if f.unplayed && p.Played {
+		return false
+	}
 	return true
 }
 
-// filterItemsByLocalUserState keeps the upstream candidates the local record matches.
-// Every item that survives has already been rewritten to virtual IDs, so the local
-// record keyed by virtual ID applies directly. It also returns each survivor's
-// last-played stamp, which is what the local sort falls back to.
-func (a *App) filterItemsByLocalUserState(r *http.Request, items []map[string]any, f userStateFilter) ([]map[string]any, map[string]int64) {
+// filterCatalogItemsByLocalState keeps the merged candidates the local record
+// matches and returns each survivor's last-played stamp for the local sort.
+// Positive predicates are intersected with the local positive rows; IsUnplayed
+// is the complement and is answered by excluding every candidate whose local
+// alias family is played. Both passes run after deduplication/ID rewriting and
+// before the final sort/page cut.
+func (a *App) filterCatalogItemsByLocalState(r *http.Request, items []map[string]any, f userStateFilter) ([]map[string]any, map[string]int64, error) {
 	reqCtx := requestContextFrom(r.Context())
 	if reqCtx == nil || reqCtx.ProxyUser == nil || a.WatchStore == nil {
-		return items, nil
+		return items, nil, nil
 	}
-	if len(items) >= localFilterScanLimit && a.Logger != nil {
-		a.Logger.Warnf("local user-state filter scanned %d upstream items (limit %d): the result may be truncated",
-			len(items), localFilterScanLimit)
+	if f.contradictory() {
+		// Played and unplayed are mutually exclusive: the intersection is a
+		// proven empty set, never an upstream answer.
+		return []map[string]any{}, nil, nil
 	}
-	matched := a.localUserStateRows(reqCtx.ProxyUser.UserID, f)
-	kept := make([]map[string]any, 0, len(items))
-	recency := make(map[string]int64, len(matched))
-	for _, item := range items {
+	recency := map[string]int64{}
+	kept := items
+	if f.positive() {
+		if len(items) >= localFilterScanLimit && a.Logger != nil {
+			a.Logger.Warnf("local user-state filter scanned %d upstream items (limit %d): the result may be truncated",
+				len(items), localFilterScanLimit)
+		}
+		// The positive candidate collection already read the same rows and
+		// reported a read failure as an incomplete candidate set; this second read
+		// keeps the historical degrade-to-empty behaviour instead of turning a
+		// partial answer into an error.
+		matched := a.localUserStateRows(reqCtx.ProxyUser.UserID, f)
+		kept = make([]map[string]any, 0, len(items))
+		for _, item := range items {
+			id := itemID(item)
+			row, ok := matched[id]
+			if !ok {
+				continue
+			}
+			recency[id] = row.LastPlayed
+			kept = append(kept, item)
+		}
+	}
+	if !f.unplayed {
+		return kept, recency, nil
+	}
+	return a.excludePlayedItems(reqCtx.ProxyUser.UserID, kept, recency)
+}
+
+// excludePlayedItems removes the candidates whose local alias family is played.
+// The candidates are already merged to virtual IDs, so the local record keyed by
+// any alias of the item applies. A read failure is returned, never treated as
+// "nothing was played": that would turn an unknown state into a wrong list.
+func (a *App) excludePlayedItems(proxyUserID string, items []map[string]any, recency map[string]int64) ([]map[string]any, map[string]int64, error) {
+	if len(items) == 0 {
+		return items, recency, nil
+	}
+	families := make([][]string, len(items))
+	ids := make([]string, 0, len(items))
+	seen := make(map[string]bool, len(items))
+	for i, item := range items {
 		id := itemID(item)
-		row, ok := matched[id]
-		if !ok {
+		aliases := []string{id}
+		if id != "" {
+			aliases = append(aliases, a.privacyAliases(id)...)
+		}
+		families[i] = aliases
+		for _, alias := range aliases {
+			if alias == "" || seen[alias] {
+				continue
+			}
+			seen[alias] = true
+			ids = append(ids, alias)
+		}
+	}
+	table, err := a.WatchStore.GetProgressBatch(proxyUserID, ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	kept := make([]map[string]any, 0, len(items))
+	for i, item := range items {
+		merged := mergeWatchProgress(families[i], table)
+		if merged != nil && merged.Played {
 			continue
 		}
-		recency[id] = row.LastPlayed
+		if recency != nil {
+			if row, ok := table[itemID(item)]; ok {
+				recency[itemID(item)] = row.LastPlayed
+			}
+		}
 		kept = append(kept, item)
 	}
-	return kept, recency
+	return kept, recency, nil
 }
 
 // localItemSort re-orders a locally filtered page. The metadata batch that feeds it

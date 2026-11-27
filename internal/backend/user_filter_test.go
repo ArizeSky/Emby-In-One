@@ -486,10 +486,12 @@ func TestUserItemsFilterScopedByParentId(t *testing.T) {
 	})
 }
 
-// TestUserItemsUnplayedFilterPassesThroughAndHints covers the filter the proxy
-// cannot answer: it stays upstream, and the operator gets told that it still
-// follows the shared account.
-func TestUserItemsUnplayedFilterPassesThroughAndHints(t *testing.T) {
+// TestUserItemsUnplayedFilterLocalComplement covers the locally-answered negative
+// filter (design E.3): the shared account's IsUnplayed must not narrow the
+// candidate set, the local played aliases are excluded, and the untouched items
+// stay visible. A locally-computed filter is not an "un-isolated" one, so no
+// notice is emitted either.
+func TestUserItemsUnplayedFilterLocalComplement(t *testing.T) {
 	stub := newFilterStub(t, []map[string]any{
 		filterStubItem("movie-a", "Alpha", "lib-1", 2001, filterStubUserData(false, true, 0)),
 		filterStubItem("movie-b", "Bravo", "lib-1", 2002, filterStubUserData(false, false, 0)),
@@ -497,6 +499,8 @@ func TestUserItemsUnplayedFilterPassesThroughAndHints(t *testing.T) {
 
 	withTempAppConfig(t, singleUpstreamConfig(stub.server.URL), func(app *App, handler http.Handler) {
 		userToken := createRegularUser(t, handler)
+		serverID := app.Upstream.Clients()[0].ID
+		markPlayedLocally(t, handler, app, userToken, app.IDStore.GetOrCreateVirtualID("movie-a", serverID))
 
 		rr := doJSONRequest(t, handler, http.MethodGet,
 			"/Users/"+app.Auth.ProxyUserID()+"/Items?Filters=IsUnplayed&Limit=50", nil, userToken)
@@ -505,20 +509,14 @@ func TestUserItemsUnplayedFilterPassesThroughAndHints(t *testing.T) {
 		}
 
 		forwarded := stub.lastItemRequest(t)
-		if forwarded.Get("Filters") != "IsUnplayed" {
-			t.Fatalf("Filters = %q, want IsUnplayed forwarded untouched", forwarded.Get("Filters"))
+		if forwarded.Get("Filters") != "" {
+			t.Fatalf("Filters=%q still reached the shared upstream account", forwarded.Get("Filters"))
 		}
-		// Nothing here localizes the filter, so the upstream's answer is served as-is.
-		// (The paging window is the proxy's business on this path and is covered by the
-		// merged-path paging tests, so it is not asserted here.)
-		if got := itemNames(t, rr.Body.Bytes()); !reflect.DeepEqual(got, []string{"Alpha", "Bravo"}) {
-			t.Fatalf("unplayed filter returned %v, want the upstream answer [Alpha Bravo]", got)
+		if got := itemNames(t, rr.Body.Bytes()); !reflect.DeepEqual(got, []string{"Bravo"}) {
+			t.Fatalf("unplayed filter returned %v, want the locally-unplayed [Bravo]", got)
 		}
-		if notice := rr.Header().Get(filterNoticeHeader); !strings.Contains(notice, "IsUnplayed") {
-			t.Fatalf("missing filter notice header, got %q", notice)
-		}
-		if !filterNoticeLogged(app, "IsUnplayed") {
-			t.Fatalf("no warning logged for the un-isolated filter; entries: %#v", app.Logger.Entries(0))
+		if notice := rr.Header().Get(filterNoticeHeader); notice != "" {
+			t.Fatalf("a locally-answered filter emitted the un-isolated notice %q", notice)
 		}
 	})
 }

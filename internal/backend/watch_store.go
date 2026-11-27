@@ -32,6 +32,13 @@ type WatchProgress struct {
 	// revision column existed" (or by a path that does not express played state),
 	// and those rows keep the historical OR merge.
 	PlayedRevision int64
+	// HideFromResume and HideRevision are the merged per-item preference decision
+	// (design E.2), filled by localUserState from the user_item_preferences table.
+	// HideRevision zero means no explicit decision was recorded, so the overlay
+	// must not claim either value. A progress row and a preference row are
+	// independent: hiding an item with no progress still needs the decision.
+	HideFromResume bool
+	HideRevision   int64
 }
 
 // WatchStore manages per-user watch history in SQLite.
@@ -86,6 +93,11 @@ func NewWatchStore(db *sqliteDB, logger *Logger) (*WatchStore, error) {
 	// leaves the old shape untouched and no watch row may be dropped.
 	if err := ensureWatchStateSchema(db); err != nil {
 		return nil, fmt.Errorf("watch store schema: %w", err)
+	}
+	// Per-item decisions (HideFromResume) live in their own table but share the
+	// same database and the same revision clock (design E.2).
+	if err := ensureItemPreferenceSchema(db); err != nil {
+		return nil, fmt.Errorf("item preference schema: %w", err)
 	}
 
 	// Migrate dirty data: mark items as played if they were watched >= 90%. Only
@@ -394,11 +406,18 @@ func (ws *WatchStore) GetNextUpForSeries(proxyUserID, seriesVirtualID string) (*
 	return &rows[0], nil
 }
 
-// DeleteUser removes all watch data for a proxy user.
+// DeleteUser removes all local user state for a proxy user: watch progress and
+// the per-item preference decisions. Both delete in one transaction so a failed
+// deletion never leaves one half of the user's record behind.
 func (ws *WatchStore) DeleteUser(proxyUserID string) error {
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
-	return ws.db.writeParams(`DELETE FROM user_watch_progress WHERE proxy_user_id = ?`, proxyUserID)
+	return ws.db.withWriteTx(func() error {
+		if err := deleteUserItemPreferences(ws.db, proxyUserID); err != nil {
+			return err
+		}
+		return ws.db.execParams(`DELETE FROM user_watch_progress WHERE proxy_user_id = ?`, proxyUserID)
+	})
 }
 
 // DeleteServerData removes all watch data for a deleted server. Rows keyed by the
