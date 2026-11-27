@@ -74,6 +74,11 @@ type UpstreamClient struct {
 	loginMu           sync.Mutex
 	lastRecovery      time.Time
 	onAuthError       func(c *UpstreamClient)
+	// loginRetry is the in-memory failed-login backoff store this client commits
+	// to (upstream_login_retry.go). Pool clients share the pool's registry so a
+	// rebuild with the same config/identity keeps the running window; clients
+	// built outside a pool fall back to the shared registry.
+	loginRetry *upstreamLoginRetryRegistry
 	// streamFailures tracks per-stream-base connect-level failure times for
 	// liveness marking; guarded by mu. A base marked dead is skipped by
 	// streamBaseCandidates until streamFailureCooldown passes.
@@ -86,11 +91,15 @@ type UpstreamPool struct {
 	logger   *Logger
 	identity *ClientIdentityService
 	health   *healthCheckRunner
+	// loginRetry holds failed-login backoff state across pool rebuilds. It is
+	// memory-only and survives Reload/UA swaps so the same config and identity
+	// continue their existing window instead of restarting the retry storm.
+	loginRetry *upstreamLoginRetryRegistry
 }
 
 func NewUpstreamPool(cfg Config, logger *Logger) *UpstreamPool {
 	identity := activeIdentityService()
-	pool := &UpstreamPool{logger: logger, identity: identity}
+	pool := &UpstreamPool{logger: logger, identity: identity, loginRetry: newUpstreamLoginRetryRegistry()}
 	if identity != nil {
 		identity.RegisterCaptureListener(pool.handleCapturedIdentity)
 	}
@@ -138,9 +147,14 @@ func (p *UpstreamPool) Reload(cfg Config) {
 	}
 
 	clients := make([]*UpstreamClient, 0, len(cfg.Upstream))
+	retryStore := p.loginRetryRegistryStore()
 	for i, upstream := range cfg.Upstream {
 		newClient := newUpstreamClient(cfg, upstream, i, p.logger)
 		newClient.onAuthError = p.handleUpstreamAuthError
+		// Each rebuilt client commits to the same pool registry, so a reload with
+		// unchanged config/identity continues the existing backoff window while a
+		// changed key starts a fresh one (upstream_login_retry.go).
+		newClient.loginRetry = retryStore
 		if old, ok := oldByKey[newClient.serverKey]; ok {
 			// A resident identity change (new profile or new identity version) must
 			// not inherit the old session's token/user, or a new identity would be
@@ -343,6 +357,9 @@ func newUpstreamClient(cfg Config, upstream UpstreamConfig, index int, logger *L
 		logger:         logger,
 		timeouts:       timeouts,
 		streamFailures: make(map[string]time.Time),
+		// Standalone clients (admin validation drafts, test fixtures) still pass
+		// through admission; a pool overwrites this pointer when it builds clients.
+		loginRetry: sharedUpstreamLoginRetryRegistry,
 	}
 	// The template client never follows a redirect without projection. Every
 	// request rebuilds its own policy from the purpose it is sent for, so this
@@ -437,7 +454,9 @@ func (p *UpstreamPool) ReconnectByID(id string) *UpstreamClient {
 		}
 		return client
 	}
-	client.Login(context.Background(), nil, identity)
+	// Manual reconnect is admitted immediately even inside a backoff window; a
+	// same-key attempt already in flight still deduplicates it.
+	client.loginManual(context.Background(), nil, identity)
 	return client
 }
 
@@ -453,7 +472,7 @@ func (p *UpstreamPool) Reconnect(index int) *UpstreamClient {
 		}
 		return client
 	}
-	client.Login(context.Background(), nil, identity)
+	client.loginManual(context.Background(), nil, identity)
 	return client
 }
 
@@ -582,151 +601,12 @@ func (c *UpstreamClient) Login(ctx context.Context, reqCtx *RequestContext, iden
 	c.loginWithHeaders(ctx, reqCtx, identity, nil)
 }
 
+// loginWithHeaders is the compatibility entry for a login whose client identity
+// is pinned by the caller (a captured identity that triggered a deferred retry).
+// The one real network attempt and the retry admission live in
+// upstream_login_retry.go; this wrapper only keeps the historical signature.
 func (c *UpstreamClient) loginWithHeaders(ctx context.Context, reqCtx *RequestContext, identity *ClientIdentityService, override http.Header) {
-	// Serialize logins on this client: a targeted reconnect, a health-check
-	// retry and an auth recovery can otherwise race and the last writer
-	// silently clobbers the others' session state (execution plan §7.3).
-	c.loginMu.Lock()
-	defer c.loginMu.Unlock()
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	// Bound the whole login attempt, API-key validation included, by timeouts.login.
-	// That setting used to be ignored, so an upstream that logs in slowly now fails
-	// earlier than it did when every request inherited timeouts.api.
-	loginCtx, cancelLogin := context.WithTimeout(ctx, c.loginTimeout())
-	defer cancelLogin()
-	ctx = loginCtx
-	if c.Config.SpoofClient == "resident" && c.residentIdentity == nil {
-		c.setOffline("常驻 UA 引用缺失或身份库不可用")
-		return
-	}
-
-	if strings.TrimSpace(c.Config.APIKey) != "" {
-		if c.logger != nil {
-			c.logger.Infof("[%s] Authenticating with API key", c.Name)
-		}
-		c.mu.Lock()
-		c.authGeneration++
-		c.authCompatibility = playbackIdentityAuth{}
-		c.AccessToken = strings.TrimSpace(c.Config.APIKey)
-		c.mu.Unlock()
-		c.validateAPIKey(ctx, reqCtx, identity, override)
-		return
-	}
-
-	body := map[string]any{
-		"Username": c.Config.Username,
-		"Pw":       c.Config.Password,
-	}
-	resolvedSource, headers := c.resolveIdentityHeaders(reqCtx, identity, override)
-	if c.logger != nil {
-		isPassthrough := c.Config.SpoofClient == "passthrough"
-		mode := c.Config.SpoofClient
-		if isPassthrough {
-			mode = "passthrough"
-		}
-		c.logger.Infof("[%s] Authenticating: mode=%s source=%s", c.Name, mode, diagnosticIdentitySource(resolvedSource))
-	}
-	headers.Set("Content-Type", "application/json")
-	// A username/password login authenticates with the body and presents no user
-	// ID, and must never reuse a client token or a previous upstream token.
-	resp, err := c.doRequestForMode(ctx, reqCtx, http.MethodPost, "/Users/AuthenticateByName", nil, body, headers, false, authModePasswordLogin)
-	if err != nil {
-		if c.logger != nil {
-			c.logger.Errorf("[%s] Login failed: %s", c.Name, err.Error())
-		}
-		c.setOffline(err.Error())
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if c.logger != nil {
-			c.logger.Errorf("[%s] Login failed: %s", c.Name, resp.Status)
-			if c.Config.SpoofClient == "passthrough" && (resp.StatusCode == 401 || resp.StatusCode == 403) {
-				c.logger.Warnf("[%s] Passthrough authentication rejected: status=%d source=%s", c.Name, resp.StatusCode, diagnosticIdentitySource(resolvedSource))
-			}
-		}
-		c.setOffline(resp.Status)
-		return
-	}
-	var payload map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		if c.logger != nil {
-			c.logger.Errorf("[%s] Login response decode failed: %s", c.Name, err.Error())
-		}
-		c.setOffline(err.Error())
-		return
-	}
-	accessToken, _ := payload["AccessToken"].(string)
-	userBlock, _ := payload["User"].(map[string]any)
-	userID, _ := userBlock["Id"].(string)
-	if accessToken == "" || userID == "" {
-		if c.logger != nil {
-			c.logger.Errorf("[%s] Login failed: response missing token or user id", c.Name)
-		}
-		c.setOffline("AuthenticateByName response missing token or user id")
-		return
-	}
-	if c.logger != nil {
-		c.logger.Infof("[%s] Login success", c.Name)
-	}
-	c.setOnlineWithIdentity(accessToken, userID, identitySnapshot{Source: resolvedSource, Headers: headers})
-	c.recordSuccessfulIdentity(identity, resolvedSource, headers)
-}
-
-// validateAPIKey confirms an API key by reading the upstream user object. Only
-// the HTTP status is surfaced to callers: LastError is returned to the admin API,
-// and the body of an admin-supplied host is not something to reflect there.
-// The override carries the captured client identity that triggered a deferred
-// retry; without it the request would resolve no identity at all and leave as a
-// bare request, which is exactly what the deferred-login design forbids.
-func (c *UpstreamClient) validateAPIKey(ctx context.Context, reqCtx *RequestContext, identity *ClientIdentityService, override http.Header) {
-	source, resolved := c.resolveIdentityHeaders(reqCtx, identity, override)
-	if c.logger != nil {
-		c.logger.Infof("[%s] API key validation: source=%s", c.Name, diagnosticIdentitySource(source))
-	}
-	resp, err := c.doRequestForMode(ctx, reqCtx, http.MethodGet, "/Users/Me", nil, nil, resolved, false, authModeAPIKeyValidation)
-	if err != nil {
-		if c.logger != nil {
-			c.logger.Errorf("[%s] API key validation failed: %s", c.Name, err.Error())
-		}
-		c.setOffline(err.Error())
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if c.logger != nil {
-			c.logger.Errorf("[%s] API key validation failed: %s", c.Name, resp.Status)
-		}
-		c.setOffline(resp.Status)
-		return
-	}
-	var data map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
-		if c.logger != nil {
-			c.logger.Errorf("[%s] API key validation failed: decode Users/Me: %s", c.Name, err.Error())
-		}
-		c.setOffline("Users/Me response decode failed")
-		return
-	}
-	userID, _ := data["Id"].(string)
-	if userID == "" {
-		if c.logger != nil {
-			c.logger.Errorf("[%s] API key validation failed: Users/Me response missing Id", c.Name)
-		}
-		c.setOffline("Users/Me response missing Id")
-		return
-	}
-	if c.logger != nil {
-		c.logger.Infof("[%s] API key auth success", c.Name)
-	}
-	c.setOnlineWithIdentity(strings.TrimSpace(c.Config.APIKey), userID, identitySnapshot{Source: source, Headers: resolved})
-	// A successful API-key validation is a passthrough login success too:
-	// persist the resolved identity so every later request (web clients
-	// included) resolves it from last-success / captured-latest instead of
-	// leaving with no client identity at all.
-	c.recordSuccessfulIdentity(identity, source, resolved)
+	c.loginAutomaticWithOverride(ctx, reqCtx, identity, override)
 }
 
 func (c *UpstreamClient) RequestJSON(ctx context.Context, reqCtx *RequestContext, identity *ClientIdentityService, method, path string, params url.Values, body any) (any, error) {

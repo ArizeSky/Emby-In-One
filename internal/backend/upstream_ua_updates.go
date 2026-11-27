@@ -41,6 +41,7 @@ func (p *UpstreamPool) prepareUAChanges(cfg Config, ids []string, profiles map[s
 	}
 
 	change := &preparedUAChanges{}
+	retryStore := p.loginRetryRegistryStore()
 	for _, id := range ids {
 		index, ok := indexByID[id]
 		if !ok {
@@ -49,6 +50,7 @@ func (p *UpstreamPool) prepareUAChanges(cfg Config, ids []string, profiles map[s
 		upstream := cfg.Upstream[index]
 		newClient := newUpstreamClient(cfg, upstream, index, p.logger)
 		newClient.onAuthError = p.handleUpstreamAuthError
+		newClient.loginRetry = retryStore
 		if upstream.SpoofClient == "resident" {
 			if profile, ok := profiles[upstream.UAProfileID]; ok {
 				newClient.residentIdentity = newResidentIdentitySnapshot(profile)

@@ -89,6 +89,7 @@ func (p *UpstreamPool) runHealthCheckCycle(ctx context.Context) {
 	p.mu.RUnlock()
 	identity := p.identityService()
 	offline := 0
+	attempted := 0
 	for _, client := range clients {
 		if client == nil {
 			continue
@@ -116,14 +117,25 @@ func (p *UpstreamPool) runHealthCheckCycle(ctx context.Context) {
 		}
 		wasBefore := client.IsOnline()
 		probeCtx, cancelProbe := context.WithTimeout(ctx, client.healthCheckTimeout())
-		client.Login(probeCtx, nil, identity)
+		// The offline re-login goes through the same non-blocking admission as
+		// every other automatic login: repeat 401/403/429/5xx failures inside the
+		// backoff window are skipped here instead of hitting the upstream again on
+		// every cycle. An online upstream keeps the stream-line probe path above.
+		admitted := client.loginAutomatic(probeCtx, nil, identity)
 		cancelProbe()
+		if !admitted {
+			if logger != nil {
+				logger.Debugf("[%s] Health check: re-login deferred by retry window", client.Name)
+			}
+			continue
+		}
+		attempted++
 		isNow := client.IsOnline()
 		if !wasBefore && isNow && logger != nil {
 			logger.Infof("[%s] Health status changed: OFFLINE → ONLINE", client.Name)
 		}
 	}
 	if logger != nil && offline > 0 {
-		logger.Debugf("Health check cycle: %d/%d servers offline, retried", offline, len(clients))
+		logger.Debugf("Health check cycle: %d/%d servers offline, %d re-login attempt(s) started", offline, len(clients), attempted)
 	}
 }

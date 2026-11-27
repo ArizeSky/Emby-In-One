@@ -208,7 +208,9 @@ func (a *App) validateUpstreamConnectivity(cfg Config, draft UpstreamConfig, ind
 			return withRedirectWarning(draft, upstreamValidationResult{Online: false, Warning: passthroughDeferredWarning}), nil
 		}
 	}
-	client.Login(context.Background(), reqCtx, a.Identity)
+	// 管理端的「测试连接」是用户主动触发的验证：走手动 admission，退避窗口内
+	// 也立即真实试一次，但同键在途登录仍会被去重。
+	client.loginManual(context.Background(), reqCtx, a.Identity)
 	snapshot := client.snapshot()
 	if snapshot.Online && snapshot.AccessToken != "" && snapshot.UserID != "" {
 		return withRedirectWarning(draft, upstreamValidationResult{Online: true}), nil

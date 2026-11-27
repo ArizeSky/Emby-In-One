@@ -110,6 +110,9 @@ func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 	for _, client := range clients {
 		onlineByIndex[client.ServerIndex] = client.Online
 	}
+	// 失败登录退避的安全视图：只暴露类别和下次可能尝试时间，不含身份、URL 或
+	// 凭据；状态按当前身份键查询，捕获到新身份后旧窗口不会显示在新身份上。
+	retryByIndex := a.Upstream.loginRetryStatuses()
 	out := make([]map[string]any, 0, len(cfg.Upstream))
 	uaSnapshot := a.UALibrary.Snapshot()
 	uaLibraryUnavailable := a.UALibrary == nil || !a.UALibrary.Available()
@@ -122,6 +125,12 @@ func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 		authType := "password"
 		if upstream.APIKey != "" {
 			authType = "apiKey"
+		}
+		retry := retryByIndex[index]
+		loginRetryFailure := valueOrNil(retry.Failure)
+		var loginRetryNextAt any
+		if retry.Failures > 0 && !retry.NextAt.IsZero() {
+			loginRetryNextAt = retry.NextAt.UTC().Format(time.RFC3339)
 		}
 		streamingURLs := append([]string(nil), upstream.StreamingURLs...)
 		uaProfileName := ""
@@ -152,6 +161,8 @@ func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 			"username":             upstream.Username,
 			"authType":             authType,
 			"online":               onlineByIndex[index],
+			"loginRetryFailure":    loginRetryFailure,
+			"loginRetryNextAt":     loginRetryNextAt,
 			"aggregationEnabled":   !upstream.AggregationDisabled,
 			"playbackMode":         upstream.PlaybackMode,
 			"spoofClient":          upstream.SpoofClient,

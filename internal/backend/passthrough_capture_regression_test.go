@@ -214,8 +214,18 @@ func TestPassthroughCapturedIdentityAllowsBackgroundRetry(t *testing.T) {
 				waitForCondition(t, time.Second, func() bool {
 					return strings.HasPrefix(client.snapshot().LastError, "401 ")
 				}, "first captured login to fail")
+				// 登录退避会跳过窗口内的自动重试。等本次真实尝试结算，再让健康
+				// 路径的窗口到期；手动重连本来就不受窗口限制。
+				waitForCondition(t, time.Second, func() bool {
+					status := client.loginRetryStatus(app.Identity)
+					return !status.InFlight && status.Failures > 0
+				}, "first captured login failure to settle")
 				accept.Store(true)
 				if recovery == "health-check" {
+					settledAt := time.Now()
+					app.Upstream.loginRetryRegistryStore().setNow(func() time.Time {
+						return settledAt.Add(defaultUpstreamLoginRetryPolicy.AuthBase + time.Second)
+					})
 					app.Upstream.runHealthCheckCycle(context.Background())
 				} else {
 					app.Upstream.Reconnect(0)
