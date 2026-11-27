@@ -66,7 +66,10 @@ Based on Go language, it implements a multi-server Emby aggregation proxy — me
 - **Browser Playback & Subtitles** — Select media versions, audio tracks and text/ASS/PGS subtitles; supports resume, seeking, on-demand playback speeds, keyboard shortcuts, fullscreen and compatibility playback. A failed request shows a copyable fault number that matches the server log entry.
 - **External Playback (handoff)** — The detail page and the player menu can issue a short-lived single-file link for the selected version, to copy into a local player or to open in IINA on macOS. The link authorizes that one media file only, expires with logout or permission changes, can be revoked from the panel for the next media request, and starting it never stops web playback.
 - **Playback Information Panel** — Expand "播放信息" inside the player to see the selected version and source node, the delivery path (original / compatibility / pending), the engine that actually loaded (native video / local MSE / local decoder), a confirmable fallback reason, container and codecs, bitrate, buffer and dual-cache applicability.
-- **Emby Client Compatibility** — Third-party clients can write played/unplayed through the standard `PlayedItems` / `PlayingItems` legacy routes, report progress and stop, and log out. Played state updates both the upstream account and the user's own local records. Clients can also read the aggregated root and `Items/Counts`; a count that cannot be proven complete answers an explicit incomplete marker instead of a lower bound.
+- **Install to Desktop (PWA)** — `/web/` ships a manifest and install entry, so supported browsers can install the web player as a standalone window app; playback, API and credentials still use the network path.
+- **Watch Together (optional)** — With `playback.watchParty` enabled in `config.yaml`, regular users can create a room and invite others to watch in sync. The owner drives play/pause/seek while every member keeps their own login and playback grants; parental policy, library visibility and concurrency limits stay per member.
+- **Cross-Server Playlists & Collections** — Personal playlists can mix items from several upstream servers and play them in order; administrators can maintain shared collections, and regular users only see members they may access, with permission changes and offline upstreams reflected immediately.
+- **Emby Client Compatibility** — Third-party clients can write played/unplayed through the standard `PlayedItems` / `PlayingItems` legacy routes, report progress and stop, and log out. Played state updates both the upstream account and the user's own local records. Clients can also read the aggregated root and `Items/Counts` (an unprovable count answers an explicit incomplete marker instead of a lower bound), read/write `DisplayPreferences` and `UserSettings`, use `Users/Me` and the special-feature/trailer detail routes, open people/genres/artists by name, and manage personal state through `HideFromResume` / `IsUnplayed`.
 
 ---
 
@@ -166,6 +169,7 @@ go run ./cmd/emby-in-one
 - **Web appearance:** light/dark/system modes, dark by default; the player stays dark. Administrators can install, update, enable/disable, set defaults and preview theme packages. Packages allow only restricted colors, radius, density and PNG/JPEG assets, never executable code. Signed-in preferences are saved to the account and read on login/refresh across devices; anonymous preferences stay browser-local. See the [theme package guide](docs/web-theme-format.md).
 - **Player theme v2:** configure played, buffered, track and thumb colors while retaining v1 compatibility. See the [v2 format guide](docs/web-theme-format-v2.md) and [complete example](docs/theme-example-v2/).
 - **Experimental large cache:** enable `playback.dualCache` in the admin global settings; disabled by default and limited to eligible MSE on-demand playback. HLS, non-MSE paths and audio-only containers are outside full admission coverage. The 300MB budget excludes internal browser SourceBuffer memory; 120 seconds is a ceiling, not a guarantee.
+- **Watch Together (optional):** set `watchParty: true` under `playback` in `config.yaml` to enable it (off by default). Rooms live in memory only and must be recreated after a restart.
 - **Emby clients:** use the address through which you actually expose the service.
 
 Managed Docker installs listen only on localhost by default. For initial remote access, create an SSH tunnel from your own computer:
@@ -329,6 +333,7 @@ admin:
 playback:
   mode: "proxy"          # "proxy" or "redirect", global default
   dualCache: false       # Web large cache (in testing): true enables the 300MB / 120-second large cache with active strict-MSE filling and replenishment; off keeps the mature default behaviour with only ~2s of buffering, which demands a stronger network; default off
+  watchParty: false      # EIO web watch party: true enables room creation/joining and synchronized controls; default off
 
 timeouts:
   api: 30000             # Single upstream API request timeout (ms)
