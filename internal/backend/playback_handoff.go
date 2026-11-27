@@ -39,6 +39,16 @@ import (
 //     parental decision on every request,
 //   - proxies one file with Range support, activating the ticket on the first
 //     readable media GET and renewing it only on confirmed transfer activity.
+//
+// DELETE /eio/handoff/v1/Links/{id}
+//   - ordinary local login; the id is the LinkId returned by the 201, never the
+//     ticket or the MediaPath handoff id,
+//   - retires exactly that one link: the current in-flight response keeps its
+//     lease, every later HEAD/GET answers the existing terminal error, and the
+//     playback attempt and its capacity unit are reclaimed outside the store lock,
+//   - 404 for unknown ids, another user's link and the same user's other login
+//     session (deliberately indistinguishable), 204 for a successful revoke and
+//     for a repeated revoke of a link this session already retired.
 const (
 	handoffIngressPrefix = "/eio/handoff/v1/"
 	handoffMediaPrefix   = handoffIngressPrefix + "Media/"
@@ -127,6 +137,10 @@ func (a *App) registerPlaybackHandoffRoutes(mux *http.ServeMux) {
 	// Go's ServeMux serves "GET ..." for HEAD as well; the handler forwards the
 	// probe upstream as HEAD and never activates or renews the ticket for it.
 	mux.HandleFunc("GET /eio/handoff/v1/Media/{id}/{filename}", a.handlePlaybackHandoffMedia)
+	// Revoking one issued link is an ordinary authenticated write: the LinkId is
+	// only a handle, and the local session (not the ticket in MediaPath) proves
+	// that the caller may retire it.
+	mux.HandleFunc("DELETE /eio/handoff/v1/Links/{id}", a.withContext(a.requireAuth(a.handlePlaybackHandoffRevoke)))
 	// Unknown handoff paths must never fall through to the legacy fallback proxy.
 	mux.HandleFunc("/eio/handoff/", func(w http.ResponseWriter, r *http.Request) {
 		writeHandoffError(w, &handoffFailure{Status: http.StatusNotFound, Kind: "handoff-route-not-found", Message: "unknown handoff route"})
@@ -139,6 +153,9 @@ type handoffIssueResponse struct {
 	MediaPath     string `json:"MediaPath"`
 	MediaSourceID string `json:"MediaSourceId"`
 	OpenBefore    string `json:"OpenBefore"`
+	// LinkID is an independent opaque random value used only by the revoke
+	// route. MediaPath and every existing field keep their previous meaning.
+	LinkID string `json:"LinkId"`
 }
 
 // handoffTarget is the one physical copy an external link is allowed to play.
@@ -257,7 +274,52 @@ func (a *App) handlePlaybackHandoffIssue(w http.ResponseWriter, r *http.Request)
 		MediaPath:     mediaPath,
 		MediaSourceID: stream.VirtualSourceID,
 		OpenBefore:    binding.CreatedAt.Add(playbackHandoffPendingTTL).UTC().Format(time.RFC3339),
+		LinkID:        ticket.LinkID,
 	})
+}
+
+// handlePlaybackHandoffRevoke retires one issued link for the local session that
+// owns it. The route is an ordinary authenticated write: the LinkId is only a
+// handle and the ticket in MediaPath is never accepted here.
+func (a *App) handlePlaybackHandoffRevoke(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	reqCtx := requestContextFrom(r.Context())
+	if reqCtx == nil || reqCtx.ProxyUser == nil {
+		writeHandoffError(w, &handoffFailure{Status: http.StatusUnauthorized, Kind: "handoff-auth-required", Message: "authentication is required"})
+		return
+	}
+	if a.PlaybackHandoffs == nil {
+		writeHandoffError(w, &handoffFailure{Status: http.StatusServiceUnavailable, Kind: "handoff-unavailable", Message: "playback handoff is unavailable", Retryable: true})
+		return
+	}
+	linkID := r.PathValue("id")
+	if !validPlaybackHandoffID(linkID) {
+		writeHandoffError(w, &handoffFailure{Status: http.StatusBadRequest, Kind: "handoff-request-invalid", Message: "the playback link id is invalid"})
+		return
+	}
+	userID := streamResourceUserID(reqCtx)
+	if userID == "" {
+		writeHandoffError(w, &handoffFailure{Status: http.StatusUnauthorized, Kind: "handoff-auth-required", Message: "authentication is required"})
+		return
+	}
+	owner := newPlaybackIdentityOwner(userID, reqCtx.ProxyToken)
+	reclaimed, err := a.PlaybackHandoffs.revokeOwned(linkID, owner)
+	if err != nil {
+		// Unknown, foreign and other-session links share one answer: the route
+		// must not reveal whether another account or session holds this id.
+		writeHandoffError(w, &handoffFailure{Status: http.StatusNotFound, Kind: "handoff-link-not-found", Message: "unknown playback link"})
+		return
+	}
+	// The attempt and the capacity slot are retired outside the store lock. Both
+	// calls are idempotent and run at most once per truly new revocation, so a
+	// repeated DELETE finalizes nothing twice.
+	if reclaimed.AttemptID != "" {
+		a.finalizeHandoffAttempt(reclaimed)
+	}
+	if a.PlaybackLimiter != nil && reclaimed.HandoffID != "" {
+		a.PlaybackLimiter.revokeHandoff(streamKey{UserID: reclaimed.UserID, ServerID: reclaimed.ServerID}, reclaimed.HandoffID)
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // handoffRequestedSource decodes the optional version selector. No other field is

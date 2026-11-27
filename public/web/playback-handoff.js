@@ -20,6 +20,16 @@
  *     the router, telemetry or logs;
  *   - expiry: `OpenBefore` is the server-side pending-activation deadline. An
  *     expired ticket is never reused; the UI asks for a fresh one instead;
+ *   - fault number: the injected request function's errors may already carry a
+ *     validated `traceId` (app.js `api()` reads X-Eio-Trace-Id); the controller
+ *     keeps that field on its own error state instead of dropping it. It is not
+ *     rendered here — the player error card owns that presentation;
+ *   - revocation: the 201 `LinkId` is an independent opaque handle. `revoke()`
+ *     DELETEs exactly that link for this session (pending/success/error), after
+ *     which the link is never opened or copied again; a server that does not
+ *     return a LinkId keeps the previous open/copy behavior without a revoke
+ *     action. The effect starts at the external player's next media request, so
+ *     a response already being written is not interrupted;
  *   - copy with a selectable-link fallback, and a frozen scheme allow-table
  *     (`iina:` on macOS only in the first version) whose launch URL encodes the
  *     absolute media address exactly once.
@@ -62,8 +72,23 @@
     // itself (the browser or the external player does).
     var ISSUE_PREFIX = '/eio/handoff/v1/Items/';
     var MEDIA_PREFIX = '/eio/handoff/v1/Media/';
+    var LINK_PREFIX = '/eio/handoff/v1/Links/';
     var ISSUE_METHOD = 'POST';
     var MEDIA_METHOD = 'GET';
+    var REVOKE_METHOD = 'DELETE';
+
+    // The server's LinkId is an opaque random value printed as lowercase hex
+    // (16 random bytes in the current backend). Only that frozen shape becomes a
+    // revocation handle: anything else is treated as an older server without
+    // revocation, so open/copy keep working and no DELETE is attempted.
+    var LINK_ID_PATTERN = /^[0-9a-f]{16,128}$/;
+
+    var REVOKE = Object.freeze({
+      IDLE: '',
+      PENDING: 'pending',
+      SUCCESS: 'success',
+      ERROR: 'error'
+    });
 
     // Scheme allow-table. A scheme is only ever launched when its platform
     // matches the detected/injected one, and the absolute address is encoded
@@ -217,11 +242,17 @@
       }
       var mediaSourceId = echoed || requestedMediaSourceId || null;
       if (!mediaSourceId) return failed('外部播放未返回可用版本');
+      // The revocation handle is validated here, once: an older server returns
+      // no LinkId and a future/unknown value is simply not revocable. It is
+      // never derived from MediaPath, the ticket or the item id.
+      var linkId = typeof payload.LinkId === 'string' && LINK_ID_PATTERN.test(payload.LinkId)
+        ? payload.LinkId : '';
       return {
         ok: true,
         absoluteUrl: url.href,
         mediaSourceId: mediaSourceId,
         openBefore: parseTime(payload.OpenBefore),
+        linkId: linkId,
         method: MEDIA_METHOD
       };
     }
@@ -234,6 +265,29 @@
       if (status === 429) return '外部播放占用已满，请稍后重试';
       if (status === 502 || status === 503) return '暂时无法准备外部播放，请稍后重试';
       return '无法生成外部播放链接，请稍后重试';
+    }
+
+    // The injected api() already validated the response header; re-check the
+    // frozen shape here so this module never displays or forwards anything else.
+    function requestTraceId(value) {
+      if (typeof value !== 'string' || !value) return '';
+      var scope = typeof window !== 'undefined'
+        ? window
+        : (typeof globalThis !== 'undefined' ? globalThis : null);
+      var trace = scope ? scope.EIORequestTrace : null;
+      if (!trace || typeof trace.normalize !== 'function') return '';
+      return trace.normalize(value);
+    }
+
+    // Revoke failures never echo a server body. A 404 is terminal here: the link
+    // is unknown to this session already (expired, pruned or another session's),
+    // so retrying cannot make it revocable again.
+    function messageForRevokeError(error) {
+      var status = error && typeof error.status === 'number' ? error.status : 0;
+      if (status === 401) return '登录状态已失效，请重新登录后再撤销';
+      if (status === 403) return '当前账号无权撤销该链接';
+      if (status === 429 || status >= 500) return '暂时无法撤销链接，请稍后重试';
+      return '无法撤销链接，请稍后重试';
     }
 
     /**
@@ -273,6 +327,10 @@
         itemId: refFactory(null),
         mediaSourceId: refFactory(null),
         openBefore: refFactory(null),
+        linkId: refFactory(''),             // validated revocation handle, '' if none
+        revokeState: refFactory(REVOKE.IDLE), // '' | pending | success | error
+        revokeError: refFactory(''),
+        traceId: refFactory(''),            // preserved server fault number, '' if none
         copyState: refFactory(''),          // '' | 'copied' | 'unavailable'
         notice: refFactory(''),
         launchedScheme: refFactory('')
@@ -281,12 +339,21 @@
       var disposed = false;
       var generation = 0;
       var abortController = null;
+      var revokeController = null;
       var pendingContext = null;            // { itemId, mediaSourceId, panel }
       var issuedMethod = MEDIA_METHOD;
 
+      // Every new link generation (issue/refresh/close/error) drops the previous
+      // link's handle and any revoke UI binding: a late revoke response can then
+      // never mark the newer link as revoked.
       function clearLink() {
+        cancelRevoke();
         state.link.value = '';
         state.openBefore.value = null;
+        state.linkId.value = '';
+        state.revokeState.value = REVOKE.IDLE;
+        state.revokeError.value = '';
+        state.traceId.value = '';
         state.copyState.value = '';
         state.launchedScheme.value = '';
         issuedMethod = MEDIA_METHOD;
@@ -301,12 +368,22 @@
         }
       }
 
+      function cancelRevoke() {
+        if (revokeController) {
+          try { revokeController.abort(); } catch (error) { /* already aborted */ }
+          revokeController = null;
+        }
+      }
+
+      function revokedLink() { return state.revokeState.value === REVOKE.SUCCESS; }
+
       function setStatus(status) { state.status.value = status; }
 
-      function applyError(message) {
+      function applyError(message, traceId) {
         cancelRequest();
         clearLink();
         state.error.value = message;
+        state.traceId.value = requestTraceId(traceId);
         state.guidance.value = '';
         setStatus(STATUS.ERROR);
       }
@@ -332,7 +409,7 @@
         if (!adapter) return '';
         if (adapter.platform !== platform) return '';
         if (state.status.value !== STATUS.READY || !state.link.value) return '';
-        if (isExpired()) return '';
+        if (revokedLink() || isExpired()) return '';
         return adapter.build(state.link.value);
       }
 
@@ -367,7 +444,7 @@
           });
         } catch (error) {
           if (requestGeneration !== generation) return Promise.resolve();
-          applyError(messageForError(error));
+          applyError(messageForError(error), error && error.traceId);
           return Promise.resolve();
         }
         return Promise.resolve(request).then(function (payload) {
@@ -387,6 +464,9 @@
           state.link.value = validated.absoluteUrl;
           state.mediaSourceId.value = validated.mediaSourceId;
           state.openBefore.value = validated.openBefore;
+          state.linkId.value = validated.linkId;
+          state.revokeState.value = REVOKE.IDLE;
+          state.revokeError.value = '';
           issuedMethod = validated.method;
           state.copyState.value = '';
           state.notice.value = '';
@@ -395,7 +475,7 @@
           if (disposed || requestGeneration !== generation) return;
           abortController = null;
           if (error && error.name === 'AbortError') return;
-          applyError(messageForError(error));
+          applyError(messageForError(error), error && error.traceId);
         });
       }
 
@@ -464,6 +544,10 @@
         if (state.status.value !== STATUS.READY || !state.link.value) {
           return Promise.resolve('idle');
         }
+        if (revokedLink()) {
+          state.notice.value = '链接已撤销，请刷新获取新链接';
+          return Promise.resolve('revoked');
+        }
         if (isExpired()) {
           state.notice.value = '链接已过期，请先刷新再复制';
           state.copyState.value = '';
@@ -497,6 +581,10 @@
       /** Launches one allowed external scheme; returns whether it was built. */
       function openWith(schemeId) {
         if (state.status.value !== STATUS.READY || !state.link.value) return false;
+        if (revokedLink()) {
+          state.notice.value = '链接已撤销，请刷新获取新链接';
+          return false;
+        }
         if (isExpired()) {
           state.notice.value = '链接已过期，请先刷新再打开';
           return false;
@@ -514,6 +602,85 @@
         return true;
       }
 
+      function applyRevokeFailure(message, requestGeneration, targetLinkId) {
+        if (disposed || requestGeneration !== generation || state.linkId.value !== targetLinkId) {
+          return Promise.resolve('discarded');
+        }
+        revokeController = null;
+        state.revokeState.value = REVOKE.ERROR;
+        state.revokeError.value = message;
+        state.notice.value = '';
+        return Promise.resolve('error');
+      }
+
+      /**
+       * Retires the link currently on screen through this session. It is only
+       * offered when the validated LinkId exists (an older server returns none)
+       * and never runs on an expired link: there is nothing left to revoke.
+       * Pending/success/error are the only visible states; a response for a
+       * superseded generation or another link is discarded.
+       */
+      function revoke() {
+        if (disposed) return Promise.resolve('unavailable');
+        if (state.revokeState.value === REVOKE.SUCCESS) return Promise.resolve('revoked');
+        if (state.revokeState.value === REVOKE.PENDING) return Promise.resolve('pending');
+        if (state.status.value !== STATUS.READY || !state.link.value) return Promise.resolve('idle');
+        if (!state.linkId.value) return Promise.resolve('unavailable');
+        if (isExpired()) {
+          state.notice.value = '链接已过期，无需撤销；请先刷新获取新链接';
+          return Promise.resolve('expired');
+        }
+        var accountKey = text(getAccountKey());
+        var targetLinkId = state.linkId.value;
+        var requestGeneration = generation;
+        cancelRevoke();
+        var controller = typeof AbortController === 'function' ? new AbortController() : null;
+        revokeController = controller;
+        state.revokeState.value = REVOKE.PENDING;
+        state.revokeError.value = '';
+        state.notice.value = '';
+        var request;
+        try {
+          request = api(LINK_PREFIX + encodeURIComponent(targetLinkId), {
+            method: REVOKE_METHOD,
+            signal: controller ? controller.signal : undefined
+          });
+        } catch (error) {
+          return applyRevokeFailure(messageForRevokeError(error), requestGeneration, targetLinkId);
+        }
+        return Promise.resolve(request).then(function () {
+          if (disposed || requestGeneration !== generation || state.linkId.value !== targetLinkId) {
+            return 'discarded';
+          }
+          revokeController = null;
+          if (text(getAccountKey()) !== accountKey) {
+            // The revoke was sent for the previous account; never mark the new
+            // session's link as revoked.
+            return applyRevokeFailure('登录账号已变化，请重新登录后再撤销', requestGeneration, targetLinkId);
+          }
+          state.revokeState.value = REVOKE.SUCCESS;
+          state.revokeError.value = '';
+          state.notice.value = '已撤销：外部播放器从下一次取流请求起将失败，已开始的传输会在当前响应结束时停止';
+          return REVOKE.SUCCESS;
+        }, function (error) {
+          if (disposed || requestGeneration !== generation || state.linkId.value !== targetLinkId) {
+            return 'discarded';
+          }
+          if (error && error.name === 'AbortError') return 'aborted';
+          // A 404 means the link is already beyond this session (expired,
+          // pruned or revoked elsewhere): show it as revoked instead of
+          // offering a retry that can never succeed.
+          if (error && error.status === 404) {
+            revokeController = null;
+            state.revokeState.value = REVOKE.SUCCESS;
+            state.revokeError.value = '';
+            state.notice.value = '链接已失效（可能已过期或已被撤销）';
+            return REVOKE.SUCCESS;
+          }
+          return applyRevokeFailure(messageForRevokeError(error), requestGeneration, targetLinkId);
+        });
+      }
+
       var controller = {
         get status() { return state.status.value; },
         get panel() { return state.panel.value; },
@@ -523,6 +690,22 @@
         get itemId() { return state.itemId.value; },
         get mediaSourceId() { return state.mediaSourceId.value; },
         get openBefore() { return state.openBefore.value; },
+        get linkId() { return state.linkId.value; },
+        get revocable() {
+          return state.status.value === STATUS.READY && !!state.linkId.value
+            && state.revokeState.value !== REVOKE.SUCCESS && !isExpired();
+        },
+        get revoked() { return revokedLink(); },
+        get revokeState() { return state.revokeState.value; },
+        get revokePending() { return state.revokeState.value === REVOKE.PENDING; },
+        get revokeLabel() {
+          if (state.revokeState.value === REVOKE.PENDING) return '撤销中…';
+          if (state.revokeState.value === REVOKE.SUCCESS) return '已撤销';
+          if (state.revokeState.value === REVOKE.ERROR) return '重试撤销';
+          return '撤销链接';
+        },
+        get revokeError() { return state.revokeError.value; },
+        get traceId() { return state.traceId.value; },
         get expired() { return isExpired(); },
         get expiryText() {
           if (state.openBefore.value == null) return '';
@@ -544,6 +727,7 @@
         close: close,
         copyLink: copyLink,
         openWith: openWith,
+        revoke: revoke,
         dispose: dispose
       };
       return Object.freeze(controller);
@@ -557,8 +741,11 @@
       detectPlatform: detectPlatform,
       issuePrefix: ISSUE_PREFIX,
       mediaPrefix: MEDIA_PREFIX,
+      linkPrefix: LINK_PREFIX,
       issueMethod: ISSUE_METHOD,
-      mediaMethod: MEDIA_METHOD
+      mediaMethod: MEDIA_METHOD,
+      revokeMethod: REVOKE_METHOD,
+      REVOKE: REVOKE
     });
   }
 ));

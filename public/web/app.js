@@ -74,6 +74,16 @@
 
   /* ================= helpers ================= */
 
+  // The server stamps every response with a locally generated fault number
+  // (X-Eio-Trace-Id, 24 lowercase hex). Only the shared request-trace module may
+  // turn that header into a displayable value; a missing module (stale cached
+  // page) or an unsafe value simply means the error card has no number.
+  function responseTraceId(res) {
+    const trace = typeof window !== 'undefined' ? window.EIORequestTrace : null;
+    if (!trace || typeof trace.extract !== 'function') return '';
+    return trace.extract(res);
+  }
+
   async function api(path, opts = {}) {
     const token = localStorage.getItem('eio_token');
     // Anonymous theme-site reads deliberately carry no token; every other
@@ -108,6 +118,10 @@
       const error = new Error(`${res.status}: ${detail}`);
       error.status = res.status;
       if (payload) error.payload = payload;
+      // The fault number travels with the thrown error so the player error card
+      // can show and copy the exact request that failed.
+      const traceId = responseTraceId(res);
+      if (traceId) error.traceId = traceId;
       // A 401 while browsing means the token is no longer accepted: end the
       // session once with an explicit reason instead of failing every page
       // with "加载失败：401" and retrying forever (W-3). A response for a token
@@ -855,6 +869,10 @@
       function refreshHandoff() { if (handoff) handoff.refresh(); }
       function copyHandoffLink() { if (handoff) handoff.copyLink(); }
       function openHandoffWith(schemeId) { if (handoff) handoff.openWith(schemeId); }
+      // Revoking is bound to the link the controller currently shows; the
+      // controller's own generation guard drops a late revoke response after a
+      // source switch, a panel close or a new ticket.
+      function revokeHandoff() { return handoff ? handoff.revoke() : Promise.resolve('unavailable'); }
       // A context change while the panel is open reissues the ticket; the
       // controller's generation guard discards the old context's late response.
       watch([() => itemDetail.value?.Id, currentMediaSourceId], () => {
@@ -867,6 +885,48 @@
       });
       watch(() => playerUIValue('openMenu'), (open) => {
         if (handoff && handoff.panel === 'player' && open !== 'handoff') handoff.close(); });
+
+      /* ---- fault number (plan §F) ---- */
+      // The player error card displays the server-side fault number of the
+      // failed request as plain text and offers to copy it. The number is read
+      // from the response header by request-trace.js and carried on the thrown
+      // error; a native media error has no response, so the card simply omits
+      // the row instead of inventing a number.
+      const traceCopy = ref(''); // '' | 'copied' | 'unavailable'
+      const playerTraceCopyLabel = computed(() => {
+        if (traceCopy.value === 'copied') return '已复制';
+        if (traceCopy.value === 'unavailable') return '请手动选择复制';
+        return '复制编号';
+      });
+      function copyPlayerTraceId() {
+        const traceId = playerUIValue('error')?.traceId;
+        if (!traceId) return Promise.resolve('idle');
+        let clipboard = null;
+        try {
+          clipboard = typeof navigator !== 'undefined' && navigator ? navigator.clipboard : null;
+        } catch (e) { clipboard = null; }
+        // An insecure origin has no clipboard API: the number stays selectable
+        // in the card and the label says to copy it manually.
+        if (!clipboard || typeof clipboard.writeText !== 'function') {
+          traceCopy.value = 'unavailable';
+          return Promise.resolve('unavailable');
+        }
+        try {
+          return Promise.resolve(clipboard.writeText(traceId)).then(() => {
+            traceCopy.value = 'copied';
+            return 'copied';
+          }, () => {
+            traceCopy.value = 'unavailable';
+            return 'unavailable';
+          });
+        } catch (e) {
+          traceCopy.value = 'unavailable';
+          return Promise.resolve('unavailable');
+        }
+      }
+      // A new failure (or a retry that clears the card) must not keep a stale
+      // "copied" label from the previous generation.
+      watch(() => playerUIValue('error')?.traceId, () => { traceCopy.value = ''; });
 
       /* ---- playback information panel (plan C2) ---- */
       // The panel renders the normalized view model the session already samples
@@ -1033,7 +1093,8 @@
         wasmTime, wasmDuration, wasmTimeHuman, wasmDurationHuman, wasmPlaying, playerLoadingText,
         exitPlayer, retryPlayback, selectErrorSource, wasmTogglePause, onWasmSeek, endScrub, cancelScrub,
         handoff, detailHandoffPanel, openDetailHandoff, closeHandoff, openPlayerHandoff,
-        refreshHandoff, copyHandoffLink, openHandoffWith,
+        refreshHandoff, copyHandoffLink, openHandoffWith, revokeHandoff,
+        playerTraceCopyLabel, copyPlayerTraceId,
         watchRoom,
         playerPlaybackInfo, togglePlaybackInfo, closePlaybackInfo,
       };

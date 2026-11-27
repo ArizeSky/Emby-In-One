@@ -198,13 +198,25 @@
       + `?api_key=${encodeURIComponent(attempt.token)}`;
   }
 
+  // The failed response's fault number is read by the shared request-trace
+  // module; a missing module or an unsafe header value yields '' and the detail
+  // simply carries no traceId (the error card then keeps its generic message).
+  function responseTraceId(response) {
+    const trace = typeof window !== 'undefined' ? window.EIORequestTrace : null;
+    if (!trace || typeof trace.extract !== 'function') return '';
+    return trace.extract(response);
+  }
+
   async function readErrorDetail(response) {
     if (!response || typeof response.text !== 'function') return null;
     try {
       const text = await response.text();
       if (!text || text.length > MAX_ERROR_BODY) return null;
       const parsed = JSON.parse(text);
-      return parsed && typeof parsed === 'object' ? parsed : null;
+      if (!parsed || typeof parsed !== 'object') return null;
+      const traceId = responseTraceId(response);
+      if (traceId) parsed.traceId = traceId;
+      return parsed;
     } catch (error) {
       return null;
     }
@@ -260,13 +272,19 @@
     }
     if (response && response.ok) return { ok: true, status: response.status };
     const status = response ? response.status : 0;
+    const traceId = responseTraceId(response);
     const detail = await readErrorDetail(response);
     if (detail && typeof detail.kind === 'string' && detail.kind.startsWith('playback-')) {
       const message = typeof detail.message === 'string' && detail.message
         ? detail.message : '播放身份协议拒绝了本次播放事件';
-      throw createError(detail.kind, message, deriveRetryable(status, detail));
+      const error = createError(detail.kind, message, deriveRetryable(status, detail));
+      const detailTraceId = detail.traceId || traceId;
+      if (detailTraceId) error.traceId = detailTraceId;
+      throw error;
     }
-    return { ok: false, transient: true, status };
+    return traceId
+      ? { ok: false, transient: true, status, traceId }
+      : { ok: false, transient: true, status };
   }
 
   window.EIOPlaybackIdentity = {

@@ -18,7 +18,7 @@ const vm = require('node:vm');
 // home-library-row.js must exist before app.js registers the component, and
 // playback-session.js must exist before app.js creates the playback session,
 // and playback-identity.js must exist before playback-session.js reads it.
-const SCRIPTS = ['data.js', 'ui.js', 'library-query.js', 'home-library-rows.js', 'page-state.js', 'player-ui.js', 'library-state.js', 'resume-card.js', 'ui-components.js', 'home-library-row.js', 'playback-orchestrator.js', 'player-progress.js', 'player-buffer.js', 'player-telemetry-ui.js', 'theme-player-controls.js', 'theme.js', 'theme-transport.js', 'appearance.js', 'player-rate-ui.js', 'playback-identity.js', 'playback-reporting.js', 'playback-session.js', 'app.js'];
+const SCRIPTS = ['data.js', 'ui.js', 'library-query.js', 'home-library-rows.js', 'page-state.js', 'player-ui.js', 'library-state.js', 'resume-card.js', 'ui-components.js', 'home-library-row.js', 'playback-orchestrator.js', 'player-progress.js', 'player-buffer.js', 'player-telemetry-ui.js', 'theme-player-controls.js', 'theme.js', 'theme-transport.js', 'appearance.js', 'player-rate-ui.js', 'request-trace.js', 'playback-identity.js', 'playback-reporting.js', 'playback-session.js', 'app.js'];
 
 function makeStorage(initial = {}) {
   const store = new Map(Object.entries(initial));
@@ -61,11 +61,23 @@ function harness(options = {}) {
     fetch: async (url, opts) => {
       const parsed = new URL(url, 'http://localhost');
       calls.push(parsed);
-      const result = reply(parsed, opts);
+      // A reply may be synchronous or a Promise, so tests can hold a request
+      // open and settle it after a generation change. Only thenables take the
+      // extra await: the synchronous fixtures keep their previous timing.
+      // __headers emulates the real response header surface
+      // (Fetch Response.headers.get) for the request-trace tests.
+      let result = reply(parsed, opts);
+      if (result && typeof result.then === 'function') result = await result;
+      const headers = {
+        get(name) {
+          const values = result && result.__headers;
+          return values && typeof values[name] === 'string' ? values[name] : null;
+        },
+      };
       if (result && result.__status) {
-        return { ok: false, status: result.__status, statusText: 'Error', text: async () => result.__body || '' };
+        return { ok: false, status: result.__status, statusText: 'Error', headers, text: async () => result.__body || '' };
       }
-      return { ok: true, status: 200, json: async () => result };
+      return { ok: true, status: 200, headers, json: async () => result };
     },
     Vue: {
       ref: value => ({ value }),
@@ -98,6 +110,7 @@ function harness(options = {}) {
     },
   };
   if (options.matchMedia) context.matchMedia = options.matchMedia;
+  if (options.navigator !== undefined) context.navigator = options.navigator;
   if (options.EIOThemeDeps) context.EIOThemeDeps = options.EIOThemeDeps;
   context.window = context;
   context.window.innerWidth = options.width || 1440;

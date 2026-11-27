@@ -16,6 +16,9 @@ const (
 	// older clients send; it is accepted by withContext for ordinary sessions,
 	// so a browser-side caller must be allowed to preflight it as well.
 	allowHeaders = "Content-Type, Authorization, X-Emby-Token, X-Emby-Authorization, X-MediaBrowser-Token, X-Emby-Client, X-Emby-Client-Version, X-Emby-Device-Name, X-Emby-Device-Id"
+	// traceIDHeader is the response header loggingMiddleware stamps on every
+	// response and the only one a cross-origin fetch may read.
+	traceIDHeader = "X-Eio-Trace-Id"
 )
 
 type statusCapture struct {
@@ -78,7 +81,7 @@ func clientIP(r *http.Request, trustProxy bool) string {
 func (a *App) loggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		trace := newOutboundTrace()
-		w.Header().Set("X-Eio-Trace-Id", trace.id)
+		w.Header().Set(traceIDHeader, trace.id)
 		r = r.WithContext(context.WithValue(r.Context(), outboundTraceKey{}, trace))
 		if a.Logger == nil || r.URL.Path == "/favicon.ico" {
 			next.ServeHTTP(w, r)
@@ -214,6 +217,10 @@ func (a *App) corsMiddleware(next http.Handler) http.Handler {
 		// directly and are unaffected.
 		w.Header().Set("Access-Control-Allow-Methods", allowMethods)
 		w.Header().Set("Access-Control-Allow-Headers", allowHeaders)
+		// The Web client reads exactly one response header when a fetch fails:
+		// the local, non-authorizing fault number. Exposing it does not widen the
+		// origin grant above; every other response header stays opaque to scripts.
+		w.Header().Set("Access-Control-Expose-Headers", traceIDHeader)
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusOK)
 			return

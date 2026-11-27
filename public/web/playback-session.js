@@ -357,15 +357,28 @@
       };
     }
 
+    // The fault number of a failed request is carried on the thrown error by
+    // app.js: api() / playback-identity.js read the response header through
+    // request-trace.js and only a frozen-shape value survives. Native media
+    // errors have no response, so this is empty and the card keeps its generic
+    // message. The number is display/copy text only.
+    function failureTraceId(error) {
+      if (!error || typeof error.traceId !== 'string' || !error.traceId) return '';
+      const trace = typeof window !== 'undefined' ? window.EIORequestTrace : null;
+      return trace && typeof trace.normalize === 'function'
+        ? trace.normalize(error.traceId) : '';
+    }
+
     function handlePlaybackFailure(error, generation, retryContext) {
       if (generation !== playbackGeneration) return;
       if (error?.name === 'AbortError') return;
       const busy = error?.status === 429;
       const summary = safeError(error);
+      const traceId = failureTraceId(error);
       stopPlayer();
       playerUI.fail(busy ? 'busy' : 'failed',
         busy ? '服务器并发已满' : (summary ? '无法加载播放内容：' + summary : '无法加载播放内容'),
-        retryContext);
+        retryContext, traceId);
       refreshIcons();
     }
 

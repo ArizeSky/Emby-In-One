@@ -24,16 +24,23 @@ const handoffReconnectGrace = playbackHeartbeatTimeout
 // it, while another link on the same user and server is rejected with 429. Refs
 // counts the in-flight GETs; a confirmed slot whose last GET ended survives for
 // handoffReconnectGrace so a player can resume after a short network drop.
+//
+// Retired marks a slot whose link was explicitly revoked. It keeps counting only
+// while range reads are still in flight; the last Release drops it without the
+// reconnect grace, and Confirm/Touch never revive it, so a revoked link cannot
+// be resumed by a player that reconnects after the revocation.
 type handoffSlot struct {
 	HandoffID    string
 	LastActivity time.Time
 	Confirmed    bool
 	Refs         int
+	Retired      bool
 }
 
 // live reports whether the slot still occupies capacity. An unconfirmed slot
 // with no in-flight reference is released immediately: no media ever played, so
-// the failed attempt must not keep the unit.
+// the failed attempt must not keep the unit. A retired slot with no in-flight
+// read is gone: revoked links get no reconnect grace.
 func (s *handoffSlot) live(now time.Time) bool {
 	if s == nil {
 		return false
@@ -41,7 +48,7 @@ func (s *handoffSlot) live(now time.Time) bool {
 	if s.Refs > 0 {
 		return true
 	}
-	if !s.Confirmed {
+	if s.Retired || !s.Confirmed {
 		return false
 	}
 	return now.Sub(s.LastActivity) < handoffReconnectGrace
@@ -69,6 +76,13 @@ func (l *PlaybackLimiter) beginHandoffRead(key streamKey, handoffID string, maxC
 			// Another link of this user and server already holds the unit.
 			return nil, false
 		}
+		if slot.Retired {
+			// The link behind this slot was revoked. Hand the request to the
+			// ticket store for the terminal error instead of claiming capacity or
+			// touching the retired slot; an in-flight read of the revoked link is
+			// still counted by its own lease.
+			return &handoffReadLease{limiter: l, key: key, handoffID: handoffID}, true
+		}
 		slot.Refs++
 		slot.LastActivity = now
 		return &handoffReadLease{limiter: l, key: key, handoffID: handoffID, slot: slot, tracked: true}, true
@@ -83,6 +97,30 @@ func (l *PlaybackLimiter) beginHandoffRead(key streamKey, handoffID string, maxC
 	slot := &handoffSlot{HandoffID: handoffID, LastActivity: now, Refs: 1}
 	l.handoffs[key] = slot
 	return &handoffReadLease{limiter: l, key: key, handoffID: handoffID, slot: slot, tracked: true}, true
+}
+
+// revokeHandoff retires the capacity slot of one explicitly revoked link. The
+// slot is matched by the same streamKey and HandoffID; a request that names the
+// previous link's id after the slot was replaced is a no-op. In-flight reads keep
+// counting while they run, but the last Release drops the retired slot at once
+// (no reconnect grace) and Confirm/Touch can never bring it back. This is what
+// releases the unit after a revoke without disturbing the concurrent Web player
+// unit or another link's slot.
+func (l *PlaybackLimiter) revokeHandoff(key streamKey, handoffID string) bool {
+	if l == nil || handoffID == "" {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	slot := l.handoffs[key]
+	if slot == nil || slot.HandoffID != handoffID {
+		return false
+	}
+	slot.Retired = true
+	if slot.Refs == 0 {
+		delete(l.handoffs, key)
+	}
+	return true
 }
 
 // pruneHandoffsLocked drops slots whose reconnect grace elapsed. Callers hold
@@ -127,7 +165,7 @@ func (l *handoffReadLease) Confirm() {
 	}
 	l.limiter.mu.Lock()
 	defer l.limiter.mu.Unlock()
-	if l.limiter.handoffs[l.key] != l.slot {
+	if l.limiter.handoffs[l.key] != l.slot || l.slot.Retired {
 		return
 	}
 	l.slot.Confirmed = true
@@ -135,14 +173,14 @@ func (l *handoffReadLease) Confirm() {
 }
 
 // Touch refreshes throttled transfer activity so a long read keeps its capacity
-// and its reconnect grace.
+// and its reconnect grace. A retired slot is never renewed.
 func (l *handoffReadLease) Touch() {
 	if l == nil || !l.tracked || l.released {
 		return
 	}
 	l.limiter.mu.Lock()
 	defer l.limiter.mu.Unlock()
-	if l.limiter.handoffs[l.key] != l.slot {
+	if l.limiter.handoffs[l.key] != l.slot || l.slot.Retired {
 		return
 	}
 	l.slot.LastActivity = time.Now()
@@ -168,7 +206,8 @@ func (l *handoffReadLease) Release() bool {
 		l.slot.Refs--
 	}
 	if l.slot.Refs == 0 {
-		if !l.slot.Confirmed {
+		// A retired slot ends with its last in-flight read: no reconnect grace.
+		if l.slot.Retired || !l.slot.Confirmed {
 			delete(l.limiter.handoffs, l.key)
 			return true
 		}

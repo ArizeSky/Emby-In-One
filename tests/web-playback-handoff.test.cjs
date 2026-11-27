@@ -459,8 +459,10 @@ test('the module never touches client storage, routing, telemetry or logs', () =
 
 /* -------------------------------------------------- web.html contract */
 
-test('web.html loads the module before app.js without touching other asset versions', () => {
-  const scriptTag = /<script src="\/web\/web\/playback-handoff\.js\?v=v1\.4\.4-rc6"><\/script>/;
+test('web.html loads the module before app.js with a matching cache buster', () => {
+  // The single-link revoke changes this module, so only its cache buster moves;
+  // the release version itself is untouched by this work package.
+  const scriptTag = /<script src="\/web\/web\/playback-handoff\.js\?v=v1\.4\.4-rc6-handoff1"><\/script>/;
   assert.match(HTML_SRC, scriptTag);
   const handoffIndex = HTML_SRC.search(/playback-handoff\.js/);
   const appIndex = HTML_SRC.search(/\/web\/web\/app\.js/);
@@ -498,7 +500,9 @@ test('the panels request first and only offer IINA/copy once the link is ready',
   assert.equal((HTML_SRC.match(/@click="refreshHandoff\(\)"/g) || []).length >= 2, true);
   // The selectable short-lived link is the clipboard fallback.
   assert.equal((HTML_SRC.match(/:value="handoff\.link"/g) || []).length, 2);
-  assert.equal((HTML_SRC.match(/@focus="\$event\.target\.select\(\)"/g) || []).length, 2);
+  // Other panels (the watch-party invite box) also select their input on
+  // focus, so this only asserts the two handoff link fields are selectable.
+  assert.equal((HTML_SRC.match(/@focus="\$event\.target\.select\(\)"/g) || []).length >= 2, true);
   // A platform without a launch adapter says so instead of showing IINA.
   assert.equal((HTML_SRC.match(/!handoff\.schemes\.length/g) || []).length, 2);
 });
@@ -632,4 +636,171 @@ test('app.js routes the panel through the controller generation on context chang
   assert.doesNotMatch(block, /stopPlayer\(|playerUI\.fail\(|reportPlaybackEvent|Sessions\//,
     'the handoff flow never starts/stops playback or reports events');
   assert.doesNotMatch(block, /localStorage\.setItem/);
+});
+
+/* ----------------------------------------- single-link revoke (plan F) */
+
+// The backend returns the revocation handle as 16 random bytes of lowercase
+// hex; the controller only accepts that frozen shape.
+const LINK_ID_A = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+const LINK_ID_B = '0f1e2d3c4b5a69788796a5b4c3d2e1f0';
+const LINK_PREFIX = '/eio/handoff/v1/Links/';
+
+test('a server without LinkId keeps open/copy and offers no revoke action', async () => {
+  const { handoff, calls } = setup();
+  await handoff.open({ panel: 'detail', itemId: 'item-1', mediaSourceId: 'src-a' });
+  assert.equal(handoff.status, 'ready');
+  assert.equal(handoff.linkId, '', 'the older DTO has no validated handle');
+  assert.equal(handoff.revocable, false);
+  assert.equal(handoff.revokeState, '');
+  assert.equal(await handoff.revoke(), 'unavailable');
+  assert.equal(calls.length, 1, 'no DELETE is attempted for an older server');
+  assert.equal(await handoff.copyLink(), 'copied');
+  assert.equal(handoff.openWith('iina'), true);
+});
+
+test('revoke retires the validated LinkId and blocks further open/copy', async () => {
+  const { handoff, calls } = setup({ respond: () => payload({ LinkId: LINK_ID_A }) });
+  await handoff.open({ panel: 'detail', itemId: 'item-1', mediaSourceId: 'src-a' });
+  assert.equal(handoff.revocable, true);
+  assert.equal(handoff.revokeLabel, '撤销链接');
+
+  const revoking = handoff.revoke();
+  assert.equal(handoff.revokeState, 'pending');
+  assert.equal(handoff.revokePending, true);
+  assert.equal(calls.at(-1).path, LINK_PREFIX + LINK_ID_A);
+  assert.equal(calls.at(-1).options.method, 'DELETE');
+  await revoking;
+  assert.equal(handoff.revokeState, 'success');
+  assert.equal(handoff.revoked, true);
+  assert.equal(handoff.revokeLabel, '已撤销');
+  assert.match(handoff.notice, /撤销/);
+  assert.doesNotMatch(handoff.notice, new RegExp(LINK_ID_A));
+  assert.equal(await handoff.copyLink(), 'revoked');
+  assert.equal(handoff.openWith('iina'), false);
+  assert.equal(handoff.buildOpenUrl('iina'), '');
+  assert.equal(handoff.link, ORIGIN + MEDIA_PREFIX + 'media-1/video.mp4?api_key=ticket-1',
+    'the address is untouched; it simply stops working');
+});
+
+test('an invalid LinkId is not a revocation handle', async () => {
+  for (const linkId of [LINK_ID_A.toUpperCase(), 'unavailable', '1234']) {
+    const { handoff, calls } = setup({ respond: () => payload({ LinkId: linkId }) });
+    await handoff.open({ panel: 'detail', itemId: 'item-1' });
+    assert.equal(handoff.status, 'ready');
+    assert.equal(handoff.linkId, '', linkId + ' is not shown as reachable');
+    assert.equal(handoff.revocable, false);
+    assert.equal(await handoff.revoke(), 'unavailable');
+    assert.equal(calls.length, 1);
+  }
+});
+
+test('a revoke response racing a source switch cannot mark the new link', async () => {
+  const pendingDelete = deferred();
+  let issuedCount = 0;
+  const { handoff } = setup({
+    respond: requestPath => {
+      if (String(requestPath).startsWith(LINK_PREFIX)) return pendingDelete.promise;
+      issuedCount += 1;
+      return payload({
+        MediaSourceId: issuedCount === 1 ? 'src-a' : 'src-b',
+        MediaPath: MEDIA_PREFIX + 'media-' + issuedCount + '/video.mp4?api_key=ticket-' + issuedCount,
+        LinkId: issuedCount === 1 ? LINK_ID_A : LINK_ID_B,
+      });
+    },
+  });
+  await handoff.open({ panel: 'detail', itemId: 'item-1', mediaSourceId: 'src-a' });
+  const revoking = handoff.revoke();
+  assert.equal(handoff.revokeState, 'pending');
+  // The user switches version while the DELETE is in flight: the new ticket is
+  // a different link and must never inherit the old revoke result.
+  await handoff.open({ panel: 'detail', itemId: 'item-2', mediaSourceId: 'src-b' });
+  pendingDelete.resolve({});
+  assert.equal(await revoking, 'discarded');
+  assert.equal(handoff.revoked, false);
+  assert.equal(handoff.revokeState, '');
+  assert.equal(handoff.linkId, LINK_ID_B);
+  assert.equal(handoff.revocable, true);
+});
+
+test('closing the panel drops a pending revoke binding', async () => {
+  const pendingDelete = deferred();
+  const { handoff } = setup({
+    respond: requestPath => (String(requestPath).startsWith(LINK_PREFIX)
+      ? pendingDelete.promise
+      : payload({ LinkId: LINK_ID_A })),
+  });
+  await handoff.open({ panel: 'detail', itemId: 'item-1' });
+  const revoking = handoff.revoke();
+  handoff.close();
+  pendingDelete.resolve({});
+  assert.equal(await revoking, 'discarded');
+  assert.equal(handoff.panel, null);
+  assert.equal(handoff.linkId, '');
+  assert.equal(handoff.revokeState, '');
+  await handoff.open({ panel: 'detail', itemId: 'item-2' });
+  assert.equal(handoff.revocable, true, 'a fresh link is revocable again');
+});
+
+test('an expired link is never revoked and asks for a refresh', async () => {
+  const { handoff, calls, setNow } = setup({
+    respond: () => payload({ LinkId: LINK_ID_A, OpenBefore: new Date(NOW + 60000).toISOString() }),
+  });
+  await handoff.open({ panel: 'detail', itemId: 'item-1' });
+  setNow(NOW + 120000);
+  assert.equal(handoff.revocable, false);
+  assert.equal(await handoff.revoke(), 'expired');
+  assert.equal(calls.length, 1, 'nothing is sent for an expired link');
+  assert.match(handoff.notice, /过期/);
+});
+
+test('a failed revoke can be retried without losing the link', async () => {
+  let deletes = 0;
+  const { handoff } = setup({
+    respond: requestPath => {
+      if (!String(requestPath).startsWith(LINK_PREFIX)) return payload({ LinkId: LINK_ID_A });
+      deletes += 1;
+      if (deletes === 1) return Promise.reject(Object.assign(new Error('503'), { status: 503 }));
+      return {};
+    },
+  });
+  await handoff.open({ panel: 'detail', itemId: 'item-1' });
+  assert.equal(await handoff.revoke(), 'error');
+  assert.equal(handoff.revokeState, 'error');
+  assert.match(handoff.revokeError, /暂时无法撤销/);
+  assert.equal(handoff.revokeLabel, '重试撤销');
+  // The link stays visible and usable between attempts: the failed revoke did
+  // not change the server-side state.
+  assert.equal(handoff.revoked, false);
+  assert.equal(await handoff.copyLink(), 'copied');
+  assert.equal(await handoff.revoke(), 'success');
+  assert.equal(deletes, 2);
+  assert.equal(handoff.revoked, true);
+  assert.equal(handoff.revokeError, '');
+});
+
+test('a 404 revoke means the link is already beyond this session', async () => {
+  const { handoff } = setup({
+    respond: requestPath => (String(requestPath).startsWith(LINK_PREFIX)
+      ? Promise.reject(Object.assign(new Error('404'), { status: 404 }))
+      : payload({ LinkId: LINK_ID_A })),
+  });
+  await handoff.open({ panel: 'detail', itemId: 'item-1' });
+  assert.equal(await handoff.revoke(), 'success');
+  assert.equal(handoff.revoked, true);
+  assert.match(handoff.notice, /失效/);
+});
+
+test('both handoff panels render the revoke action only when it is available', () => {
+  assert.equal((HTML_SRC.match(/@click="revokeHandoff\(\)"/g) || []).length, 4,
+    'detail and player panels each offer revoke plus retry-revoke');
+  assert.equal((HTML_SRC.match(/v-if="handoff\.revocable"/g) || []).length, 4,
+    'the button and its explanation are hidden for an older server / revoked link');
+  assert.equal((HTML_SRC.match(/handoff\.revoked/g) || []).length, 2,
+    'both panels render the revoked state');
+  assert.match(APP_SRC, /function revokeHandoff\(\)/);
+  assert.match(APP_SRC, /handoff \? handoff\.revoke\(\)/);
+  // A revoked link hides open/copy rather than offering actions that would fail.
+  assert.match(HTML_SRC, /下一次取流请求起生效/);
+  assert.match(MODULE_SRC, /LINK_PREFIX = '\/eio\/handoff\/v1\/Links\/'/);
 });

@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"errors"
 	"testing"
 	"time"
 )
@@ -132,5 +133,103 @@ func TestPlaybackLimiterHandoffGraceExpiry(t *testing.T) {
 	}
 	if _, ok := l.TryReserve("other", "s", "item-b", 1); !ok {
 		t.Fatal("another user's PlaybackInfo was refused after the grace expired")
+	}
+}
+
+// A single-link revoke retires the slot: in-flight reads keep counting, the last
+// release removes it without the reconnect grace, and Confirm/Touch can never
+// revive it. A stale handoff id must not touch a slot that was replaced.
+func TestPlaybackLimiterHandoffRevokeRetiresSlot(t *testing.T) {
+	l := NewPlaybackLimiter()
+	key := streamKey{UserID: "u", ServerID: "s"}
+
+	read, ok := l.beginHandoffRead(key, "handoff-a", 1)
+	if !ok || read == nil {
+		t.Fatal("initial handoff read was refused")
+	}
+	if !l.revokeHandoff(key, "handoff-a") {
+		t.Fatal("the matching slot was not retired")
+	}
+	// The read is still in flight: the revoked slot keeps occupying capacity.
+	if got := l.CountForServer("s"); got != 1 {
+		t.Fatalf("CountForServer = %d with the revoked read in flight, want 1", got)
+	}
+	// A later read of the same revoked link is routed to the ticket's terminal
+	// error instead of claiming more capacity.
+	late, ok := l.beginHandoffRead(key, "handoff-a", 1)
+	if !ok || late == nil {
+		t.Fatal("a revoked read should reach the ticket check, not be refused as capacity")
+	}
+	// Old Confirm/Touch are no-ops on a retired slot.
+	read.Confirm()
+	read.Touch()
+	read.Release()
+	if got := l.CountForServer("s"); got != 0 {
+		t.Fatalf("CountForServer = %d after the revoked read ended, want 0 (no reconnect grace)", got)
+	}
+	late.Release()
+
+	// The id was replaced by a new link: revoking the old id is a no-op.
+	next, ok := l.beginHandoffRead(key, "handoff-b", 1)
+	if !ok || next == nil {
+		t.Fatal("the unit was not given back to a new link")
+	}
+	if l.revokeHandoff(key, "handoff-a") {
+		t.Fatal("a stale handoff id retired the new slot")
+	}
+	if got := l.CountForServer("s"); got != 1 {
+		t.Fatalf("CountForServer = %d after a stale revoke, want the new slot", got)
+	}
+	next.Confirm()
+	next.Release()
+	// The new link keeps its reconnect grace after a confirmed read.
+	if got := l.CountForServer("s"); got != 1 {
+		t.Fatalf("CountForServer = %d after the new link's confirmed read, want 1", got)
+	}
+	if !l.revokeHandoff(key, "handoff-b") {
+		t.Fatal("the new slot was not retired")
+	}
+	if got := l.CountForServer("s"); got != 0 {
+		t.Fatalf("CountForServer = %d after revoking the new link, want 0", got)
+	}
+}
+
+// A ticket lookup that fails after the GET already claimed its capacity unit
+// must not leave the pre-occupation behind: the release of the unconfirmed slot
+// is what makes a slim window between "GET looked up the ticket" and "GET
+// acquired the slot" harmless.
+func TestPlaybackLimiterHandoffRevokeBeforeTicketLeaseLeavesNoSlot(t *testing.T) {
+	now := time.Unix(6000, 0)
+	store := newPlaybackHandoffStoreWithClock(func() time.Time { return now })
+	ticket, err := store.issue(newTestHandoffIssueRequest("attempt-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := NewPlaybackLimiter()
+	key := streamKey{UserID: "user-a", ServerID: "server-a"}
+	lease, ok := l.beginHandoffRead(key, ticket.HandoffID, 1)
+	if !ok {
+		t.Fatal("pre-occupation was refused")
+	}
+	// The revoke lands after the slot was claimed but before the ticket lease.
+	owner := newTestHandoffIssueRequest("attempt-a").Owner
+	if _, err := store.revokeOwned(ticket.LinkID, owner); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if _, err := store.lease(ticket.HandoffID, ticket.Filename, ticket.Token); !errors.Is(err, ErrHandoffTicketRetired) {
+		t.Fatalf("ticket lease after revoke: %v", err)
+	}
+	lease.Release()
+	if got := l.CountForServer("server-a"); got != 0 {
+		t.Fatalf("CountForServer = %d after the failed acquire released its slot, want 0", got)
+	}
+	// The unit is immediately available to a new link.
+	fresh, ok := l.beginHandoffRead(key, "handoff-b", 1)
+	if !ok {
+		t.Fatal("a new link was refused the reclaimed unit")
+	}
+	fresh.Release()
+	if got := l.CountForServer("server-a"); got != 0 {
+		t.Fatalf("CountForServer = %d after the new unconfirmed read ended, want 0", got)
 	}
 }

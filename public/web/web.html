@@ -9,7 +9,7 @@
 <link rel="stylesheet" href="/web/vendor/inter.css?v=v1.4.4-rc6">
 <link rel="stylesheet" href="/web/vendor/tailwind.css?v=v1.4.4-rc6">
 <link rel="stylesheet" href="/web/web/ui.css?v=v1.4.4-rc6-cinema16">
-<link rel="stylesheet" href="/web/web/ui-views.css?v=v1.4.4-rc6-cinema16">
+<link rel="stylesheet" href="/web/web/ui-views.css?v=v1.4.4-rc6-cinema17">
 <link rel="stylesheet" href="/web/web/home-library-rows.css?v=v1.4.4-rc6-cinema16">
 <link rel="stylesheet" href="/web/web/player-progress.css?v=v1.4.4-rc6-cinema16">
 <link rel="stylesheet" href="/web/web/pwa-install.css?v=v1.4.4-rc6">
@@ -362,21 +362,35 @@
             </div>
             <div v-else-if="handoff.guidance" class="eio-hint">{{ handoff.guidance }}</div>
             <template v-else-if="handoff.status==='ready'">
-              <div class="eio-handoff-actions">
-                <button v-for="s in handoff.schemes" :key="s.id" type="button" class="eio-btn eio-btn-primary"
-                        @click="openHandoffWith(s.id)">用 {{ s.label }} 打开</button>
-                <button type="button" class="eio-btn eio-btn-ghost" @click="copyHandoffLink()">{{ handoff.copyLabel }}</button>
-                <button type="button" class="eio-btn eio-btn-ghost" @click="refreshHandoff()">刷新链接</button>
-                <button type="button" class="eio-btn eio-btn-ghost" @click="closeHandoff()">关闭</button>
+              <div v-if="handoff.revoked" class="eio-inline-error" style="margin-bottom:10px">
+                <span>{{ handoff.notice || '链接已撤销，外部播放器从下一次取流请求起将失败。' }}</span>
+                <button type="button" class="eio-btn eio-btn-sm" @click="refreshHandoff()">重新获取链接</button>
+                <button type="button" class="eio-btn eio-btn-sm" @click="closeHandoff()">关闭</button>
               </div>
-              <p v-if="handoff.notice" class="eio-hint" role="status" style="margin-top:8px">{{ handoff.notice }}</p>
-              <p v-if="handoff.expiryText" class="eio-hint">{{ handoff.expiryText }}</p>
-              <p v-if="!handoff.schemes.length" class="eio-hint">当前平台不提供直接唤起，请复制链接后在本地播放器打开。</p>
-              <label class="eio-field" style="margin-top:10px">
-                <span class="eio-label">临时链接（自动复制不可用时可全选复制）</span>
-                <input class="eio-input" type="text" readonly :value="handoff.link" aria-label="临时播放链接"
-                       @focus="$event.target.select()">
-              </label>
+              <template v-else>
+                <div class="eio-handoff-actions">
+                  <button v-for="s in handoff.schemes" :key="s.id" type="button" class="eio-btn eio-btn-primary"
+                          @click="openHandoffWith(s.id)">用 {{ s.label }} 打开</button>
+                  <button type="button" class="eio-btn eio-btn-ghost" @click="copyHandoffLink()">{{ handoff.copyLabel }}</button>
+                  <button type="button" class="eio-btn eio-btn-ghost" @click="refreshHandoff()">刷新链接</button>
+                  <button v-if="handoff.revocable" type="button" class="eio-btn eio-btn-ghost"
+                          :disabled="handoff.revokePending" @click="revokeHandoff()">{{ handoff.revokeLabel }}</button>
+                  <button type="button" class="eio-btn eio-btn-ghost" @click="closeHandoff()">关闭</button>
+                </div>
+                <p v-if="handoff.revokeState==='error'" class="eio-inline-error" role="alert" style="margin-top:8px">
+                  <span>{{ handoff.revokeError }}</span>
+                  <button type="button" class="eio-btn eio-btn-sm" @click="revokeHandoff()">重试撤销</button>
+                </p>
+                <p v-if="handoff.revocable" class="eio-hint">撤销后从下一次取流请求起生效；已开始的传输会在当前响应结束时停止，网页播放不受影响。</p>
+                <p v-if="handoff.notice" class="eio-hint" role="status" style="margin-top:8px">{{ handoff.notice }}</p>
+                <p v-if="handoff.expiryText" class="eio-hint">{{ handoff.expiryText }}</p>
+                <p v-if="!handoff.schemes.length" class="eio-hint">当前平台不提供直接唤起，请复制链接后在本地播放器打开。</p>
+                <label class="eio-field" style="margin-top:10px">
+                  <span class="eio-label">临时链接（自动复制不可用时可全选复制）</span>
+                  <input class="eio-input" type="text" readonly :value="handoff.link" aria-label="临时播放链接"
+                         @focus="$event.target.select()">
+                </label>
+              </template>
             </template>
           </div>
 
@@ -643,21 +657,35 @@
               </div>
               <div v-else-if="handoff.guidance" class="eio-hint">{{ handoff.guidance }}</div>
               <template v-else-if="handoff.status==='ready'">
-                <div class="eio-handoff-actions">
-                  <button v-for="s in handoff.schemes" :key="s.id" type="button" class="eio-btn eio-btn-primary"
-                          @click="openHandoffWith(s.id)">用 {{ s.label }} 打开</button>
-                  <button type="button" class="eio-btn eio-btn-ghost" @click="copyHandoffLink()">{{ handoff.copyLabel }}</button>
-                  <button type="button" class="eio-btn eio-btn-ghost" @click="refreshHandoff()">刷新链接</button>
-                  <button type="button" class="eio-btn eio-btn-ghost" @click="closeHandoff()">关闭</button>
+                <div v-if="handoff.revoked" class="eio-inline-error">
+                  <span>{{ handoff.notice || '链接已撤销，外部播放器从下一次取流请求起将失败。' }}</span>
+                  <button type="button" class="eio-btn eio-btn-sm" @click="refreshHandoff()">重新获取链接</button>
+                  <button type="button" class="eio-btn eio-btn-sm" @click="closeHandoff()">关闭</button>
                 </div>
-                <p v-if="handoff.notice" class="eio-hint" role="status">{{ handoff.notice }}</p>
-                <p v-if="handoff.expiryText" class="eio-hint">{{ handoff.expiryText }}</p>
-                <p v-if="!handoff.schemes.length" class="eio-hint">当前平台不提供直接唤起，请复制链接后在本地播放器打开。</p>
-                <label class="eio-field">
-                  <span class="eio-label">临时链接（自动复制不可用时可全选复制）</span>
-                  <input class="eio-input" type="text" readonly :value="handoff.link" aria-label="临时播放链接"
-                         @focus="$event.target.select()">
-                </label>
+                <template v-else>
+                  <div class="eio-handoff-actions">
+                    <button v-for="s in handoff.schemes" :key="s.id" type="button" class="eio-btn eio-btn-primary"
+                            @click="openHandoffWith(s.id)">用 {{ s.label }} 打开</button>
+                    <button type="button" class="eio-btn eio-btn-ghost" @click="copyHandoffLink()">{{ handoff.copyLabel }}</button>
+                    <button type="button" class="eio-btn eio-btn-ghost" @click="refreshHandoff()">刷新链接</button>
+                    <button v-if="handoff.revocable" type="button" class="eio-btn eio-btn-ghost"
+                            :disabled="handoff.revokePending" @click="revokeHandoff()">{{ handoff.revokeLabel }}</button>
+                    <button type="button" class="eio-btn eio-btn-ghost" @click="closeHandoff()">关闭</button>
+                  </div>
+                  <p v-if="handoff.revokeState==='error'" class="eio-inline-error" role="alert">
+                    <span>{{ handoff.revokeError }}</span>
+                    <button type="button" class="eio-btn eio-btn-sm" @click="revokeHandoff()">重试撤销</button>
+                  </p>
+                  <p v-if="handoff.revocable" class="eio-hint">撤销后从下一次取流请求起生效；已开始的传输会在当前响应结束时停止，网页播放不受影响。</p>
+                  <p v-if="handoff.notice" class="eio-hint" role="status">{{ handoff.notice }}</p>
+                  <p v-if="handoff.expiryText" class="eio-hint">{{ handoff.expiryText }}</p>
+                  <p v-if="!handoff.schemes.length" class="eio-hint">当前平台不提供直接唤起，请复制链接后在本地播放器打开。</p>
+                  <label class="eio-field">
+                    <span class="eio-label">临时链接（自动复制不可用时可全选复制）</span>
+                    <input class="eio-input" type="text" readonly :value="handoff.link" aria-label="临时播放链接"
+                           @focus="$event.target.select()">
+                  </label>
+                </template>
               </template>
             </div>
           </div>
@@ -724,6 +752,13 @@
         <div v-else-if="playerUI.status==='error'" class="eio-play-overlay eio-play-error">
           <h2>{{ playerUI.error && playerUI.error.kind==='busy' ? '服务器并发已满' : '无法加载播放内容' }}</h2>
           <p>{{ playerUI.error && playerUI.error.message }}</p>
+          <!-- Fault number of the failed request, rendered as inert text and
+               copied on demand. A native media error has no response header, so
+               the row is absent and the generic message stands alone. -->
+          <div v-if="playerUI.error && playerUI.error.traceId" class="eio-play-trace" data-eio-trace>
+            <span>故障编号：<code>{{ playerUI.error.traceId }}</code></span>
+            <button type="button" class="eio-btn eio-btn-sm" @click="copyPlayerTraceId()">{{ playerTraceCopyLabel }}</button>
+          </div>
           <div v-if="playVersions.length" class="eio-track-list" style="max-width:340px;width:100%">
             <label class="eio-field">
               <span class="eio-label">选择版本后重试</span>
@@ -841,7 +876,7 @@
 <script src="/web/web/library-query.js?v=v1.4.4-rc6"></script>
 <script src="/web/web/home-library-rows.js?v=v1.4.4-rc6"></script>
 <script src="/web/web/page-state.js?v=v1.4.4-rc6"></script>
-<script src="/web/web/player-ui.js?v=v1.4.4-rc6"></script>
+<script src="/web/web/player-ui.js?v=v1.4.4-rc6-trace1"></script>
 <script src="/web/web/library-state.js?v=v1.4.4-rc6"></script>
 <script src="/web/web/resume-card.js?v=v1.4.4-rc6"></script>
 <script src="/web/web/ui-components.js?v=v1.4.4-rc6-cinema11"></script>
@@ -851,13 +886,14 @@
 <script src="/web/web/theme-transport.js?v=v1.4.4-rc6"></script>
 <script src="/web/web/appearance.js?v=v1.4.4-rc6"></script>
 <script src="/web/web/player-rate-ui.js?v=v1.4.4-rc6"></script>
-<script src="/web/web/playback-identity.js?v=v1.4.4-rc6"></script>
+<script src="/web/web/request-trace.js?v=v1.4.4-rc6"></script>
+<script src="/web/web/playback-identity.js?v=v1.4.4-rc6-trace1"></script>
 <script src="/web/web/playback-reporting.js?v=eio-playback-reporting-1"></script>
-<script src="/web/web/playback-session.js?v=eio-playback-identity-1"></script>
-<script src="/web/web/playback-handoff.js?v=v1.4.4-rc6"></script>
+<script src="/web/web/playback-session.js?v=eio-playback-trace-1"></script>
+<script src="/web/web/playback-handoff.js?v=v1.4.4-rc6-handoff1"></script>
 <script src="/web/web/watch-room.js?v=v1.4.4-rc6"></script>
 <script src="/web/web/watch-room-ui.js?v=v1.4.4-rc6"></script>
 <script src="/web/web/pwa-install.js?v=v1.4.4-rc6"></script>
-<script src="/web/web/app.js?v=v1.4.4-rc6-cinema12"></script>
+<script src="/web/web/app.js?v=v1.4.4-rc6-cinema13"></script>
 </body>
 </html>

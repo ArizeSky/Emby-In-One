@@ -261,7 +261,7 @@ func newHandoffTestUpstream(t *testing.T, sources []any, body []byte) (*httptest
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
 			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok-a", "User": map[string]any{"Id": "user-a"}})
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/PlaybackInfo"):
+		case strings.HasSuffix(r.URL.Path, "/PlaybackInfo"):
 			var payload map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&payload)
 			state.mu.Lock()
@@ -869,6 +869,347 @@ func TestPlaybackHandoffSupportsDirectPlayStaticFallback(t *testing.T) {
 		query := queries[len(queries)-1]
 		if queryValue(query, "Static") != "true" || queryValue(query, "MediaSourceId") != "source-a" {
 			t.Fatalf("static fallback query = %v", query)
+		}
+	})
+}
+
+// --- single-link revoke (plan §F) -------------------------------------------
+
+func revokeHandoffRequest(t *testing.T, handler http.Handler, linkID, token string) *httptest.ResponseRecorder {
+	t.Helper()
+	return doAuthJSON(t, handler, http.MethodDelete, "/eio/handoff/v1/Links/"+linkID, nil, token)
+}
+
+// webPlaybackNegotiation is the ordinary Web/native control request: it must
+// keep working around an external-link revoke, which only retires the handoff
+// ticket's own attempt.
+func webPlaybackNegotiation(t *testing.T, handler http.Handler, item, source, token string) *httptest.ResponseRecorder {
+	t.Helper()
+	return doAuthJSON(t, handler, http.MethodGet,
+		"/Items/"+item+"/PlaybackInfo?userid=virtual&MediaSourceId="+source, nil, token)
+}
+
+func TestPlaybackHandoffStoreRevokeOwnedLink(t *testing.T) {
+	now := time.Unix(5000, 0)
+	store := newPlaybackHandoffStoreWithClock(func() time.Time { return now })
+	ticket, err := store.issue(newTestHandoffIssueRequest("attempt-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ticket.LinkID == "" || ticket.LinkID == ticket.HandoffID || !validPlaybackHandoffID(ticket.LinkID) {
+		t.Fatalf("LinkId is not an independent opaque id: %#v", ticket)
+	}
+	owner := newTestHandoffIssueRequest("attempt-a").Owner
+
+	// Unknown id, another user and the same user's other login session are all
+	// the same "not found" error: the store never reveals which case applied.
+	if _, err := store.revokeOwned(strings.Repeat("0", 32), owner); !errors.Is(err, ErrHandoffTicketInvalid) {
+		t.Fatalf("unknown link: %v", err)
+	}
+	if _, err := store.revokeOwned(ticket.LinkID, newPlaybackIdentityOwner("user-b", "local-session")); !errors.Is(err, ErrHandoffTicketInvalid) {
+		t.Fatalf("another user revoked the link: %v", err)
+	}
+	if _, err := store.revokeOwned(ticket.LinkID, newPlaybackIdentityOwner("user-a", "other-session")); !errors.Is(err, ErrHandoffTicketInvalid) {
+		t.Fatalf("another session revoked the link: %v", err)
+	}
+	if entry, err := store.lookup(ticket.HandoffID, ticket.Filename, ticket.Token); err != nil || entry.state != playbackHandoffPending {
+		t.Fatalf("a refused revoke changed the link: entry=%#v err=%v", entry.state, err)
+	}
+
+	// The issuing session revokes exactly once: the attempt is reported for
+	// finalization and the slot is named for the limiter.
+	reclaimed, err := store.revokeOwned(ticket.LinkID, owner)
+	if err != nil {
+		t.Fatalf("owner revoke: %v", err)
+	}
+	if reclaimed.AttemptID != "attempt-a" || reclaimed.Owner != owner || reclaimed.HandoffID != ticket.HandoffID {
+		t.Fatalf("revoke lost the attempt/slot identity: %#v", reclaimed)
+	}
+	// A repeated revoke inside the terminal tombstone window is still a success
+	// but must not report the attempt a second time.
+	again, err := store.revokeOwned(ticket.LinkID, owner)
+	if err != nil || again.AttemptID != "" || again.HandoffID != ticket.HandoffID {
+		t.Fatalf("repeated revoke: %#v err=%v", again, err)
+	}
+	// The media route keeps the existing terminal error for a retired ticket.
+	if _, err := store.lookup(ticket.HandoffID, ticket.Filename, ticket.Token); !errors.Is(err, ErrHandoffTicketRetired) {
+		t.Fatalf("revoked link lookup: %v", err)
+	}
+	if _, err := store.lease(ticket.HandoffID, ticket.Filename, ticket.Token); !errors.Is(err, ErrHandoffTicketRetired) {
+		t.Fatalf("revoked link lease: %v", err)
+	}
+	// The short tombstone is pruned after the terminal window, so a much later
+	// delete is an unknown link again.
+	now = now.Add(playbackHandoffTerminalTTL + time.Second)
+	if _, err := store.lookup(ticket.HandoffID, ticket.Filename, ticket.Token); !errors.Is(err, ErrHandoffTicketInvalid) {
+		t.Fatalf("pruned revoked link: %v", err)
+	}
+	if _, err := store.revokeOwned(ticket.LinkID, owner); !errors.Is(err, ErrHandoffTicketInvalid) {
+		t.Fatalf("pruned link was still revocable: %v", err)
+	}
+}
+
+func TestPlaybackHandoffRevokeScopesToIssuingSession(t *testing.T) {
+	body := []byte(strings.Repeat("revoke-media-", 16))
+	upstream, _ := newHandoffTestUpstream(t, []any{directPlaySource("source-a")}, body)
+	withTempAppConfig(t, playbackLimiterConfig(upstream.URL), func(app *App, handler http.Handler) {
+		token := createRegularUser(t, handler)
+		otherSession := loginTokenAs(t, handler, "child", "child123")
+		adminToken := loginTokenAs(t, handler, "admin", "secret")
+		if token == otherSession {
+			t.Fatal("two logins returned the same proxy token")
+		}
+		serverID := app.Upstream.Clients()[0].ID
+		item := app.IDStore.GetOrCreateVirtualID("item-a", serverID)
+		source := app.IDStore.GetOrCreateVirtualID("source-a", serverID)
+		app.IDStore.RegisterResourceParent("source", serverID, "source-a", "item-a")
+
+		issuedResponse := issueHandoff(t, handler, item, token, source)
+		if issuedResponse.Code != http.StatusCreated {
+			t.Fatalf("issue status=%d body=%s", issuedResponse.Code, issuedResponse.Body.String())
+		}
+		issued := decodeHandoffIssue(t, issuedResponse)
+		if !validPlaybackHandoffID(issued.LinkID) || strings.Contains(issued.MediaPath, issued.LinkID) {
+			t.Fatalf("LinkId = %q is not an independent revocation handle (MediaPath=%q)", issued.LinkID, issued.MediaPath)
+		}
+
+		// Unknown and malformed ids are distinct at the protocol level, but a
+		// foreign or other-session link is never distinguished from unknown.
+		if got := revokeHandoffRequest(t, handler, strings.Repeat("0", 32), token); got.Code != http.StatusNotFound || handoffErrorKind(t, got) != "handoff-link-not-found" {
+			t.Fatalf("unknown link: status=%d kind=%s", got.Code, handoffErrorKind(t, got))
+		}
+		if got := revokeHandoffRequest(t, handler, "not-a-link-id", token); got.Code != http.StatusBadRequest {
+			t.Fatalf("malformed link id: status=%d body=%s", got.Code, got.Body.String())
+		}
+		if got := revokeHandoffRequest(t, handler, issued.LinkID, adminToken); got.Code != http.StatusNotFound {
+			t.Fatalf("another user: status=%d body=%s", got.Code, got.Body.String())
+		}
+		if got := revokeHandoffRequest(t, handler, issued.LinkID, otherSession); got.Code != http.StatusNotFound {
+			t.Fatalf("same user other session: status=%d body=%s", got.Code, got.Body.String())
+		}
+		// A refused revoke must leave the link usable for its owner.
+		if head := doHandoffRequest(t, handler, http.MethodHead, issued.MediaPath, nil); head.Code != http.StatusOK {
+			t.Fatalf("HEAD after refused revoke: status=%d body=%s", head.Code, head.Body.String())
+		}
+
+		revoked := revokeHandoffRequest(t, handler, issued.LinkID, token)
+		if revoked.Code != http.StatusNoContent || revoked.Body.Len() != 0 {
+			t.Fatalf("owner revoke: status=%d body=%q", revoked.Code, revoked.Body.String())
+		}
+		if cache := revoked.Header().Get("Cache-Control"); !strings.Contains(cache, "private") || !strings.Contains(cache, "no-store") {
+			t.Fatalf("revoke Cache-Control = %q", cache)
+		}
+		if repeat := revokeHandoffRequest(t, handler, issued.LinkID, token); repeat.Code != http.StatusNoContent {
+			t.Fatalf("repeated revoke: status=%d body=%s", repeat.Code, repeat.Body.String())
+		}
+		// Every later HEAD/GET reuses the existing terminal ticket error.
+		if head := doHandoffRequest(t, handler, http.MethodHead, issued.MediaPath, nil); head.Code != http.StatusUnauthorized || handoffErrorKind(t, head) != "handoff-ticket-invalid" {
+			t.Fatalf("HEAD after revoke: status=%d kind=%s body=%s", head.Code, handoffErrorKind(t, head), head.Body.String())
+		}
+		if get := doHandoffRequest(t, handler, http.MethodGet, issued.MediaPath, nil); get.Code != http.StatusUnauthorized || handoffErrorKind(t, get) != "handoff-ticket-invalid" {
+			t.Fatalf("GET after revoke: status=%d kind=%s body=%s", get.Code, handoffErrorKind(t, get), get.Body.String())
+		}
+		// A later Range read answers the same terminal error; the upstream is not
+		// asked for bytes of a revoked link.
+		if ranged := doHandoffRequest(t, handler, http.MethodGet, issued.MediaPath, map[string]string{"Range": "bytes=0-3"}); ranged.Code != http.StatusUnauthorized {
+			t.Fatalf("Range read after revoke: status=%d body=%s", ranged.Code, ranged.Body.String())
+		}
+	})
+}
+
+func TestPlaybackHandoffRevokeReleasesCapacityForNextLink(t *testing.T) {
+	body := []byte(strings.Repeat("capacity-media-", 24))
+	upstream, _ := newHandoffTestUpstream(t, []any{directPlaySource("source-a")}, body)
+	withTempAppConfig(t, playbackLimiterConfig(upstream.URL), func(app *App, handler http.Handler) {
+		token := createRegularUser(t, handler)
+		serverID := app.Upstream.Clients()[0].ID
+		item := app.IDStore.GetOrCreateVirtualID("item-a", serverID)
+		source := app.IDStore.GetOrCreateVirtualID("source-a", serverID)
+		app.IDStore.RegisterResourceParent("source", serverID, "source-a", "item-a")
+
+		first := decodeHandoffIssue(t, mustCreated(t, issueHandoff(t, handler, item, token, source)))
+		full := doHandoffRequest(t, handler, http.MethodGet, first.MediaPath, nil)
+		if full.Code != http.StatusOK || !bytes.Equal(full.Body.Bytes(), body) {
+			t.Fatalf("handoff GET status=%d bodyLen=%d", full.Code, full.Body.Len())
+		}
+		if got := app.PlaybackLimiter.CountForServer(serverID); got != 1 {
+			t.Fatalf("CountForServer = %d after a confirmed handoff, want 1", got)
+		}
+		// Revoking ends the reconnect grace immediately: the unit is returned
+		// instead of being held for a player that can no longer read the link.
+		if revoked := revokeHandoffRequest(t, handler, first.LinkID, token); revoked.Code != http.StatusNoContent {
+			t.Fatalf("revoke status=%d body=%s", revoked.Code, revoked.Body.String())
+		}
+		if got := app.PlaybackLimiter.CountForServer(serverID); got != 0 {
+			t.Fatalf("CountForServer = %d after revoke, want 0", got)
+		}
+		// The returned capacity admits a new link, and revoking the old link
+		// again cannot retire the new one's slot.
+		second := decodeHandoffIssue(t, mustCreated(t, issueHandoff(t, handler, item, token, source)))
+		if second.LinkID == first.LinkID {
+			t.Fatal("two links share one revocation handle")
+		}
+		if got := doHandoffRequest(t, handler, http.MethodGet, second.MediaPath, nil); got.Code != http.StatusOK {
+			t.Fatalf("second link GET status=%d body=%s", got.Code, got.Body.String())
+		}
+		if repeat := revokeHandoffRequest(t, handler, first.LinkID, token); repeat.Code != http.StatusNoContent {
+			t.Fatalf("repeated old revoke status=%d", repeat.Code)
+		}
+		if got := doHandoffRequest(t, handler, http.MethodGet, second.MediaPath, nil); got.Code != http.StatusOK {
+			t.Fatalf("second link was disturbed by the old revoke: status=%d", got.Code)
+		}
+		if got := app.PlaybackLimiter.CountForServer(serverID); got != 1 {
+			t.Fatalf("CountForServer = %d with the second link active, want 1", got)
+		}
+	})
+}
+
+// Revoking an external link must not disturb the Web player's own playback
+// negotiation for the same item: the DELETE retires only the handoff ticket's
+// attempt and its capacity slot, never the user's normal stream unit.
+func TestPlaybackHandoffRevokeDoesNotDisturbWebPlayback(t *testing.T) {
+	body := []byte(strings.Repeat("web-control-", 16))
+	upstream, _ := newHandoffTestUpstream(t, []any{directPlaySource("source-a")}, body)
+	withTempAppConfig(t, playbackLimiterConfig(upstream.URL), func(app *App, handler http.Handler) {
+		token := createRegularUser(t, handler)
+		serverID := app.Upstream.Clients()[0].ID
+		item := app.IDStore.GetOrCreateVirtualID("item-a", serverID)
+		source := app.IDStore.GetOrCreateVirtualID("source-a", serverID)
+		app.IDStore.RegisterResourceParent("source", serverID, "source-a", "item-a")
+
+		// The ordinary Web/native negotiation works before the external link.
+		if web := webPlaybackNegotiation(t, handler, item, source, token); web.Code != http.StatusOK {
+			t.Fatalf("web negotiation before revoke: status=%d body=%s", web.Code, web.Body.String())
+		}
+		issued := decodeHandoffIssue(t, mustCreated(t, issueHandoff(t, handler, item, token, source)))
+		if revoked := revokeHandoffRequest(t, handler, issued.LinkID, token); revoked.Code != http.StatusNoContent {
+			t.Fatalf("revoke status=%d body=%s", revoked.Code, revoked.Body.String())
+		}
+		// ... and still works after it, because only the external link's own
+		// attempt and slot were retired.
+		if web := webPlaybackNegotiation(t, handler, item, source, token); web.Code != http.StatusOK {
+			t.Fatalf("web negotiation after revoke: status=%d body=%s", web.Code, web.Body.String())
+		}
+		// The revoked external link itself still answers the terminal error.
+		if head := doHandoffRequest(t, handler, http.MethodHead, issued.MediaPath, nil); head.Code != http.StatusUnauthorized {
+			t.Fatalf("revoked link HEAD after web playback: status=%d", head.Code)
+		}
+	})
+}
+
+// A read that already reached the upstream before its link was revoked must fail
+// before the status line is committed, and its capacity pre-occupation must not
+// survive the failed first read.
+func TestPlaybackHandoffRevokeDuringFirstReadRace(t *testing.T) {
+	body := []byte(strings.Repeat("first-read-race-", 24))
+	upstream, state := newHandoffTestUpstream(t, []any{directPlaySource("source-a")}, body)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	state.mu.Lock()
+	state.mediaResponse = func(w http.ResponseWriter, r *http.Request) bool {
+		once.Do(func() { close(started) })
+		<-release
+		http.ServeContent(w, r, "stream.mp4", time.Time{}, bytes.NewReader(body))
+		return true
+	}
+	state.mu.Unlock()
+	withTempAppConfig(t, playbackLimiterConfig(upstream.URL), func(app *App, handler http.Handler) {
+		token := createRegularUser(t, handler)
+		serverID := app.Upstream.Clients()[0].ID
+		item := app.IDStore.GetOrCreateVirtualID("item-a", serverID)
+		source := app.IDStore.GetOrCreateVirtualID("source-a", serverID)
+		app.IDStore.RegisterResourceParent("source", serverID, "source-a", "item-a")
+		issued := decodeHandoffIssue(t, mustCreated(t, issueHandoff(t, handler, item, token, source)))
+
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			request := httptest.NewRequest(http.MethodGet, issued.MediaPath, nil)
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, request)
+			done <- recorder
+		}()
+		<-started
+		// The slot is claimed before the upstream opens; the ticket is still
+		// pending because no readable byte has been proven yet.
+		if got := app.PlaybackLimiter.CountForServer(serverID); got != 1 {
+			t.Fatalf("CountForServer during first read = %d, want the pre-occupation", got)
+		}
+		if revoked := revokeHandoffRequest(t, handler, issued.LinkID, token); revoked.Code != http.StatusNoContent {
+			t.Fatalf("revoke during first read status=%d body=%s", revoked.Code, revoked.Body.String())
+		}
+		close(release)
+		read := <-done
+		if read.Code != http.StatusUnauthorized || handoffErrorKind(t, read) != "handoff-ticket-invalid" {
+			t.Fatalf("revoked first read: status=%d kind=%s body=%s", read.Code, handoffErrorKind(t, read), read.Body.String())
+		}
+		// The failed read released its own lease: no leftover capacity unit and
+		// no half-written media response.
+		if got := app.PlaybackLimiter.CountForServer(serverID); got != 0 {
+			t.Fatalf("CountForServer = %d after the revoked first read, want 0", got)
+		}
+		// With the media hook no longer blocking, a new link takes the freed unit.
+		state.mu.Lock()
+		state.mediaResponse = nil
+		state.mu.Unlock()
+		second := decodeHandoffIssue(t, mustCreated(t, issueHandoff(t, handler, item, token, source)))
+		if got := doHandoffRequest(t, handler, http.MethodGet, second.MediaPath, nil); got.Code != http.StatusOK || !bytes.Equal(got.Body.Bytes(), body) {
+			t.Fatalf("new link after race: status=%d bodyLen=%d", got.Code, got.Body.Len())
+		}
+	})
+}
+
+// Several range reads of one link share the single capacity unit; revoking while
+// they are in flight makes every one fail and returns the unit after the last.
+func TestPlaybackHandoffRevokeWithConcurrentRangeReads(t *testing.T) {
+	body := []byte(strings.Repeat("multi-range-", 32))
+	upstream, state := newHandoffTestUpstream(t, []any{directPlaySource("source-a")}, body)
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	state.mu.Lock()
+	state.mediaResponse = func(w http.ResponseWriter, r *http.Request) bool {
+		started <- struct{}{}
+		<-release
+		http.ServeContent(w, r, "stream.mp4", time.Time{}, bytes.NewReader(body))
+		return true
+	}
+	state.mu.Unlock()
+	withTempAppConfig(t, playbackLimiterConfig(upstream.URL), func(app *App, handler http.Handler) {
+		token := createRegularUser(t, handler)
+		serverID := app.Upstream.Clients()[0].ID
+		item := app.IDStore.GetOrCreateVirtualID("item-a", serverID)
+		source := app.IDStore.GetOrCreateVirtualID("source-a", serverID)
+		app.IDStore.RegisterResourceParent("source", serverID, "source-a", "item-a")
+		issued := decodeHandoffIssue(t, mustCreated(t, issueHandoff(t, handler, item, token, source)))
+
+		done := make(chan *httptest.ResponseRecorder, 2)
+		for _, rangeValue := range []string{"bytes=0-15", "bytes=16-31"} {
+			rangeValue := rangeValue
+			go func() {
+				request := httptest.NewRequest(http.MethodGet, issued.MediaPath, nil)
+				request.Header.Set("Range", rangeValue)
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, request)
+				done <- recorder
+			}()
+		}
+		<-started
+		<-started
+		if got := app.PlaybackLimiter.CountForServer(serverID); got != 1 {
+			t.Fatalf("CountForServer with two range reads = %d, want one shared unit", got)
+		}
+		if revoked := revokeHandoffRequest(t, handler, issued.LinkID, token); revoked.Code != http.StatusNoContent {
+			t.Fatalf("revoke with ranges in flight status=%d", revoked.Code)
+		}
+		close(release)
+		for index := 0; index < 2; index++ {
+			read := <-done
+			if read.Code != http.StatusUnauthorized || handoffErrorKind(t, read) != "handoff-ticket-invalid" {
+				t.Fatalf("range %d after revoke: status=%d kind=%s", index, read.Code, handoffErrorKind(t, read))
+			}
+		}
+		if got := app.PlaybackLimiter.CountForServer(serverID); got != 0 {
+			t.Fatalf("CountForServer = %d after the last revoked range read, want 0", got)
 		}
 	})
 }

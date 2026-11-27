@@ -35,6 +35,12 @@ import (
 // after its deadline. That retention is what lets a matched-but-stale request
 // answer 410 (the ticket is recognizable but dead) instead of 401 (nothing
 // matches), which is the difference the plan requires.
+//
+// Explicit revocation uses a second opaque value, the LinkID, that is returned
+// in the 201 body and indexed separately from the handoff id in MediaPath. Only
+// the local session that issued the link may retire it, and a revoked link keeps
+// its terminal tombstone for playbackHandoffTerminalTTL so a repeated revoke is
+// a 204 instead of an unknown 404 during the short recognition window.
 const (
 	playbackHandoffPrefix     = "eio_handoff_v1_"
 	playbackHandoffTokenBytes = 24
@@ -86,8 +92,13 @@ func (s playbackHandoffState) terminal() bool {
 
 // playbackHandoffTicket is the one-time issuance result. Token is the plaintext
 // bearer secret: it is returned to the caller once and only its digest is kept.
+// LinkID is a second, independent opaque random value that is only ever a
+// revocation handle: it never authorizes a media read and is not part of
+// MediaPath, so revoking one link does not require handing the ticket secret to
+// the revoke route.
 type playbackHandoffTicket struct {
 	HandoffID string
+	LinkID    string
 	Filename  string
 	Token     string
 }
@@ -143,8 +154,10 @@ func (req playbackHandoffIssueRequest) validate() error {
 // persisted.
 type playbackHandoffEntry struct {
 	handoffID string
-	filename  string
-	digest    string
+	// linkID is the client-visible revocation handle; see playbackHandoffTicket.
+	linkID   string
+	filename string
+	digest   string
 
 	attemptID string
 	owner     playbackIdentityOwner
@@ -183,6 +196,7 @@ type playbackHandoffStore struct {
 	mu        sync.Mutex
 	byDigest  map[string]*playbackHandoffEntry
 	byID      map[string]string
+	byLink    map[string]string
 	byAttempt map[string]string
 	perUser   map[string]int
 
@@ -213,6 +227,7 @@ func newPlaybackHandoffStoreWithClock(now func() time.Time) *playbackHandoffStor
 	return &playbackHandoffStore{
 		byDigest:         map[string]*playbackHandoffEntry{},
 		byID:             map[string]string{},
+		byLink:           map[string]string{},
 		byAttempt:        map[string]string{},
 		perUser:          map[string]int{},
 		maxEntries:       playbackHandoffMaxEntries,
@@ -297,10 +312,17 @@ func (s *playbackHandoffStore) issue(req playbackHandoffIssueRequest) (playbackH
 	if s.perUser[req.UserID] >= s.maxPerUser {
 		return playbackHandoffTicket{}, fmt.Errorf("%w: per-user limit", ErrHandoffCapacity)
 	}
-	var handoffID, token, digest string
+	var handoffID, linkID, token, digest string
 	for attempt := 0; attempt < playbackHandoffIDRetries; attempt++ {
 		candidate := s.newID()
-		if !validPlaybackHandoffID(candidate) || s.byID[candidate] != "" {
+		if !validPlaybackHandoffID(candidate) || s.byID[candidate] != "" || s.byLink[candidate] != "" {
+			continue
+		}
+		// The revocation handle is a separate random value: it must not collide
+		// with any handoff id or link id already handed out.
+		candidateLink := s.newID()
+		if !validPlaybackHandoffID(candidateLink) || candidateLink == candidate ||
+			s.byID[candidateLink] != "" || s.byLink[candidateLink] != "" {
 			continue
 		}
 		candidateToken := s.newToken()
@@ -311,7 +333,7 @@ func (s *playbackHandoffStore) issue(req playbackHandoffIssueRequest) (playbackH
 		if s.byDigest[candidateDigest] != nil {
 			continue
 		}
-		handoffID, token, digest = candidate, candidateToken, candidateDigest
+		handoffID, linkID, token, digest = candidate, candidateLink, candidateToken, candidateDigest
 		break
 	}
 	if digest == "" {
@@ -319,6 +341,7 @@ func (s *playbackHandoffStore) issue(req playbackHandoffIssueRequest) (playbackH
 	}
 	entry := &playbackHandoffEntry{
 		handoffID:      handoffID,
+		linkID:         linkID,
 		filename:       req.Filename,
 		digest:         digest,
 		attemptID:      req.AttemptID,
@@ -338,9 +361,10 @@ func (s *playbackHandoffStore) issue(req playbackHandoffIssueRequest) (playbackH
 	}
 	s.byDigest[digest] = entry
 	s.byID[handoffID] = digest
+	s.byLink[linkID] = digest
 	s.byAttempt[req.AttemptID] = digest
 	s.perUser[req.UserID]++
-	return playbackHandoffTicket{HandoffID: handoffID, Filename: req.Filename, Token: token}, nil
+	return playbackHandoffTicket{HandoffID: handoffID, LinkID: linkID, Filename: req.Filename, Token: token}, nil
 }
 
 // lookup resolves a presented ticket for its exact route identity. It renews
@@ -445,6 +469,57 @@ func (s *playbackHandoffStore) revokeByAttempt(attemptID string) int {
 	}
 	entry.attemptReleased = true
 	return 1
+}
+
+// revokeOwned retires the one link addressed by a client-held LinkID when this
+// local session owns it. The LinkID is the only revocation handle: the handoff id
+// inside MediaPath and the ticket secret are never accepted here, so revoking a
+// link requires the session that issued it rather than the URL.
+//
+// An unknown link, another user's link and the same user's other login session
+// all return ErrHandoffTicketInvalid: the HTTP boundary maps them to one 404, so
+// this route cannot be used to probe or cancel another session's links. A link
+// this session already retired is returned with no attempt to release, so a
+// repeated revoke is a 204 that finalizes the attempt exactly once.
+//
+// The returned reclaimed value always names the capacity slot (HandoffID/UserID/
+// ServerID) so the caller can retire the limiter slot outside this lock; the
+// attempt fields are set only when the attempt still has to be failed.
+func (s *playbackHandoffStore) revokeOwned(linkID string, owner playbackIdentityOwner) (playbackHandoffReclaimed, error) {
+	if s == nil || linkID == "" {
+		return playbackHandoffReclaimed{}, ErrHandoffTicketInvalid
+	}
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneLocked(now)
+	digest := s.byLink[linkID]
+	if digest == "" {
+		return playbackHandoffReclaimed{}, ErrHandoffTicketInvalid
+	}
+	entry := s.byDigest[digest]
+	if entry == nil {
+		return playbackHandoffReclaimed{}, ErrHandoffTicketInvalid
+	}
+	if !samePlaybackIdentityOwner(entry.owner, owner) {
+		return playbackHandoffReclaimed{}, ErrHandoffTicketInvalid
+	}
+	reclaimed := playbackHandoffReclaimed{
+		HandoffID: entry.handoffID,
+		UserID:    entry.userID,
+		ServerID:  entry.serverID,
+	}
+	if entry.state.terminal() {
+		return reclaimed, nil
+	}
+	entry.state = playbackHandoffRetired
+	entry.stateChangedAt = now
+	if !entry.attemptReleased {
+		entry.attemptReleased = true
+		reclaimed.AttemptID = entry.attemptID
+		reclaimed.Owner = entry.owner
+	}
+	return reclaimed, nil
 }
 
 // revokePendingForKey retires every pending (never read) ticket of one user on
@@ -582,6 +657,9 @@ func (s *playbackHandoffStore) removeLocked(digest string) {
 	if s.byID[entry.handoffID] == digest {
 		delete(s.byID, entry.handoffID)
 	}
+	if s.byLink[entry.linkID] == digest {
+		delete(s.byLink, entry.linkID)
+	}
 	if s.byAttempt[entry.attemptID] == digest {
 		delete(s.byAttempt, entry.attemptID)
 	}
@@ -593,10 +671,15 @@ func (s *playbackHandoffStore) removeLocked(digest string) {
 }
 
 // playbackHandoffReclaimed names one PlaybackInfo attempt whose ticket is gone
-// and which therefore has to be failed in the identity store.
+// and which therefore has to be failed in the identity store. A single-link
+// revoke also names the capacity slot so the limiter can retire it.
 type playbackHandoffReclaimed struct {
 	AttemptID string
 	Owner     playbackIdentityOwner
+	// Set by revokeOwned only; the expiry/replacement paths do not need them.
+	HandoffID string
+	UserID    string
+	ServerID  string
 }
 
 // playbackHandoffLease is one in-flight media read reference. Release is

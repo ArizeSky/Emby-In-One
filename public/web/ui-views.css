@@ -710,6 +710,30 @@
 
 .eio-error-actions { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; }
 
+/* Fault number of a failed request: display-only text, kept selectable so it
+ * can still be copied by hand when the clipboard API is unavailable. */
+.eio-play-trace {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  max-width: 420px;
+  font-size: 12px;
+  color: rgba(248, 250, 252, .82);
+  user-select: text;
+}
+
+.eio-play-trace code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, .1);
+  border: 1px solid rgba(255, 255, 255, .18);
+  color: #f8fafc;
+  word-break: break-all;
+}
+
 .eio-play-bottom {
   padding: 24px 20px 18px;
   background: linear-gradient(0deg, rgba(0, 0, 0, .86) 0%, transparent 100%);

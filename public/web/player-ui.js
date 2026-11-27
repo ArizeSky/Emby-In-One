@@ -10,6 +10,10 @@
 
   const HIDE_DELAY = 3000;
   const CLICK_DELAY = 220;
+  // Frozen server fault-number format (12 random bytes as lowercase hex). The
+  // number is display-only text: it never changes a message, a status or a retry
+  // decision, so anything else is dropped here even if a caller forwards it.
+  const TRACE_PATTERN = /^[0-9a-f]{24}$/;
 
   function isEditable(el) {
     if (!el) return false;
@@ -102,10 +106,19 @@
         show();
       }
     }
-    function fail(kind, message, retryContext) {
+    // fail renders the one error card. traceId is the server-side fault number
+    // of the failed request (already extracted and validated by
+    // request-trace.js); it becomes the card's optional plain-text row, and an
+    // absent or unsafe value leaves the card's generic message only.
+    function fail(kind, message, retryContext, traceId) {
       if (disposed) return;
       status.value = 'error';
-      error.value = { kind, message, retryContext: retryContext || null };
+      error.value = {
+        kind,
+        message,
+        retryContext: retryContext || null,
+        traceId: typeof traceId === 'string' && TRACE_PATTERN.test(traceId) ? traceId : '',
+      };
       operation.value = null;
       openMenu.value = null;
       show();
