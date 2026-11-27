@@ -1,0 +1,58 @@
+/* Emby-in-One Web client — PWA install entry (J).
+ *
+ * The install buttons live in web.html next to the user menu and in the mobile
+ * menu, but they stay hidden until pwa-install.js puts eio-pwa-installable on
+ * <html>. Only Chromium fires the install event, so hiding by default keeps the
+ * entry absent on browsers that cannot install (Safari, Firefox) instead of
+ * offering a dead button.
+ *
+ * Styles live here rather than in ui.css so the install entry stays a separate
+ * concern from the shared shell styles.
+ */
+
+.eio-install {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: var(--r-pill);
+  background: transparent;
+  border: none;
+  color: var(--t2);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--dur-micro) var(--ease), color var(--dur-micro) var(--ease);
+}
+
+.eio-pwa-installable .eio-install {
+  display: inline-flex;
+}
+
+.eio-install:hover {
+  background: var(--ac-soft);
+  color: var(--ac-text);
+}
+
+.eio-install:focus-visible {
+  outline: 2px solid var(--ac);
+  outline-offset: 2px;
+}
+
+/* The mobile menu entry spans the menu like the neighbouring rows. */
+.eio-mobile-install {
+  width: 100%;
+  height: 40px;
+  justify-content: flex-start;
+  padding: 0 14px;
+  border-radius: var(--r-btn);
+  font-size: 14px;
+}
+
+@media (max-width: 900px) {
+  .eio-topbar .eio-install-text {
+    display: none;
+  }
+}

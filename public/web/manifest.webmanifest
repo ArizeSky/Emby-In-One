@@ -1,0 +1,39 @@
+{
+  "id": "/web/",
+  "scope": "/web/",
+  "start_url": "/web/",
+  "name": "Emby-in-One 网页播放器",
+  "short_name": "Emby-in-One",
+  "description": "聚合多台 Emby 服务器的网页播放器：浏览媒体库与最新内容、继续观看、收藏，并直接在浏览器中播放。",
+  "lang": "zh-CN",
+  "dir": "ltr",
+  "display": "standalone",
+  "background_color": "#06080d",
+  "theme_color": "#06080d",
+  "icons": [
+    {
+      "src": "/web/web/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/web/web/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/web/web/icons/icon-maskable-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/web/web/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

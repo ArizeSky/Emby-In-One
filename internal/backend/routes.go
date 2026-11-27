@@ -74,6 +74,11 @@ func (a *App) Handler() http.Handler {
 	// links reach the router. The COOP/COEP headers are scoped to /web/ so the
 	// WASM player can use SharedArrayBuffer, while the rest of the API keeps
 	// answering without isolation headers.
+	//
+	// The manifest is fetched from the exact URL in web.html's <link
+	// rel="manifest"> and answers with its own media type; it is not a document
+	// or worker, so it is not wrapped in webCrossOriginIsolation.
+	mux.HandleFunc("GET /web/manifest.webmanifest", a.handleWebManifest)
 	mux.Handle("GET /web/{$}", webCrossOriginIsolation(http.HandlerFunc(a.handleWebPanel)))
 	mux.Handle("/web/", webCrossOriginIsolation(http.HandlerFunc(a.handleWebSPA)))
 	mux.HandleFunc("GET /web", func(w http.ResponseWriter, r *http.Request) {

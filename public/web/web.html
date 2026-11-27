@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Emby-in-One Web Player</title>
+<link rel="manifest" href="/web/manifest.webmanifest">
 <script src="/web/web/theme-boot.js?v=v1.4.4-rc6"></script>
 <link rel="stylesheet" href="/web/vendor/inter.css?v=v1.4.4-rc6">
 <link rel="stylesheet" href="/web/vendor/tailwind.css?v=v1.4.4-rc6">
@@ -11,6 +12,7 @@
 <link rel="stylesheet" href="/web/web/ui-views.css?v=v1.4.4-rc6-cinema16">
 <link rel="stylesheet" href="/web/web/home-library-rows.css?v=v1.4.4-rc6-cinema16">
 <link rel="stylesheet" href="/web/web/player-progress.css?v=v1.4.4-rc6-cinema16">
+<link rel="stylesheet" href="/web/web/pwa-install.css?v=v1.4.4-rc6">
 </head>
 <body class="eio-web font-sans">
 <div id="app" v-cloak @keydown.esc="handoff && handoff.panel ? closeHandoff() : null">
@@ -73,6 +75,9 @@
         </nav>
 
         <div class="eio-topbar-right">
+          <button type="button" class="eio-install" data-eio-install aria-label="安装 Emby-in-One 应用" title="安装应用">
+            <i data-lucide="download" class="w-4 h-4"></i><span class="eio-install-text">安装</span>
+          </button>
           <div class="eio-user" :title="currentUser?.Name">
             <span class="eio-user-dot" aria-hidden="true"></span>
             <strong>{{ currentUser?.Name }}</strong>
@@ -103,6 +108,9 @@
              @click.prevent="navigateTo(p.id); mobileMenu=false">
             <i :data-lucide="p.icon" class="w-4 h-4"></i><span>{{ p.label }}</span>
           </a>
+          <button type="button" class="eio-install eio-mobile-install" data-eio-install aria-label="安装 Emby-in-One 应用">
+            <i data-lucide="download" class="w-4 h-4"></i><span>安装应用</span>
+          </button>
           <button class="eio-logout eio-mobile-logout" @click="doLogout"><i data-lucide="log-out" class="w-4 h-4"></i><span>退出登录</span></button>
         </nav>
         <eio-appearance v-if="appearance" :controller="appearance" surface="mobile"></eio-appearance>
@@ -764,6 +772,7 @@
 <script src="/web/web/playback-reporting.js?v=eio-playback-reporting-1"></script>
 <script src="/web/web/playback-session.js?v=eio-playback-identity-1"></script>
 <script src="/web/web/playback-handoff.js?v=v1.4.4-rc6"></script>
+<script src="/web/web/pwa-install.js?v=v1.4.4-rc6"></script>
 <script src="/web/web/app.js?v=v1.4.4-rc6-cinema12"></script>
 </body>
 </html>

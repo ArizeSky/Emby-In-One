@@ -77,19 +77,60 @@ func (a *App) handleWebSPA(w http.ResponseWriter, r *http.Request) {
 // ending in /index.html to "./" (its canonical-URL rule), which would turn a
 // rewrite into a redirect loop. Writing the bytes explicitly sidesteps both.
 func (a *App) serveWebDocument(w http.ResponseWriter, r *http.Request) {
-	data, err := publicfs.Assets.ReadFile("web/web.html")
-	if err != nil {
+	data, ok := readWebAsset("web.html")
+	if !ok {
 		http.NotFound(w, r)
 		return
-	}
-	if dir := detectWebDir(); dir != "" {
-		if b, readErr := os.ReadFile(filepath.Join(dir, "web", "web.html")); readErr == nil {
-			data = b
-		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	_, _ = w.Write(data)
+}
+
+// handleWebManifest answers the canonical manifest URL named by web.html's
+// <link rel="manifest">. It is an exact route rather than a job for
+// webFileServer for two reasons: that server is rooted at the public root (so
+// /web/manifest.webmanifest would mean public/manifest.webmanifest), and the
+// manifest needs its own media type — http.FileServer has no registration for
+// .webmanifest and would serve it as text/plain, which browsers reject as a
+// manifest.
+//
+// The route is registered with the GET method pattern, so net/http also answers
+// HEAD requests with the same headers and no body.
+func (a *App) handleWebManifest(w http.ResponseWriter, r *http.Request) {
+	data, ok := readWebAsset("manifest.webmanifest")
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	// A manifest is install metadata, not a document or worker: it never enters
+	// a cross-origin-isolated context, so the route deliberately omits
+	// webCrossOriginIsolation. It is still revalidated on every load because an
+	// upgrade replaces the install metadata under an unchanged URL.
+	w.Header().Set("Content-Type", "application/manifest+json")
+	w.Header().Set("Cache-Control", "no-cache")
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = w.Write(data)
+}
+
+// readWebAsset returns public/web/<name> using the same disk-first rule
+// webFileServer applies per file: the on-disk public root answers when it
+// carries the file, the embedded copy otherwise. The caller owns the MIME type,
+// which the document and the manifest do not share.
+func readWebAsset(name string) ([]byte, bool) {
+	if dir := detectWebDir(); dir != "" {
+		data, err := os.ReadFile(filepath.Join(dir, "web", filepath.FromSlash(name)))
+		if err == nil {
+			return data, true
+		}
+	}
+	data, err := publicfs.Assets.ReadFile("web/" + name)
+	if err != nil {
+		return nil, false
+	}
+	return data, true
 }
 
 // hasStaticExtension reports whether the path names a concrete asset rather
@@ -100,7 +141,7 @@ func hasStaticExtension(path string) bool {
 		".js", ".mjs", ".css", ".html", ".wasm", ".map",
 		".woff2", ".woff", ".ttf", ".otf",
 		".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
-		".json", ".mem", ".txt",
+		".json", ".webmanifest", ".mem", ".txt",
 	} {
 		if strings.HasSuffix(strings.ToLower(path), ext) {
 			return true
