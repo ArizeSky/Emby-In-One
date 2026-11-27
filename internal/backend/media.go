@@ -43,6 +43,13 @@ var errTaxonomyQueryNotTranslatable = errors.New("taxonomy query is not translat
 func (a *App) registerMediaRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /Users/{userId}/Items", a.withContext(a.requireAuth(a.handleUserItems)))
 	mux.HandleFunc("GET /Items", a.withContext(a.requireAuth(a.handleItemsCollection)))
+	// Literal segments are more specific than the {itemId} wildcards below, so Go's
+	// ServeMux routes these exact Emby endpoints here regardless of registration
+	// order. Without them the wildcard handlers treat "Root"/"Counts" as item ids.
+	mux.HandleFunc("GET /Users/{userId}/Items/Root", a.withContext(a.requireAuth(a.handleCatalogRoot)))
+	mux.HandleFunc("GET /Users/{userId}/Items/root", a.withContext(a.requireAuth(a.handleCatalogRoot)))
+	mux.HandleFunc("GET /Items/root", a.withContext(a.requireAuth(a.handleCatalogRoot)))
+	mux.HandleFunc("GET /Items/Counts", a.withContext(a.requireAuth(a.handleCatalogItemsCounts)))
 	mux.HandleFunc("GET /Users/{userId}/Items/Resume", a.withContext(a.requireAuth(a.handleUserItemsResume)))
 	mux.HandleFunc("GET /Users/{userId}/Items/Latest", a.withContext(a.requireAuth(a.handleUserItemsLatest)))
 	mux.HandleFunc("GET /Users/{userId}/Items/{itemId}", a.withContext(a.requireAuth(a.handleUserItemByID)))
