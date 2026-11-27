@@ -257,11 +257,23 @@ func TestCatalogBrowseRoundRejectsForeignQueryAndUnknownRound(t *testing.T) {
 			t.Fatalf("unknown round kind = %v", body["kind"])
 		}
 
-		// The transparent /Items proxy cannot serve a round either.
+		// A ParentId-free /Items request is the same root listing as the user
+		// path, so a round created there is servable through it — and must be
+		// answered from the frozen members instead of starting a new round.
 		proxyPath := doJSONRequest(t, handler, http.MethodGet,
 			"/Items?EioBrowseId="+url.QueryEscape(roundID), nil, token)
-		if proxyPath.Code != http.StatusConflict {
-			t.Fatalf("proxy path with a round status = %d, body=%s", proxyPath.Code, proxyPath.Body.String())
+		if proxyPath.Code != http.StatusOK {
+			t.Fatalf("proxy path with the matching round status = %d, body=%s", proxyPath.Code, proxyPath.Body.String())
+		}
+		if reused, _ := browseItemsPayload(t, proxyPath.Body.Bytes())["EioBrowseId"].(string); reused != roundID {
+			t.Fatalf("proxy path published a new round %q instead of reusing %q", reused, roundID)
+		}
+		// The same path with a query that has a different identity still cannot
+		// read the round.
+		foreignProxy := doJSONRequest(t, handler, http.MethodGet,
+			"/Items?EioBrowseId="+url.QueryEscape(roundID)+"&SortBy=SortName", nil, token)
+		if foreignProxy.Code != http.StatusConflict {
+			t.Fatalf("foreign-query proxy path status = %d, body=%s", foreignProxy.Code, foreignProxy.Body.String())
 		}
 	})
 }

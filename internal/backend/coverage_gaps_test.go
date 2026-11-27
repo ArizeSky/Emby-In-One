@@ -115,11 +115,23 @@ func TestVideoProxyRedirectMode(t *testing.T) {
 		if location == "" {
 			t.Fatal("missing Location header")
 		}
-		if !strings.Contains(location, "/Videos/video-1/stream.mp4") {
-			t.Fatalf("redirect URL does not contain original ID path: %s", location)
+		// Redirect mode still answers 302, but the target is a site-relative
+		// controlled resource: the upstream URL and its shared account token are
+		// never handed to the playback client.
+		if !strings.HasPrefix(location, "/") {
+			t.Fatalf("redirect URL is not site-relative: %s", location)
+		}
+		if !strings.Contains(location, "/eio-resource/") || !strings.Contains(location, virtualID) {
+			t.Fatalf("redirect URL does not address the controlled resource: %s", location)
 		}
 		if !strings.Contains(location, "api_key=") {
-			t.Fatalf("redirect URL missing api_key: %s", location)
+			t.Fatalf("redirect URL missing the local api_key: %s", location)
+		}
+		if strings.Contains(location, "video-1") || strings.Contains(location, upstream.URL) {
+			t.Fatalf("redirect URL exposes the upstream identity: %s", location)
+		}
+		if strings.Contains(location, "tok") {
+			t.Fatalf("redirect URL exposes the upstream token: %s", location)
 		}
 	})
 }

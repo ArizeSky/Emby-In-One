@@ -131,6 +131,15 @@ func (a *App) serveItemsListing(w http.ResponseWriter, r *http.Request, listing 
 	if a.serveCatalogBrowseListing(w, r, listing) {
 		return
 	}
+	// A client that presents a round cannot be silently answered by a fresh
+	// page: that would move members under the reader. The only reason the round
+	// path declined is that this request has no authenticated owner/query
+	// identity (anonymous or minimal test apps), so a presented round is
+	// unverifiable here and must be refused rather than reinterpreted.
+	if listing.RoundID != "" {
+		writeCatalogBrowseError(w, catalogBrowseRequired)
+		return
+	}
 	items, incomplete, ok := listing.Build()
 	if !ok {
 		return
