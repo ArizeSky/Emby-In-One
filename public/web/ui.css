@@ -1297,3 +1297,38 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
     scroll-behavior: auto;
   }
 }
+
+/* ---- external playback handoff (plan A2) ---------------------------------
+ * The player entry reuses the existing `.eio-menu` surface: it only needs to
+ * open downward from the top-bar trigger and to stay inside the viewport.
+ * The detail panel reuses `.eio-detail-section`; only its button row is new.
+ */
+.eio-handoff-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.eio-menu.eio-handoff-panel {
+  right: 0;
+  left: auto;
+  bottom: auto;
+  top: calc(100% + 8px);
+  width: min(360px, calc(100vw - 40px));
+  max-height: min(70vh, 460px);
+}
+
+.eio-handoff-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px 6px;
+}
+
+.eio-handoff-title { font-size: 13px; font-weight: 600; }
+
+.eio-play-btn.eio-handoff-close { width: 28px; height: 28px; }
+
+.eio-player .eio-handoff-panel .eio-hint { color: rgba(248, 250, 252, .78); }

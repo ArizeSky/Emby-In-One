@@ -13,7 +13,7 @@
 <link rel="stylesheet" href="/web/web/player-progress.css?v=v1.4.4-rc6-cinema16">
 </head>
 <body class="eio-web font-sans">
-<div id="app" v-cloak>
+<div id="app" v-cloak @keydown.esc="handoff && handoff.panel ? closeHandoff() : null">
   <!-- ===== LOGIN ===== -->
   <div v-if="page==='login'" class="eio-login">
     <eio-appearance v-if="appearance" :controller="appearance" surface="login"></eio-appearance>
@@ -319,9 +319,50 @@
                   <button v-else class="eio-btn eio-btn-ghost" :disabled="favoriteBusyId===itemDetail.Id" @click="toggleFavorite(itemDetail, true)">
                     <i data-lucide="heart" class="w-4 h-4"></i>已收藏
                   </button>
+                  <button v-if="handoff" class="eio-btn eio-btn-ghost" type="button"
+                          aria-haspopup="dialog" aria-controls="eio-handoff-detail-panel"
+                          :aria-expanded="handoff.panel==='detail' ? 'true' : 'false'"
+                          @click="openDetailHandoff()">
+                    <i data-lucide="external-link" class="w-4 h-4"></i>外部播放器
+                  </button>
                 </div>
               </div>
             </div>
+          </div>
+
+          <!-- External playback (plan A2). The panel requests its ticket when
+               it opens; IINA/copy only run on the user's next explicit click,
+               so a slow POST cannot swallow the browser activation. -->
+          <div v-if="handoff && handoff.panel==='detail'" id="eio-handoff-detail-panel"
+               ref="detailHandoffPanel" class="eio-detail-section" role="region" aria-label="外部播放器"
+               tabindex="-1" style="outline:none" @keydown.esc.stop="closeHandoff()">
+            <h3>外部播放器</h3>
+            <p class="eio-hint" style="margin-bottom:10px">
+              链接仅供本次外部播放使用，短期有效且请勿分享；网页播放不会自动停止，外部播放也不会写入网页播放进度。
+            </p>
+            <div v-if="handoff.status==='loading'" class="eio-hint">正在准备外部播放链接…</div>
+            <div v-else-if="handoff.status==='error'" class="eio-inline-error" style="margin-bottom:10px">
+              <span>{{ handoff.error }}</span>
+              <button type="button" class="eio-btn eio-btn-sm" @click="refreshHandoff()">重试</button>
+            </div>
+            <div v-else-if="handoff.guidance" class="eio-hint">{{ handoff.guidance }}</div>
+            <template v-else-if="handoff.status==='ready'">
+              <div class="eio-handoff-actions">
+                <button v-for="s in handoff.schemes" :key="s.id" type="button" class="eio-btn eio-btn-primary"
+                        @click="openHandoffWith(s.id)">用 {{ s.label }} 打开</button>
+                <button type="button" class="eio-btn eio-btn-ghost" @click="copyHandoffLink()">{{ handoff.copyLabel }}</button>
+                <button type="button" class="eio-btn eio-btn-ghost" @click="refreshHandoff()">刷新链接</button>
+                <button type="button" class="eio-btn eio-btn-ghost" @click="closeHandoff()">关闭</button>
+              </div>
+              <p v-if="handoff.notice" class="eio-hint" role="status" style="margin-top:8px">{{ handoff.notice }}</p>
+              <p v-if="handoff.expiryText" class="eio-hint">{{ handoff.expiryText }}</p>
+              <p v-if="!handoff.schemes.length" class="eio-hint">当前平台不提供直接唤起，请复制链接后在本地播放器打开。</p>
+              <label class="eio-field" style="margin-top:10px">
+                <span class="eio-label">临时链接（自动复制不可用时可全选复制）</span>
+                <input class="eio-input" type="text" readonly :value="handoff.link" aria-label="临时播放链接"
+                       @focus="$event.target.select()">
+              </label>
+            </template>
           </div>
 
           <!-- versions -->
@@ -509,6 +550,48 @@
             <div class="eio-play-hud-item"><span class="eio-play-hud-label">源码率（约）</span><span class="eio-play-hud-value">{{ playerTelemetry.sourceText }}</span></div>
             <div class="eio-play-hud-item"><span class="eio-play-hud-label">缓冲</span><span class="eio-play-hud-value">{{ playerTelemetry.bufferText }}</span></div>
           </div>
+          <!-- External playback (plan A2): the entry lives inside the shared
+               player menu slot, so it is mutually exclusive with the track
+               menus, closes on Esc/blank click and inherits controlsVisible. -->
+          <div v-if="handoff" class="eio-menu-btn">
+            <button type="button" class="eio-play-btn" aria-label="外部播放器" title="外部播放器"
+                    aria-haspopup="dialog" aria-controls="eio-handoff-player-panel"
+                    :aria-expanded="playerUI.openMenu==='handoff' ? 'true' : 'false'"
+                    @click="openPlayerHandoff()"><i data-lucide="external-link" class="w-5 h-5"></i></button>
+            <div v-if="playerUI.openMenu==='handoff'" id="eio-handoff-player-panel"
+                 class="eio-menu eio-handoff-panel" role="region" aria-label="外部播放器"
+                 @keydown.esc.stop="closeHandoff()">
+              <div class="eio-handoff-panel-head">
+                <strong class="eio-handoff-title">外部播放器</strong>
+                <button type="button" class="eio-play-btn eio-handoff-close" aria-label="关闭外部播放器面板"
+                        @click="closeHandoff()"><i data-lucide="x" class="w-4 h-4"></i></button>
+              </div>
+              <p class="eio-hint">链接短期有效，请勿分享；网页播放不会自动停止，外部播放也不会写入网页播放进度。</p>
+              <div v-if="handoff.status==='loading'" class="eio-hint">正在准备外部播放链接…</div>
+              <div v-else-if="handoff.status==='error'" class="eio-inline-error">
+                <span>{{ handoff.error }}</span>
+                <button type="button" class="eio-btn eio-btn-sm" @click="refreshHandoff()">重试</button>
+              </div>
+              <div v-else-if="handoff.guidance" class="eio-hint">{{ handoff.guidance }}</div>
+              <template v-else-if="handoff.status==='ready'">
+                <div class="eio-handoff-actions">
+                  <button v-for="s in handoff.schemes" :key="s.id" type="button" class="eio-btn eio-btn-primary"
+                          @click="openHandoffWith(s.id)">用 {{ s.label }} 打开</button>
+                  <button type="button" class="eio-btn eio-btn-ghost" @click="copyHandoffLink()">{{ handoff.copyLabel }}</button>
+                  <button type="button" class="eio-btn eio-btn-ghost" @click="refreshHandoff()">刷新链接</button>
+                  <button type="button" class="eio-btn eio-btn-ghost" @click="closeHandoff()">关闭</button>
+                </div>
+                <p v-if="handoff.notice" class="eio-hint" role="status">{{ handoff.notice }}</p>
+                <p v-if="handoff.expiryText" class="eio-hint">{{ handoff.expiryText }}</p>
+                <p v-if="!handoff.schemes.length" class="eio-hint">当前平台不提供直接唤起，请复制链接后在本地播放器打开。</p>
+                <label class="eio-field">
+                  <span class="eio-label">临时链接（自动复制不可用时可全选复制）</span>
+                  <input class="eio-input" type="text" readonly :value="handoff.link" aria-label="临时播放链接"
+                         @focus="$event.target.select()">
+                </label>
+              </template>
+            </div>
+          </div>
         </div>
 
         <div v-if="playerUI.status==='loading'" class="eio-play-overlay">
@@ -531,6 +614,7 @@
           <div class="eio-error-actions">
             <button class="eio-btn eio-btn-primary" @click="retryPlayback()">重试</button>
             <button class="eio-btn eio-btn-ghost" @click="retryPlayback(true)">兼容播放</button>
+            <button v-if="handoff" type="button" class="eio-btn eio-btn-ghost" @click="openPlayerHandoff()">外部播放器</button>
             <button class="eio-btn eio-btn-ghost" @click="exitPlayer()">返回详情</button>
           </div>
           <p class="eio-hint" style="max-width:360px;margin-top:10px">
@@ -647,6 +731,7 @@
 <script src="/web/web/playback-identity.js?v=v1.4.4-rc6"></script>
 <script src="/web/web/playback-reporting.js?v=eio-playback-reporting-1"></script>
 <script src="/web/web/playback-session.js?v=eio-playback-identity-1"></script>
+<script src="/web/web/playback-handoff.js?v=v1.4.4-rc6"></script>
 <script src="/web/web/app.js?v=v1.4.4-rc6-cinema12"></script>
 </body>
 </html>

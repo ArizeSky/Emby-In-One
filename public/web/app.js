@@ -358,6 +358,7 @@
 
       function doLogout() {
         home.cancel(); search.cancel();
+        if (handoff) handoff.close();
         toasts.clear();
         stopPlayer(); playerUI.reset(); playerUI.detach();
         // Drop back to the anonymous appearance before clearing the token so a
@@ -755,6 +756,87 @@
         DETAIL_FIELDS, STARTUP_SEEK_TIMEOUT_MS,
       });
 
+      /* ---- external playback handoff (plan §A2) ---- */
+      // A1 issues short-lived tickets; the new module owns request/validation/
+      // copy state. Opening the panel or launching IINA has no playback meaning.
+      const handoff = (typeof window !== 'undefined' && window.EIOPlaybackHandoff
+        && typeof window.EIOPlaybackHandoff.create === 'function')
+        ? window.EIOPlaybackHandoff.create({
+          api, ref, location: window.location,
+          getAccountKey: () => localStorage.getItem('eio_user_id') || '',
+        })
+        : null;
+      // playerUI is reactive() in a browser, plain ref objects in the VM harness.
+      function playerUIValue(key) {
+        const value = playerUI[key];
+        return value && typeof value === 'object' && 'value' in value ? value.value : value;
+      }
+      // A series container owns no media source: only an explicit movie or
+      // episode object may issue a ticket; otherwise guide the user to pick one.
+      function handoffDetailContext() {
+        const detail = itemDetail.value;
+        if (!detail || !detail.Id) return { panel: 'detail', itemId: '', guidance: '当前没有可用的播放内容' };
+        if (detail.Type === 'Series') return { panel: 'detail', itemId: '', guidance: '请先在剧集列表中选择要播放的具体集，再使用外部播放器' };
+        const sources = Array.isArray(detail.MediaSources) ? detail.MediaSources : [];
+        if (!sources.length) return { panel: 'detail', itemId: '', guidance: '当前条目没有可用的视频版本' };
+        const selected = currentMediaSourceId.value;
+        const mediaSourceId = selected && sources.some(s => s.Id === selected) ? selected : (sources[0].Id || null);
+        return { panel: 'detail', itemId: detail.Id, mediaSourceId };
+      }
+      // The player entry follows the version on screen (never a previous
+      // generation's id); a failed playback reuses the error retry context.
+      function handoffPlayerContext() {
+        if (playerUIValue('status') === 'error') {
+          const retry = playerUIValue('error')?.retryContext;
+          if (retry?.item?.Id) return { panel: 'player', itemId: retry.item.Id, mediaSourceId: retry.mediaSourceId || null };
+        }
+        const item = playingItem.value;
+        if (!item || !item.Id) return { panel: 'player', itemId: '', guidance: '当前没有正在播放的内容' };
+        const sources = Array.isArray(item.MediaSources) ? item.MediaSources : [];
+        const selected = playMediaSourceId.value;
+        return { panel: 'player', itemId: item.Id, mediaSourceId: selected && sources.some(s => s.Id === selected) ? selected : null };
+      }
+      const detailHandoffPanel = ref(null);
+      function openDetailHandoff() {
+        if (!handoff) return;
+        if (handoff.panel === 'detail') { closeHandoff(); return; }
+        playerUI.closeMenu();
+        handoff.open(handoffDetailContext());
+        nextTick(() => {
+          const panel = detailHandoffPanel.value;
+          if (panel && typeof panel.focus === 'function') panel.focus();
+        });
+        refreshIcons();
+      }
+      function closeHandoff() {
+        if (!handoff) return;
+        handoff.close();
+        if (playerUIValue('openMenu') === 'handoff') playerUI.closeMenu();
+        refreshIcons();
+      }
+      function openPlayerHandoff() {
+        if (!handoff) return;
+        if (playerUIValue('openMenu') === 'handoff') { closeHandoff(); return; }
+        // The shared menu slot gives mutual exclusion, Esc/blank-click and controlsVisible.
+        playerUI.toggleMenu('handoff');
+        handoff.open(handoffPlayerContext());
+      }
+      function refreshHandoff() { if (handoff) handoff.refresh(); }
+      function copyHandoffLink() { if (handoff) handoff.copyLink(); }
+      function openHandoffWith(schemeId) { if (handoff) handoff.openWith(schemeId); }
+      // A context change while the panel is open reissues the ticket; the
+      // controller's generation guard discards the old context's late response.
+      watch([() => itemDetail.value?.Id, currentMediaSourceId], () => {
+        if (handoff && handoff.panel === 'detail') handoff.open(handoffDetailContext());
+      });
+      watch([() => playingItem.value?.Id, playMediaSourceId], () => {
+        if (handoff && handoff.panel === 'player' && playerUIValue('openMenu') === 'handoff') {
+          handoff.open(handoffPlayerContext());
+        }
+      });
+      watch(() => playerUIValue('openMenu'), (open) => {
+        if (handoff && handoff.panel === 'player' && open !== 'handoff') handoff.close(); });
+
       /* ---- lifecycle ---- */
       // lucide only converts <i data-lucide> elements that exist when
       // createIcons() runs. refreshIcons re-runs after each DOM update and must
@@ -769,6 +851,7 @@
       function leavePagesToLogin() {
         home.cancel(); search.cancel();
         library.cancel(); itemRequest?.abort(); collectionRequest?.abort();
+        if (handoff) handoff.close();
         stopPlayer(); playerUI.reset(); playerUI.detach(); pendingSelection.clear();
         page.value = 'login';
       }
@@ -776,6 +859,8 @@
       function syncFromHash() {
         const { r, param } = readHash();
         currentRoute.value = r; routeParam.value = param;
+        // Any hash-driven page switch drops a ticket URL from the panel.
+        if (handoff) handoff.close();
         if (r === '' || r === 'login') { leavePagesToLogin(); return; }
         if (!localStorage.getItem('eio_token')) { leavePagesToLogin(); return; }
         const target = routeMap[r];
@@ -851,6 +936,7 @@
         window.removeEventListener('hashchange', onHashChange);
         window.removeEventListener('scroll', onScroll);
         if (notifySessionExpired === handleSessionExpired) notifySessionExpired = null;
+        if (handoff) handoff.dispose();
         home.dispose(); search.dispose(); hero.dispose(); toasts.dispose();
         libraryView.dispose(); library.dispose(); playerUI.dispose(); rateUI.dispose();
         itemRequest?.abort(); collectionRequest?.abort();
@@ -896,6 +982,8 @@
         wasmSubTrack, seekPreview, seekTitle, seekPercent, playerVolume, previewSeek, changeVolume, toggleMute, toggleFullscreen,
         wasmTime, wasmDuration, wasmTimeHuman, wasmDurationHuman, wasmPlaying, playerLoadingText,
         exitPlayer, retryPlayback, selectErrorSource, wasmTogglePause, onWasmSeek, endScrub, cancelScrub,
+        handoff, detailHandoffPanel, openDetailHandoff, closeHandoff, openPlayerHandoff,
+        refreshHandoff, copyHandoffLink, openHandoffWith,
       };
     },
   });

@@ -1,0 +1,564 @@
+/*!
+ * EIO external playback handoff controller (UMD).
+ *
+ * Exposed as `window.EIOPlaybackHandoff` (or `globalThis` outside a browser)
+ * and as `module.exports`. This is the browser-side half of plan §A2: the
+ * server (server-side work package A1) issues a short-lived, resource-scoped
+ * ticket via `POST /eio/handoff/v1/Items/{itemId}` and returns a same-origin
+ * `MediaPath`. The controller owns nothing but that ticket's UI state:
+ *
+ *   - request state machine: idle -> loading -> ready | error, with a single
+ *     generation counter. Opening another item/version, closing the panel or
+ *     leaving the page bumps the generation and aborts the in-flight request,
+ *     so a late response can never replace a newer ticket;
+ *   - the issued `MediaPath` is resolved with `new URL(MediaPath, origin)` and
+ *     validated (http(s), exact same origin, `/eio/handoff/v1/Media/` prefix,
+ *     one non-empty `api_key`, no fragment/userinfo) before it becomes visible;
+ *   - the media address is only ever handed to the user or to an allowed
+ *     external scheme. This module never fetches it, never reports playback
+ *     state, never guesses a position and writes nothing to client storage,
+ *     the router, telemetry or logs;
+ *   - expiry: `OpenBefore` is the server-side pending-activation deadline. An
+ *     expired ticket is never reused; the UI asks for a fresh one instead;
+ *   - copy with a selectable-link fallback, and a frozen scheme allow-table
+ *     (`iina:` on macOS only in the first version) whose launch URL encodes the
+ *     absolute media address exactly once.
+ *
+ * The module is dependency-injected for tests: `api`, `ref`, platform,
+ * location, clipboard, opener and clock can all be replaced.
+ */
+(function (root, factory) {
+  'use strict';
+  var api = factory();
+  if (typeof module === 'object' && module !== null && module.exports) {
+    module.exports = api;
+  }
+  if (root && typeof root === 'object') {
+    root.EIOPlaybackHandoff = api;
+  }
+}(
+  typeof window !== 'undefined'
+    ? window
+    : (typeof globalThis !== 'undefined' ? globalThis : (typeof self !== 'undefined' ? self : this)),
+  function () {
+    'use strict';
+
+    var STATUS = Object.freeze({
+      IDLE: 'idle',
+      LOADING: 'loading',
+      READY: 'ready',
+      ERROR: 'error'
+    });
+
+    var PLATFORM = Object.freeze({
+      MACOS: 'macos',
+      WINDOWS: 'windows',
+      LINUX: 'linux',
+      OTHER: 'other'
+    });
+
+    // Fixed contract of the A1 server endpoints. The issue call is a POST; the
+    // issued media address is a plain GET target that this module never issues
+    // itself (the browser or the external player does).
+    var ISSUE_PREFIX = '/eio/handoff/v1/Items/';
+    var MEDIA_PREFIX = '/eio/handoff/v1/Media/';
+    var ISSUE_METHOD = 'POST';
+    var MEDIA_METHOD = 'GET';
+
+    // Scheme allow-table. A scheme is only ever launched when its platform
+    // matches the detected/injected one, and the absolute address is encoded
+    // exactly once (the external app decodes the query parameter once).
+    var SCHEMES = Object.freeze({
+      iina: Object.freeze({
+        id: 'iina',
+        label: 'IINA',
+        platform: PLATFORM.MACOS,
+        build: function (absoluteUrl) {
+          return 'iina://open?url=' + encodeURIComponent(absoluteUrl);
+        }
+      })
+    });
+    var SCHEME_ORDER = Object.freeze(['iina']);
+
+    function isObject(value) {
+      return value !== null && typeof value === 'object';
+    }
+
+    function text(value) {
+      return typeof value === 'string' ? value : (value == null ? '' : String(value));
+    }
+
+    function normalizePlatform(value) {
+      var name = text(value).toLowerCase();
+      if (!name) return null;
+      if (name === 'macos' || name === 'mac' || name === 'darwin' || name === 'osx' || name === 'macintosh') {
+        return PLATFORM.MACOS;
+      }
+      if (name === 'windows' || name === 'win' || name === 'win32' || name === 'win64') {
+        return PLATFORM.WINDOWS;
+      }
+      if (name === 'linux' || name === 'x11') return PLATFORM.LINUX;
+      return PLATFORM.OTHER;
+    }
+
+    // Pure platform probe kept separate so the UI can be tested with an
+    // injected platform instead of a real browser.
+    function detectPlatform(nav) {
+      var parts = [];
+      if (isObject(nav)) {
+        if (typeof nav.platform === 'string') parts.push(nav.platform);
+        if (typeof nav.userAgent === 'string') parts.push(nav.userAgent);
+        if (typeof nav.vendor === 'string') parts.push(nav.vendor);
+      }
+      var probe = parts.join(' ');
+      if (/macintosh|mac os x|macos/i.test(probe)) return PLATFORM.MACOS;
+      if (/windows|win32|win64/i.test(probe)) return PLATFORM.WINDOWS;
+      if (/linux|x11/i.test(probe)) return PLATFORM.LINUX;
+      return PLATFORM.OTHER;
+    }
+
+    function readOrigin(locationObject) {
+      var candidate = isObject(locationObject) ? locationObject : null;
+      if (!candidate && typeof location !== 'undefined' && isObject(location)) candidate = location;
+      if (!candidate || typeof candidate.origin !== 'string') return '';
+      try {
+        var parsed = new URL(candidate.origin);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+        return parsed.origin;
+      } catch (error) {
+        return '';
+      }
+    }
+
+    function readNavigator(nav) {
+      if (nav !== undefined) return nav;
+      return typeof navigator !== 'undefined' && isObject(navigator) ? navigator : null;
+    }
+
+    function defaultClipboard(nav) {
+      if (!nav || !isObject(nav.clipboard)) return null;
+      return typeof nav.clipboard.writeText === 'function' ? nav.clipboard : null;
+    }
+
+    function defaultOpen(url) {
+      // Launching an external scheme is not an application route change: the
+      // browser hands the address to the OS and keeps this page where it is.
+      if (typeof window !== 'undefined' && isObject(window) && isObject(window.location)
+          && typeof window.location.assign === 'function') {
+        window.location.assign(url);
+      }
+    }
+
+    function clockValue(now) {
+      var value = typeof now === 'function' ? Number(now()) : NaN;
+      return Number.isFinite(value) ? value : Date.now();
+    }
+
+    function parseTime(value) {
+      if (typeof value !== 'string' || !value) return null;
+      var parsed = Date.parse(value);
+      return Number.isFinite(parsed) ? parsed : null;
+    }
+
+    function formatClock(milliseconds) {
+      var date = new Date(milliseconds);
+      var pad = function (part) { return part < 10 ? '0' + part : '' + part; };
+      return pad(date.getHours()) + ':' + pad(date.getMinutes()) + ':' + pad(date.getSeconds());
+    }
+
+    function failed(message) {
+      return { ok: false, message: message };
+    }
+
+    // Validates the A1 issue response. Returns the absolute GET address or a
+    // safe user-facing message; never echoes the raw response, ticket or URL.
+    function validateIssueResponse(payload, origin, requestedMediaSourceId) {
+      if (!isObject(payload)) return failed('外部播放链接不可用，请稍后重试');
+      if (!origin) return failed('当前页面地址不可用，无法生成外部播放链接');
+      var mediaPath = typeof payload.MediaPath === 'string' ? payload.MediaPath : '';
+      if (!mediaPath) return failed('外部播放链接不可用，请稍后重试');
+      // A same-origin path only: protocol-relative (//host), absolute URLs and
+      // Windows separators would leave the site's origin or path contract.
+      if (mediaPath.charAt(0) !== '/' || mediaPath.charAt(1) === '/' || mediaPath.indexOf('\\') !== -1) {
+        return failed('外部播放链接无效：仅接受站内相对地址');
+      }
+      // Reject dot segments in the raw string: the URL parser resolves them, so
+      // a post-parse check would no longer see the traversal spelling.
+      if (/%2e/i.test(mediaPath) || mediaPath.indexOf('/../') !== -1 || mediaPath.indexOf('/./') !== -1) {
+        return failed('外部播放链接路径无效');
+      }
+      var url;
+      try {
+        url = new URL(mediaPath, origin);
+      } catch (error) {
+        return failed('外部播放链接无效');
+      }
+      // Method convention: the ticket is a single-file GET target. Anything
+      // else (another protocol, credentials, fragment) is not a media address.
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+        return failed('外部播放链接无效：协议不受支持');
+      }
+      if (url.origin !== origin) return failed('外部播放链接必须与当前站点同源');
+      if (url.username || url.password) return failed('外部播放链接无效');
+      if (url.hash) return failed('外部播放链接无效');
+      if (url.pathname.indexOf(MEDIA_PREFIX) !== 0) {
+        return failed('外部播放链接路径无效');
+      }
+      // Encoded dot segments would let the string form pass the prefix check
+      // while the served path is something else.
+      if (/%2e/i.test(url.pathname)) return failed('外部播放链接路径无效');
+      var keys = url.searchParams.getAll('api_key');
+      if (keys.length !== 1 || !keys[0] || !/\S/.test(keys[0])) {
+        return failed('外部播放链接缺少凭据，请重试');
+      }
+      var echoed = payload.MediaSourceId == null ? null : text(payload.MediaSourceId);
+      if (requestedMediaSourceId && echoed && echoed !== requestedMediaSourceId) {
+        return failed('外部播放版本与请求不一致，请重试');
+      }
+      var mediaSourceId = echoed || requestedMediaSourceId || null;
+      if (!mediaSourceId) return failed('外部播放未返回可用版本');
+      return {
+        ok: true,
+        absoluteUrl: url.href,
+        mediaSourceId: mediaSourceId,
+        openBefore: parseTime(payload.OpenBefore),
+        method: MEDIA_METHOD
+      };
+    }
+
+    function messageForError(error) {
+      var status = error && typeof error.status === 'number' ? error.status : 0;
+      if (status === 401) return '登录状态已失效，请重新登录';
+      if (status === 403) return '当前账号无权使用外部播放';
+      if (status === 404) return '外部播放功能不可用（服务端未启用）';
+      if (status === 429) return '外部播放占用已满，请稍后重试';
+      if (status === 502 || status === 503) return '暂时无法准备外部播放，请稍后重试';
+      return '无法生成外部播放链接，请稍后重试';
+    }
+
+    /**
+     * @param {{
+     *   api: Function,
+     *   ref?: Function,
+     *   computed?: Function,
+     *   platform?: string,
+     *   navigator?: Object,
+     *   location?: Object,
+     *   clipboard?: Object|null,
+     *   open?: Function,
+     *   now?: Function,
+     *   getAccountKey?: Function
+     * }} deps
+     */
+    function create(deps) {
+      if (!isObject(deps) || typeof deps.api !== 'function') {
+        throw new TypeError('EIOPlaybackHandoff.create requires an api() function');
+      }
+      var api = deps.api;
+      var refFactory = typeof deps.ref === 'function' ? deps.ref : function (value) { return { value: value }; };
+      var origin = readOrigin(deps.location);
+      var nav = readNavigator(deps.navigator);
+      var platform = normalizePlatform(deps.platform) || detectPlatform(nav);
+      var clipboard = deps.clipboard !== undefined ? deps.clipboard : defaultClipboard(nav);
+      var opener = typeof deps.open === 'function' ? deps.open : defaultOpen;
+      var now = typeof deps.now === 'function' ? deps.now : Date.now;
+      var getAccountKey = typeof deps.getAccountKey === 'function' ? deps.getAccountKey : function () { return ''; };
+
+      var state = {
+        status: refFactory(STATUS.IDLE),
+        panel: refFactory(null),            // null | 'detail' | 'player'
+        error: refFactory(''),
+        guidance: refFactory(''),
+        link: refFactory(''),
+        itemId: refFactory(null),
+        mediaSourceId: refFactory(null),
+        openBefore: refFactory(null),
+        copyState: refFactory(''),          // '' | 'copied' | 'unavailable'
+        notice: refFactory(''),
+        launchedScheme: refFactory('')
+      };
+
+      var disposed = false;
+      var generation = 0;
+      var abortController = null;
+      var pendingContext = null;            // { itemId, mediaSourceId, panel }
+      var issuedMethod = MEDIA_METHOD;
+
+      function clearLink() {
+        state.link.value = '';
+        state.openBefore.value = null;
+        state.copyState.value = '';
+        state.launchedScheme.value = '';
+        issuedMethod = MEDIA_METHOD;
+      }
+
+      function clearNotice() { state.notice.value = ''; }
+
+      function cancelRequest() {
+        if (abortController) {
+          try { abortController.abort(); } catch (error) { /* already aborted */ }
+          abortController = null;
+        }
+      }
+
+      function setStatus(status) { state.status.value = status; }
+
+      function applyError(message) {
+        cancelRequest();
+        clearLink();
+        state.error.value = message;
+        state.guidance.value = '';
+        setStatus(STATUS.ERROR);
+      }
+
+      function isExpired() {
+        var deadline = state.openBefore.value;
+        if (deadline == null) return false;
+        return clockValue(now) >= deadline;
+      }
+
+      function allowedSchemes() {
+        var list = [];
+        for (var index = 0; index < SCHEME_ORDER.length; index += 1) {
+          var adapter = SCHEMES[SCHEME_ORDER[index]];
+          if (!adapter || adapter.platform !== platform) continue;
+          list.push(Object.freeze({ id: adapter.id, label: adapter.label }));
+        }
+        return list;
+      }
+
+      function buildSchemeUrl(schemeId) {
+        var adapter = SCHEMES[schemeId];
+        if (!adapter) return '';
+        if (adapter.platform !== platform) return '';
+        if (state.status.value !== STATUS.READY || !state.link.value) return '';
+        if (isExpired()) return '';
+        return adapter.build(state.link.value);
+      }
+
+      function issue(context) {
+        cancelRequest();
+        var requestGeneration = ++generation;
+        var accountKey = text(getAccountKey());
+        var mediaSourceId = context.mediaSourceId || null;
+        pendingContext = {
+          itemId: context.itemId,
+          mediaSourceId: mediaSourceId,
+          panel: context.panel
+        };
+        state.itemId.value = context.itemId;
+        state.mediaSourceId.value = mediaSourceId;
+        state.error.value = '';
+        state.guidance.value = '';
+        clearNotice();
+        // A new context never keeps showing the previous version's address.
+        clearLink();
+        setStatus(STATUS.LOADING);
+
+        var controller = typeof AbortController === 'function' ? new AbortController() : null;
+        abortController = controller;
+        var body = mediaSourceId ? { MediaSourceId: mediaSourceId } : {};
+        var request;
+        try {
+          request = api(ISSUE_PREFIX + encodeURIComponent(context.itemId), {
+            method: ISSUE_METHOD,
+            body: JSON.stringify(body),
+            signal: controller ? controller.signal : undefined
+          });
+        } catch (error) {
+          if (requestGeneration !== generation) return Promise.resolve();
+          applyError(messageForError(error));
+          return Promise.resolve();
+        }
+        return Promise.resolve(request).then(function (payload) {
+          if (disposed || requestGeneration !== generation) return;
+          abortController = null;
+          // The account must be the same one the request was issued for: a
+          // login switch mid-flight cannot surface the old account's ticket.
+          if (text(getAccountKey()) !== accountKey) {
+            applyError('登录账号已变化，请重新打开外部播放器');
+            return;
+          }
+          var validated = validateIssueResponse(payload, origin, mediaSourceId);
+          if (!validated.ok) {
+            applyError(validated.message);
+            return;
+          }
+          state.link.value = validated.absoluteUrl;
+          state.mediaSourceId.value = validated.mediaSourceId;
+          state.openBefore.value = validated.openBefore;
+          issuedMethod = validated.method;
+          state.copyState.value = '';
+          state.notice.value = '';
+          setStatus(STATUS.READY);
+        }, function (error) {
+          if (disposed || requestGeneration !== generation) return;
+          abortController = null;
+          if (error && error.name === 'AbortError') return;
+          applyError(messageForError(error));
+        });
+      }
+
+      /**
+       * Opens the panel for one context and requests a ticket. A context
+       * without an explicit item (series container, nothing playing) only
+       * shows guidance and never issues a ticket.
+       */
+      function open(context) {
+        if (disposed) return Promise.resolve();
+        var source = isObject(context) ? context : {};
+        var panel = source.panel === 'detail' ? 'detail' : 'player';
+        var itemId = text(source.itemId);
+        var mediaSourceId = text(source.mediaSourceId) || null;
+        var guidance = typeof source.guidance === 'string' ? source.guidance : '';
+        cancelRequest();
+        generation += 1;
+        pendingContext = null;
+        clearLink();
+        clearNotice();
+        state.panel.value = panel;
+        state.error.value = '';
+        state.guidance.value = '';
+        state.itemId.value = itemId || null;
+        state.mediaSourceId.value = mediaSourceId;
+        if (!itemId) {
+          setStatus(STATUS.IDLE);
+          state.guidance.value = guidance || '当前没有可用的播放内容';
+          return Promise.resolve();
+        }
+        if (guidance) state.guidance.value = guidance;
+        return issue({
+          itemId: itemId,
+          mediaSourceId: mediaSourceId,
+          panel: panel
+        });
+      }
+
+      /** Re-requests the ticket for the context already on screen. */
+      function refresh() {
+        if (disposed || !pendingContext) return Promise.resolve();
+        return issue(pendingContext);
+      }
+
+      function close() {
+        generation += 1;
+        cancelRequest();
+        pendingContext = null;
+        state.panel.value = null;
+        state.status.value = STATUS.IDLE;
+        state.error.value = '';
+        state.guidance.value = '';
+        state.notice.value = '';
+        state.itemId.value = null;
+        state.mediaSourceId.value = null;
+        clearLink();
+      }
+
+      function dispose() {
+        if (disposed) return;
+        close();
+        disposed = true;
+      }
+
+      function copyLink() {
+        if (state.status.value !== STATUS.READY || !state.link.value) {
+          return Promise.resolve('idle');
+        }
+        if (isExpired()) {
+          state.notice.value = '链接已过期，请先刷新再复制';
+          state.copyState.value = '';
+          return Promise.resolve('expired');
+        }
+        var target = state.link.value;
+        if (!isObject(clipboard) || typeof clipboard.writeText !== 'function') {
+          state.copyState.value = 'unavailable';
+          state.notice.value = '当前浏览器不允许自动复制，请手动全选下方链接';
+          return Promise.resolve('unavailable');
+        }
+        var copied;
+        try {
+          copied = clipboard.writeText(target);
+        } catch (error) {
+          state.copyState.value = 'unavailable';
+          state.notice.value = '复制失败，请手动全选下方链接';
+          return Promise.resolve('unavailable');
+        }
+        return Promise.resolve(copied).then(function () {
+          state.copyState.value = 'copied';
+          state.notice.value = '链接已复制';
+          return 'copied';
+        }, function () {
+          state.copyState.value = 'unavailable';
+          state.notice.value = '复制失败，请手动全选下方链接';
+          return 'unavailable';
+        });
+      }
+
+      /** Launches one allowed external scheme; returns whether it was built. */
+      function openWith(schemeId) {
+        if (state.status.value !== STATUS.READY || !state.link.value) return false;
+        if (isExpired()) {
+          state.notice.value = '链接已过期，请先刷新再打开';
+          return false;
+        }
+        var url = buildSchemeUrl(schemeId);
+        if (!url) return false;
+        try {
+          opener(url);
+        } catch (error) {
+          state.notice.value = '无法唤起外部播放器，请改为复制链接';
+          return false;
+        }
+        state.launchedScheme.value = schemeId;
+        state.notice.value = '已请求唤起外部播放器；网页不会上报外部播放进度';
+        return true;
+      }
+
+      var controller = {
+        get status() { return state.status.value; },
+        get panel() { return state.panel.value; },
+        get error() { return state.error.value; },
+        get guidance() { return state.guidance.value; },
+        get link() { return state.link.value; },
+        get itemId() { return state.itemId.value; },
+        get mediaSourceId() { return state.mediaSourceId.value; },
+        get openBefore() { return state.openBefore.value; },
+        get expired() { return isExpired(); },
+        get expiryText() {
+          if (state.openBefore.value == null) return '';
+          return '链接有效期至 ' + formatClock(state.openBefore.value) + '（过期后需刷新）';
+        },
+        get platform() { return platform; },
+        get schemes() { return allowedSchemes(); },
+        get copyState() { return state.copyState.value; },
+        get copyLabel() {
+          if (state.copyState.value === 'copied') return '已复制';
+          if (state.copyState.value === 'unavailable') return '请手动复制';
+          return '复制链接';
+        },
+        get notice() { return state.notice.value; },
+        get mediaMethod() { return issuedMethod; },
+        buildOpenUrl: buildSchemeUrl,
+        open: open,
+        refresh: refresh,
+        close: close,
+        copyLink: copyLink,
+        openWith: openWith,
+        dispose: dispose
+      };
+      return Object.freeze(controller);
+    }
+
+    return Object.freeze({
+      create: create,
+      STATUS: STATUS,
+      PLATFORM: PLATFORM,
+      SCHEMES: SCHEMES,
+      detectPlatform: detectPlatform,
+      issuePrefix: ISSUE_PREFIX,
+      mediaPrefix: MEDIA_PREFIX,
+      issueMethod: ISSUE_METHOD,
+      mediaMethod: MEDIA_METHOD
+    });
+  }
+));
