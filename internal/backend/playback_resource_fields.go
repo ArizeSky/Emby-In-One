@@ -30,6 +30,11 @@ func (a *App) captureStrictPlaybackFields(r *http.Request, source map[string]any
 		req.PlaybackNegotiation.fields = append(req.PlaybackNegotiation.fields, playbackResourceField{target: target, key: key, plan: plan, attempt: playbackStringField(source, "EioAttemptId"), capability: playbackStringField(source, "EioPlaybackToken")})
 		return nil
 	}
+	// TranscodingUrl and DeliveryUrl are the same kind of client-visible resource
+	// DTO address as Path/DirectStreamUrl: planPlaybackDirectStream validates the
+	// exact upstream target through the single client-URL decision. A URL that
+	// cannot be bound inside this item's own stream route on this upstream fails
+	// the whole strict negotiation instead of being emitted or guessed.
 	if err := capture(source, "TranscodingUrl"); err != nil {
 		return err
 	}

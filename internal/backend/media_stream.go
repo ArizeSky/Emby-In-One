@@ -134,12 +134,16 @@ func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, route streamRo
 		}
 	}
 
-	// Redirect mode: hand the client a direct upstream stream URL. A restricted
-	// user is always forced through the proxy (plan §8.6): the client must never
-	// receive an upstream Location, so redirect mode is bypassed for them.
+	// Redirect mode used to hand the client a direct upstream stream URL. That URL
+	// carries the shared account's access token, so the response boundary now
+	// collapses it to a same-origin controlled media route (see the decision
+	// below). A restricted user is always forced through the proxy (plan §8.6):
+	// the client must never receive an upstream Location, so redirect mode is
+	// bypassed for them entirely.
 	redirectMax, redirectBlock := a.parentalPolicyFor(r)
 	restrictedPlayback := redirectMax > 0 || redirectBlock
 	if a.streamPlaybackMode(client) == "redirect" && !restrictedPlayback {
+		timelineSession := streamRedirectTimelineSession(client, virtualItemID, query)
 		redirectURL, err := client.BuildURL(upstreamPath, query, true, reqCtx)
 		if err != nil {
 			if !writePreparationError(w, err) {
@@ -147,10 +151,35 @@ func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, route streamRo
 			}
 			return
 		}
-		if a.Logger != nil {
-			a.Logger.Debugf("%s redirect: %s/%s/%s -> 302 %s", route.label, route.pathPrefix, virtualItemID, rest, formatOutboundURLForLog(redirectURL))
+		// Redirect mode used to hand the client an upstream URL carrying the
+		// shared account's access token. The Location now goes through the single
+		// client-URL decision: a target on one of the fixed upstream's origins is
+		// collapsed to this proxy's same-origin controlled media route (a
+		// registered resource handle), so the credential and the upstream address
+		// never reach the client. Redirect mode has no proven external target, so
+		// anything else fails explicitly instead of being guessed.
+		routeRoot := strings.TrimPrefix(route.pathPrefix, "/")
+		decision := decideClientResource(clientResourceRequest{
+			Purpose:       clientResourceForMediaRedirect,
+			Client:        client,
+			Authorized:    true,
+			ProxyHost:     r.Host,
+			ResourceURI:   redirectURL,
+			Target:        parseClientResourceTarget(redirectURL),
+			PrivateValues: resourceQueryPrivateTokens(reqCtx, client.authSnapshot().AccessToken),
+			MintLocalMedia: func() (string, bool) {
+				return a.mintStreamRedirectMediaURL(reqCtx, client, redirectURL, virtualItemID, originalID, routeRoot,
+					timelineSession, directStreamContainer(redirectURL, nil), isMediaStreamRest(rest))
+			},
+		})
+		a.logClientResourceDecision(r, "stream-redirect", decision)
+		if decision.Outcome != clientResourceLocalMedia {
+			a.writeClientResourceFailure(w, decision)
+			return
 		}
-		http.Redirect(w, r, redirectURL, http.StatusFound)
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Location", decision.URL)
+		w.WriteHeader(http.StatusFound)
 		return
 	}
 
@@ -229,89 +258,67 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 	}
 	followEffective := client.Config.FollowRedirects
 	if isRedirectStatus(resp.StatusCode) {
-		if directEffective {
-			// Per-hop: an internal hop is fetched here, a safe external hop is
-			// handed to the player — but only when following is enabled. With
-			// followRedirects off, needing an internal follow is an explicit 502.
-			handled := false
-			for hop := 0; hop < maxStreamRedirectHops && resp != nil && isRedirectStatus(resp.StatusCode); hop++ {
-				target, follow := client.resolveStreamRedirectTarget(resp, r.Host)
-				if !follow {
-					if a.Logger != nil {
-						a.Logger.Infof("Stream redirect: itemId=%s -> %d %s (direct to client, hop %d)", virtualItemID, resp.StatusCode, formatOutboundURLForLog(target), hop)
-					}
-					copyStreamResponseHeaders(w, resp)
-					w.Header().Set("Location", target)
-					w.WriteHeader(resp.StatusCode)
-					handled = true
-					break
+		// Every Location goes through the single client-URL decision. A proven
+		// external target may be handed to the player with its own signature
+		// bytes; an upstream-origin target (or one carrying the shared account
+		// credential) is only ever fetched here; a target that points back at
+		// this proxy is refused instead of looping. Restricted users and strict
+		// attempts stay on the relay-only path.
+		if !directEffective && !followEffective {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream redirect not followed (followRedirects is off)"})
+			return
+		}
+		// One hop at a time: the caller re-evaluates the next Location after this
+		// fetch, so a target that leaves the trusted origin is decided again
+		// instead of inheriting this hop's authority.
+		followRedirect := func(target string) bool {
+			followed, ferr := client.fetchMediaRedirectTarget(r.Context(), reqCtx, r.Method, target, snapshot, streamRequestHeaders(r), resp.Request)
+			if ferr != nil {
+				if errors.Is(ferr, context.Canceled) || errors.Is(ferr, context.DeadlineExceeded) {
+					return false
 				}
+				if a.Logger != nil {
+					a.Logger.Errorf("Stream redirect follow failed: itemId=%s: %s", virtualItemID, redactURLInError(ferr))
+				}
+				writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Failed to follow upstream redirect"})
+				return false
+			}
+			if resp != nil {
+				resp.Body.Close()
+			}
+			resp = followed
+			return true
+		}
+		for hop := 0; hop < maxStreamRedirectHops && resp != nil && isRedirectStatus(resp.StatusCode); hop++ {
+			decision := a.decideStreamRedirect(r, client, reqCtx, resp)
+			a.logClientResourceDecision(r, "stream-redirect", decision)
+			switch decision.Outcome {
+			case clientResourceExactURL:
+				if directEffective {
+					// Proven target's own signature: keep the original URI bytes
+					// and never relay the upstream redirect's HTML body.
+					writeClientResourceRedirect(w, resp, decision.URL, resp.StatusCode)
+					return
+				}
+				if !followRedirect(decision.URL) {
+					return
+				}
+			case clientResourceServerFollow, clientResourceLocalMedia:
 				if !followEffective {
 					writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream redirect requires internal follow but followRedirects is disabled"})
 					return
 				}
-				if target == "" {
-					writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream redirect without a target"})
+				if decision.URL == "" || !followRedirect(decision.URL) {
 					return
 				}
-				followed, ferr := client.fetchMediaRedirectTarget(r.Context(), reqCtx, r.Method, target, snapshot, streamRequestHeaders(r), resp.Request)
-				if ferr != nil {
-					if errors.Is(ferr, context.Canceled) || errors.Is(ferr, context.DeadlineExceeded) {
-						return
-					}
-					if a.Logger != nil {
-						a.Logger.Errorf("Stream redirect follow failed: itemId=%s: %s", virtualItemID, redactURLInError(ferr))
-					}
-					writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Failed to follow upstream redirect"})
-					return
-				}
-				if resp != nil {
-					resp.Body.Close()
-				}
-				resp = followed
-			}
-			if handled {
+			default:
+				a.writeClientResourceFailure(w, decision)
 				return
 			}
-			if resp != nil && isRedirectStatus(resp.StatusCode) {
-				writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Too many upstream redirects"})
-				return
-			}
-		} else {
-			// Proxy-only path: the user is restricted, or directRedirect is off and
-			// net/http already stopped at the redirect because following is off.
-			// The proxy must fetch the target itself; if following is disabled, a
-			// redirect that needs following is a 502.
-			if !followEffective {
-				writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream redirect not followed (followRedirects is off)"})
-				return
-			}
-			for hop := 0; hop < maxStreamRedirectHops && resp != nil && isRedirectStatus(resp.StatusCode); hop++ {
-				target, _ := client.resolveStreamRedirectTarget(resp, r.Host)
-				if target == "" {
-					writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream redirect without a target"})
-					return
-				}
-				followed, ferr := client.fetchMediaRedirectTarget(r.Context(), reqCtx, r.Method, target, snapshot, streamRequestHeaders(r), resp.Request)
-				if ferr != nil {
-					if errors.Is(ferr, context.Canceled) || errors.Is(ferr, context.DeadlineExceeded) {
-						return
-					}
-					if a.Logger != nil {
-						a.Logger.Errorf("Stream redirect follow failed: itemId=%s: %s", virtualItemID, redactURLInError(ferr))
-					}
-					writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Failed to follow upstream redirect"})
-					return
-				}
-				if resp != nil {
-					resp.Body.Close()
-				}
-				resp = followed
-			}
-			if resp != nil && isRedirectStatus(resp.StatusCode) {
-				writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Too many upstream redirects"})
-				return
-			}
+		}
+		if resp != nil && isRedirectStatus(resp.StatusCode) {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Too many upstream redirects"})
+			return
 		}
 	}
 
@@ -431,7 +438,10 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 		return
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	// The final media body goes through the shared copy entry so this exit gets
+	// the same bounded buffer, truncation/cancel attribution and safe accounting
+	// as the resource and handoff exits.
+	a.copyMediaStreamBody(w, r, resp, "stream")
 }
 
 // resolveStreamTarget returns the client and the original item id to stream from.
@@ -577,6 +587,26 @@ func streamRequestHeaders(r *http.Request) http.Header {
 		}
 	}
 	return headers
+}
+
+// streamRedirectTimelineSession keeps the same server/item/upstream-session scope
+// forwardStream uses, so an HLS segment fetched through the controlled redirect
+// resource still restores its fMP4 timeline position.
+func streamRedirectTimelineSession(client *UpstreamClient, virtualItemID string, query url.Values) string {
+	session := queryValue(query, "PlaySessionId")
+	if client == nil || virtualItemID == "" || session == "" {
+		return ""
+	}
+	return client.ID + "\x00" + virtualItemID + "\x00" + session
+}
+
+// isMediaStreamRest reports whether a /Videos|/Audio sub-path is the media body
+// itself rather than a subtitle or attachment side resource: only the body may
+// count as the playback-start observation.
+func isMediaStreamRest(rest string) bool {
+	lower := strings.ToLower(rest)
+	return !strings.HasPrefix(lower, "subtitles/") && !strings.HasPrefix(lower, "attachments/") &&
+		!strings.Contains(lower, "/subtitles/") && !strings.Contains(lower, "/attachments/")
 }
 
 func isPlaylistResponse(contentType, rest string) bool {

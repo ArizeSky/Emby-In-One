@@ -28,6 +28,11 @@ const (
 	// resourceQueryProvenanceRedirect is a Location issued by an authoritative
 	// upstream response while following an already authorized fetch.
 	resourceQueryProvenanceRedirect
+	// resourceQueryProvenanceStreamRedirect is a media target this proxy prepared
+	// itself from an authenticated stream request (playback redirect mode) and
+	// registered as a same-origin controlled resource instead of handing the
+	// upstream URL — with the shared account credential — to the client.
+	resourceQueryProvenanceStreamRedirect
 )
 
 func (s resourceQueryProvenanceSource) String() string {
@@ -38,6 +43,8 @@ func (s resourceQueryProvenanceSource) String() string {
 		return "manifest"
 	case resourceQueryProvenanceRedirect:
 		return "redirect"
+	case resourceQueryProvenanceStreamRedirect:
+		return "stream-redirect"
 	default:
 		return "unattested"
 	}

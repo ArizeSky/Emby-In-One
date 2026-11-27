@@ -672,31 +672,31 @@ func (a *App) serveHandoffRead(w http.ResponseWriter, r *http.Request, reqCtx *R
 	copyStreamResponseHeaders(w, resp)
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.WriteHeader(resp.StatusCode)
-	if _, err := w.Write(buffer[:read]); err != nil {
-		return
-	}
-	for {
-		read, readErr = resp.Body.Read(buffer)
-		if read > 0 {
-			if _, err := w.Write(buffer[:read]); err != nil {
+	// The shared copy entry writes the prefetched prefix and the rest of the body
+	// with the same rules as every other media exit: n>0 is written before the
+	// same read's error, a trusted short body is truncation and a canceled client
+	// is attributed first. Its activity hook is the only place the ticket, the
+	// binding lease and the capacity unit are renewed, at the existing interval;
+	// the copy layer never synthesizes a playback event or a lease change.
+	result := copyStreamBody(w, streamCopyRequest{
+		Ctx:         r.Context(),
+		Body:        resp.Body,
+		Prefix:      buffer[:read],
+		PrefixErr:   readErr,
+		ExpectedLen: streamCopyExpectedLength(resp),
+		Activity: func() {
+			if time.Since(lastTouch) < handoffTouchInterval {
 				return
 			}
-			if time.Since(lastTouch) >= handoffTouchInterval {
-				ticketLease.Touch()
-				_, _ = a.PlaybackIdentities.touch(entry.attemptID, owner)
-				if slotLease != nil {
-					slotLease.Touch()
-				}
-				lastTouch = time.Now()
+			ticketLease.Touch()
+			_, _ = a.PlaybackIdentities.touch(entry.attemptID, owner)
+			if slotLease != nil {
+				slotLease.Touch()
 			}
-		}
-		if readErr == io.EOF {
-			return
-		}
-		if readErr != nil {
-			return
-		}
-	}
+			lastTouch = time.Now()
+		},
+	})
+	a.logStreamCopy(r, "handoff-read", result)
 }
 
 // validateHandoffBinding re-checks the frozen source, the live parental decision

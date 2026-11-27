@@ -246,6 +246,14 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 		}
 	}
 	defer resp.Body.Close()
+	if isRedirectStatus(resp.StatusCode) {
+		// fetchResourceFollowingRedirects already used the approved server-side
+		// follow for every hop; a still-unresolved redirect is a protocol failure.
+		// The upstream Location — and any HTML body that restates it with the
+		// shared credential — never reaches the client from a controlled route.
+		writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Failed to follow upstream redirect"})
+		return
+	}
 	contentType := resp.Header.Get("Content-Type")
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 && isPlaylistResponse(contentType, entry.ResourceURL) {
 		if r.Method == http.MethodHead {
@@ -308,7 +316,7 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 		return
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	a.copyMediaStreamBody(w, r, resp, "stream-resource")
 }
 
 // streamResourceHandleID strips the cosmetic extension suffix from a resource

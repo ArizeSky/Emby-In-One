@@ -94,13 +94,36 @@ func planPlaybackDirectStream(mediaSource map[string]any, directURL string, clie
 	if !ok {
 		return plan
 	}
-	plan.resourceURL = resourceURL
-	plan.routeRoot = root
 	authToken := ""
 	if client != nil {
 		authToken = client.authSnapshot().AccessToken
 	}
-	plan.provenance = newResourceQueryProvenance(resourceQueryProvenancePlaybackInfo, resourceURL, authToken)
+	provenance := newResourceQueryProvenance(resourceQueryProvenancePlaybackInfo, resourceURL, authToken)
+	// Every client-visible resource DTO URL comes through here: Path and
+	// DirectStreamUrl from media_playback.go, DeliveryUrl (and TranscodingUrl)
+	// from playback_resource_fields.go. Purpose: a media address inside a
+	// MediaSource. Proof: resolveDirectStreamResourceURL only accepts an address
+	// inside this item's own /Videos|/Audio/{originalID}/ route on this fixed
+	// upstream, and provenance binds that exact URL to the validated PlaybackInfo
+	// answer. Failure: this field emits no URL and the caller drops it — a
+	// rejected DirectStreamUrl also sets EioDirectStreamUnavailable, a rejected
+	// HTTP Path is only removed because it is never a fallback target.
+	decision := decideClientResource(clientResourceRequest{
+		Purpose:           clientResourceForResourceDTO,
+		Client:            client,
+		Authorized:        true,
+		OriginalItemID:    originalItemID,
+		ResourceURI:       directURL,
+		Target:            parseClientResourceTarget(resourceURL),
+		Provenance:        provenance,
+		CanMintLocalMedia: true,
+	})
+	if decision.Outcome != clientResourceLocalMedia {
+		return plan
+	}
+	plan.resourceURL = resourceURL
+	plan.routeRoot = root
+	plan.provenance = provenance
 	return plan
 }
 
