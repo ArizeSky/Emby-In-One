@@ -734,7 +734,7 @@
       // destructured back into the names the template and the lifecycle hooks
       // already use.
       const {
-        playerContainer, playerUI, playerTelemetry, playerAlive, playerMode, playItemId, playingItem,
+        playerContainer, playerUI, playerTelemetry, playerPlaybackInfo, playerAlive, playerMode, playItemId, playingItem,
         playSrc, playMediaSourceId, wasmPlaying, wasmTime, wasmDuration, wasmTimeHuman, wasmDurationHuman,
         wasmSubTrack, playerMessage, playVersions, playAudioIndex, episodeQueue, episodeQueueLoading,
         episodeQueuePartial, queueError, trackBusy, subtitleBusy, playerVolume, lastNonZeroVolume,
@@ -836,6 +836,22 @@
       });
       watch(() => playerUIValue('openMenu'), (open) => {
         if (handoff && handoff.panel === 'player' && open !== 'handoff') handoff.close(); });
+
+      /* ---- playback information panel (plan C2) ---- */
+      // The panel renders the normalized view model the session already samples
+      // for the current engine generation; it owns no request, timer or engine
+      // read, and the shared player menu slot gives it the same Esc/blank-click
+      // closing, controlsVisible inheritance and mutual exclusion as the other
+      // player menus. It needs no reset of its own: a stopped or replaced
+      // player calls playerPlaybackInfo.reset() in the session.
+      function togglePlaybackInfo() {
+        playerUI.toggleMenu('playback-info');
+        refreshIcons();
+      }
+      function closePlaybackInfo() {
+        if (playerUIValue('openMenu') === 'playback-info') playerUI.closeMenu();
+        refreshIcons();
+      }
 
       /* ---- lifecycle ---- */
       // lucide only converts <i data-lucide> elements that exist when
@@ -984,6 +1000,7 @@
         exitPlayer, retryPlayback, selectErrorSource, wasmTogglePause, onWasmSeek, endScrub, cancelScrub,
         handoff, detailHandoffPanel, openDetailHandoff, closeHandoff, openPlayerHandoff,
         refreshHandoff, copyHandoffLink, openHandoffWith,
+        playerPlaybackInfo, togglePlaybackInfo, closePlaybackInfo,
       };
     },
   });

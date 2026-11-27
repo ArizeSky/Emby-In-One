@@ -592,6 +592,37 @@
               </template>
             </div>
           </div>
+          <!-- Playback information (plan C2). It shares the player menu slot
+               with the version/track/handoff menus, so the single
+               controlsVisible state, Esc/blank-click closing and mutual
+               exclusion are inherited rather than re-implemented. Only the
+               normalized display rows are rendered: no source object, URL,
+               header, ticket or diagnostic object can reach this panel. -->
+          <div class="eio-menu-btn">
+            <button type="button" class="eio-play-btn" aria-label="播放信息" title="播放信息"
+                    aria-haspopup="dialog" aria-controls="eio-playback-info-panel"
+                    :aria-expanded="playerUI.openMenu==='playback-info' ? 'true' : 'false'"
+                    @click="togglePlaybackInfo()"><i data-lucide="info" class="w-5 h-5"></i></button>
+            <div v-if="playerUI.openMenu==='playback-info'" id="eio-playback-info-panel"
+                 class="eio-menu eio-playback-info-panel" role="region" aria-label="播放信息"
+                 @keydown.esc.stop="closePlaybackInfo()">
+              <div class="eio-playback-info-head">
+                <strong class="eio-playback-info-title">播放信息</strong>
+                <button type="button" class="eio-play-btn eio-playback-info-close" aria-label="关闭播放信息面板"
+                        @click="closePlaybackInfo()"><i data-lucide="x" class="w-4 h-4"></i></button>
+              </div>
+              <dl class="eio-playback-info-list">
+                <template v-for="row in playerPlaybackInfo.rows" :key="row.key">
+                  <dt>{{ row.label }}</dt>
+                  <dd>
+                    <span class="eio-playback-info-value">{{ row.value }}</span>
+                    <span v-if="row.source==='source' || row.source==='engine'" class="eio-playback-info-badge">{{ row.source==='source' ? '来源' : '引擎' }}</span>
+                  </dd>
+                </template>
+              </dl>
+              <p class="eio-playback-info-hint">「—」表示当前引擎或服务器尚未确认该项；暂停或加载中不会逐帧刷新。</p>
+            </div>
+          </div>
         </div>
 
         <div v-if="playerUI.status==='loading'" class="eio-play-overlay">
@@ -711,6 +742,7 @@
 <script src="/web/web/player-progress.js?v=v1.4.4-rc6"></script>
 <script src="/web/web/player-buffer.js?v=v1.4.4-rc6"></script>
 <script src="/web/web/player-telemetry-ui.js?v=v1.4.4-rc6"></script>
+<script src="/web/web/player-playback-info.js?v=v1.4.4-rc6"></script>
 <script src="/web/web/player-libmedia.js?v=v1.4.4-rc6"></script>
 <script src="/web/web/playback-orchestrator.js?v=v1.4.4-rc6"></script>
 <script src="/web/web/data.js?v=v1.4.4-rc6"></script>

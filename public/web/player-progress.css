@@ -133,3 +133,85 @@
   .eio-play-hud { gap: 6px; font-size: 10px; padding: 3px 6px; }
   .eio-play-hud-value { min-width: 3ch; }
 }
+
+/* ---- playback information panel (plan C2) --------------------------------
+ * Same `.eio-menu` surface as the other player menus: it opens downward from
+ * its top-bar trigger, stays inside the viewport and keeps the existing
+ * palette/theme variables. Only the label/value grid and the optional
+ * provenance badge are new; no theme-package control is redefined here. */
+.eio-menu.eio-playback-info-panel {
+  right: 0;
+  left: auto;
+  bottom: auto;
+  top: calc(100% + 8px);
+  width: min(340px, calc(100vw - 32px));
+  max-height: min(70vh, 420px);
+  padding: 8px 10px 10px;
+}
+
+.eio-playback-info-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 0 8px;
+}
+
+.eio-playback-info-title { font-size: 13px; font-weight: 600; color: #f8fafc; }
+
+.eio-play-btn.eio-playback-info-close { width: 28px; height: 28px; }
+
+/* Two fixed columns keep every row readable without re-flowing on update: a
+ * value that grows (buffer, bitrate) never moves its label. */
+.eio-playback-info-list {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 12px;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.eio-playback-info-list dt { margin: 0; color: rgba(203, 213, 225, .82); }
+
+.eio-playback-info-list dd {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 6px;
+  margin: 0;
+  min-width: 0;
+  text-align: right;
+  color: #f8fafc;
+  font-variant-numeric: tabular-nums;
+}
+
+.eio-playback-info-value { overflow-wrap: anywhere; }
+
+/* "来源" (from the selected version) or "引擎" (confirmed by the engine that
+ * actually loaded) marks where a value came from; unknown values keep the
+ * em dash from the view model and carry no badge. */
+.eio-playback-info-badge {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, .5);
+  color: rgba(203, 213, 225, .86);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.eio-playback-info-hint {
+  margin: 10px 0 0;
+  color: rgba(203, 213, 225, .66);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+/* Narrow screens: one column so a long codec name cannot squeeze the label;
+ * the panel itself already clamps to the viewport width. */
+@media (max-width: 640px) {
+  .eio-playback-info-list { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .eio-playback-info-list dt { font-size: 11px; }
+  .eio-playback-info-list dd { justify-content: flex-start; text-align: left; margin-bottom: 6px; }
+}
