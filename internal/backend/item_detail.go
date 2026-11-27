@@ -3,11 +3,120 @@ package backend
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 )
 
+// serveLocalMediaContainerDetail answers the detail route of a proxy-local
+// playlist/collection. It must run before any physical item lookup: a local
+// container ID belongs to this proxy and must never be resolved as (or rewritten
+// into) an upstream item identity.
+//
+// The counts are the requesting user's visible member count, never the raw row
+// count: the same container may hold items this account's grants or parental
+// policy hide. The cover image tags come from the first member this user may
+// actually see, so advertising a cover cannot disclose a hidden member.
+func (a *App) serveLocalMediaContainerDetail(w http.ResponseWriter, r *http.Request, container *localMediaList) {
+	reqCtx := requestContextFrom(r.Context())
+	if reqCtx == nil || reqCtx.ProxyUser == nil || !a.localContainerVisibleTo(reqCtx, container) {
+		a.writeRouteAccessError(w, http.StatusNotFound)
+		return
+	}
+	if a.LocalMediaLists == nil {
+		writeLocalMediaListsUnavailable(w)
+		return
+	}
+	snapshot, err := a.LocalMediaLists.Get(container.ID)
+	if err != nil {
+		a.writeLocalMediaListStoreError(w, err)
+		return
+	}
+	if snapshot.List.Kind != container.Kind {
+		a.writeRouteAccessError(w, http.StatusNotFound)
+		return
+	}
+	members, incomplete := a.visibleLocalContainerMembers(r, snapshot, snapshot.List.Kind == localMediaListKindCollection)
+	cfg := a.ConfigStore.Snapshot()
+	dto := map[string]any{
+		"Id":                 snapshot.List.ID,
+		"Name":               snapshot.List.Name,
+		"Type":               localContainerItemType(snapshot.List.Kind),
+		"ServerId":           cfg.Server.ID,
+		"IsFolder":           true,
+		"ChildCount":         len(members),
+		"RecursiveItemCount": len(members),
+		"UserData": map[string]any{
+			"PlaybackPositionTicks": int64(0),
+			"PlayCount":             int64(0),
+			"IsFavorite":            false,
+			"Played":                false,
+			"PlayedPercentage":      int64(0),
+		},
+	}
+	if created := localMediaListDateCreated(snapshot.List.CreatedAt); created != "" {
+		dto["DateCreated"] = created
+	}
+	if snapshot.List.Kind == localMediaListKindPlaylist && snapshot.List.MediaType != "" {
+		dto["MediaType"] = snapshot.List.MediaType
+	}
+	if len(members) > 0 {
+		a.addLocalContainerCoverTags(r, dto, members[0].VirtualID)
+	}
+	// The container's own watch state is local (normally absent): the same strict
+	// privacy rebuild every other detail response uses applies here too.
+	if !a.strictSanitizedUserData(w, r, snapshot.List.ID, dto) {
+		return
+	}
+	if incomplete {
+		markIncompleteResults(w, dto)
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// localContainerItemType is the Emby BaseItemDto type of a local container.
+func localContainerItemType(kind string) string {
+	if kind == localMediaListKindCollection {
+		return "BoxSet"
+	}
+	return "Playlist"
+}
+
+// addLocalContainerCoverTags copies the cover/image facts of the container's
+// first visible member onto the container DTO. A failed read only omits the tags;
+// the client can still request the cover URL, which resolves the same member.
+func (a *App) addLocalContainerCoverTags(r *http.Request, dto map[string]any, coverVirtualID string) {
+	reqCtx := requestContextFrom(r.Context())
+	resolved, status := a.resolveRouteForRequest(reqCtx, coverVirtualID)
+	if status != 0 || resolved == nil {
+		return
+	}
+	query := url.Values{}
+	query.Set("UserId", resolved.Client.clientUserID())
+	payload, err := resolved.Client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet,
+		"/Users/"+resolved.Client.clientUserID()+"/Items/"+resolved.OriginalID, query, nil)
+	if err != nil {
+		return
+	}
+	item, ok := payload.(map[string]any)
+	if !ok {
+		return
+	}
+	for _, key := range []string{"ImageTags", "BackdropImageTags", "PrimaryImageAspectRatio"} {
+		if value, exists := item[key]; exists && value != nil {
+			dto[key] = value
+		}
+	}
+}
+
 func (a *App) handleMergedItemDetail(w http.ResponseWriter, r *http.Request, instances []seriesInstance) {
+	// A local container never reaches the merged path (its route is intercepted
+	// before resolution); keep the guard so the invariant survives future route
+	// changes instead of trying to merge a proxy-local container as an item.
+	if container, ok := a.localMediaContainer(r.PathValue("itemId")); ok {
+		a.serveLocalMediaContainerDetail(w, r, container)
+		return
+	}
 	var base map[string]any
 	var baseServerID string
 	allMediaSources := []map[string]any{}

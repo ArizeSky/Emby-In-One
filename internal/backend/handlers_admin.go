@@ -448,8 +448,15 @@ func (a *App) handleAdminUpstreamDelete(w http.ResponseWriter, r *http.Request) 
 	// that promotes identity mappings; deleting watch rows first would lose state.
 	if serverID != "" {
 		if a.IDStore != nil {
-			if err := a.IDStore.RemoveByServerID(serverID); err != nil && a.Logger != nil {
-				a.Logger.Errorf("delete upstream %s: remove IDs and rehome watch data: %v", serverID, err)
+			if err := a.IDStore.RemoveByServerID(serverID); err != nil {
+				if a.Logger != nil {
+					a.Logger.Errorf("delete upstream %s: remove IDs and rehome watch data: %v", serverID, err)
+				}
+			} else if err := a.reconcileLocalMediaListReferences(); err != nil && a.Logger != nil {
+				// The IDStore change committed; a list-reference cleanup failure is
+				// retried at the next startup, and an offline server is never pruned
+				// because its mappings survive.
+				a.Logger.Errorf("delete upstream %s: reconcile local media list members: %v", serverID, err)
 			}
 		} else if a.WatchStore != nil {
 			if err := a.WatchStore.DeleteServerData(serverID); err != nil && a.Logger != nil {
@@ -957,6 +964,16 @@ func (a *App) handleAdminUsersDelete(w http.ResponseWriter, r *http.Request) {
 	if a.WatchStore != nil {
 		if err := a.WatchStore.DeleteUser(id); err != nil && a.Logger != nil {
 			a.Logger.Warnf("failed to delete watch data for user %s: %s", id, redactURLInError(err))
+		}
+	}
+	// Proxy-local personal playlists belong to the deleted account, so their
+	// containers and member rows go with it. Administrator-managed shared
+	// collections deliberately survive: they belong to the server, not to the
+	// account that happened to create them. A cleanup failure is recorded and does
+	// not undo the account deletion.
+	if a.LocalMediaLists != nil {
+		if err := a.LocalMediaLists.DeleteOwnerPlaylists(id); err != nil && a.Logger != nil {
+			a.Logger.Warnf("failed to delete local playlists for user %s: %v", id, redactURLInError(err))
 		}
 	}
 	// Client DisplayPreferences/UserSettings rows are keyed by the stable local

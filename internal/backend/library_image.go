@@ -415,10 +415,22 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
+	// A proxy-local playlist/collection image is its first visible member's
+	// image: the container has no upstream identity, and a cover must not come
+	// from a member this user may not see (localContainerImageItemID answers
+	// 404 itself when no visible member exists).
+	itemID := r.PathValue("itemId")
+	if container, ok := a.localMediaContainer(itemID); ok {
+		coverID, served := a.localContainerImageItemID(w, r, container)
+		if !served {
+			return
+		}
+		itemID = coverID
+	}
 	var resolved *routeResolution
 	if authenticated {
 		var routeStatus int
-		resolved, routeStatus = a.resolveRouteForRequest(reqCtx, r.PathValue("itemId"))
+		resolved, routeStatus = a.resolveRouteForRequest(reqCtx, itemID)
 		if routeStatus != 0 {
 			w.Header().Set("Cache-Control", "no-store")
 			if routeStatus == http.StatusNotFound {
@@ -429,7 +441,7 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		resolved = a.resolveRouteID(r.PathValue("itemId"))
+		resolved = a.resolveRouteID(itemID)
 		if resolved == nil {
 			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusNotFound)
@@ -461,13 +473,13 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 	tagOwner := imageCandidate{}
 	hasTagOwner := false
 	if tag != "" {
-		if src, ok := a.IDStore.ResolveImageSource(r.PathValue("itemId"), imageType, tag); ok {
+		if src, ok := a.IDStore.ResolveImageSource(itemID, imageType, tag); ok {
 			tagOwner = imageCandidate{serverID: src.ServerID, originalID: src.OriginalID}
 			hasTagOwner = true
 			appendCandidate(src.ServerID, src.OriginalID)
 		}
 	}
-	if src, ok := a.IDStore.ResolveDisplaySource(r.PathValue("itemId")); ok {
+	if src, ok := a.IDStore.ResolveDisplaySource(itemID); ok {
 		appendCandidate(src.ServerID, src.OriginalID)
 	}
 	appendCandidate(resolved.ServerID, resolved.OriginalID)

@@ -73,6 +73,18 @@ func (a *App) registerMediaRoutes(mux *http.ServeMux) {
 	a.registerItemAuxiliaryRoutes(mux)
 }
 
+// localMediaContainer reports whether id names an existing proxy-local playlist
+// or collection. Detail, image and directory routes call this before any
+// physical lookup: a local container has no upstream identity, so its ID must
+// never be resolved by IDStore or handed to the ID rewriter. The store lookup is
+// only attempted for the recognisable local namespaces.
+func (a *App) localMediaContainer(id string) (*localMediaList, bool) {
+	if a == nil || a.LocalMediaLists == nil {
+		return nil, false
+	}
+	return a.LocalMediaLists.Container(id)
+}
+
 func (a *App) resolveRouteID(id string) *routeResolution {
 	resolved := a.IDStore.ResolveVirtualID(id)
 	if resolved == nil {

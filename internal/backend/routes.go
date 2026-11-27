@@ -20,6 +20,10 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("POST /Users/{userId}/Configuration", a.withContext(a.requireAuth(a.handleUserConfiguration)))
 	mux.HandleFunc("POST /Users/{userId}/Policy", a.withContext(a.requireAuth(a.handleUserPolicy)))
 	a.registerMediaRoutes(mux)
+	// Proxy-local personal playlists and administrator-managed shared collections
+	// (execution package H): their IDs are answered locally, so these routes must
+	// be registered before the catch-all fallback proxy below.
+	a.registerLocalMediaListRoutes(mux)
 	a.registerLibraryAndImageRoutes(mux)
 	a.registerTaxonomyDetailRoutes(mux)
 	a.registerStrictPlaybackRoutes(mux)

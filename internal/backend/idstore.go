@@ -863,6 +863,12 @@ type serverIDRemovalGroup struct {
 // identity that still has a surviving copy. Durable mappings and watch-state
 // rehoming commit together; in-memory indexes and routing hints change only after
 // that transaction succeeds.
+//
+// Proxy-local media list members are references to these virtual identities, not
+// to a server, so this method does not prune them: the caller
+// (handleAdminUpstreamDelete) runs App.reconcileLocalMediaListReferences after the
+// transaction, which removes only members whose virtual ID lost every copy. A
+// temporarily offline server keeps its mappings and therefore keeps its members.
 func (s *IDStore) RemoveByServerID(serverID string) error {
 	if serverID == "" {
 		return nil

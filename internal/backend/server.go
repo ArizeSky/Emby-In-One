@@ -39,6 +39,11 @@ type App struct {
 	// is unavailable; the preference handlers then answer 503 rather than let a
 	// write look saved.
 	ClientPreferences *clientPreferencesStore
+	// LocalMediaLists persists proxy-local personal playlists and the
+	// administrator-managed shared collections. It is nil when the shared SQLite
+	// handle or its schema is unavailable; list routes then answer 503 instead of
+	// pretending a write was saved, and no local container ID resolves.
+	LocalMediaLists *localMediaListsStore
 	// activityTracker owns the bounded in-memory session accumulation, and the
 	// scope/policy/health helpers are safe on their zero value.
 	activityTracker      *upstreamActivityTracker
@@ -148,6 +153,7 @@ func NewApp() (*App, error) {
 	var themeStore *ThemeStore
 	var episodeInventory *episodeInventoryStore
 	var clientPreferences *clientPreferencesStore
+	var localMediaLists *localMediaListsStore
 	if db := idStore.DB(); db != nil {
 		us, err := NewUserStore(db, logger)
 		if err != nil {
@@ -201,6 +207,15 @@ func NewApp() (*App, error) {
 		} else {
 			clientPreferences = cps
 		}
+		// Proxy-local playlists/collections live in the same database. An existing
+		// deployment only gains the two tables here. A failure disables the whole
+		// local list surface with explicit 503s instead of losing saved lists.
+		lml, err := newLocalMediaListsStore(db, logger)
+		if err != nil {
+			logger.Warnf("LocalMediaLists init failed: %v (personal playlists and shared collections disabled)", err)
+		} else {
+			localMediaLists = lml
+		}
 	}
 
 	// Created here, after every early return, so no error path can leak it: the
@@ -222,6 +237,7 @@ func NewApp() (*App, error) {
 		UpstreamActivity:     upstreamActivity,
 		ThemeStore:           themeStore,
 		ClientPreferences:    clientPreferences,
+		LocalMediaLists:      localMediaLists,
 		EpisodeInventory:     episodeInventory,
 		activityTracker:      newUpstreamActivityTracker(),
 		libraryCache:         newUpstreamLibraryCache(),
@@ -257,6 +273,12 @@ func NewApp() (*App, error) {
 	// Initialize per-server activity scopes from the current configuration. A
 	// failure is logged inside and never blocks startup or playback.
 	app.ensureUpstreamActivityScopes()
+	// Converge local list member references that outlived their ID mappings (a
+	// crash between a permanent upstream removal and its cleanup). A temporary
+	// offline server keeps its mappings and is never pruned.
+	if err := app.reconcileLocalMediaListReferences(); err != nil && logger != nil {
+		logger.Warnf("LocalMediaLists reference reconciliation failed: %v (retried on next start)", err)
+	}
 	return app, nil
 }
 

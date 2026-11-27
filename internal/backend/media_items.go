@@ -77,6 +77,22 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	// A proxy-local playlist/collection is not an upstream container. Its ParentId
+	// is answered from local state before the ordinary classification below, so
+	// the local ID is never forwarded upstream or handed to the ID rewriter.
+	if parentID := itemsCatalogParentID(query); parentID != "" {
+		if container, ok := a.localMediaContainer(parentID); ok {
+			a.serveLocalMediaContainerItems(w, r, container, localContainerItemsPath, query, roundID, browseStart, browseLimit)
+			return
+		}
+		// An ID in a local-container namespace can never name an upstream container.
+		// A deleted/unknown one is therefore a plain 404, not a pass-through that
+		// would send this proxy-owned ID to an upstream.
+		if isLocalMediaListContainerID(parentID) {
+			a.writeRouteAccessError(w, http.StatusNotFound)
+			return
+		}
+	}
 	if catalogHasRandomSort(query) {
 		if err := validateCatalogSort(query); err != nil {
 			writeCatalogSortError(w, err)
@@ -244,6 +260,16 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 	}
 	parentID := firstQueryValue(query, "ParentId", "parentId", "parentid")
 	if parentID != "" && parentID != "0" {
+		// Same local-container split as GET /Items: a proxy-local playlist/collection
+		// is browsed from local state, never forwarded as an unknown ParentId.
+		if container, ok := a.localMediaContainer(parentID); ok {
+			a.serveLocalMediaContainerItems(w, r, container, localContainerUserItemsPath, query, roundID, browseStart, browseLimit)
+			return
+		}
+		if isLocalMediaListContainerID(parentID) {
+			a.writeRouteAccessError(w, http.StatusNotFound)
+			return
+		}
 		a.serveItemsListing(w, r, catalogBrowseListing{
 			Path:        "/Users/{user}/Items",
 			Query:       query,
@@ -358,6 +384,12 @@ func pageItemsArray(items []map[string]any, query url.Values) []any {
 }
 
 func (a *App) handleUserItemByID(w http.ResponseWriter, r *http.Request) {
+	// Local containers are answered before the physical route lookup: their ID is
+	// owned by this proxy and has no upstream mapping.
+	if container, ok := a.localMediaContainer(r.PathValue("itemId")); ok {
+		a.serveLocalMediaContainerDetail(w, r, container)
+		return
+	}
 	resolved, routeStatus := a.resolveRouteForRequest(requestContextFrom(r.Context()), r.PathValue("itemId"))
 	if routeStatus != 0 {
 		a.writeRouteAccessError(w, routeStatus)
@@ -408,6 +440,10 @@ func (a *App) handleUserItemByID(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleItemByID(w http.ResponseWriter, r *http.Request) {
+	if container, ok := a.localMediaContainer(r.PathValue("itemId")); ok {
+		a.serveLocalMediaContainerDetail(w, r, container)
+		return
+	}
 	resolved, routeStatus := a.resolveRouteForRequest(requestContextFrom(r.Context()), r.PathValue("itemId"))
 	if routeStatus != 0 {
 		a.writeRouteAccessError(w, routeStatus)
