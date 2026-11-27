@@ -192,6 +192,14 @@ func (ws *WatchStore) MarkPlayed(proxyUserID, virtualItemID string, played bool)
 	return ws.MarkPlayedAliases(proxyUserID, ws.aliasFamily(virtualItemID), played)
 }
 
+// MarkPlayedAt is MarkPlayed with an explicit user-data date: the playback date a
+// client reported (Emby's optional DatePlayed). The date only populates the
+// last_played user data; the played_revision ordering clock is still allocated by
+// the store write, so a late-dated operation never reorders an event.
+func (ws *WatchStore) MarkPlayedAt(proxyUserID, virtualItemID string, played bool, at time.Time) error {
+	return ws.MarkPlayedAliasesAt(proxyUserID, ws.aliasFamily(virtualItemID), played, at)
+}
+
 // SetFavorite sets the favorite status for a user+item.
 func (ws *WatchStore) SetFavorite(proxyUserID, virtualItemID string, favorite bool) error {
 	ws.mu.Lock()
@@ -631,12 +639,23 @@ func nextClockRevision(db *sqliteDB) (int64, error) {
 // one transaction: a failure leaves both the played state and the clock untouched,
 // so a retry allocates a fresh revision instead of reusing a published one.
 func (ws *WatchStore) MarkPlayedAliases(proxyUserID string, aliases []string, played bool) error {
+	return ws.MarkPlayedAliasesAt(proxyUserID, aliases, played, time.Time{})
+}
+
+// MarkPlayedAliasesAt is MarkPlayedAliases with an optional explicit user-data
+// date (zero keeps the receive time). The date is user data only: it writes
+// last_played and nothing else, so favourites, positions and the played_revision
+// event order keep their existing meaning.
+func (ws *WatchStore) MarkPlayedAliasesAt(proxyUserID string, aliases []string, played bool, at time.Time) error {
 	if len(aliases) == 0 {
 		return nil
 	}
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 	now := time.Now().UnixMilli()
+	if !at.IsZero() {
+		now = at.UTC().UnixMilli()
+	}
 	return ws.db.withWriteTx(func() error {
 		revision, err := nextClockRevision(ws.db)
 		if err != nil {

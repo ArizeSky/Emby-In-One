@@ -9,16 +9,25 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"time"
 )
 
 func (a *App) registerSessionAndUserStateRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /Sessions/Playing", a.withContext(a.requireAuth(a.handleSessionPlaying)))
 	mux.HandleFunc("POST /Sessions/Playing/Progress", a.withContext(a.requireAuth(a.handleSessionPlayingProgress)))
 	mux.HandleFunc("POST /Sessions/Playing/Stopped", a.withContext(a.requireAuth(a.handleSessionPlayingStopped)))
+	mux.HandleFunc("POST /Sessions/Logout", a.withContext(a.requireAuth(a.handleSessionLogout)))
 	mux.HandleFunc("POST /Sessions/Capabilities", a.withContext(a.requireAuth(a.handleSessionsCapabilities)))
 	mux.HandleFunc("POST /Sessions/Capabilities/Full", a.withContext(a.requireAuth(a.handleSessionsCapabilitiesFull)))
 	mux.HandleFunc("POST /Users/{userId}/PlayingItems/{itemId}", a.withContext(a.requireAuth(a.handleUserPlayingItemStart)))
 	mux.HandleFunc("DELETE /Users/{userId}/PlayingItems/{itemId}", a.withContext(a.requireAuth(a.handleUserPlayingItemStop)))
+	// Legacy MediaBrowser-generation progress/stop aliases. They normalize into
+	// the native session-event chain and answer the legacy empty 200 contract.
+	mux.HandleFunc("POST /Users/{userId}/PlayingItems/{itemId}/Progress", a.withContext(a.requireAuth(a.handleUserPlayingItemProgress)))
+	mux.HandleFunc("POST /Users/{userId}/PlayingItems/{itemId}/Delete", a.withContext(a.requireAuth(a.handleUserPlayingItemStopAlias)))
+	mux.HandleFunc("POST /Users/{userId}/PlayedItems/{itemId}", a.withContext(a.requireAuth(a.handlePlayedItem)))
+	mux.HandleFunc("DELETE /Users/{userId}/PlayedItems/{itemId}", a.withContext(a.requireAuth(a.handlePlayedItem)))
+	mux.HandleFunc("POST /Users/{userId}/PlayedItems/{itemId}/Delete", a.withContext(a.requireAuth(a.handlePlayedItem)))
 	mux.HandleFunc("POST /Users/{userId}/Items/{itemId}/UserData", a.withContext(a.requireAuth(a.handleUserItemUserData)))
 	mux.HandleFunc("POST /Users/{userId}/FavoriteItems/{itemId}", a.withContext(a.requireAuth(a.handleFavoriteItemAdd)))
 	mux.HandleFunc("DELETE /Users/{userId}/FavoriteItems/{itemId}", a.withContext(a.requireAuth(a.handleFavoriteItemRemove)))
@@ -447,44 +456,94 @@ func (a *App) handleSessionPlaying(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (a *App) handleSessionPlayingProgress(w http.ResponseWriter, r *http.Request) {
-	if binding, strict := strictPlaybackBindingFor(requestContextFrom(r.Context())); strict {
-		a.handleStrictSessionEvent(w, r, binding, playbackEventProgress)
-		return
-	}
+// sessionPlayingEvent is one playback-session event that has already been decoded
+// and attributed: the local virtual item, the upstream-shaped body and the
+// physical server it belongs to.
+//
+// It is the narrow parameter interface between the request decoders and the
+// native processing chain. The canonical Sessions/Playing* endpoints decode their
+// legacy JSON into it unchanged; the legacy PlayingItems progress/stop aliases
+// normalize their query/body into the same struct, so both then share the local
+// progress ownership, event ordering, concurrency-slot ownership, upstream
+// refusal handling and activity accounting without duplicating any of it.
+type sessionPlayingEvent struct {
+	// VirtualItemID is the proxy-facing item the event describes. It is captured
+	// before ID translation, so local watch rows and slot keys always name a
+	// virtual ID.
+	VirtualItemID string
+	// Body is the payload forwarded to the upstream. ItemId and the optional
+	// MediaSourceId/PlaySessionId are already translated to upstream IDs.
+	Body map[string]any
+	// Identity orders the event against the item's other playback attempts. It is
+	// built from the client-visible values before translation.
+	Identity playbackSessionIdentity
+	// ServerID is the physical upstream the event must be forwarded to.
+	ServerID string
+}
+
+// decodeLegacySessionEvent decodes the canonical Sessions/Playing* JSON protocol
+// and translates its IDs. A false result keeps the historical fire-and-forget
+// decode failure: the caller answers its own success status without forwarding or
+// recording anything.
+func (a *App) decodeLegacySessionEvent(r *http.Request) (sessionPlayingEvent, bool) {
+	var event sessionPlayingEvent
 	payload, err := decodeOptionalJSON(r)
 	if err != nil {
-		w.WriteHeader(http.StatusNoContent)
-		return
+		return event, false
 	}
 	body, ok := asBodyMap(payload)
 	if !ok {
-		w.WriteHeader(http.StatusNoContent)
-		return
+		return event, false
 	}
-	virtualItemID, _ := body["ItemId"].(string)
-	identity := playbackSessionIdentityFromBody(body)
+	event.VirtualItemID, _ = body["ItemId"].(string)
+	event.Identity = playbackSessionIdentityFromBody(body)
 	serverID, found := a.translateSessionBodyIDs(body)
 	if !found {
-		w.WriteHeader(http.StatusNoContent)
-		return
+		return event, false
 	}
-	if !a.isServerAllowed(requestContextFrom(r.Context()), serverID) {
+	event.Body = body
+	event.ServerID = serverID
+	return event, true
+}
+
+// sessionEventUpstreamPath chooses the upstream endpoint a locally verified
+// session event is forwarded to.
+//
+// Only the canonical Sessions endpoints have been observed from real clients: the
+// HXD native client and the Web player both report /Sessions/Playing/Progress and
+// /Sessions/Playing/Stopped (docs/playback-https-har-audit-2026-11-06.md), and no
+// observed client needs the legacy alias path upstream. A limited Emby-compatible
+// upstream does not necessarily implement the PlayingItems aliases, so the
+// normalized event always leaves through the canonical endpoint. A concrete client
+// difference belongs here, not in the shared processing chain.
+func sessionEventUpstreamPath(kind playbackEventKind) string {
+	if kind == playbackEventStopped {
+		return "/Sessions/Playing/Stopped"
+	}
+	return "/Sessions/Playing/Progress"
+}
+
+// serveSessionProgressEvent runs the native progress chain for one verified
+// event. successStatus is the protocol answer of the entry point that decoded it
+// (204 for Sessions/Playing/Progress, 200 for the legacy PlayingItems alias); the
+// processing, ownership and upstream semantics are identical.
+func (a *App) serveSessionProgressEvent(w http.ResponseWriter, r *http.Request, event sessionPlayingEvent, successStatus int) {
+	if !a.isServerAllowed(requestContextFrom(r.Context()), event.ServerID) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"message": "Access denied"})
 		return
 	}
-	client := a.Upstream.ClientByID(serverID)
+	client := a.Upstream.ClientByID(event.ServerID)
 	if client == nil || !client.IsOnline() {
-		w.WriteHeader(http.StatusNoContent)
+		w.WriteHeader(successStatus)
 		return
 	}
 	// Statistics are bound to the account and receipt order at send time.
-	activityEvent := a.beginUpstreamActivityEvent(r, serverID, client, body)
+	activityEvent := a.beginUpstreamActivityEvent(r, event.ServerID, client, event.Body)
 	confirmed := false
-	if err := a.forwardNoContent(r, client, http.MethodPost, "/Sessions/Playing/Progress", nil, body); err != nil {
-		// Progress used to swallow every error as 204. A preparation failure is the
-		// client's or the configuration's, and reporting it is what makes the
-		// failure visible instead of looking like a successful report.
+	if err := a.forwardNoContent(r, client, http.MethodPost, sessionEventUpstreamPath(playbackEventProgress), nil, event.Body); err != nil {
+		// A preparation failure is the client's or the configuration's, and
+		// reporting it is what makes the failure visible instead of looking like a
+		// successful report.
 		if status, ok := preparationErrorStatus(err); ok {
 			a.discardUpstreamActivityEvent(activityEvent)
 			writeJSON(w, status, preparationErrorBody(err))
@@ -492,69 +551,50 @@ func (a *App) handleSessionPlayingProgress(w http.ResponseWriter, r *http.Reques
 		}
 		// Same refusal rule as Sessions/Playing: an explicit non-2xx means the
 		// progress event did not happen upstream, so it is not recorded locally,
-		// while the client still gets the fire-and-forget 204.
+		// while the client still gets the fire-and-forget success answer.
 		if a.Logger != nil {
-			a.Logger.Warnf("Sessions/Playing/Progress upstream error (server %s): %v", serverID, redactURLInError(err))
+			a.Logger.Warnf("Sessions/Playing/Progress upstream error (server %s): %v", event.ServerID, redactURLInError(err))
 		}
 		if _, refused := asUpstreamHTTPError(err); refused {
 			a.discardUpstreamActivityEvent(activityEvent)
-			w.WriteHeader(http.StatusNoContent)
+			w.WriteHeader(successStatus)
 			return
 		}
 	} else {
 		confirmed = true
 	}
-	verdict := a.applySessionEvent(r, serverID, virtualItemID, identity, playbackEventProgress)
-	if a.recordSessionToWatchStore(r, virtualItemID, body, serverID, playbackEventProgress, identity, "") {
+	verdict := a.applySessionEvent(r, event.ServerID, event.VirtualItemID, event.Identity, playbackEventProgress)
+	if a.recordSessionToWatchStore(r, event.VirtualItemID, event.Body, event.ServerID, playbackEventProgress, event.Identity, "") {
 		verdict.LocalProgress = true
 	}
-	a.recordUpstreamActivityEvent(r, activityEvent, serverID, virtualItemID, body, playbackEventProgress, confirmed, verdict)
-	w.WriteHeader(http.StatusNoContent)
+	a.recordUpstreamActivityEvent(r, activityEvent, event.ServerID, event.VirtualItemID, event.Body, playbackEventProgress, confirmed, verdict)
+	w.WriteHeader(successStatus)
 }
 
-func (a *App) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Request) {
-	if binding, strict := strictPlaybackBindingFor(requestContextFrom(r.Context())); strict {
-		a.handleStrictSessionEvent(w, r, binding, playbackEventStopped)
-		return
-	}
-	payload, err := decodeOptionalJSON(r)
-	if err != nil {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	body, ok := asBodyMap(payload)
-	if !ok {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	virtualItemID, _ := body["ItemId"].(string)
-	identity := playbackSessionIdentityFromBody(body)
-	serverID, found := a.translateSessionBodyIDs(body)
-	if !found {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if !a.isServerAllowed(requestContextFrom(r.Context()), serverID) {
+// serveSessionStoppedEvent runs the native stop chain for one verified event.
+// successStatus follows the same rule as serveSessionProgressEvent.
+func (a *App) serveSessionStoppedEvent(w http.ResponseWriter, r *http.Request, event sessionPlayingEvent, successStatus int) {
+	if !a.isServerAllowed(requestContextFrom(r.Context()), event.ServerID) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"message": "Access denied"})
 		return
 	}
-	client := a.Upstream.ClientByID(serverID)
+	client := a.Upstream.ClientByID(event.ServerID)
 	if client == nil || !client.IsOnline() {
 		// The upstream cannot hear the stop, but the playback did end. Finish it
 		// locally so the concurrency unit is not stranded until the heartbeat
 		// timeout and the last position is not lost (W06).
-		a.finishStoppedSession(r, virtualItemID, serverID, body, identity, "", true)
-		w.WriteHeader(http.StatusNoContent)
+		a.finishStoppedSession(r, event.VirtualItemID, event.ServerID, event.Body, event.Identity, "", true)
+		w.WriteHeader(successStatus)
 		return
 	}
-	activityEvent := a.beginUpstreamActivityEvent(r, serverID, client, body)
+	activityEvent := a.beginUpstreamActivityEvent(r, event.ServerID, client, event.Body)
 	confirmed := false
-	if err := a.forwardNoContent(r, client, http.MethodPost, "/Sessions/Playing/Stopped", nil, body); err != nil {
+	if err := a.forwardNoContent(r, client, http.MethodPost, sessionEventUpstreamPath(playbackEventStopped), nil, event.Body); err != nil {
 		if status, ok := preparationErrorStatus(err); ok {
 			// The stop still has to release the concurrency unit and record the
 			// local progress: leaving them behind would strand a playback permit.
 			a.discardUpstreamActivityEvent(activityEvent)
-			a.finishStoppedSession(r, virtualItemID, serverID, body, identity, "", true)
+			a.finishStoppedSession(r, event.VirtualItemID, event.ServerID, event.Body, event.Identity, "", true)
 			writeJSON(w, status, preparationErrorBody(err))
 			return
 		}
@@ -562,25 +602,52 @@ func (a *App) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Request
 			// An explicit refusal means the stop was not registered upstream, so the
 			// local progress is not written either. The concurrency unit is still
 			// released when this event owns it: the client did stop playing, and
-			// holding the unit would leak it. The client keeps the fire-and-forget 204.
+			// holding the unit would leak it. The client keeps the fire-and-forget
+			// success answer.
 			a.discardUpstreamActivityEvent(activityEvent)
 			if a.Logger != nil {
-				a.Logger.Warnf("Sessions/Playing/Stopped upstream error (server %s): %v", serverID, redactURLInError(err))
+				a.Logger.Warnf("Sessions/Playing/Stopped upstream error (server %s): %v", event.ServerID, redactURLInError(err))
 			}
-			a.finishStoppedSession(r, virtualItemID, serverID, body, identity, "", false)
-			w.WriteHeader(http.StatusNoContent)
+			a.finishStoppedSession(r, event.VirtualItemID, event.ServerID, event.Body, event.Identity, "", false)
+			w.WriteHeader(successStatus)
 			return
 		}
 	} else {
 		confirmed = true
 	}
-	verdict, outcome := a.finishStoppedSession(r, virtualItemID, serverID, body, identity, "", true)
-	a.recordUpstreamActivityEvent(r, activityEvent, serverID, virtualItemID, body, playbackEventStopped, confirmed, verdict)
+	verdict, outcome := a.finishStoppedSession(r, event.VirtualItemID, event.ServerID, event.Body, event.Identity, "", true)
+	a.recordUpstreamActivityEvent(r, activityEvent, event.ServerID, event.VirtualItemID, event.Body, playbackEventStopped, confirmed, verdict)
 	if outcome.writeFailed() {
 		writeLocalProgressFailure(w, outcome)
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	w.WriteHeader(successStatus)
+}
+
+func (a *App) handleSessionPlayingProgress(w http.ResponseWriter, r *http.Request) {
+	if binding, strict := strictPlaybackBindingFor(requestContextFrom(r.Context())); strict {
+		a.handleStrictSessionEvent(w, r, binding, playbackEventProgress)
+		return
+	}
+	event, ok := a.decodeLegacySessionEvent(r)
+	if !ok {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	a.serveSessionProgressEvent(w, r, event, http.StatusNoContent)
+}
+
+func (a *App) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Request) {
+	if binding, strict := strictPlaybackBindingFor(requestContextFrom(r.Context())); strict {
+		a.handleStrictSessionEvent(w, r, binding, playbackEventStopped)
+		return
+	}
+	event, ok := a.decodeLegacySessionEvent(r)
+	if !ok {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	a.serveSessionStoppedEvent(w, r, event, http.StatusNoContent)
 }
 
 func (a *App) handleSessionsCapabilities(w http.ResponseWriter, r *http.Request) {
@@ -730,7 +797,7 @@ func (a *App) handleUserItemUserData(w http.ResponseWriter, r *http.Request) {
 		a.writeUserdataForwardError(w, err)
 		return
 	}
-	if localPlayed && !a.applyContainerPlayed(w, reqCtx.ProxyUser.UserID, virtualItemID, *playedValue, set) {
+	if localPlayed && !a.applyContainerPlayed(w, reqCtx.ProxyUser.UserID, virtualItemID, *playedValue, set, time.Time{}) {
 		return
 	}
 	if payload == nil {

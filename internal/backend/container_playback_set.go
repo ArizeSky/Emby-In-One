@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 )
 
 // containerPlaybackSet is the episode set one container action applies to.
@@ -119,13 +120,21 @@ func (a *App) verifyContainerPlayed(w http.ResponseWriter, r *http.Request, reqC
 }
 
 // applyContainerPlayed persists the verified decision after the upstream accepts it.
-func (a *App) applyContainerPlayed(w http.ResponseWriter, userID, virtualItemID string, played bool, set containerPlaybackSet) bool {
+//
+// It is the single local-persistence point of one played-state operation: every
+// entry point (POST /Users/{id}/Items/{item}/UserData and the PlayedItems
+// compatibility routes) calls it exactly once, after the effective upstream write
+// was accepted. datePlayed carries an explicit client-reported playback date when
+// the request names one; a zero time keeps the store's receive clock. The write
+// covers the verified visible episode set of a container and the alias family of
+// the addressed item, so a client holding another alias sees the same decision.
+func (a *App) applyContainerPlayed(w http.ResponseWriter, userID, virtualItemID string, played bool, set containerPlaybackSet, datePlayed time.Time) bool {
 	var err error
 	if set.Kind == "" {
-		err = a.WatchStore.MarkPlayed(userID, virtualItemID, played)
+		err = a.WatchStore.MarkPlayedAt(userID, virtualItemID, played, datePlayed)
 	} else {
 		aliases := append(set.Aliases, a.IDStore.AliasVirtualIDs(virtualItemID)...)
-		err = a.WatchStore.MarkPlayedAliases(userID, aliases, played)
+		err = a.WatchStore.MarkPlayedAliasesAt(userID, aliases, played, datePlayed)
 	}
 	if err == nil {
 		return true
