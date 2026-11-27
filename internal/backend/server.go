@@ -34,6 +34,11 @@ type App struct {
 	// or the resource root is unusable; handlers stay nil-safe, /web falls back
 	// to the builtin theme and writes report 503 instead of a fake success.
 	ThemeStore *ThemeStore
+	// ClientPreferences persists the Emby clients' DisplayPreferences and
+	// UserSettings objects. It is nil when the shared SQLite handle or its schema
+	// is unavailable; the preference handlers then answer 503 rather than let a
+	// write look saved.
+	ClientPreferences *clientPreferencesStore
 	// activityTracker owns the bounded in-memory session accumulation, and the
 	// scope/policy/health helpers are safe on their zero value.
 	activityTracker      *upstreamActivityTracker
@@ -138,6 +143,7 @@ func NewApp() (*App, error) {
 	var upstreamActivity *UpstreamActivityStore
 	var themeStore *ThemeStore
 	var episodeInventory *episodeInventoryStore
+	var clientPreferences *clientPreferencesStore
 	if db := idStore.DB(); db != nil {
 		us, err := NewUserStore(db, logger)
 		if err != nil {
@@ -181,6 +187,16 @@ func NewApp() (*App, error) {
 		} else {
 			themeStore = ts
 		}
+		// Client preferences live in the same database. An existing deployment
+		// only gains the extra table here. A failure disables the local
+		// DisplayPreferences/UserSettings handlers with an explicit 503 instead
+		// of silently dropping the client's saved layout.
+		cps, err := newClientPreferencesStore(db, logger)
+		if err != nil {
+			logger.Warnf("ClientPreferencesStore init failed: %v (client DisplayPreferences/UserSettings persistence disabled)", err)
+		} else {
+			clientPreferences = cps
+		}
 	}
 
 	// Created here, after every early return, so no error path can leak it: the
@@ -201,6 +217,7 @@ func NewApp() (*App, error) {
 		HiddenLibraries:      hiddenLibraries,
 		UpstreamActivity:     upstreamActivity,
 		ThemeStore:           themeStore,
+		ClientPreferences:    clientPreferences,
 		EpisodeInventory:     episodeInventory,
 		activityTracker:      newUpstreamActivityTracker(),
 		libraryCache:         newUpstreamLibraryCache(),

@@ -343,28 +343,44 @@ func (a *App) handleUsersPublic(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, users)
 }
 
-func (a *App) handleUserObject(w http.ResponseWriter, r *http.Request) {
-	reqCtx := requestContextFrom(r.Context())
-	if reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role == "user" {
+// userObjectForRequest builds the UserDto the authenticated identity of a
+// request may see for itself. It is deliberately path-independent: the generic
+// /Users/{userId} route and the fixed /Users/Me route both answer with it, so
+// every rule about "who may be described by this response" lives in one place
+// and a new fixed entry cannot drift from the original one.
+//
+// A zero status means dto is usable. Otherwise status/message describe the
+// refusal and the caller writes it unchanged.
+func (a *App) userObjectForRequest(reqCtx *RequestContext) (dto map[string]any, status int, message string) {
+	if reqCtx == nil || reqCtx.ProxyUser == nil {
+		return nil, http.StatusUnauthorized, "Authentication required"
+	}
+	if reqCtx.ProxyUser.Role == "user" {
 		if a.UserStore == nil {
 			// A user-role token with no user store behind it has no backing
 			// account; answering with the admin object would hand over the
 			// administrator's profile.
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "User store unavailable"})
-			return
+			return nil, http.StatusUnauthorized, "User store unavailable"
 		}
 		user := a.UserStore.Get(reqCtx.ProxyUser.UserID)
-		if user != nil && user.Enabled {
-			writeJSON(w, http.StatusOK, a.Auth.BuildUserObjectForUser(user))
-			return
+		if user == nil || !user.Enabled {
+			// A missing or disabled account must never fall through to the admin
+			// object: that would hand a disabled user the administrator's profile
+			// — including its IsAdministrator flag — as its own.
+			return nil, http.StatusUnauthorized, "User no longer exists or is disabled"
 		}
-		// A missing or disabled account must never fall through to the admin
-		// object below: that would hand a disabled user the administrator's
-		// profile — including its IsAdministrator flag — as its own.
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "User no longer exists or is disabled"})
+		return a.Auth.BuildUserObjectForUser(user), 0, ""
+	}
+	return a.Auth.BuildUserObject(), 0, ""
+}
+
+func (a *App) handleUserObject(w http.ResponseWriter, r *http.Request) {
+	dto, status, message := a.userObjectForRequest(requestContextFrom(r.Context()))
+	if status != 0 {
+		writeJSON(w, status, map[string]any{"message": message})
 		return
 	}
-	writeJSON(w, http.StatusOK, a.Auth.BuildUserObject())
+	writeJSON(w, http.StatusOK, dto)
 }
 
 func (a *App) handleUserViews(w http.ResponseWriter, r *http.Request) {

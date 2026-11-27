@@ -32,14 +32,112 @@ type RequestContext struct {
 	Parental *parentalReadSession
 }
 
+// clientCredentialFailure is one contract refusal produced before a request's
+// credential is trusted. It carries the exact JSON body so the middleware does
+// not have to invent wording at each call site.
+type clientCredentialFailure struct {
+	status  int
+	payload map[string]any
+}
+
+// mediaBrowserTokenHeader is the MediaBrowser-generation credential carrier.
+// Older Emby/MediaBrowser clients send their session token here instead of
+// X-Emby-Token; it is accepted as an ordinary session credential with the same
+// validation and live-grants recheck as every other carrier.
+const mediaBrowserTokenHeader = "X-MediaBrowser-Token"
+
+// queryMediaBrowserTokenLookup finds the legacy credential in the URL query.
+// Matching is case-insensitive and ordered the same way queryTokenLookup is:
+// the original spelling first, then any other casing in sorted order, so the
+// result never depends on Go's map iteration order.
+func queryMediaBrowserTokenLookup(values url.Values) (token, key string) {
+	for _, k := range []string{"X-MediaBrowser-Token", "x-mediabrowser-token", "X-MEDIABROWSER-TOKEN"} {
+		if v := values.Get(k); v != "" {
+			return v, k
+		}
+	}
+	var extra []string
+	for k := range values {
+		if strings.EqualFold(k, mediaBrowserTokenHeader) {
+			extra = append(extra, k)
+		}
+	}
+	sort.Strings(extra)
+	for _, k := range extra {
+		if v := values.Get(k); v != "" {
+			return v, k
+		}
+	}
+	return "", ""
+}
+
+// resolveClientCredential returns the ordinary-session token of a request.
+//
+// The existing carrier priority is preserved: X-Emby-Token header, then the
+// api_key/ApiKey/X-Emby-Token query spellings, then the compound
+// X-Emby-Authorization/Authorization headers. The MediaBrowser-generation
+// X-MediaBrowser-Token carrier (header or query) is accepted as an additional
+// source only for an ordinary session; strict playback and handoff tickets keep
+// their own dedicated carriers and are refused here exactly as before.
+//
+// When the request supplies both a current and a legacy carrier with different
+// values, the request contradicts itself: trusting either one could attribute
+// the request to the wrong session, so it answers 400 with the stable
+// client-credential-conflict kind instead of guessing.
+func resolveClientCredential(r *http.Request) (string, *clientCredentialFailure) {
+	primaryHeader := r.Header.Get("X-Emby-Token")
+	primaryQuery, _ := queryTokenLookup(r.URL.Query())
+	legacyHeader := r.Header.Get(mediaBrowserTokenHeader)
+	legacyQuery, _ := queryMediaBrowserTokenLookup(r.URL.Query())
+	// A strict playback credential must never be accepted on a legacy route,
+	// whichever carrier carried it. The refusal stays identical for every
+	// carrier so a ticket cannot be used to probe routes.
+	for _, value := range []string{primaryHeader, primaryQuery, legacyHeader, legacyQuery} {
+		if strings.HasPrefix(value, "eio_play_v1_") {
+			return "", &clientCredentialFailure{
+				status: http.StatusUnauthorized,
+				payload: map[string]any{
+					"kind":    "playback-strict-route-required",
+					"message": "strict playback credentials cannot be used on legacy routes",
+				},
+			}
+		}
+	}
+	// Two legacy spellings with different values are the same contradiction as
+	// a current/legacy mismatch.
+	if legacyHeader != "" && legacyQuery != "" && legacyHeader != legacyQuery {
+		return "", &clientCredentialFailure{
+			status: http.StatusBadRequest,
+			payload: map[string]any{
+				"kind":    "client-credential-conflict",
+				"message": "Conflicting client credentials were supplied",
+			},
+		}
+	}
+	legacy := firstNonEmpty(legacyHeader, legacyQuery)
+	primary := extractToken(r)
+	if primary != "" && legacy != "" && primary != legacy {
+		return "", &clientCredentialFailure{
+			status: http.StatusBadRequest,
+			payload: map[string]any{
+				"kind":    "client-credential-conflict",
+				"message": "Conflicting client credentials were supplied",
+			},
+		}
+	}
+	if primary != "" {
+		return primary, nil
+	}
+	return legacy, nil
+}
+
 func (a *App) withContext(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		queryCredential, _ := queryTokenLookup(r.URL.Query())
-		if strings.HasPrefix(queryCredential, "eio_play_v1_") || strings.HasPrefix(extractToken(r), "eio_play_v1_") {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"kind": "playback-strict-route-required", "message": "strict playback credentials cannot be used on legacy routes"})
+		token, credentialFailure := resolveClientCredential(r)
+		if credentialFailure != nil {
+			writeJSON(w, credentialFailure.status, credentialFailure.payload)
 			return
 		}
-		token := extractToken(r)
 		var proxyUser *tokenInfo
 		if token != "" {
 			proxyUser = a.Auth.ValidateToken(token)

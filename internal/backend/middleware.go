@@ -12,7 +12,10 @@ import (
 
 const (
 	allowMethods = "GET, POST, PUT, DELETE, OPTIONS"
-	allowHeaders = "Content-Type, Authorization, X-Emby-Token, X-Emby-Authorization, X-Emby-Client, X-Emby-Client-Version, X-Emby-Device-Name, X-Emby-Device-Id"
+	// X-MediaBrowser-Token is the MediaBrowser-generation credential carrier
+	// older clients send; it is accepted by withContext for ordinary sessions,
+	// so a browser-side caller must be allowed to preflight it as well.
+	allowHeaders = "Content-Type, Authorization, X-Emby-Token, X-Emby-Authorization, X-MediaBrowser-Token, X-Emby-Client, X-Emby-Client-Version, X-Emby-Device-Name, X-Emby-Device-Id"
 )
 
 type statusCapture struct {
@@ -138,6 +141,16 @@ func identifyTokenSource(r *http.Request) string {
 		return "X-Emby-Token"
 	}
 	if _, key := queryTokenLookup(r.URL.Query()); key != "" {
+		return "query:" + key
+	}
+	// The legacy MediaBrowser carrier is reported by its own name: it is a
+	// credential source, never a value that may appear in a log line. It is
+	// checked after the current carriers so the label matches the value
+	// withContext actually validates.
+	if r.Header.Get(mediaBrowserTokenHeader) != "" {
+		return mediaBrowserTokenHeader
+	}
+	if _, key := queryMediaBrowserTokenLookup(r.URL.Query()); key != "" {
 		return "query:" + key
 	}
 	if r.Header.Get("X-Emby-Authorization") != "" {

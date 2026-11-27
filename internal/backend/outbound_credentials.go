@@ -8,10 +8,13 @@ import (
 // isProxyCredentialQueryKey reports whether a query parameter name carries a
 // proxy or upstream credential rather than business data. Matching is
 // case-insensitive so api_key, ApiKey, x-emby-token, X-Emby-Token and any other
-// casing of those names are treated as the same credential.
+// casing of those names are treated as the same credential. The
+// MediaBrowser-generation x-mediabrowser-token spelling is included because
+// withContext now accepts it as an ordinary-session carrier: whatever the client
+// used to authenticate must not be forwarded to the upstream.
 func isProxyCredentialQueryKey(key string) bool {
 	switch strings.ToLower(strings.TrimSpace(key)) {
-	case "api_key", "apikey", "x-emby-token":
+	case "api_key", "apikey", "x-emby-token", "x-mediabrowser-token":
 		return true
 	default:
 		return false

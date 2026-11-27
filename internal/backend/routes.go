@@ -26,6 +26,12 @@ func (a *App) Handler() http.Handler {
 	a.registerPlaybackHandoffRoutes(mux)
 	a.registerSessionAndUserStateRoutes(mux)
 	a.registerThemeRoutes(mux)
+	// Fixed-path client compatibility entries (/Users/Me, /Users/Query,
+	// /Users/Prefixes, /Users/ItemAccess, /Users/CopyDataOptions, /Items/Intros)
+	// and the two client preference families. They are answered locally and
+	// must be registered before the catch-all fallback below.
+	a.registerClientCompatRoutes(mux)
+	a.registerClientPreferencesRoutes(mux)
 
 	mux.HandleFunc("POST /admin/api/logout", a.withContext(a.requireAuth(a.handleAdminLogout)))
 	mux.HandleFunc("GET /admin/api/client-info", a.withContext(a.requireAdmin(a.handleAdminClientInfo)))

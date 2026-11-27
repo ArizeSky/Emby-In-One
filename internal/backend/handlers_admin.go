@@ -959,6 +959,15 @@ func (a *App) handleAdminUsersDelete(w http.ResponseWriter, r *http.Request) {
 			a.Logger.Warnf("failed to delete watch data for user %s: %s", id, redactURLInError(err))
 		}
 	}
+	// Client DisplayPreferences/UserSettings rows are keyed by the stable local
+	// user ID, so a deleted account's rows become unreachable. Removing them is a
+	// cleanup, not an access decision: a failure is recorded so an operator can
+	// trace the unreachable rows, and the account deletion still succeeds.
+	if a.ClientPreferences != nil {
+		if err := a.ClientPreferences.DeleteUser(id); err != nil && a.Logger != nil {
+			a.Logger.Warnf("failed to delete client preferences for user %s: %v", id, err)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 

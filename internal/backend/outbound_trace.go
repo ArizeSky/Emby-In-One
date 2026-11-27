@@ -153,8 +153,14 @@ func (d *outboundDiagnosticTransport) RoundTrip(r *http.Request) (*http.Response
 			}
 		}
 	}
-	headerAuth := r.Header.Get("X-Emby-Token")
+	// The diagnostic only reports presence, never a value. The legacy
+	// MediaBrowser carrier is included so a client that authenticated with it
+	// is not misreported as anonymous in a trace line.
+	headerAuth := firstNonEmpty(r.Header.Get("X-Emby-Token"), r.Header.Get(mediaBrowserTokenHeader))
 	queryAuth, _ := queryTokenLookup(r.URL.Query())
+	if queryAuth == "" {
+		queryAuth, _ = queryMediaBrowserTokenLookup(r.URL.Query())
+	}
 	queryClass := "absent"
 	if queryAuth != "" {
 		queryClass = "present"

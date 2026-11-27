@@ -67,6 +67,10 @@ func (a *App) registerMediaRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /videos/{itemId}/{rest...}", a.withContext(a.requireAuth(a.handleVideoProxy)))
 	mux.HandleFunc("GET /audio/{itemId}/{rest...}", a.withContext(a.requireAuth(a.handleAudioProxy)))
 	mux.HandleFunc("DELETE /Videos/ActiveEncodings", a.withContext(a.requireAuth(a.handleDeleteActiveEncodings)))
+	// The detail-page attachment entries (SpecialFeatures, LocalTrailers,
+	// Intros, AdditionalParts) are item-scoped reads; item_auxiliary.go owns
+	// their identity checks, instance locking and DTO cleanup.
+	a.registerItemAuxiliaryRoutes(mux)
 }
 
 func (a *App) resolveRouteID(id string) *routeResolution {
