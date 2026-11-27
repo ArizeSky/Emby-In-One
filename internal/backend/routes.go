@@ -22,6 +22,7 @@ func (a *App) Handler() http.Handler {
 	a.registerMediaRoutes(mux)
 	a.registerLibraryAndImageRoutes(mux)
 	a.registerStrictPlaybackRoutes(mux)
+	a.registerPlaybackHandoffRoutes(mux)
 	a.registerSessionAndUserStateRoutes(mux)
 	a.registerThemeRoutes(mux)
 

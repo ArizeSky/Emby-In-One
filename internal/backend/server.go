@@ -45,6 +45,10 @@ type App struct {
 	StreamResources      *streamResourceStore
 	PlaybackIdentities   *playbackIdentityStore
 	PlaybackCapabilities *playbackCapabilityStore
+	// PlaybackHandoffs owns the short-lived external-player tickets and the
+	// frozen single-source attempt behind each of them. Memory-only: a restart
+	// invalidates every handed-over link.
+	PlaybackHandoffs *playbackHandoffStore
 	// EpisodeInventory is the shared, physical per-series episode catalog (N-4).
 	// It is nil when the shared SQLite handle or its schema is unavailable; the
 	// unplayed count then answers unknown instead of a shared upstream number.
@@ -204,6 +208,7 @@ func NewApp() (*App, error) {
 		StreamResources:      newStreamResourceStore(),
 		PlaybackIdentities:   newPlaybackIdentityStore(),
 		PlaybackCapabilities: newPlaybackCapabilityStore(),
+		PlaybackHandoffs:     newPlaybackHandoffStore(),
 		sessionEvents:        newSessionEventTracker(),
 		uaJobsCtx:            uaJobsCtx,
 		uaJobsCancel:         uaJobsCancel,
@@ -385,6 +390,7 @@ func (a *App) Run() error {
 				if a.PlaybackLimiter != nil {
 					a.PlaybackLimiter.Cleanup()
 				}
+				a.reclaimPlaybackHandoffs()
 			}
 		}
 	}()

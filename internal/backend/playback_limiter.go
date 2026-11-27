@@ -238,13 +238,20 @@ func untrackedVerdict() playbackSessionVerdict {
 }
 
 type PlaybackLimiter struct {
-	mu          sync.Mutex
-	streams     map[streamKey]*streamEntry
+	mu      sync.Mutex
+	streams map[streamKey]*streamEntry
+	// handoffs holds the capacity units claimed by external-player (handoff)
+	// links. It is keyed like streams so both protocols share one capacity
+	// count; see playback_limiter_handoff.go for the slot lifecycle.
+	handoffs    map[streamKey]*handoffSlot
 	nextVersion uint64
 }
 
 func NewPlaybackLimiter() *PlaybackLimiter {
-	return &PlaybackLimiter{streams: make(map[streamKey]*streamEntry)}
+	return &PlaybackLimiter{
+		streams:  make(map[streamKey]*streamEntry),
+		handoffs: make(map[streamKey]*handoffSlot),
+	}
 }
 
 func (l *PlaybackLimiter) bumpVersionLocked() uint64 {
@@ -252,12 +259,25 @@ func (l *PlaybackLimiter) bumpVersionLocked() uint64 {
 	return l.nextVersion
 }
 
+// activeCountLocked counts the capacity units of one server: the union of the
+// normal session units and the external-player handoff units, so a user playing
+// through both protocols is still one unit on that server.
 func (l *PlaybackLimiter) activeCountLocked(serverID string, now time.Time) int {
 	count := 0
 	for key, entry := range l.streams {
 		if key.ServerID == serverID && now.Sub(entry.LastHeartbeat) < playbackHeartbeatTimeout {
 			count++
 		}
+	}
+	for key, slot := range l.handoffs {
+		if key.ServerID != serverID || !slot.live(now) {
+			continue
+		}
+		// The same key may also carry a live stream unit; count it once.
+		if entry, ok := l.streams[key]; ok && now.Sub(entry.LastHeartbeat) < playbackHeartbeatTimeout {
+			continue
+		}
+		count++
 	}
 	return count
 }
@@ -325,7 +345,9 @@ func (l *PlaybackLimiter) TryReserve(userID, serverID, itemID string, maxConcurr
 		return playbackSlotReservation{userID: userID, serverID: serverID, version: version, restore: entry.anchor}, true
 	}
 
-	if l.activeCountLocked(serverID, now) >= maxConcurrent {
+	// A live handoff slot on this exact key is already counted, so the same unit
+	// is reused instead of being refused as one unit over the limit.
+	if l.liveHandoffLocked(key, now) == nil && l.activeCountLocked(serverID, now) >= maxConcurrent {
 		return playbackSlotReservation{}, false
 	}
 	version := l.bumpVersionLocked()
@@ -476,7 +498,9 @@ func (l *PlaybackLimiter) EnsureStreamSlot(userID string, serverID string, itemI
 		return previousVersion, true
 	}
 
-	if l.activeCountLocked(serverID, now) >= maxConcurrent {
+	// A live handoff slot on this exact key is already counted, so the same unit
+	// is reused instead of being refused as one unit over the limit.
+	if l.liveHandoffLocked(key, now) == nil && l.activeCountLocked(serverID, now) >= maxConcurrent {
 		return 0, false
 	}
 	version := l.bumpVersionLocked()
@@ -826,4 +850,5 @@ func (l *PlaybackLimiter) Cleanup() {
 			delete(l.streams, key)
 		}
 	}
+	l.pruneHandoffsLocked(now)
 }

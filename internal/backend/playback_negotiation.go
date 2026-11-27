@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -55,15 +56,37 @@ func (a *App) handleStrictPlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	a.handlePlaybackInfo(w, r)
 }
 
+// reservePlaybackCandidate fixes the credential-free identity snapshot, the
+// upstream authentication principal and the configuration revision of one
+// pending playback attempt before its PlaybackInfo request is sent. The frozen
+// record is identical for the multi-candidate strict negotiation and the
+// single-source external handoff, so both publish an attempt that can only be
+// served by the upstream account/identity it was negotiated with.
+func (a *App) reservePlaybackCandidate(reqCtx *RequestContext, client *UpstreamClient, owner playbackIdentityOwner, virtualItemID, originalItemID, sourceID string) (playbackIdentityBinding, error) {
+	if reqCtx == nil || client == nil {
+		return playbackIdentityBinding{}, fmt.Errorf("%w: missing negotiation context", ErrPlaybackIdentityInvalid)
+	}
+	selected := client.resolveIdentitySnapshot(reqCtx, a.Identity, nil)
+	auth := client.authSnapshot()
+	return a.PlaybackIdentities.reserve(playbackAttemptRequest{
+		Owner:          owner,
+		ServerID:       client.ID,
+		VirtualItemID:  virtualItemID,
+		OriginalItemID: originalItemID,
+		SourceID:       sourceID,
+		Identity:       selected,
+		Principal:      auth.Compatibility.Principal,
+		ConfigRevision: auth.Compatibility.ConfigRevision,
+	})
+}
+
 func (a *App) requestPlaybackCandidate(r *http.Request, client *UpstreamClient, originalID string, query url.Values, body map[string]any) (any, error) {
 	req := requestContextFrom(r.Context())
 	if req == nil || req.PlaybackNegotiation == nil {
 		return client.RequestJSON(r.Context(), req, a.Identity, r.Method, "/Items/"+originalID+"/PlaybackInfo", query, body)
 	}
 	n := req.PlaybackNegotiation
-	selected := client.resolveIdentitySnapshot(req, a.Identity, nil)
-	auth := client.authSnapshot()
-	binding, err := a.PlaybackIdentities.reserve(playbackAttemptRequest{Owner: n.owner, ServerID: client.ID, VirtualItemID: r.PathValue("itemId"), OriginalItemID: originalID, Identity: selected, Principal: auth.Compatibility.Principal, ConfigRevision: auth.Compatibility.ConfigRevision})
+	binding, err := a.reservePlaybackCandidate(req, client, n.owner, r.PathValue("itemId"), originalID, "")
 	if err != nil {
 		return nil, strictPlaybackPreparationError(err)
 	}
