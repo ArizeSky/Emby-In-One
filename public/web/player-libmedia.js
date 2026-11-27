@@ -77,6 +77,43 @@
       ? value : 'seek';
   }
 
+  // C1 engine trace, consumed by player-playback-info.js through the session.
+  // Only enums, booleans and numbers leave the engine here: no URL, header,
+  // capability token, source object or diagnostic ever enters this record. The
+  // session owns the view model; this is the raw, generation-stamped fact
+  // record of the current load attempt.
+  function emptyPlaybackTrace(generation) {
+    return Object.freeze({
+      generation: generation,
+      phase: 'idle',          // idle | attempting | confirmed
+      branch: 'unknown',      // original | compatibility | unknown
+      engineKind: 'unknown',  // native | libmedia | unknown
+      mse: null,              // confirmed libmedia MSE flag
+      hls: null,              // confirmed libmedia HLS flag
+      width: null,            // engine-confirmed decoded width
+      height: null,           // engine-confirmed decoded height
+      dualCache: null,        // { requested, api, candidate, active }
+      reason: 'unknown',      // finite EIO fallback reason
+    });
+  }
+
+  // The only transport/reason pair an engine attempt may be started with. An
+  // unsupported caller value degrades to the original-source branch instead of
+  // inventing a compatibility stream.
+  function playbackChoice(choice) {
+    var branch = choice && choice.transport === 'compatibility' ? 'compatibility' : 'original';
+    var reason = choice && (choice.reason === 'user-request'
+      || choice.reason === 'engine-start-failed'
+      || choice.reason === 'engine-runtime-failed') ? choice.reason : 'unknown';
+    return { branch: branch, reason: reason };
+  }
+
+  function readCoreFlag(core, name) {
+    try {
+      return typeof core?.[name] === 'function' ? core[name]() === true : null;
+    } catch (error) { return null; }
+  }
+
   class EIOPlayer {
     constructor(container) {
       this.container = container;
@@ -101,6 +138,7 @@
       // that the user had explicitly paused.
       this._volume = 1;
       this._pauseRequested = false;
+      this._playbackTrace = emptyPlaybackTrace(0);
       this._engineGeneration = 0;
       this._seekQueue = null;
       this._bumpEngineGeneration();
@@ -128,12 +166,15 @@
       this.url = new URL(url, location.origin).href;
       this.fallbackUrl = options.fallbackUrl && new URL(options.fallbackUrl, location.origin).href;
       this._assertEngineUsable();
+      // A new load owns a new fact record: the previous source's confirmed
+      // transport/engine/reason must not survive into this attempt.
+      this._playbackTrace = emptyPlaybackTrace(this._engineGeneration);
       this.subtitles = new EIOSubtitles(this);
-      try { await this._attempt(this.url); }
+      try { await this._attempt(this.url, options.playbackChoice); }
       catch (error) {
         this._checkAlive();
         if (!this.fallbackUrl || this.fallbackUrl === this.url) throw error;
-        await this._fallback();
+        await this._fallback('engine-start-failed');
       }
       this._checkAlive();
       // A player can be loaded again after a wedged engine finally releases.
@@ -245,6 +286,11 @@
 
     _bumpEngineGeneration() {
       this._engineGeneration++;
+      if (this._playbackTrace) {
+        this._playbackTrace = Object.freeze({
+          ...this._playbackTrace, generation: this._engineGeneration,
+        });
+      }
       this._seekQueue?.controller.abort();
       // A queue belongs to one engine generation. Replacing it guarantees a
       // hung seek from the old core cannot block seeks on the new core.
@@ -344,7 +390,82 @@
         playbackRate: this.playbackRate,
         buffered: this._bufferedSnapshot(),
         sourceBitrateMbps: this._sourceBitrateMbps(),
-        receiveRate: this._receiveRate() });
+        receiveRate: this._receiveRate(),
+        playbackInfo: this._playbackTrace });
+    }
+
+    // Commits the successful attempt's delivery/engine facts. Only the current
+    // generation may commit, and only the attempt itself (never a pause/seek/
+    // rate state) can turn an "attempting" record into a confirmed one.
+    _confirmPlaybackTrace(generation) {
+      const trace = this._playbackTrace;
+      if (this._destroyed || generation !== this._engineGeneration
+          || !trace || trace.phase !== 'attempting') return;
+      if (this.mode === 'native' && this.video) {
+        const width = Math.round(Number(this.video.videoWidth));
+        const height = Math.round(Number(this.video.videoHeight));
+        this._playbackTrace = Object.freeze({
+          ...trace, phase: 'confirmed', engineKind: 'native',
+          width: Number.isFinite(width) && width > 0 ? width : null,
+          height: Number.isFinite(height) && height > 0 ? height : null,
+        });
+        return;
+      }
+      const core = this.core;
+      if (!core) return;
+      const size = this._readVideoSize(core);
+      this._playbackTrace = Object.freeze({
+        ...trace, phase: 'confirmed', engineKind: 'libmedia',
+        mse: readCoreFlag(core, 'isMSE'),
+        hls: readCoreFlag(core, 'isHls'),
+        width: size.width, height: size.height,
+        dualCache: this._probeDualCache(core),
+      });
+    }
+
+    // Decoded size the libmedia engine already read. A missing/throwing
+    // `getStreams()` stays unknown rather than guessing from the source list.
+    _readVideoSize(core) {
+      try {
+        const streams = core.getStreams?.();
+        const video = Array.isArray(streams)
+          ? streams.find(stream => String(stream?.mediaType).toLowerCase() === 'video')
+          : null;
+        const width = Math.round(Number(video?.codecparProxy?.width));
+        const height = Math.round(Number(video?.codecparProxy?.height));
+        return {
+          width: Number.isFinite(width) && width > 0 ? width : null,
+          height: Number.isFinite(height) && height > 0 ? height : null,
+        };
+      } catch (error) {
+        return { width: null, height: null };
+      }
+    }
+
+    // Lightweight dual-cache facts of the engine that actually loaded. Only the
+    // existing active-config interface is queried here; the full dual-cache
+    // snapshot is deliberately never polled from a state commit point.
+    _probeDualCache(core) {
+      const facts = {
+        requested: this.options?.eioDualCache?.enabled === true,
+        api: 'missing',
+        candidate: null,
+        active: null,
+      };
+      if (!core) return facts;
+      try {
+        if (typeof core.isEioDualCacheCandidate === 'function') {
+          facts.candidate = core.isEioDualCacheCandidate() === true;
+        }
+      } catch (error) { facts.candidate = null; }
+      try {
+        if (typeof core.getEioDualCacheActive === 'function') {
+          facts.api = 'available';
+          const active = core.getEioDualCacheActive();
+          facts.active = !!active && typeof active === 'object';
+        }
+      } catch (error) { facts.active = null; }
+      return facts;
     }
 
     // Buffered ranges keep growing while playback is paused and neither progress
@@ -437,13 +558,24 @@
         && (!audio || ['aac', 'mp3'].includes(audio.Codec?.toLowerCase()));
     }
 
-    async _attempt(url) {
+    async _attempt(url, choice) {
       this._checkAlive();
       this._assertEngineUsable();
       this._startupError = null;
-      this._emitState({ loading: true, message: this._fallbackUsed ? '正在加载转码流…' : '正在加载媒体…' });
-      const pending = this._canNativePlay(url) ? this._native(url) : this._libmedia(url);
+      const chosen = playbackChoice(choice);
+      const engineKind = this._canNativePlay(url) ? 'native' : 'libmedia';
+      // Engine construction bumps the generation synchronously, so the trace is
+      // stamped with the generation of the engine this attempt really builds.
+      const pending = engineKind === 'native' ? this._native(url) : this._libmedia(url);
       const attemptGeneration = this._engineGeneration;
+      this._playbackTrace = Object.freeze({
+        ...this._playbackTrace, generation: attemptGeneration, phase: 'attempting',
+        branch: chosen.branch, engineKind: engineKind, reason: chosen.reason,
+        mse: null, hls: null, width: null, height: null, dualCache: null,
+      });
+      // Early states may only say "attempting"; delivery/engine are committed
+      // after this attempt succeeds on the current generation.
+      this._emitState({ loading: true, message: this._fallbackUsed ? '正在加载转码流…' : '正在加载媒体…' });
       // A timed-out or failed attempt must invalidate its own generation: the
       // old core.load()/play() continuation may settle later and must not
       // resurrect an engine that the user or watchdog already abandoned.
@@ -471,6 +603,7 @@
         clearTimeout(timer);
         this._abort.signal.removeEventListener('abort', onAbort);
       }
+      this._confirmPlaybackTrace(attemptGeneration);
     }
 
     _native(url) {
@@ -632,7 +765,7 @@
       this._emitState({ audioError: message });
     }
 
-    async _fallback() {
+    async _fallback(reason) {
       this._fallbackUsed = true;
       const seconds = this.positionTicks / 10000000;
       // Capture user intent before replacing the engine. The new engine gets
@@ -645,7 +778,9 @@
       this._subtitleStateKnown = this.subtitleIndex < 0;
       await this._resetEngine();
       this._checkAlive();
-      await this._attempt(this.fallbackUrl);
+      // The compatibility stream is displayed only once this attempt succeeds;
+      // until then the trace stays on the "attempting" compatibility branch.
+      await this._attempt(this.fallbackUrl, { transport: 'compatibility', reason: reason });
       this._checkAlive();
       this.setVolume(volume);
       if (seconds > 0) await this.seek(seconds);
@@ -658,7 +793,7 @@
       if (!this._fallbackUsed && this.fallbackUrl && this.fallbackUrl !== this.url) {
         this._recovering = true;
         try {
-          await this._fallback();
+          await this._fallback('engine-runtime-failed');
           // Re-select subtitles in the background. A slow or broken subtitle
           // must not keep a recovered picture in the loading/error path.
           if (this.subtitleIndex >= 0) this._startDefaultSubtitle(this.subtitleIndex);
@@ -950,6 +1085,8 @@
       this.video = null;
       // Invalidate queued/running seeks before destroying the old decoder.
       this._bumpEngineGeneration();
+      // An engine rebuild owns a fresh fact record.
+      this._playbackTrace = emptyPlaybackTrace(this._engineGeneration);
       if (video) {
         video.pause();
         video.removeAttribute('src');

@@ -156,6 +156,18 @@
       ? EIOPlayerTelemetry.create({ reactive })
       : { update() {}, reset() {}, layers: null, receiveText: '\u2014', sourceText: '\u2014', bufferText: '\u2014' };
 
+    /* ---- playback information panel ---- */
+    // C1: pure view model for the "播放信息" panel. player-libmedia attaches its
+    // generation-stamped engine facts to the same state snapshot the HUD gets;
+    // this module normalizes them together with the selected version and the
+    // confirmed track indices. Created once per setup next to the HUD, owns no
+    // timer/fetch/worker and is optional: a blocked script degrades to an empty
+    // panel instead of aborting the page.
+    const playerPlaybackInfo = (typeof EIOPlayerPlaybackInfo === 'object' && EIOPlayerPlaybackInfo !== null &&
+      typeof EIOPlayerPlaybackInfo.create === 'function')
+      ? EIOPlayerPlaybackInfo.create({ reactive })
+      : { update() {}, reset() {}, view: Object.freeze({}), rows: Object.freeze([]) };
+
     /* ---- strict playback identity ---- */
     // playback-identity.js owns the wire contract (paths, attempt fields, the
     // capability and the error shape). A missing module is a hard, observable
@@ -482,6 +494,15 @@
       instance.onState = (state) => {
         if (player !== instance || generation !== playbackGeneration) return;
         playerTelemetry.update(state);
+        // C1: engine facts, selected version and confirmed track indices reach
+        // the playback-info view model only through this same instance +
+        // generation guard, so a superseded player can never label a new source.
+        playerPlaybackInfo.update({
+          engine: state.playbackInfo,
+          mediaSource: playSrc.value,
+          playbackState: instance.playbackState,
+          telemetry: { bufferText: playerTelemetry.bufferText },
+        });
         playerMode.value = state.mode;
         wasmPlaying.value = state.playing;
         // While an engine seek is pending, stale time events would snap the
@@ -607,6 +628,11 @@
         fallbackUrl,
         playMethod: options.forceTranscode ? 'Transcode' : 'DirectStream',
         audioIndex: playAudioIndex.value, subtitleIndex: options.subtitleIndex,
+        // The forced compatibility retry is the only EIO path that already knows
+        // the user asked for it; the engine records it with the finite reason.
+        ...(options.forceTranscode
+          ? { playbackChoice: { transport: 'compatibility', reason: 'user-request' } }
+          : {}),
         ...(playbackFeatures.dualCache ? { eioDualCache: {
           enabled: true,
           ...dualCacheBudget(),
@@ -664,6 +690,9 @@
       // Leaves and reloads must not keep a previous generation's buffer or
       // rate on screen: the HUD returns to its unknown dashes.
       playerTelemetry.reset();
+      // A stopped/replaced source must not keep its version, transport, engine
+      // or fallback reason on the playback-information panel.
+      playerPlaybackInfo.reset();
       playbackStarted = false;
       startupSubtitleError = null;
       reportedSubtitleIndex = null;
@@ -1001,8 +1030,8 @@
       trackBusy, subtitleBusy, playerVolume, lastNonZeroVolume, seekPreview,
       previousEpisode, nextEpisode, audioTracks, subtitleTracks, versionOptions, audioOptions,
       subtitleOptions, playerLoadingText, seekTitle, seekPercent,
-      // Adapters (UI state, rate selection, telemetry HUD).
-      playerUI, rateUI, playerTelemetry,
+      // Adapters (UI state, rate selection, telemetry HUD, playback information).
+      playerUI, rateUI, playerTelemetry, playerPlaybackInfo,
       // Entry / teardown / retry.
       playItem, startPlayerFromRoute, stopPlayer, exitPlayer, retryPlayback, selectErrorSource,
       retryEpisodeQueue, switchVersion, selectAudio, selectSubtitle,
