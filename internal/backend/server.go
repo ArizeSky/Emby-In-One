@@ -54,6 +54,10 @@ type App struct {
 	// frozen single-source attempt behind each of them. Memory-only: a restart
 	// invalidates every handed-over link.
 	PlaybackHandoffs *playbackHandoffStore
+	// WatchRooms owns the process-local "一起看" rooms, their bounded event
+	// rings and SSE subscribers. Memory-only: every room ends with the process,
+	// and Close removes the ticker and every live connection.
+	WatchRooms *watchRoomStore
 	// EpisodeInventory is the shared, physical per-series episode catalog (N-4).
 	// It is nil when the shared SQLite handle or its schema is unavailable; the
 	// unplayed count then answers unknown instead of a shared upstream number.
@@ -226,11 +230,14 @@ func NewApp() (*App, error) {
 		PlaybackIdentities:   newPlaybackIdentityStore(),
 		PlaybackCapabilities: newPlaybackCapabilityStore(),
 		PlaybackHandoffs:     newPlaybackHandoffStore(),
-		sessionEvents:        newSessionEventTracker(),
-		uaJobsCtx:            uaJobsCtx,
-		uaJobsCancel:         uaJobsCancel,
-		bgWorkCtx:            bgWorkCtx,
-		bgWorkCancel:         bgWorkCancel,
+		WatchRooms: newWatchRoomStore(systemWatchRoomClock{}, func() bool {
+			return configStore.Snapshot().Playback.WatchPartyEnabled
+		}),
+		sessionEvents: newSessionEventTracker(),
+		uaJobsCtx:     uaJobsCtx,
+		uaJobsCancel:  uaJobsCancel,
+		bgWorkCtx:     bgWorkCtx,
+		bgWorkCancel:  bgWorkCancel,
 	}
 	// An explicit played/unplayed decision is one user action on one media item,
 	// so the watch store must write it to every verified alias of that item.
@@ -281,6 +288,11 @@ func (a *App) Close() error {
 		a.bgWorkCancel()
 	}
 	a.bgWorkWG.Wait()
+	// Close every watch party first: their SSE handlers end here, before the
+	// auth/user stores they re-check on a timer go away.
+	if a.WatchRooms != nil {
+		a.WatchRooms.Close()
+	}
 	if a.Upstream != nil {
 		a.Upstream.stopHealthChecks()
 	}

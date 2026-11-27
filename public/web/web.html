@@ -333,6 +333,13 @@
                           @click="openDetailHandoff()">
                     <i data-lucide="external-link" class="w-4 h-4"></i>外部播放器
                   </button>
+                  <button v-if="watchRoom && watchRoom.enabled && watchRoom.available && itemDetail && (itemDetail.Type==='Movie' || itemDetail.Type==='Episode' || itemDetail.Type==='Video')"
+                          class="eio-btn eio-btn-ghost" type="button"
+                          aria-haspopup="dialog" aria-controls="eio-watch-room-panel"
+                          :aria-expanded="watchRoom.panel ? 'true' : 'false'"
+                          @click="watchRoom.openCreate(itemDetail, currentMediaSourceId)">
+                    <i data-lucide="users" class="w-4 h-4"></i>一起看
+                  </button>
                 </div>
               </div>
             </div>
@@ -371,6 +378,60 @@
                        @focus="$event.target.select()">
               </label>
             </template>
+          </div>
+
+          <!-- Watch party (execution ticket I1/I2): create/join/room panels.
+               The invite is a short-lived opaque link; every member plays
+               through their own strict attempt, so nothing here is a media
+               ticket. The room state is a projection of watch-room.js. -->
+          <div v-if="watchRoom && watchRoom.panel==='create'" id="eio-watch-room-panel"
+               class="eio-detail-section" role="region" aria-label="一起看">
+            <h3>一起看</h3>
+            <p class="eio-hint">与房间成员同步播放当前条目和版本；每个人使用自己的登录，邀请短期有效，请勿公开分享。</p>
+            <div class="eio-handoff-actions">
+              <button type="button" class="eio-btn eio-btn-primary" :disabled="watchRoom.busy" @click="watchRoom.createRoom()">创建房间</button>
+              <button type="button" class="eio-btn eio-btn-ghost" @click="watchRoom.openJoin('')">输入邀请加入</button>
+            </div>
+            <p v-if="watchRoom.error" class="eio-inline-error" role="alert">{{ watchRoom.error }}</p>
+          </div>
+          <div v-if="watchRoom && watchRoom.panel==='join'" class="eio-detail-section"
+               role="region" aria-label="加入一起看">
+            <h3>加入一起看</h3>
+            <p class="eio-hint">粘贴邀请链接或“房间ID:邀请码”。邀请在地址栏片段中读取后会立即从地址栏移除。</p>
+            <label class="eio-field">
+              <span class="eio-label">邀请</span>
+              <input class="eio-input" type="text" v-model="watchRoom.inviteInput"
+                     placeholder="邀请链接或 房间ID:邀请码" aria-label="一起看邀请">
+            </label>
+            <div class="eio-handoff-actions">
+              <button type="button" class="eio-btn eio-btn-primary" :disabled="watchRoom.busy" @click="watchRoom.joinRoom()">加入房间</button>
+              <button type="button" class="eio-btn eio-btn-ghost" @click="watchRoom.panel=null">取消</button>
+            </div>
+            <p v-if="watchRoom.error" class="eio-inline-error" role="alert">{{ watchRoom.error }}</p>
+          </div>
+          <div v-if="watchRoom && watchRoom.panel==='room' && watchRoom.room.roomId" class="eio-detail-section"
+               role="region" aria-label="一起看房间">
+            <h3>一起看 · {{ watchRoom.statusText }}</h3>
+            <ul class="eio-hint" style="list-style:none;padding:0;margin:0 0 10px">
+              <li v-for="m in watchRoom.room.members" :key="m.memberId">
+                {{ m.name }}<span v-if="m.self">（我）</span><span v-if="m.owner">（房主）</span>
+                · {{ m.online ? '在线' : '离线' }} · {{ m.ready ? '已准备' : '准备中' }}
+              </li>
+            </ul>
+            <div class="eio-handoff-actions">
+              <button type="button" class="eio-btn eio-btn-primary" :disabled="watchRoom.busy" @click="watchRoom.toggleReady()">{{ watchRoom.room.ready ? '取消准备' : '准备' }}</button>
+              <button type="button" class="eio-btn eio-btn-ghost" @click="watchRoom.restartPlayback()">重新播放</button>
+              <button v-if="watchRoom.room.isOwner" type="button" class="eio-btn eio-btn-ghost" @click="watchRoom.copyInvite()">{{ watchRoom.copied ? '已复制邀请' : '复制邀请' }}</button>
+              <button v-if="watchRoom.room.isOwner" type="button" class="eio-btn eio-btn-ghost" @click="watchRoom.closeRoom()">关闭房间</button>
+              <button type="button" class="eio-btn eio-btn-ghost" @click="watchRoom.leaveRoom()">退出房间</button>
+            </div>
+            <label v-if="watchRoom.room.inviteLink" class="eio-field" style="margin-top:10px">
+              <span class="eio-label">短期邀请链接</span>
+              <input class="eio-input" type="text" readonly :value="watchRoom.room.inviteLink"
+                     aria-label="一起看邀请链接" @focus="$event.target.select()">
+            </label>
+            <p v-if="watchRoom.notice" class="eio-hint" role="status">{{ watchRoom.notice }}</p>
+            <p v-if="watchRoom.error" class="eio-inline-error" role="alert">{{ watchRoom.error }}</p>
           </div>
 
           <!-- versions -->
@@ -633,6 +694,28 @@
           </div>
         </div>
 
+        <!-- Watch party status strip (execution ticket I2). It only renders
+             while a room is active; the player transport stays the ordinary
+             one, with the host controls delegating to the confirmed engine
+             calls through watch-room.js. -->
+        <div v-if="watchRoom && watchRoom.room.roomId" class="eio-play-top" style="top:120px;width:auto;left:50%;transform:translateX(-50%);gap:10px;flex-wrap:wrap;justify-content:center">
+          <span class="eio-muted">{{ watchRoom.statusText }}</span>
+          <span v-for="m in watchRoom.room.members" :key="m.memberId" class="eio-muted">
+            {{ m.name }}<span v-if="m.owner">（房主）</span><span v-if="m.ready"> ✓</span>
+          </span>
+          <button type="button" class="eio-play-btn eio-play-text-btn" :disabled="watchRoom.busy"
+                  @click="watchRoom.toggleReady()">{{ watchRoom.room.ready ? '取消准备' : '准备' }}</button>
+          <button type="button" class="eio-play-btn eio-play-text-btn" @click="watchRoom.restartPlayback()">重新播放</button>
+          <template v-if="watchRoom.room.isOwner">
+            <button type="button" class="eio-play-btn eio-play-text-btn" :disabled="!watchRoom.room.canCommand" @click="watchRoom.play()">播放</button>
+            <button type="button" class="eio-play-btn eio-play-text-btn" :disabled="!watchRoom.room.canCommand" @click="watchRoom.pause()">暂停</button>
+            <button type="button" class="eio-play-btn eio-play-text-btn" :disabled="!watchRoom.room.canCommand" @click="watchRoom.seekBy(-10)">-10s</button>
+            <button type="button" class="eio-play-btn eio-play-text-btn" :disabled="!watchRoom.room.canCommand" @click="watchRoom.seekBy(10)">+10s</button>
+          </template>
+          <button type="button" class="eio-play-btn eio-play-text-btn" aria-label="退出一看房间" @click="watchRoom.leaveRoom()">退出一起看</button>
+          <span v-if="watchRoom.notice" class="eio-muted" role="status">{{ watchRoom.notice }}</span>
+        </div>
+
         <div v-if="playerUI.status==='loading'" class="eio-play-overlay">
           <div class="eio-spinner"></div>
           <div>{{ playerLoadingText }}</div>
@@ -772,6 +855,8 @@
 <script src="/web/web/playback-reporting.js?v=eio-playback-reporting-1"></script>
 <script src="/web/web/playback-session.js?v=eio-playback-identity-1"></script>
 <script src="/web/web/playback-handoff.js?v=v1.4.4-rc6"></script>
+<script src="/web/web/watch-room.js?v=v1.4.4-rc6"></script>
+<script src="/web/web/watch-room-ui.js?v=v1.4.4-rc6"></script>
 <script src="/web/web/pwa-install.js?v=v1.4.4-rc6"></script>
 <script src="/web/web/app.js?v=v1.4.4-rc6-cinema12"></script>
 </body>

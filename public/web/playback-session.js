@@ -103,6 +103,27 @@
     let playbackStarted = false;
     let playerItemId = null;
     let playbackGeneration = 0;
+    // Watch party seam: every generation teardown notifies the room layer, so it
+    // can revoke its Ready confirmation and clear its timers instead of keeping
+    // a stale attempt alive. Normal playback registers no listener.
+    const sessionEndListeners = new Set();
+    function onSessionEnd(listener) {
+      if (typeof listener !== 'function') return function () {};
+      sessionEndListeners.add(listener);
+      return function () { sessionEndListeners.delete(listener); };
+    }
+    function notifySessionEnd(reason, instance, generation) {
+      for (const listener of Array.from(sessionEndListeners)) {
+        try {
+          listener({
+            reason, generation,
+            itemId: playerItemId,
+            mediaSourceId: playMediaSourceId.value || null,
+            attemptId: instance && instance.eioAttempt ? instance.eioAttempt.attemptId : null,
+          });
+        } catch (e) { /* a listener must never break teardown */ }
+      }
+    }
     let playbackRequest = null;
     let playerReturnRoute = '#/home';
     let seekCommitTimer = null;
@@ -566,7 +587,17 @@
       if (!info || !Array.isArray(info.MediaSources) || !info.MediaSources.length) {
         throw identity.createError('playback-info-invalid', '播放信息服务未返回可用媒体源', true);
       }
-      const selected = info.MediaSources.find(s => s.Id === mediaSourceId) || info.MediaSources[0];
+      // Exact-source entry (watch party): the room froze one virtual media
+      // source, so switching to another version would break the shared
+      // timeline. Ordinary playback keeps the historical first-source fallback.
+      let selected = mediaSourceId ? info.MediaSources.find(s => s.Id === mediaSourceId) : null;
+      if (!selected) {
+        if (options.requireExactSource) {
+          throw identity.createError('playback-source-missing',
+            '房间选定的版本未出现在播放信息中，已拒绝切换其它版本', true);
+        }
+        selected = info.MediaSources[0];
+      }
       const resolved = identity.attemptFromMediaSource(selected,
         { itemId: item.Id, mediaSourceId: selected.Id });
       if (!resolved.ok) throw resolved.error;
@@ -684,8 +715,11 @@
       refreshIcons();
     }
 
-    function stopPlayer() {
+    function stopPlayer(endReason = 'stop') {
+      const endedInstance = player;
+      const endedGeneration = playbackGeneration;
       playbackGeneration++;
+      if (endedInstance) notifySessionEnd(endReason, endedInstance, endedGeneration);
       rateUI.reset();
       // Leaves and reloads must not keep a previous generation's buffer or
       // rate on screen: the HUD returns to its unknown dashes.
@@ -730,7 +764,7 @@
     }
 
     function exitPlayer() {
-      stopPlayer();
+      stopPlayer('exit');
       pendingSelection.clear();
       // A failed destroy is a real resource leak: leaving the player must not
       // lift the cleanup barrier, otherwise re-entering would create another
@@ -947,9 +981,27 @@
     let engineSeekQueued = null;
     let engineSeekSerial = 0;
 
-    async function runEngineSeek(target) {
-      if (!player) return;
-      if (engineSeekBusy) { engineSeekQueued = target; seekInFlight = target; return; }
+    // runEngineSeek is the one real serialized engine seek. The optional settle
+    // callback is the watch party seam: only the actual engine completion (or
+    // failure) may confirm an external Seek command. Queuing a newer target is
+    // never reported as completion of the old one.
+    async function runEngineSeek(target, settle) {
+      let settleFn = typeof settle === 'function' ? settle : null;
+      const finish = (result) => {
+        if (!settleFn) return;
+        const fn = settleFn;
+        settleFn = null;
+        try { fn(result); } catch (e) { /* caller errors must not break teardown */ }
+      };
+      if (!player) { finish({ ok: false, error: new Error('no-active-playback') }); return; }
+      if (engineSeekBusy) {
+        if (engineSeekQueued && typeof engineSeekQueued.settle === 'function' && engineSeekQueued.target !== target) {
+          engineSeekQueued.settle({ ok: false, error: new Error('superseded') });
+        }
+        engineSeekQueued = { target, settle: settleFn };
+        seekInFlight = target;
+        return;
+      }
       const instance = player;
       const serial = ++engineSeekSerial;
       const current = () => player === instance && engineSeekSerial === serial;
@@ -967,13 +1019,17 @@
         seekInFlightTimer = null;
         engineSeekBusy = false;
         engineSeekQueued = null;
+        finish({ ok: false, error: new Error('seek-timeout') });
       }, seekWatchdogMs);
       try {
         await instance.seek(target);
         if (current() && playbackStarted) reportPlaybackEvent(instance, 'Progress', { EventName: 'TimeUpdate' })
           .catch(error => reportEventFailure(instance, error));
+        if (current()) finish({ ok: true, positionTicks: Number(instance.positionTicks) || 0 });
+        else finish({ ok: false, error: new Error('stale-generation') });
       } catch (e) {
         if (current() && e?.name !== 'AbortError') toasts.push({ message: '跳转失败：' + safeError(e), kind: 'error' });
+        finish({ ok: false, error: e });
       } finally {
         if (!current()) return;
         const queued = engineSeekQueued; engineSeekQueued = null;
@@ -982,13 +1038,79 @@
           if (seekInFlightTimer != null) { clearTimeout(seekInFlightTimer); seekInFlightTimer = null; }
           seekInFlight = null;
         } else {
-          if (queued !== target) runEngineSeek(queued);
+          if (queued.target !== target) runEngineSeek(queued.target, queued.settle);
           else {
             if (seekInFlightTimer != null) clearTimeout(seekInFlightTimer);
             seekInFlightTimer = null; seekInFlight = null;
+            if (typeof queued.settle === 'function') queued.settle({ ok: true, positionTicks: Number(instance.positionTicks) || 0 });
           }
         }
       }
+    }
+
+    /* ---- watch party seams (read-only snapshot + confirmed transport) ---- */
+    // The room layer reads this snapshot to compare its own engine against the
+    // server anchor. It is a copy: no caller can reach the engine through it.
+    function playbackSnapshot() {
+      const instance = player;
+      if (!instance) return null;
+      const attempt = instance.eioAttempt || null;
+      const durationTicks = Math.round((Number(instance.duration) || 0) * 10000000);
+      return {
+        generation: playbackGeneration,
+        itemId: playerItemId || null,
+        mediaSourceId: playMediaSourceId.value || null,
+        attemptId: attempt && attempt.attemptId ? attempt.attemptId : null,
+        started: playbackStarted,
+        // This engine generation exposes no stalled flag; "buffering" here means
+        // the startup buffer, i.e. the engine has not confirmed playback yet.
+        buffering: !playbackStarted,
+        playing: !!instance.playing,
+        positionTicks: Number(instance.positionTicks) || 0,
+        durationTicks,
+        rate: Number(instance.playbackRate) || 1,
+      };
+    }
+
+    function externalTransport(action) {
+      const instance = player;
+      const generation = playbackGeneration;
+      if (!instance) return Promise.reject(new Error('no-active-playback'));
+      let operation;
+      if (action === 'play') operation = Promise.resolve(instance.play());
+      else if (action === 'pause') operation = Promise.resolve(instance.pause());
+      else return Promise.reject(new Error('unsupported-transport'));
+      return operation.then(() => {
+        if (player !== instance || generation !== playbackGeneration) throw new Error('stale-generation');
+        const playing = !!instance.playing;
+        if ((action === 'play') !== playing) throw new Error('transport-not-confirmed');
+        return { playing, positionTicks: Number(instance.positionTicks) || 0, generation };
+      });
+    }
+
+    function externalPlay() { return externalTransport('play'); }
+    function externalPause() { return externalTransport('pause'); }
+
+    // externalSeek resolves only after the serialized engine seek actually ran;
+    // an enqueue is never reported as success.
+    function externalSeek(seconds) {
+      const instance = player;
+      const generation = playbackGeneration;
+      if (!instance) return Promise.reject(new Error('no-active-playback'));
+      const target = Math.max(0, Number(seconds) || 0);
+      return new Promise((resolve, reject) => {
+        runEngineSeek(target, result => {
+          if (player !== instance || generation !== playbackGeneration) {
+            reject(new Error('stale-generation'));
+            return;
+          }
+          if (!result || !result.ok) {
+            reject(result && result.error ? result.error : new Error('seek-not-confirmed'));
+            return;
+          }
+          resolve({ positionTicks: Number(instance.positionTicks) || 0, generation });
+        });
+      });
     }
 
     function seekBy(delta) {
@@ -1038,6 +1160,9 @@
       // Transport controls driven by the template and playerUI actions.
       previewSeek, endScrub, cancelScrub, onWasmSeek, changeVolume, toggleMute, toggleFullscreen,
       wasmTogglePause, seekBy, toggleSubtitleKey,
+      // Watch party seams: read-only engine snapshot, confirmed transport and
+      // the teardown notification. Ordinary players never call onSessionEnd.
+      playbackSnapshot, externalPlay, externalPause, externalSeek, onSessionEnd,
       // Shared router handoff: the page lifecycle clears it on leaves/logout.
       pendingSelection,
     };

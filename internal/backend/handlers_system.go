@@ -93,7 +93,8 @@ const (
 func (a *App) handlePlaybackFeatures(w http.ResponseWriter, r *http.Request) {
 	cfg := a.ConfigStore.Snapshot()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"dualCache": cfg.Playback.DualCacheEnabled,
+		"dualCache":  cfg.Playback.DualCacheEnabled,
+		"watchParty": cfg.Playback.WatchPartyEnabled,
 		"dualCacheBudget": map[string]any{
 			"maxBytes":          dualCacheMaxBytes,
 			"ioBytes":           dualCacheIOBytes,

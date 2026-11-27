@@ -31,7 +31,7 @@
   // Server-side playback feature flags (/System/PlaybackFeatures). The
   // dual-cache flag is opt-in and absent means off; a fetch failure keeps
   // baseline playback and never blocks the player.
-  const playbackFeatures = { dualCache: false, dualCacheBudget: null };
+  const playbackFeatures = { dualCache: false, dualCacheBudget: null, watchParty: false };
   // Fallback budget only for older backends that do not send
   // dualCacheBudget; the server-controlled values are the primary source.
   // These mirror the Go-side constants in handlers_system.go and satisfy the
@@ -64,6 +64,7 @@
       const data = await res.json();
       playbackFeatures.dualCache = data?.dualCache === true;
       playbackFeatures.dualCacheBudget = data?.dualCacheBudget ?? null;
+      playbackFeatures.watchParty = data?.watchParty === true;
     } catch (e) { /* keep baseline */ }
   }
   // A startup resume can race a cold/transcoding engine and is not an
@@ -324,6 +325,11 @@
           // 502/network failure) and assigning it again fires no hashchange
           // event, which used to leave the login form on screen forever (W-1).
           enterHomeAfterLogin();
+          if (watchRoom) {
+            watchRoom.refreshEnabled();
+            // An invite opened before login joins right after a successful login.
+            watchRoom.joinPending();
+          }
         } catch (e) {
           loginError.value = '登录失败：' + safeError(e);
           loginShake.value = true;
@@ -357,6 +363,7 @@
       notifySessionExpired = handleSessionExpired;
 
       function doLogout() {
+        if (watchRoom) watchRoom.onSessionEnded();
         home.cancel(); search.cancel();
         if (handoff) handoff.close();
         toasts.clear();
@@ -743,6 +750,7 @@
         playItem, startPlayerFromRoute, stopPlayer, exitPlayer, retryPlayback, selectErrorSource,
         retryEpisodeQueue, switchVersion, selectAudio, selectSubtitle, previewSeek, endScrub,
         cancelScrub, onWasmSeek, changeVolume, toggleMute, toggleFullscreen, wasmTogglePause,
+        playbackSnapshot, externalPlay, externalPause, externalSeek, onSessionEnd,
         pendingSelection,
       } = EIOPlaybackSession.create({
         ref, computed, reactive, nextTick,
@@ -755,6 +763,29 @@
         openItem, refreshIcons,
         DETAIL_FIELDS, STARTUP_SEEK_TIMEOUT_MS,
       });
+
+      /* ---- watch party (execution ticket I: 一起看 MVP) ---- */
+      // The room controller owns transport/clock/state (watch-room.js); the UI
+      // module owns the Vue-facing view. The playback session contributes only
+      // its four narrow seams through this adapter, so ordinary playback code
+      // and behavior stay untouched.
+      const watchRoom = (window.EIOWatchRoomUI && typeof window.EIOWatchRoomUI.create === 'function')
+        ? window.EIOWatchRoomUI.create({
+          api, ref, reactive, computed,
+          playback: {
+            playItem, stopPlayer, exitPlayer,
+            playbackSnapshot, externalPlay, externalPause, externalSeek, onSessionEnd,
+          },
+          getToken: () => localStorage.getItem('eio_token'),
+          features: () => playbackFeatures,
+          toasts,
+          location: window.location,
+          history: window.history,
+        })
+        : null;
+      // Consume the invite fragment before the router sees it: a reload never
+      // falls back to the login page because of an invite fragment.
+      if (watchRoom) watchRoom.consumeInviteFragment();
 
       /* ---- external playback handoff (plan §A2) ---- */
       // A1 issues short-lived tickets; the new module owns request/validation/
@@ -865,6 +896,7 @@
       }, { flush: 'post' });
 
       function leavePagesToLogin() {
+        if (watchRoom) watchRoom.onSessionEnded();
         home.cancel(); search.cancel();
         library.cancel(); itemRequest?.abort(); collectionRequest?.abort();
         if (handoff) handoff.close();
@@ -923,6 +955,7 @@
             }
             currentUser.value = me;
             refreshPlaybackFeatures();
+            if (watchRoom) watchRoom.refreshEnabled();
             if (appearance) appearance.syncIdentity(localStorage.getItem('eio_user_id'));
             refreshAppearanceRemote();
             recentSearches.read();
@@ -953,6 +986,7 @@
         window.removeEventListener('scroll', onScroll);
         if (notifySessionExpired === handleSessionExpired) notifySessionExpired = null;
         if (handoff) handoff.dispose();
+        if (watchRoom) watchRoom.dispose();
         home.dispose(); search.dispose(); hero.dispose(); toasts.dispose();
         libraryView.dispose(); library.dispose(); playerUI.dispose(); rateUI.dispose();
         itemRequest?.abort(); collectionRequest?.abort();
@@ -1000,6 +1034,7 @@
         exitPlayer, retryPlayback, selectErrorSource, wasmTogglePause, onWasmSeek, endScrub, cancelScrub,
         handoff, detailHandoffPanel, openDetailHandoff, closeHandoff, openPlayerHandoff,
         refreshHandoff, copyHandoffLink, openHandoffWith,
+        watchRoom,
         playerPlaybackInfo, togglePlaybackInfo, closePlaybackInfo,
       };
     },

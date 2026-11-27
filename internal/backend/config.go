@@ -39,6 +39,10 @@ type PlaybackConfig struct {
 	// web player (300,000,000-byte / 120-second forward budget). The zero
 	// value keeps the default baseline playback, so old configs keep working.
 	DualCacheEnabled bool
+	// WatchPartyEnabled turns on the process-local watch party MVP ("一起看").
+	// The zero value keeps it off: old configs expose no room entry and no
+	// watch route answers. It is independent of every playback mode.
+	WatchPartyEnabled bool
 }
 
 type TimeoutsConfig struct {
@@ -548,6 +552,8 @@ func assignSectionField(cfg *Config, section, key, value string) {
 			cfg.Playback.Mode = parseStringValue(value)
 		case "dualCache":
 			cfg.Playback.DualCacheEnabled = parseBoolValue(value)
+		case "watchParty":
+			cfg.Playback.WatchPartyEnabled = parseBoolValue(value)
 		}
 	case "timeouts":
 		switch key {
@@ -669,7 +675,8 @@ func renderConfigYAML(cfg *Config) string {
 
 	b.WriteString("playback:\n")
 	fmt.Fprintf(&b, "  mode: %s\n", yamlStr(cfg.Playback.Mode))
-	fmt.Fprintf(&b, "  dualCache: %t\n\n", cfg.Playback.DualCacheEnabled)
+	fmt.Fprintf(&b, "  dualCache: %t\n", cfg.Playback.DualCacheEnabled)
+	fmt.Fprintf(&b, "  watchParty: %t\n\n", cfg.Playback.WatchPartyEnabled)
 
 	b.WriteString("timeouts:\n")
 	fmt.Fprintf(&b, "  api: %d\n", cfg.Timeouts.API)

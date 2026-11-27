@@ -24,6 +24,7 @@ func (a *App) Handler() http.Handler {
 	a.registerTaxonomyDetailRoutes(mux)
 	a.registerStrictPlaybackRoutes(mux)
 	a.registerPlaybackHandoffRoutes(mux)
+	a.registerWatchRoomRoutes(mux)
 	a.registerSessionAndUserStateRoutes(mux)
 	a.registerThemeRoutes(mux)
 	// Fixed-path client compatibility entries (/Users/Me, /Users/Query,
