@@ -149,7 +149,10 @@ func catalogBrowseWindow(query url.Values) (start, limit int) {
 	return start, limit
 }
 
-// catalogBrowseRequest builds the identity a round must match. servers names the
+// catalogBrowseRequest builds the identity a round must match. query must be the
+// client's original semantic query: a locally answered user-state predicate
+// (IsPlayed/IsUnplayed/...) is part of the listing identity, even though the
+// candidate scan strips it from the query sent upstream. servers names the
 // servers the frozen members were read from; an empty list means every server
 // this request may use.
 func (a *App) catalogBrowseRequest(reqCtx *RequestContext, path string, query url.Values, servers []string) catalogBrowseRequest {

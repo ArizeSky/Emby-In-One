@@ -96,8 +96,10 @@ func stripLocalRootParentID(query url.Values) bool {
 }
 
 // catalogRootListing is one root directory request. Every entry point
-// (/Items?ParentId=root and /Users/{user}/Items) is served through it, so the
-// frozen browse round and the raw scan snapshot use the same query identity.
+// (/Items?ParentId=root and /Users/{user}/Items) is served through it, so both
+// share the same listing rules, frozen browse round and candidate scan. Query is
+// the client's request with the proxy-owned placeholders removed; the serving
+// function captures its own round-identity copy before rewriting it for the scan.
 type catalogRootListing struct {
 	Query   url.Values
 	RoundID string
@@ -111,6 +113,13 @@ type catalogRootListing struct {
 // when the client asks for it).
 func (a *App) serveCatalogRootListing(w http.ResponseWriter, r *http.Request, listing catalogRootListing) {
 	query := listing.Query
+	// The round identity is the client's original semantic query. A locally
+	// answered user-state predicate is part of it, but prepareLocalUserFilter
+	// strips that predicate from the query handed to the upstreams: without this
+	// separate capture IsPlayed and IsUnplayed would produce the same scan query
+	// and therefore wrongly share one frozen round (and one implicit paging key).
+	identity := cloneValues(query)
+	reqCtx := requestContextFrom(r.Context())
 	if catalogHasRandomSort(query) {
 		if err := validateCatalogSort(query); err != nil {
 			writeCatalogSortError(w, err)
@@ -145,9 +154,19 @@ func (a *App) serveCatalogRootListing(w http.ResponseWriter, r *http.Request, li
 			// A plain browse and the pure-negative IsUnplayed filter both need the
 			// visible directory candidate set; fetchRootListingCandidates scans a
 			// server with hidden libraries through its visible libraries only.
-			results, incomplete = a.fetchRootListingCandidates(r.Context(), requestContextFrom(r.Context()), query)
+			results, incomplete = a.fetchRootListingCandidates(r.Context(), reqCtx, query)
 		}
-		if hidden := a.hiddenLibrariesFor(requestContextFrom(r.Context())); len(hidden) > 0 {
+		// The collectors can only ask the online clients, but an authorized
+		// server that is currently unavailable still owns media in this root
+		// scope. Its absence makes the candidate set a lower bound, so a new
+		// round must carry the existing incomplete contract instead of
+		// publishing the online subset (or an empty set) as a complete answer.
+		// A frozen round is unaffected: continuation pages are served from the
+		// stored members with the stored incompleteness flag.
+		if a.catalogUnavailableScopeServers(reqCtx) > 0 {
+			incomplete = true
+		}
+		if hidden := a.hiddenLibrariesFor(reqCtx); len(hidden) > 0 {
 			dropHiddenLibraryViews(results, hidden)
 		}
 		merged, items, incompleteOut := a.finalizeCatalogRootCandidates(r, results, incomplete, false)
@@ -174,13 +193,35 @@ func (a *App) serveCatalogRootListing(w http.ResponseWriter, r *http.Request, li
 		return items, incompleteOut, true
 	}
 	a.serveItemsListing(w, r, catalogBrowseListing{
-		Path:    "/Users/{user}/Items",
-		Query:   query,
-		RoundID: listing.RoundID,
-		Start:   listing.Start,
-		Limit:   listing.Limit,
-		Build:   build,
+		Path:     "/Users/{user}/Items",
+		Query:    query,
+		Identity: identity,
+		RoundID:  listing.RoundID,
+		Start:    listing.Start,
+		Limit:    listing.Limit,
+		Build:    build,
 	})
+}
+
+// catalogUnavailableScopeServers counts the aggregation-enabled upstreams this
+// request is authorized to read but that are currently unavailable. The round
+// identity and policy digest deliberately ignore the temporary online flag, but a
+// brand-new round can only collect from the online clients: the missing servers
+// still own media in this scope, so the candidate set is a lower bound. Frozen
+// rounds must not use this count — a round built while every server was readable
+// keeps serving its stored result through an outage.
+func (a *App) catalogUnavailableScopeServers(reqCtx *RequestContext) int {
+	online := make(map[string]struct{})
+	for _, client := range a.allowedClients(reqCtx) {
+		online[client.ID] = struct{}{}
+	}
+	missing := 0
+	for _, serverID := range a.browsePolicyServers(reqCtx) {
+		if _, ok := online[serverID]; !ok {
+			missing++
+		}
+	}
+	return missing
 }
 
 // finalizeCatalogRootCandidates runs the shared tail of every root-scope

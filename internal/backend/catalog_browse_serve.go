@@ -19,8 +19,18 @@ type catalogBrowseBuild func() (items []map[string]any, incomplete bool, ok bool
 type catalogBrowseListing struct {
 	// Path identifies the route in the query digest (e.g. "/Users/{user}/Items").
 	Path string
-	// Query is the request query with the round id already removed.
+	// Query is the request query the candidate scan was prepared from: the round
+	// id is already removed, and a handler that answers a locally-computed
+	// user-state filter has also stripped that predicate so the shared upstream
+	// account cannot narrow the candidate set.
 	Query url.Values
+	// Identity is the client's original semantic query captured before such a
+	// rewrite. Locally answered predicates (IsPlayed, IsUnplayed, ...) are part
+	// of the listing identity even though the scan query no longer carries them:
+	// IsPlayed and IsUnplayed describe opposite lists, so they must never share
+	// a frozen round just because their scan queries became identical. A nil
+	// value means Query was never rewritten and is itself the identity.
+	Identity url.Values
 	// RoundID is the id the client sent, if any.
 	RoundID string
 	// Start and Limit are the client's page window, captured before the handler
@@ -48,7 +58,11 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	if reqCtx == nil || reqCtx.ProxyUser == nil {
 		return false
 	}
-	request := a.catalogBrowseRequest(reqCtx, listing.Path, listing.Query, listing.ViewServers)
+	identity := listing.Identity
+	if identity == nil {
+		identity = listing.Query
+	}
+	request := a.catalogBrowseRequest(reqCtx, listing.Path, identity, listing.ViewServers)
 	if len(listing.RelatedIDs) > 0 {
 		request.Alias = func(members []string) string {
 			return a.browseAliasFamilyDigest(append(members, listing.RelatedIDs...))

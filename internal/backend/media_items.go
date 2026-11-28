@@ -119,6 +119,12 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 	}
 	// A batch query has a closed candidate set. SearchTerm uses the bounded catalog
 	// scanner instead, so the client page is never forwarded to each upstream.
+	//
+	// The frozen round identity is the client's original semantic query: the local
+	// predicate is stripped from the scan query below (the shared account cannot
+	// answer it), but IsPlayed and IsUnplayed are different listings and must not
+	// share one round or one implicit paging key.
+	identity := cloneValues(query)
 	var filter userStateFilter
 	var localFilter bool
 	if batchQuery {
@@ -235,7 +241,7 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 		}
 		return items, incomplete, true
 	}
-	a.serveItemsListing(w, r, catalogBrowseListing{Path: "/Items", Query: query, RoundID: roundID, Start: browseStart, Limit: browseLimit, Build: build})
+	a.serveItemsListing(w, r, catalogBrowseListing{Path: "/Items", Query: query, Identity: identity, RoundID: roundID, Start: browseStart, Limit: browseLimit, Build: build})
 }
 
 func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {

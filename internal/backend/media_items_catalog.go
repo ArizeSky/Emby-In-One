@@ -124,7 +124,9 @@ func (a *App) itemsContainerUsable(r *http.Request, parentID string) bool {
 
 // serveItemsContainerListing answers GET /Items?ParentId={virtual container}.
 // The container's display identity and authorized copies define the frozen
-// round, exactly like the user-scoped container listing.
+// round, exactly like the user-scoped container listing. The local user-state
+// predicate is stripped inside the Build on its own clone, so this listing.Query
+// is still the client's semantic query and is used as the round identity.
 func (a *App) serveItemsContainerListing(w http.ResponseWriter, r *http.Request, listing catalogRootListing) {
 	parentID := itemsCatalogParentID(listing.Query)
 	reqCtx := requestContextFrom(r.Context())

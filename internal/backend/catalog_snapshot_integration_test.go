@@ -28,7 +28,10 @@ func TestCatalogSnapshotTailReachable(t *testing.T) {
 		mu:        make(chan struct{}, 1),
 	}).start(t, "user-a")
 
-	withTempAppConfig(t, twoUpstreamConfig(upstream.URL, ""), func(app *App, handler http.Handler) {
+	// One real upstream only: a second configured-but-offline server would (by
+	// design) make every new root round incomplete, and this test is about the
+	// raw scan prefix, not multi-server completeness.
+	withTempAppConfig(t, singleUpstreamConfig(upstream.URL), func(app *App, handler http.Handler) {
 		token := loginToken(t, handler, "secret")
 		itemsPath := "/Users/" + app.Auth.ProxyUserID() + "/Items"
 
