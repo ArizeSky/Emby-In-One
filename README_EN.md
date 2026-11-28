@@ -344,6 +344,7 @@ timeouts:
   searchGracePeriod: 3000     # Search aggregation grace period — wait for other servers after first result (ms), 0 disables it
   metadataGracePeriod: 3000   # Metadata fetch grace period (ms), 0 disables it
   latestGracePeriod: 0        # "Latest Added" grace period — 0 means wait for all servers (ms)
+  streamIdle: 0               # Idle bound for one upstream media read (ms); 0 disables it and slow reads are unaffected
 
 proxies: []
   # - id: "abc123"

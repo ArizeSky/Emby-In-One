@@ -344,6 +344,7 @@ timeouts:
   searchGracePeriod: 3000     # 搜索聚合宽恕期——收到首个结果后继续等待其他服务器的时长（ms），0 表示禁用
   metadataGracePeriod: 3000   # 元数据获取宽恕期（ms），0 表示禁用
   latestGracePeriod: 0        # "最新添加"宽恕期——0 表示等待全部服务器（ms）
+  streamIdle: 0               # 单个上游媒体读取的空闲上限（ms），0=关闭；仅用于检测上游停流，不影响正常慢读
 
 proxies: []
   # - id: "abc123"
