@@ -1,6 +1,6 @@
 # Emby-In-One
 
-> **Current candidate: V1.4.4-rc6 (2026-11-27) · Stable: V1.4.3**
+> **Current candidate: V1.4.4-rc6 (2026-11-29) · Stable: V1.4.3**
 
 [![License: GPL v3](https://img.shields.io/github/license/ArizeSky/Emby-In-One?color=blue)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.23+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
@@ -84,7 +84,7 @@ Choose one route. For an existing deployment, check its directory and ports firs
 | **Method 3: Docker source build** | Code changes or custom image builds | Yes |
 | **Method 4: Run Go source** | Development and debugging | Yes |
 
-> **Version selection:** Stable: **V1.4.3**; the candidate **V1.4.4-rc6** ships on 2026-11-27. The binary installer defaults to the latest stable Release; select prereleases explicitly. See the [changelog](Update.md) for parental-control limitations.
+> **Version selection:** Stable: **V1.4.3**; the candidate **V1.4.4-rc6** ships on 2026-11-29. The binary installer defaults to the latest stable Release; select prereleases explicitly. See the [changelog](Update.md) for parental-control limitations.
 
 ### Method 1: Release Binary One-Click Install (Primary Recommendation)
 
@@ -107,7 +107,7 @@ The script initializes `/opt/emby-in-one/{config,data,log}`, generates a random 
 
 ### Method 2: Prebuilt Docker Image (No Local Compilation)
 
-**`ghcr.io/arizesky/emby-in-one:v1.4.4-rc6`** ships with the 2026-11-27 Release for **linux/amd64 and linux/arm64**; Docker selects the matching architecture automatically. **The multi-platform digest is recorded from that Release's publish job**; until it appears in this guide, use the verified `v1.4.4-rc4` index digest (see the [Docker guide](DOCKER_EN.md)).
+**`ghcr.io/arizesky/emby-in-one:v1.4.4-rc6`** ships with the 2026-11-29 Release for **linux/amd64 and linux/arm64**; Docker selects the matching architecture automatically. **The multi-platform digest is recorded from that Release's publish job**; until it appears in this guide, use the verified `v1.4.4-rc4` index digest (see the [Docker guide](DOCKER_EN.md)).
 
 Get the current repository's installation tools and explicitly select image mode:
 

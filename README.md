@@ -1,6 +1,6 @@
 # Emby-In-One
 
-> **当前候选版：V1.4.4-rc6（2026-11-27） · 当前稳定版：V1.4.3**
+> **当前候选版：V1.4.4-rc6（2026-11-29） · 当前稳定版：V1.4.3**
 
 [![License: GPL v3](https://img.shields.io/github/license/ArizeSky/Emby-In-One?color=blue)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.23+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
@@ -84,7 +84,7 @@
 | **方式三：Docker 源码构建** | 修改源码或自行构建镜像 | 是 |
 | **方式四：Go 源码运行** | 开发与调试 | 是 |
 
-> **版本选择：**稳定版为 **V1.4.3**；候选版 **V1.4.4-rc6** 于 2026-11-27 发布。二进制安装默认选择最新稳定 Release，候选版需显式指定。年龄分级限制见[更新日志](Update.md)。
+> **版本选择：**稳定版为 **V1.4.3**；候选版 **V1.4.4-rc6** 于 2026-11-29 发布。二进制安装默认选择最新稳定 Release，候选版需显式指定。年龄分级限制见[更新日志](Update.md)。
 
 ### 方式一：Release 二进制一键安装（首推）
 
@@ -107,7 +107,7 @@ sudo bash release-install.sh V1.4.4-rc6
 
 ### 方式二：Docker 预构建镜像（无需本机编译）
 
-**`ghcr.io/arizesky/emby-in-one:v1.4.4-rc6`** 随 2026-11-27 的 Release 一同发布，支持 **linux/amd64、linux/arm64**，Docker 会自动选择对应架构。**镜像多架构摘要以该版本 publish 结果为准**，写入本文档前请使用已核验的 `v1.4.4-rc4` 及其多平台摘要（见 [Docker 文档](DOCKER.md)）。
+**`ghcr.io/arizesky/emby-in-one:v1.4.4-rc6`** 随 2026-11-29 的 Release 一同发布，支持 **linux/amd64、linux/arm64**，Docker 会自动选择对应架构。**镜像多架构摘要以该版本 publish 结果为准**，写入本文档前请使用已核验的 `v1.4.4-rc4` 及其多平台摘要（见 [Docker 文档](DOCKER.md)）。
 
 获取当前仓库中的安装工具，然后明确选择镜像安装模式：
 

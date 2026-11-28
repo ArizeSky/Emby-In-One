@@ -2,7 +2,7 @@
 
 [README](README_EN.md) · [中文](DOCKER.md) · [Maintainer release policy (Chinese)](RELEASING.md)
 
-This guide distinguishes source features, Releases and images. **V1.4.4-rc6 ships on 2026-11-27: its image and multi-platform digest are added here only after that Release's publish job completes. Until the digest is recorded, the most recently verified image is rc4, and the examples below still pin the rc4 digest.** A GitHub Release does not guarantee a matching GHCR image; verify the intended version, platforms and digest before upgrading. Parental controls still require large-library, upstream-rate-limit and client-compatibility testing; see the [changelog](Update.md).
+This guide distinguishes source features, Releases and images. **V1.4.4-rc6 ships on 2026-11-29: its image and multi-platform digest are added here only after that Release's publish job completes. Until the digest is recorded, the most recently verified image is rc4, and the examples below still pin the rc4 digest.** A GitHub Release does not guarantee a matching GHCR image; verify the intended version, platforms and digest before upgrading. Parental controls still require large-library, upstream-rate-limit and client-compatibility testing; see the [changelog](Update.md).
 
 ## Managed installation and current release protection
 

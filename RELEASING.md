@@ -6,7 +6,7 @@
 
 ## V1.4.4-rc6 发布约定
 
-- rc6 的发布日为 2026-11-27；`Update.md`、README 与本文的日期保持一致，发布 tag 必须指向包含这些文档的受审提交。
+- rc6 的发布日为 2026-11-29；`Update.md`、README 与本文的日期保持一致，发布 tag 必须指向包含这些文档的受审提交。
 - rc6 的准确源码提交在打 tag 时确定（tag 解析到的 commit 即发布身份），不要用默认分支的某个提交冒充。
 - 镜像 `ghcr.io/arizesky/emby-in-one:v1.4.4-rc6` 的多架构 digest 在 publish job 完成后记录到本节与 `DOCKER.md`/`DOCKER_EN.md`；在 digest 写入前，文档只引用已核验的 rc4 digest（`sha256:9ec1107f451a226cb0b5f6b46771765b9e7b7637f8a989ac69e79ab0c3e13b0c`）。
 - 发布 tag 为 `V1.4.4-rc6`，程序和镜像版本为 `v1.4.4-rc6`；标记为 Pre-release，稳定 Latest 保持 V1.4.3，Docker 不提升 `latest`。
