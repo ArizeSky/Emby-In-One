@@ -40,6 +40,12 @@ var errBatchQueryNotTranslatable = errors.New("batch query is not translatable f
 // rather than queried without the filter, which would return the whole library.
 var errTaxonomyQueryNotTranslatable = errors.New("taxonomy query is not translatable for this server")
 
+// errTaxonomyFilterIDUnknown marks a catalog request whose taxonomy filter names
+// a virtual ID this proxy has no mapping for. 这不是「该服务器没有这个实体」的
+// complete-empty：没有任何服务器能翻译它，候选集只能是下界，所以结果必须按
+// incomplete 合同标记，不能当成确切的空集。
+var errTaxonomyFilterIDUnknown = errors.New("taxonomy filter id is unknown")
+
 func (a *App) registerMediaRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /Users/{userId}/Items", a.withContext(a.requireAuth(a.handleUserItems)))
 	mux.HandleFunc("GET /Items", a.withContext(a.requireAuth(a.handleItemsCollection)))

@@ -163,7 +163,14 @@ func (a *App) serveCatalogRootListing(w http.ResponseWriter, r *http.Request, li
 		// publishing the online subset (or an empty set) as a complete answer.
 		// A frozen round is unaffected: continuation pages are served from the
 		// stored members with the stored incompleteness flag.
-		if a.catalogUnavailableScopeServers(reqCtx) > 0 {
+		//
+		// 带分类过滤的普通 Items 查询只可能由拥有该分类实体的服务器贡献行：这里
+		// 用映射精确统计「掉线的实体拥有者」，不把无关服务器的离线算成缺行。
+		missingOwner := a.catalogUnavailableScopeServers(reqCtx)
+		if filterOwners := a.taxonomyFilterMissingOwners(reqCtx, query); filterOwners >= 0 {
+			missingOwner = filterOwners
+		}
+		if missingOwner > 0 {
 			incomplete = true
 		}
 		if hidden := a.hiddenLibrariesFor(reqCtx); len(hidden) > 0 {

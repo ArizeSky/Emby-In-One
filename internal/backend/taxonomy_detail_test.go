@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -11,9 +12,9 @@ import (
 
 // taxonomyTestUpstream is a synthetic Emby upstream for the items-by-name
 // routes. It serves login, public system info, the user's views, item lists
-// (with a synthetic person filter), taxonomy entities by name, item metadata by
-// ID and item images. Person lookups are counted so a test can prove that a
-// server outside the request's grant scope is never asked.
+// (with synthetic taxonomy filters and paging), taxonomy entities by name, item
+// metadata by ID and item images. Person lookups are counted so a test can prove
+// that a server outside the request's grant scope is never asked.
 type taxonomyTestUpstream struct {
 	serverName     string
 	upstreamUserID string
@@ -29,7 +30,11 @@ type taxonomyTestUpstream struct {
 	views          []map[string]any
 	libraryItems   map[string][]map[string]any
 	rootItems      []map[string]any
-	recordedItems  []compatItemsRequest
+	// itemsFail makes the item-list endpoint fail after the by-name lookup
+	// succeeded, so a test can prove that "visibility could not be proven" is
+	// not mistaken for "the entity is visible".
+	itemsFail     bool
+	recordedItems []compatItemsRequest
 }
 
 func newTaxonomyTestUpstream(serverName, upstreamUserID string) *taxonomyTestUpstream {
@@ -89,10 +94,17 @@ func (u *taxonomyTestUpstream) itemRequests() []compatItemsRequest {
 	return append([]compatItemsRequest(nil), u.recordedItems...)
 }
 
+func (u *taxonomyTestUpstream) setItemsFailure(fail bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.itemsFail = fail
+}
+
 func (u *taxonomyTestUpstream) handleItems(w http.ResponseWriter, r *http.Request) {
 	query := cloneValues(r.URL.Query())
 	u.mu.Lock()
 	u.recordedItems = append(u.recordedItems, compatItemsRequest{query: cloneValues(query)})
+	fail := u.itemsFail
 	parentID := firstQueryValue(query, "ParentId", "parentId", "parentid")
 	recursive := strings.EqualFold(firstQueryValue(query, "Recursive", "recursive"), "true")
 	var items []map[string]any
@@ -105,42 +117,94 @@ func (u *taxonomyTestUpstream) handleItems(w http.ResponseWriter, r *http.Reques
 		items = append([]map[string]any(nil), u.views...)
 	}
 	u.mu.Unlock()
-	if people := splitQueryList(firstQueryValue(query, "PersonIds", "personIds", "personids")); len(people) > 0 {
+	if fail {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	items = taxonomyTestFilterItems(items, query)
+	rows := taxonomyTestRows(items)
+	total := len(rows)
+	start, limit := taxonomyTestPageWindow(query)
+	window := taxonomyTestWindow(rows, start, limit)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"Items":            toAnySlice(window),
+		"TotalRecordCount": total,
+		"StartIndex":       start,
+	})
+}
+
+// taxonomyTestFilterItems 模拟真实上游对分类过滤条件和分页的处理：fixture 条目
+// 用下划线关系字段记录它属于哪些分类实体，测试据此验证代理是否真的按服务器翻译
+// 并带上了过滤条件，而不是把虚拟 ID 原样打到上游。
+func taxonomyTestFilterItems(items []map[string]any, query url.Values) []map[string]any {
+	for _, key := range taxonomyFilterQueryKeys {
+		wanted := splitQueryList(firstQueryValue(query, key))
+		if len(wanted) == 0 {
+			continue
+		}
+		field := "_" + strings.ToLower(key)
 		kept := make([]map[string]any, 0, len(items))
 		for _, item := range items {
-			if taxonomyItemHasPerson(item, people) {
+			if taxonomyTestRelationsMatch(item[field], wanted) {
 				kept = append(kept, item)
 			}
 		}
 		items = kept
 	}
+	return items
+}
+
+func taxonomyTestRelationsMatch(raw any, wanted []string) bool {
+	owned, _ := raw.([]any)
+	for _, candidate := range owned {
+		value, _ := candidate.(string)
+		if containsString(wanted, value) {
+			return true
+		}
+	}
+	return false
+}
+
+// taxonomyTestRows removes the fixture-only relation fields before answering,
+// exactly like a real server never sends them.
+func taxonomyTestRows(items []map[string]any) []map[string]any {
 	rows := make([]map[string]any, 0, len(items))
 	for _, item := range items {
 		clone := make(map[string]any, len(item))
 		for key, value := range item {
-			if key == "_personIds" {
+			if strings.HasPrefix(key, "_") {
 				continue
 			}
 			clone[key] = value
 		}
 		rows = append(rows, clone)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"Items":            toAnySlice(rows),
-		"TotalRecordCount": len(rows),
-		"StartIndex":       0,
-	})
+	return rows
 }
 
-func taxonomyItemHasPerson(item map[string]any, personIDs []string) bool {
-	owned, _ := item["_personIds"].([]any)
-	for _, raw := range owned {
-		id, _ := raw.(string)
-		if containsString(personIDs, id) {
-			return true
+func taxonomyTestPageWindow(query url.Values) (start, limit int) {
+	if raw := firstQueryValue(query, "StartIndex"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 0 {
+			start = parsed
 		}
 	}
-	return false
+	if raw := firstQueryValue(query, "Limit"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	return start, limit
+}
+
+func taxonomyTestWindow(rows []map[string]any, start, limit int) []map[string]any {
+	if start > len(rows) {
+		start = len(rows)
+	}
+	rows = rows[start:]
+	if limit > 0 && limit < len(rows) {
+		rows = rows[:limit]
+	}
+	return rows
 }
 
 func (u *taxonomyTestUpstream) handlePersonByName(w http.ResponseWriter, r *http.Request) {
@@ -246,9 +310,10 @@ func taxonomyPersonDTO(id, name string, primaryTag string, providers map[string]
 	return dto
 }
 
-// taxonomyWorkItem is one credited item. The synthetic _personIds field is the
+// taxonomyWorkItem is one credited item. The synthetic _personids field is the
 // fixture's person relation: the upstream translates the client's virtual person
 // ID before it reaches this map, so the filter sees a physical person ID here.
+// 字段名与 taxonomyTestFilterItems 的 "_"+小写过滤参数 约定保持一致。
 func taxonomyWorkItem(id, name, personID, rating string, year int) map[string]any {
 	return map[string]any{
 		"Id":             id,
@@ -256,7 +321,7 @@ func taxonomyWorkItem(id, name, personID, rating string, year int) map[string]an
 		"Type":           "Movie",
 		"OfficialRating": rating,
 		"ProductionYear": float64(year),
-		"_personIds":     []any{personID},
+		"_personids":     []any{personID},
 	}
 }
 
@@ -275,9 +340,11 @@ func TestTaxonomyDetailDisambiguatesPeople(t *testing.T) {
 		a := newTaxonomyTestUpstream("a", "user-a")
 		a.addPerson(taxonomyPersonDTO("person-a", "Alice", "tag-a", map[string]any{"Tmdb": "42"}))
 		a.addImage("person-a", "IMG-A")
+		a.rootItems = append(a.rootItems, taxonomyWorkItem("work-a", "Work A", "person-a", "PG", 2020))
 		b := newTaxonomyTestUpstream("b", "user-b")
 		b.addPerson(taxonomyPersonDTO("person-b", "Alice", "tag-b", map[string]any{"Tmdb": "42"}))
 		b.addImage("person-b", "IMG-B")
+		b.rootItems = append(b.rootItems, taxonomyWorkItem("work-b", "Work B", "person-b", "PG", 2020))
 		serverA, serverB := a.start(t), b.start(t)
 		withTempAppConfig(t, compatAppConfig("Compat Server", 15000, serverA.URL, serverB.URL), func(app *App, handler http.Handler) {
 			token := loginTokenAs(t, handler, "admin", "secret")
@@ -330,8 +397,10 @@ func TestTaxonomyDetailDisambiguatesPeople(t *testing.T) {
 	t.Run("same name without identity evidence is ambiguous", func(t *testing.T) {
 		a := newTaxonomyTestUpstream("a", "user-a")
 		a.addPerson(taxonomyPersonDTO("person-a", "Twin", "", map[string]any{"Tmdb": "1"}))
+		a.rootItems = append(a.rootItems, taxonomyWorkItem("twin-a", "Twin A", "person-a", "PG", 2020))
 		b := newTaxonomyTestUpstream("b", "user-b")
 		b.addPerson(taxonomyPersonDTO("person-b", "Twin", "", map[string]any{"Tmdb": "2"}))
+		b.rootItems = append(b.rootItems, taxonomyWorkItem("twin-b", "Twin B", "person-b", "PG", 2020))
 		serverA, serverB := a.start(t), b.start(t)
 		withTempAppConfig(t, compatAppConfig("Compat Server", 15000, serverA.URL, serverB.URL), func(app *App, handler http.Handler) {
 			token := loginTokenAs(t, handler, "admin", "secret")
@@ -349,6 +418,9 @@ func TestTaxonomyDetailDisambiguatesPeople(t *testing.T) {
 		a := newTaxonomyTestUpstream("a", "user-a")
 		a.addPerson(taxonomyPersonDTO("person-cn", "张 三", "", nil))
 		a.addPerson(taxonomyPersonDTO("person-ce", "Céline", "", nil))
+		a.rootItems = append(a.rootItems,
+			taxonomyWorkItem("work-cn", "Work CN", "person-cn", "PG", 2020),
+			taxonomyWorkItem("work-ce", "Work CE", "person-ce", "PG", 2020))
 		a.setPersonCaseFold(true)
 		b := newTaxonomyTestUpstream("b", "user-b")
 		serverA, serverB := a.start(t), b.start(t)
@@ -389,8 +461,10 @@ func TestTaxonomyDetailDisambiguatesPeople(t *testing.T) {
 	t.Run("known virtual id serves a proven alias when the primary copy is offline", func(t *testing.T) {
 		a := newTaxonomyTestUpstream("a", "user-a")
 		a.addPerson(taxonomyPersonDTO("person-a", "Alice", "tag-a", map[string]any{"Tmdb": "42"}))
+		a.rootItems = append(a.rootItems, taxonomyWorkItem("work-a", "Work A", "person-a", "PG", 2020))
 		b := newTaxonomyTestUpstream("b", "user-b")
 		b.addPerson(taxonomyPersonDTO("person-b", "Alice", "tag-b", map[string]any{"Tmdb": "42"}))
+		b.rootItems = append(b.rootItems, taxonomyWorkItem("work-b", "Work B", "person-b", "PG", 2020))
 		serverA, serverB := a.start(t), b.start(t)
 		withTempAppConfig(t, compatAppConfig("Compat Server", 15000, serverA.URL, serverB.URL), func(app *App, handler http.Handler) {
 			token := loginTokenAs(t, handler, "admin", "secret")
@@ -418,6 +492,7 @@ func TestTaxonomyDetailDisambiguatesPeople(t *testing.T) {
 	t.Run("known virtual id resolves physical metadata without a name hint", func(t *testing.T) {
 		a := newTaxonomyTestUpstream("a", "user-a")
 		a.addPerson(taxonomyPersonDTO("person-manual", "Manual Person", "", nil))
+		a.rootItems = append(a.rootItems, taxonomyWorkItem("work-manual", "Work Manual", "person-manual", "PG", 2020))
 		serverA := a.start(t)
 		withTempAppConfig(t, compatAppConfig("Compat Server", 15000, serverA.URL), func(app *App, handler http.Handler) {
 			token := loginTokenAs(t, handler, "admin", "secret")
@@ -436,8 +511,10 @@ func TestTaxonomyDetailDisambiguatesPeople(t *testing.T) {
 	t.Run("a revoked grant drops the invisible candidate", func(t *testing.T) {
 		a := newTaxonomyTestUpstream("a", "user-a")
 		a.addPerson(taxonomyPersonDTO("person-a", "Bob", "", map[string]any{"Tmdb": "7"}))
+		a.rootItems = append(a.rootItems, taxonomyWorkItem("work-a", "Work A", "person-a", "PG", 2020))
 		b := newTaxonomyTestUpstream("b", "user-b")
 		b.addPerson(taxonomyPersonDTO("person-b", "Bob", "", map[string]any{"Tmdb": "8"}))
+		b.rootItems = append(b.rootItems, taxonomyWorkItem("work-b", "Work B", "person-b", "PG", 2020))
 		serverA, serverB := a.start(t), b.start(t)
 		withTempAppConfig(t, compatAppConfig("Compat Server", 15000, serverA.URL, serverB.URL), func(app *App, handler http.Handler) {
 			adminToken := loginTokenAs(t, handler, "admin", "secret")
@@ -471,8 +548,12 @@ func TestTaxonomyDetailDisambiguatesPeople(t *testing.T) {
 		a.addPerson(taxonomyPersonDTO("person-a", "Alice", "tag-a", map[string]any{"Tmdb": "42"}))
 		a.addImage("person-a", "IMG-A")
 		a.addPerson(taxonomyPersonDTO("person-nopic", "NoPic", "", nil))
+		a.rootItems = append(a.rootItems,
+			taxonomyWorkItem("work-a", "Work A", "person-a", "PG", 2020),
+			taxonomyWorkItem("work-nopic", "Work NoPic", "person-nopic", "PG", 2020))
 		b := newTaxonomyTestUpstream("b", "user-b")
 		b.addPerson(taxonomyPersonDTO("person-b", "Alice", "tag-b", map[string]any{"Tmdb": "42"}))
+		b.rootItems = append(b.rootItems, taxonomyWorkItem("work-b", "Work B", "person-b", "PG", 2020))
 		serverA, serverB := a.start(t), b.start(t)
 		withTempAppConfig(t, compatAppConfig("Compat Server", 15000, serverA.URL, serverB.URL), func(app *App, handler http.Handler) {
 			token := loginTokenAs(t, handler, "admin", "secret")
@@ -497,6 +578,7 @@ func TestTaxonomyDetailDisambiguatesPeople(t *testing.T) {
 	t.Run("one unreadable server makes the answer incomplete", func(t *testing.T) {
 		a := newTaxonomyTestUpstream("a", "user-a")
 		a.addPerson(taxonomyPersonDTO("person-a", "Alice", "", map[string]any{"Tmdb": "42"}))
+		a.rootItems = append(a.rootItems, taxonomyWorkItem("work-a", "Work A", "person-a", "PG", 2020))
 		b := newTaxonomyTestUpstream("b", "user-b")
 		b.setPersonFailure(true)
 		serverA, serverB := a.start(t), b.start(t)
@@ -690,16 +772,32 @@ func TestTaxonomyWorksRespectVisibility(t *testing.T) {
 			serverAID := app.Upstream.Clients()[0].ID
 			genreID := app.IDStore.GetOrCreateVirtualID("genre-a", serverAID)
 			personID := app.IDStore.GetOrCreateVirtualID("person-a", serverAID)
-			query := url.Values{"GenreIds": []string{genreID}, "PersonIds": []string{personID}}
+			studioID := app.IDStore.GetOrCreateVirtualID("studio-a", serverAID)
+			artistID := app.IDStore.GetOrCreateVirtualID("artist-a", serverAID)
+			albumArtistID := app.IDStore.GetOrCreateVirtualID("albumartist-a", serverAID)
+			query := url.Values{
+				"GenreIds":         []string{genreID},
+				"PersonIds":        []string{personID},
+				"StudioIds":        []string{studioID},
+				"ArtistIds":        []string{artistID},
+				"AlbumArtistIds":   []string{albumArtistID},
+				"MusicGenreIds":    []string{},
+				"IncludeItemTypes": []string{"Movie"},
+			}
 			translated, ok := app.translateTaxonomyFilterQuery(query, serverAID)
 			if !ok {
 				t.Fatalf("own taxonomy filter was not translatable: %#v", query)
 			}
-			if got := translated.Get("GenreIds"); got != "genre-a" {
-				t.Fatalf("GenreIds = %q, want genre-a", got)
+			for key, want := range map[string]string{
+				"GenreIds": "genre-a", "PersonIds": "person-a", "StudioIds": "studio-a",
+				"ArtistIds": "artist-a", "AlbumArtistIds": "albumartist-a",
+			} {
+				if got := translated.Get(key); got != want {
+					t.Fatalf("%s = %q, want %q", key, got, want)
+				}
 			}
-			if got := translated.Get("PersonIds"); got != "person-a" {
-				t.Fatalf("PersonIds = %q, want person-a", got)
+			if got := translated.Get("IncludeItemTypes"); got != "Movie" {
+				t.Fatalf("non-taxonomy parameter was dropped: %q", got)
 			}
 			// A filter owned by another server must skip this server, never be
 			// sent upstream without the filter.

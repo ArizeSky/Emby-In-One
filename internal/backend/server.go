@@ -92,6 +92,11 @@ type App struct {
 	// (C-5). The zero value is ready to use: no goroutine, bounded memory, and
 	// an expired round is simply gone.
 	catalogBrowse catalogBrowseStore
+	// taxonomyWorksRounds 记录每个已冻结 /Persons/{name}/Credits 轮次对应的实体
+	// 映射（虚拟 ID 与当时证明可见的副本）。续页直接复用该映射，避免每页重复执行
+	// 名称解析和作品级可见性扫描；轮次存储仍独立校验 owner/查询/policy/content
+	// view，因此它只影响性能，不改变可见性判定。零值可用，无后台 goroutine。
+	taxonomyWorksRounds taxonomyWorksRoundTargets
 	// seriesMetadata caches verified parent-series identity facts and conclusive
 	// provider-id copy discoveries for this process (design §3.2). The zero value
 	// is ready to use: it is bounded, owns no goroutine and is safe for

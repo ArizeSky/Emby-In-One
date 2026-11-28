@@ -55,15 +55,19 @@ func (a *App) fetchMergedItemsFromUpstream(ctx context.Context, reqCtx *RequestC
 			}
 			pageQuery = translated.Query
 		}
-		if genre := firstQueryValue(pageQuery, "GenreIds", "genreIds", "genreids"); genre != "" {
-			translated, ok := a.translateTaxonomyIDs(genre, c.ID)
-			if !ok {
-				return nil, errTaxonomyQueryNotTranslatable
-			}
-			setQueryValue(pageQuery, "GenreIds", translated)
-			pageQuery.Del("genreIds")
-			pageQuery.Del("genreids")
+		// 未知虚拟分类 ID 无法翻译到任何服务器，候选集只能算下界：返回错误让
+		// 上层按 incomplete 合同标记，而不是伪装成空的完整列表。
+		if a.taxonomyFilterUnknownID(pageQuery) {
+			return nil, errTaxonomyFilterIDUnknown
 		}
+		// 分类过滤（PersonIds/StudioIds/ArtistIds/GenreIds 等）按服务器翻译成
+		// 该服务器自己的原始 ID；翻译不了说明这台服务器没有这个实体，按既有
+		// complete-empty 合同跳过它，绝不删掉过滤条件去扫整库。
+		translatedQuery, translatable := a.translateTaxonomyFilterQuery(pageQuery, c.ID)
+		if !translatable {
+			return nil, errTaxonomyQueryNotTranslatable
+		}
+		pageQuery = translatedQuery
 		setQueryValue(pageQuery, "StartIndex", strconv.Itoa(startIndex))
 		setQueryValue(pageQuery, "Limit", strconv.Itoa(window))
 		return pageQuery, nil
@@ -155,11 +159,15 @@ func firstQueryValue(values url.Values, keys ...string) string {
 }
 
 // translateTaxonomyIDs rewrites a comma-separated list of virtual taxonomy ids
-// (genres/studios/persons) into the ids the given upstream understands. It
-// reports false when any id is unknown or belongs to another server, so the
+// (genres/studios/persons/artists) into the ids the given upstream understands.
+// It reports false when any id is unknown or belongs to another server, so the
 // caller can return an empty result instead of an unfiltered library.
+//
+// 一个虚拟实体可能由多台服务器的副本证明（primary + OtherInstances），所以翻
+// 译必须走已证明的别名族：只在 primary 所在的服务器上翻译会让跨服合并的实体在
+// 其他副本服务器上被当成不存在，把有作品的服务器错误地标成 complete-empty。
 func (a *App) translateTaxonomyIDs(raw, serverID string) (string, bool) {
-	if strings.TrimSpace(raw) == "" {
+	if strings.TrimSpace(raw) == "" || a.IDStore == nil {
 		return "", false
 	}
 	parts := strings.Split(raw, ",")
@@ -169,11 +177,16 @@ func (a *App) translateTaxonomyIDs(raw, serverID string) (string, bool) {
 		if id == "" {
 			continue
 		}
-		resolved := a.IDStore.ResolveVirtualID(id)
-		if resolved == nil || resolved.ServerID != serverID {
+		// 未知 ID 不能当原始 ID 透传给上游：那会绕开虚拟 ID 合同，还可能命中
+		// 另一台服务器上同名但无关的实体。与既有行为一致，视为不可翻译。
+		if a.IDStore.ResolveVirtualID(id) == nil {
 			return "", false
 		}
-		out = append(out, resolved.OriginalID)
+		translated, ok := translateVirtualIDForServer(id, serverID, a.IDStore)
+		if !ok {
+			return "", false
+		}
+		out = append(out, translated)
 	}
 	if len(out) == 0 {
 		return "", false

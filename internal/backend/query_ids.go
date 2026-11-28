@@ -28,9 +28,13 @@ func hasBatchIDQuery(values url.Values) bool {
 	return false
 }
 
+// isBatchIDQueryKey reports whether key names a closed set of *media* item IDs.
+// PersonIds deliberately does not belong here: it names taxonomy entities, and
+// treating it as a closed media-ID batch marked a person's works complete after
+// one bounded page. PersonIds is translated and scanned as a taxonomy filter.
 func isBatchIDQueryKey(key string) bool {
 	switch strings.ToLower(strings.TrimSpace(key)) {
-	case "ids", "itemids", "personids":
+	case "ids", "itemids":
 		return true
 	default:
 		return false

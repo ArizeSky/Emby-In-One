@@ -37,12 +37,16 @@ import (
 // GET /Items to one item, source or session. The merged listing describes a
 // whole-catalog candidate set and cannot scope these per upstream, so such a
 // request keeps the anchored pass-through contract.
+//
+// 分类过滤（PersonIds/StudioIds/ArtistIds/AlbumArtistIds/MusicGenreIds）不在此
+// 列：它们由共享扫描按服务器翻译后进入有界目录扫描。把它们当作资源锚点会让双服
+// 请求退回历史 400 歧义，或把部分作品当成完整集合。
 var itemsCatalogAnchorKeys = func() map[string]struct{} {
-	keys := make(map[string]struct{}, len(simpleIDFields)+8)
+	keys := make(map[string]struct{}, len(simpleIDFields)+2)
 	for key := range simpleIDFields {
 		keys[strings.ToLower(key)] = struct{}{}
 	}
-	for _, key := range []string{"playsessionid", "sessionid", "studioids", "artistids", "albumartistids"} {
+	for _, key := range []string{"playsessionid", "sessionid"} {
 		keys[key] = struct{}{}
 	}
 	return keys
@@ -57,12 +61,12 @@ func itemsCatalogParentID(query url.Values) string {
 // itemsCatalogAnchor returns the first request parameter that anchors the
 // listing to one upstream identity, or "" when the request is a plain catalog
 // browse. ParentId is classified separately (it may name a virtual container),
-// batch ID keys are the closed-set branch and GenreIds is translated per server
-// by the scanner itself.
+// batch media ID keys are the closed-set branch, and taxonomy filters are
+// translated per server by the scanner itself.
 func itemsCatalogAnchor(query url.Values) string {
 	for key := range query {
 		name := strings.ToLower(strings.TrimSpace(key))
-		if name == "parentid" || isBatchIDQueryKey(name) || name == "genreids" {
+		if name == "parentid" || isBatchIDQueryKey(name) || isTaxonomyFilterQueryKey(name) {
 			continue
 		}
 		if _, anchored := itemsCatalogAnchorKeys[name]; anchored {

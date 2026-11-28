@@ -189,7 +189,18 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 						if translated.Empty {
 							return upstreamItemsResult{ServerID: c.ID, Complete: true}
 						}
-						payload, err := c.RequestJSON(bgCtx, reqCtx, a.Identity, http.MethodGet, "/Items", translated.Query, nil)
+						// 闭合批次里可能同时带分类过滤条件（例如 PersonIds）；它们
+						// 与普通查询一样要按服务器翻译，否则虚拟 ID 会原样发上游。
+						// 未知虚拟 ID 无法翻译：候选集只能是下界，不能让批次路径把
+						// 它当成完整集合。
+						if a.taxonomyFilterUnknownID(translated.Query) {
+							return upstreamItemsResult{Err: errTaxonomyFilterIDUnknown}
+						}
+						serverQuery, translatable := a.translateTaxonomyFilterQuery(translated.Query, c.ID)
+						if !translatable {
+							return upstreamItemsResult{ServerID: c.ID, Complete: true}
+						}
+						payload, err := c.RequestJSON(bgCtx, reqCtx, a.Identity, http.MethodGet, "/Items", serverQuery, nil)
 						if err != nil {
 							return upstreamItemsResult{Err: err}
 						}

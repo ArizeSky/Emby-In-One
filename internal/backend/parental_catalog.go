@@ -65,14 +65,9 @@ func (a *App) buildUserContainerBrowse(w http.ResponseWriter, r *http.Request, p
 		}
 		query := cloneValues(requested)
 		setQueryValue(query, "ParentId", resolved.OriginalID)
-		genre := firstQueryValue(query, "GenreIds")
-		if genre != "" {
-			translated, ok := a.translateTaxonomyIDs(genre, resolved.ServerID)
-			if !ok {
-				return nil, false, true
-			}
-			setQueryValue(query, "GenreIds", translated)
-		}
+		// 分类过滤保持虚拟 ID：共享扫描会按每台服务器翻译一次。这里若先翻译，
+		// 后续 localFilterServerQuery 会把原始 ID 当成未知虚拟 ID（并且隐藏库
+		// 场景还会再翻译一次），导致容器被误判为没有候选。
 		filter, localFilter := a.prepareLocalUserFilter(w, r, query)
 		if !localFilter {
 			ensureCatalogSortFields(query)

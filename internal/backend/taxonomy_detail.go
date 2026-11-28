@@ -19,6 +19,11 @@ import (
 // that lookup. Every route declares its contract explicitly (entity type,
 // upstream by-name path, stable provider ids, image types, works filter) instead
 // of treating every name as the same kind of key.
+//
+// 名称与虚拟 ID 都只证明「身份」，不证明「当前可见」：上游共享账号能读到隐藏库
+// 与受限级作品里的分类实体。因此每个候选还要由该实体在同类作品过滤条件下的
+// 可见作品来证明（taxonomy_visibility.go），证明不了的候选不进入歧义、详情和
+// 图片结果。
 const (
 	// maxTaxonomyDetailNameRunes/maxTaxonomyDetailNameBytes bound the client
 	// input before it can reach an upstream. A name is decoded exactly once, so
@@ -45,6 +50,8 @@ type taxonomyDetailKind struct {
 	// imageTypes are the image types this entity may advertise.
 	imageTypes []string
 	// worksFilter is the Items filter parameter that lists this entity's works.
+	// 它同时是条目级可见性证明的过滤条件：没有已确认过滤条件的类型（音乐类型）
+	// 无法由作品证明，按不可证明丢弃，不猜一个未确认的参数去扫上游。
 	worksFilter string
 }
 
@@ -342,6 +349,21 @@ func (a *App) resolveTaxonomyDetailByName(w http.ResponseWriter, r *http.Request
 		writeTaxonomyDetailIncomplete(w, "upstream-unavailable")
 		return nil, false
 	}
+	// 服务器授权只说明这个账号能读那台服务器；候选实体还必须由「已授权且当前
+	// 可见」的作品证明。只在隐藏库或受限作品里出现的实体在这里被丢弃，因此它
+	// 既不会出现在详情/图片里，也不会制造同名歧义。证明不了的候选让整体按既有
+	// incomplete 合同回答，不能把「无法确认」当成可见或不存在。
+	proven, unconfirmed := a.proveTaxonomyCandidatesVisible(r, kind, candidates)
+	if unconfirmed {
+		// 无法证明的候选也可能是另一个可见的同名实体，唯一性同样无法定论。
+		writeTaxonomyDetailIncomplete(w, "visibility-unconfirmed")
+		return nil, false
+	}
+	if len(proven) == 0 {
+		writeTaxonomyDetailNotFound(w)
+		return nil, false
+	}
+	candidates = proven
 	groups := a.groupTaxonomyDetailCandidates(kind, candidates)
 	if len(groups) > 1 {
 		writeTaxonomyDetailAmbiguous(w)
@@ -698,6 +720,16 @@ func (a *App) resolveTaxonomyDetailByVirtualID(w http.ResponseWriter, r *http.Re
 		return nil, false
 	}
 	instances := a.IDStore.PhysicalInstances(virtualID)
+	// 虚拟 ID 只证明身份，不证明可见性：隐藏库或家长策略可能在首次解析之后变化，
+	// 所以这里要用当前可见作品重新证明至少一个授权副本，再读取元数据。
+	if visible, unconfirmed := a.taxonomyDetailEntityProvable(r, kind, resolved, instances); !visible {
+		if unconfirmed {
+			writeTaxonomyDetailIncomplete(w, "visibility-unconfirmed")
+		} else {
+			writeTaxonomyDetailNotFound(w)
+		}
+		return nil, false
+	}
 	if hint, ok := taxonomyDetailLookupNameHint(virtualID); ok && hint.route == kind.route {
 		if entity, outcome := a.resolveTaxonomyDetailFromKnownName(w, r, kind, virtualID, hint.name, instances); outcome != taxonomyDetailMiss {
 			if outcome == taxonomyDetailFound {

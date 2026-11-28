@@ -77,6 +77,11 @@ func (a *App) fetchLocalFilterCandidates(r *http.Request, query url.Values, path
 	// value and every other directory predicate exactly as the client sent it.
 	f.stripFrom(base)
 	ensureSortFields(base)
+	// 未知虚拟分类 ID 没有可翻译的目标服务器：本地候选集因此只是下界，不能
+	// 被当成完整结果发布。
+	if a.taxonomyFilterUnknownID(base) {
+		return nil, true
+	}
 	if predicates := localFilterClientIDPredicates(base); len(predicates) > 0 {
 		targets = a.intersectLocalFilterTargets(targets, predicates)
 	}
@@ -312,10 +317,10 @@ func localFilterClientIDPredicates(values url.Values) []map[string]struct{} {
 
 // localFilterServerQuery prepares the parts of the query that are identical for
 // every ID batch on one upstream: the per-server UserId, the translated
-// ParentId and taxonomy IDs, the preserved passthrough filters, Fields and
-// PersonIds. It reports false when a taxonomy ID belongs to another server, in
-// which case this server owns none of the requested candidates and must not be
-// queried without the filter.
+// ParentId and the taxonomy IDs (PersonIds/GenreIds/StudioIds/...), plus the
+// preserved passthrough filters and Fields. It reports false when a taxonomy ID
+// belongs to another server, in which case this server owns none of the
+// requested candidates and must not be queried without the filter.
 func (a *App) localFilterServerQuery(base url.Values, client *UpstreamClient) (url.Values, bool) {
 	query := cloneValues(base)
 	prepareUpstreamCatalogRandom(query)
@@ -331,39 +336,16 @@ func (a *App) localFilterServerQuery(base url.Values, client *UpstreamClient) (u
 			query.Del("parentid")
 		}
 	}
-	if genre := firstQueryValue(query, "GenreIds", "genreIds", "genreids"); genre != "" {
-		translated, ok := a.translateTaxonomyIDs(genre, client.ID)
-		if !ok {
-			return nil, false
-		}
-		setQueryValue(query, "GenreIds", translated)
-		query.Del("genreIds")
-		query.Del("genreids")
+	// 分类过滤与普通目录查询共用同一个每服翻译入口：PersonIds 是分类实体，
+	// 不是媒体 ID 批次，不能再按 batch 语义翻译。
+	translated, ok := a.translateTaxonomyFilterQuery(query, client.ID)
+	if !ok {
+		return nil, false
 	}
-	// PersonIds is an independent predicate, but its virtual IDs still need
-	// per-server translation before the physical media Ids are added.
-	people := url.Values{}
-	for key, values := range query {
-		if strings.EqualFold(key, "PersonIds") {
-			people[key] = append([]string(nil), values...)
-		}
-	}
-	if len(people) > 0 {
-		translated := translateBatchIDQueryForServer(people, client.ID, a.IDStore)
-		if translated.Err != nil || translated.Empty {
-			return nil, false
-		}
-		for key := range people {
-			query.Del(key)
-		}
-		for key, values := range translated.Query {
-			query[key] = values
-		}
-	}
-	// Replace the client's batch predicate with the intersected local batch. The
-	// PersonIds predicate names people, not media items, and stays verbatim.
+	query = translated
+	// Replace the client's batch predicate with the intersected local batch.
 	for key := range query {
-		if isBatchIDQueryKey(key) && !strings.EqualFold(key, "PersonIds") {
+		if isBatchIDQueryKey(key) {
 			delete(query, key)
 		}
 	}
