@@ -737,3 +737,312 @@ func TestUpstreamLoginRetryBackoffPolicyBounds(t *testing.T) {
 		t.Fatalf("retry-after floor = %s, want 1s", got)
 	}
 }
+
+// D. 退避状态容量边界的确定性测试。合成时钟 + 本进程假上游，不依赖真实等待。
+// 修复前：表满时新键先参与裁剪（空时间戳被当作最久未用淘汰），随后的 settle 找
+// 不到已接纳状态，新键首个 403 不落窗口。
+
+// loginRetryCapacityFillerKey 生成容量填充键，下标越小越久未用。
+func loginRetryCapacityFillerKey(index int) string {
+	return fmt.Sprintf("capacity-filler-%03d", index)
+}
+
+// seedLoginRetryCapacityFill 直接填满 registry，模拟长期运行后状态表已达上限。
+// 所有条目都不在途，lastUsedAt 都在 TTL 内，因此只有容量规则能腾出位置；
+// lastUsedAt 与 useSeq 都随下标递增，最久未用的是 capacity-filler-000。
+func seedLoginRetryCapacityFill(registry *upstreamLoginRetryRegistry, now time.Time, count int) {
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	for i := 0; i < count; i++ {
+		key := loginRetryCapacityFillerKey(i)
+		registry.useSeq++
+		// Filler 0 is the oldest entry (and the expected prune victim): every
+		// higher index is one step more recently used.
+		registry.states[key] = &upstreamLoginRetryState{
+			key:        key,
+			lastUsedAt: now.Add(-time.Duration(count-i) * 10 * time.Second),
+			useSeq:     registry.useSeq,
+		}
+	}
+}
+
+func loginRetryRegistryLen(registry *upstreamLoginRetryRegistry) int {
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	return len(registry.states)
+}
+
+func loginRetryRegistryHasKey(registry *upstreamLoginRetryRegistry, key string) bool {
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	return registry.states[key] != nil
+}
+
+// TestUpstreamLoginRetryRegistryAtCapacity 复现并锁定 D 审查的容量边界：状态表
+// 已有 256 个未过期且不在途的键时，新键的首个 403 仍必须写入 failures=1 和
+// nextAt=now+AuthBase 的窗口。
+func TestUpstreamLoginRetryRegistryAtCapacity(t *testing.T) {
+	upstream := newLoginRetryTestUpstream(t, http.StatusForbidden)
+	clock := newLoginRetryClock(time.Date(2031, 2, 3, 4, 5, 6, 0, time.UTC))
+	client := loginRetryCustomUpstream(t, upstream, clock)
+	registry := client.loginRetryStore()
+	seedLoginRetryCapacityFill(registry, clock.Now(), upstreamLoginRetryStateLimit)
+	if got := loginRetryRegistryLen(registry); got != upstreamLoginRetryStateLimit {
+		t.Fatalf("seeded registry length = %d, want %d", got, upstreamLoginRetryStateLimit)
+	}
+
+	if !client.loginAutomatic(context.Background(), nil, nil) {
+		t.Fatal("first attempt for a new key was not admitted at capacity")
+	}
+	if got := upstream.hits.Load(); got != 1 {
+		t.Fatalf("upstream hits = %d, want 1", got)
+	}
+	status := client.loginRetryStatus(nil)
+	if status.Failures != 1 || status.Failure != "auth" {
+		t.Fatalf("status = %#v, want the first 403 recorded as one auth failure", status)
+	}
+	if want := clock.Now().Add(defaultUpstreamLoginRetryPolicy.AuthBase); !status.NextAt.Equal(want) {
+		t.Fatalf("nextAt = %s, want %s (first 403 must open the window)", status.NextAt, want)
+	}
+
+	// 表满时只淘汰最久未用的旧键；新键保留，表仍然有界。
+	if got := loginRetryRegistryLen(registry); got != upstreamLoginRetryStateLimit {
+		t.Fatalf("registry length after capacity admission = %d, want %d", got, upstreamLoginRetryStateLimit)
+	}
+	if loginRetryRegistryHasKey(registry, loginRetryCapacityFillerKey(0)) {
+		t.Fatal("least recently used filler key survived capacity pruning")
+	}
+	newKey := client.upstreamLoginRetryKey(client.resolveIdentitySnapshot(nil, nil, nil))
+	if !loginRetryRegistryHasKey(registry, newKey) {
+		t.Fatalf("new key %q was evicted by capacity pruning", newKey)
+	}
+	// 窗口内自动尝试被拦截，证明首个拒绝确实写进了窗口。
+	if client.loginAutomatic(context.Background(), nil, nil) {
+		t.Fatal("automatic retry inside the recorded window was admitted")
+	}
+	if got := upstream.hits.Load(); got != 1 {
+		t.Fatalf("windowed retry produced %d upstream hits, want 1", got)
+	}
+}
+
+// TestUpstreamLoginRetryRegistryAtCapacityProtectsInFlightAndWindow 验证容量裁剪
+// 不淘汰在途键和未到期窗口键：在途键的迟到结果仍能结算，窗口键的 nextAt 不变。
+func TestUpstreamLoginRetryRegistryAtCapacityProtectsInFlightAndWindow(t *testing.T) {
+	clock := newLoginRetryClock(time.Date(2031, 3, 4, 5, 6, 7, 0, time.UTC))
+	registry := newUpstreamLoginRetryRegistry()
+	registry.setNow(clock.Now)
+	now := clock.Now()
+
+	// 未到期窗口键：接纳后结算一次 403。
+	windowedKey := "capacity-windowed"
+	windowedTicket, admitted := registry.admit(windowedKey, upstreamLoginAttemptAutomatic)
+	if !admitted {
+		t.Fatal("windowed key was not admitted")
+	}
+	windowedTicket.settle(classifyUpstreamLoginStatus(http.StatusForbidden, nil))
+	wantWindowedNext := now.Add(defaultUpstreamLoginRetryPolicy.AuthBase)
+	if status := registry.status(windowedKey); status.Failures != 1 || !status.NextAt.Equal(wantWindowedNext) {
+		t.Fatalf("windowed key status = %#v, want one auth failure at %s", status, wantWindowedNext)
+	}
+
+	// 补满其余普通条目，再留一个在途旧键，让表恰好达到上限。
+	seedLoginRetryCapacityFill(registry, now, upstreamLoginRetryStateLimit-2)
+	inflightKey := "capacity-inflight"
+	inflightTicket, admitted := registry.admit(inflightKey, upstreamLoginAttemptManual)
+	if !admitted {
+		t.Fatal("in-flight key was not admitted")
+	}
+	if got := loginRetryRegistryLen(registry); got != upstreamLoginRetryStateLimit {
+		t.Fatalf("registry length before newcomer = %d, want %d", got, upstreamLoginRetryStateLimit)
+	}
+
+	// 表满时接纳新键：只能淘汰最久未用的普通键。
+	newcomerKey := "capacity-newcomer"
+	newcomerTicket, admitted := registry.admit(newcomerKey, upstreamLoginAttemptAutomatic)
+	if !admitted {
+		t.Fatal("newcomer key was not admitted at capacity")
+	}
+	if got := loginRetryRegistryLen(registry); got != upstreamLoginRetryStateLimit {
+		t.Fatalf("registry length after newcomer = %d, want %d", got, upstreamLoginRetryStateLimit)
+	}
+	for _, key := range []string{windowedKey, inflightKey, newcomerKey} {
+		if !loginRetryRegistryHasKey(registry, key) {
+			t.Fatalf("capacity pruning evicted protected key %q", key)
+		}
+	}
+	if loginRetryRegistryHasKey(registry, loginRetryCapacityFillerKey(0)) {
+		t.Fatal("least recently used filler survived capacity pruning")
+	}
+	if status := registry.status(windowedKey); status.Failures != 1 || !status.NextAt.Equal(wantWindowedNext) {
+		t.Fatalf("windowed key changed under capacity pruning: %#v", status)
+	}
+
+	// 在途旧键的结果仍能结算并写入窗口，不因裁剪丢失。
+	settled := inflightTicket.settle(classifyUpstreamLoginStatus(http.StatusForbidden, nil))
+	if settled.Failures != 1 || settled.Failure != "auth" {
+		t.Fatalf("in-flight ticket settlement = %#v, want one auth failure", settled)
+	}
+	if !loginRetryRegistryHasKey(registry, inflightKey) {
+		t.Fatal("in-flight key missing from the registry after settlement")
+	}
+	if status := newcomerTicket.settle(classifyUpstreamLoginStatus(http.StatusForbidden, nil)); status.Failures != 1 {
+		t.Fatalf("newcomer settlement = %#v, want one auth failure", status)
+	}
+}
+
+// TestUpstreamLoginRetryRegistryAtCapacityManualRetryAndExpiry 覆盖表满接纳后的
+// 边界行为：手动重连在窗口内仍立即尝试；窗口到期后自动路径重试一次并重新进入
+// 退避；成功登录把窗口清零。
+func TestUpstreamLoginRetryRegistryAtCapacityManualRetryAndExpiry(t *testing.T) {
+	upstream := newLoginRetryTestUpstream(t, http.StatusForbidden)
+	clock := newLoginRetryClock(time.Date(2031, 4, 5, 6, 7, 8, 0, time.UTC))
+	client := loginRetryCustomUpstream(t, upstream, clock)
+	registry := client.loginRetryStore()
+	seedLoginRetryCapacityFill(registry, clock.Now(), upstreamLoginRetryStateLimit)
+
+	if !client.loginAutomatic(context.Background(), nil, nil) {
+		t.Fatal("first attempt at capacity was not admitted")
+	}
+	if got := upstream.hits.Load(); got != 1 {
+		t.Fatalf("first attempt hits = %d, want 1", got)
+	}
+	// 窗口内自动尝试被跳过。
+	if client.loginAutomatic(context.Background(), nil, nil) || upstream.hits.Load() != 1 {
+		t.Fatalf("automatic retry inside the window was not skipped (hits=%d)", upstream.hits.Load())
+	}
+
+	// 手动重连在窗口内仍立即真实尝试一次，失败次数累加、窗口按 2 分钟重设。
+	if !client.loginManual(context.Background(), nil, nil) {
+		t.Fatal("manual reconnect inside the window was not admitted")
+	}
+	if got := upstream.hits.Load(); got != 2 {
+		t.Fatalf("manual retry hits = %d, want 2", got)
+	}
+	status := client.loginRetryStatus(nil)
+	if status.Failures != 2 {
+		t.Fatalf("failures after manual retry = %d, want 2", status.Failures)
+	}
+	if want := clock.Now().Add(2 * defaultUpstreamLoginRetryPolicy.AuthBase); !status.NextAt.Equal(want) {
+		t.Fatalf("nextAt after manual retry = %s, want %s", status.NextAt, want)
+	}
+
+	// 窗口到期后自动路径恰好重试一次，并重新进入退避。
+	clock.Advance(2 * defaultUpstreamLoginRetryPolicy.AuthBase)
+	if !client.loginAutomatic(context.Background(), nil, nil) {
+		t.Fatal("automatic retry after the window expired was not admitted")
+	}
+	if got := upstream.hits.Load(); got != 3 {
+		t.Fatalf("post-window retry hits = %d, want 3", got)
+	}
+	status = client.loginRetryStatus(nil)
+	if status.Failures != 3 {
+		t.Fatalf("failures after expired-window retry = %d, want 3", status.Failures)
+	}
+	if want := clock.Now().Add(4 * defaultUpstreamLoginRetryPolicy.AuthBase); !status.NextAt.Equal(want) {
+		t.Fatalf("nextAt after expired-window retry = %s, want %s", status.NextAt, want)
+	}
+	if client.loginAutomatic(context.Background(), nil, nil) || upstream.hits.Load() != 3 {
+		t.Fatalf("retry immediately after the new window was not skipped (hits=%d)", upstream.hits.Load())
+	}
+
+	// 上游恢复：下一次到期后的真实尝试成功，状态清零且不再有窗口。
+	upstream.status.Store(http.StatusOK)
+	clock.Advance(4 * defaultUpstreamLoginRetryPolicy.AuthBase)
+	if !client.loginAutomatic(context.Background(), nil, nil) {
+		t.Fatal("automatic retry after the second window expired was not admitted")
+	}
+	if got := upstream.hits.Load(); got != 4 {
+		t.Fatalf("successful retry hits = %d, want 4", got)
+	}
+	status = client.loginRetryStatus(nil)
+	if status.Failures != 0 || !status.NextAt.IsZero() {
+		t.Fatalf("success did not reset the retry window: %#v", status)
+	}
+	if !client.loginAutomatic(context.Background(), nil, nil) {
+		t.Fatal("automatic attempt was still blocked after a successful reset")
+	}
+	if got := upstream.hits.Load(); got != 5 {
+		t.Fatalf("post-reset hits = %d, want 5", got)
+	}
+}
+
+// TestUpstreamLoginRetryConcurrentSameKeyOnlyOneAttempt 验证同键 3 次并发只产生
+// 一次真实上游登录：admission 在等待 loginMu 之前就在途去重，其余调用立即返回。
+func TestUpstreamLoginRetryConcurrentSameKeyOnlyOneAttempt(t *testing.T) {
+	upstream := newLoginRetryTestUpstream(t, http.StatusForbidden)
+	upstream.block = make(chan struct{})
+	clock := newLoginRetryClock(time.Date(2031, 5, 6, 7, 8, 9, 0, time.UTC))
+	client := loginRetryCustomUpstream(t, upstream, clock)
+	registry := client.loginRetryStore()
+	// 容量已满时并发接纳：在途新键不能被裁剪淘汰。
+	seedLoginRetryCapacityFill(registry, clock.Now(), upstreamLoginRetryStateLimit)
+
+	results := make(chan bool, 3)
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results <- client.loginAutomatic(context.Background(), nil, nil)
+		}()
+	}
+	// 先收到两个 false，说明同键已有一次真实尝试在途（否则窗口为空不会拒绝）。
+	for i := 0; i < 2; i++ {
+		select {
+		case admitted := <-results:
+			if admitted {
+				t.Fatal("concurrent same-key attempt was admitted while another was in flight")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("concurrent attempts did not finish admission")
+		}
+	}
+	close(upstream.block)
+	wg.Wait()
+	if admitted := <-results; !admitted {
+		t.Fatal("no concurrent same-key attempt was admitted")
+	}
+	if got := upstream.hits.Load(); got != 1 {
+		t.Fatalf("same-key concurrent attempts produced %d real logins, want 1", got)
+	}
+	// 在途期间表满进行裁剪，结算仍落在同一个键上。
+	status := client.loginRetryStatus(nil)
+	if status.Failures != 1 || status.Failure != "auth" {
+		t.Fatalf("status after concurrent attempts = %#v, want one auth failure", status)
+	}
+	if want := clock.Now().Add(defaultUpstreamLoginRetryPolicy.AuthBase); !status.NextAt.Equal(want) {
+		t.Fatalf("nextAt = %s, want %s", status.NextAt, want)
+	}
+}
+
+// TestUpstreamLoginRetrySettleRebuildsEvictedState 验证 ticket 的状态即使从表里
+// 消失（异常裁剪/重建），settle 也会安全重建并把本次拒绝写入窗口，而不是静默
+// 返回空状态。
+func TestUpstreamLoginRetrySettleRebuildsEvictedState(t *testing.T) {
+	clock := newLoginRetryClock(time.Date(2031, 6, 7, 8, 9, 10, 0, time.UTC))
+	registry := newUpstreamLoginRetryRegistry()
+	registry.setNow(clock.Now)
+
+	const key = "lost-in-flight-key"
+	ticket, admitted := registry.admit(key, upstreamLoginAttemptAutomatic)
+	if !admitted {
+		t.Fatal("attempt was not admitted")
+	}
+	registry.mu.Lock()
+	delete(registry.states, key)
+	registry.mu.Unlock()
+
+	status := ticket.settle(classifyUpstreamLoginStatus(http.StatusForbidden, nil))
+	if status.Failures != 1 || status.Failure != "auth" {
+		t.Fatalf("rebuilt settlement = %#v, want the first rejection recorded", status)
+	}
+	if want := clock.Now().Add(defaultUpstreamLoginRetryPolicy.AuthBase); !status.NextAt.Equal(want) {
+		t.Fatalf("rebuilt nextAt = %s, want %s", status.NextAt, want)
+	}
+	if !loginRetryRegistryHasKey(registry, key) {
+		t.Fatal("settle did not rebuild the evicted state")
+	}
+	if status := registry.status(key); status.Failures != 1 {
+		t.Fatalf("rebuilt registry status = %#v, want one failure", status)
+	}
+}

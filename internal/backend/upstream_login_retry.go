@@ -208,7 +208,7 @@ const (
 )
 
 // upstreamLoginRetryState 是一个退避键的内存状态。attempts 只用于诊断（区分第几
-// 次真实尝试），不参与键和窗口计算。
+// 次真实尝试），不参与键和窗口计算；lastAttemptAt/lastFailureAt 同样只用于诊断。
 type upstreamLoginRetryState struct {
 	key           string
 	inFlight      bool
@@ -218,6 +218,10 @@ type upstreamLoginRetryState struct {
 	lastAttemptAt time.Time
 	lastFailureAt time.Time
 	nextAt        time.Time
+	// lastUsedAt/useSeq 是容量裁剪的「最近使用」依据：接纳和结算都会刷新。useSeq
+	// 是单调使用序号，合成时钟下多个键时间戳完全相同时也给 LRU 一个确定的次序。
+	lastUsedAt time.Time
+	useSeq     uint64
 }
 
 type upstreamLoginRetryStatus struct {
@@ -254,6 +258,8 @@ type upstreamLoginRetryRegistry struct {
 	now    func() time.Time
 	policy upstreamLoginRetryPolicy
 	states map[string]*upstreamLoginRetryState
+	// useSeq 单调递增，记录状态的最近使用次序；裁剪淘汰时比时间戳更稳定。
+	useSeq uint64
 }
 
 func newUpstreamLoginRetryRegistry() *upstreamLoginRetryRegistry {
@@ -298,30 +304,55 @@ type upstreamLoginRetryTicket struct {
 
 // admit 做一次非阻塞准入：同键在途或在退避窗口内的自动尝试直接返回 false。
 // 它绝不等待 loginMu，因此排队中的登录不会把请求方拖住。
+//
+// 接纳顺序必须是「先入表并标记在途（写入 lastUsedAt/useSeq），再做容量裁剪」。
+// 否则表满时新键还带着空时间戳就参与裁剪，会被当作最久未用而淘汰；随后的 settle
+// 找不到已接纳的状态，新键的首个拒绝不落窗口（D 审查的容量边界缺陷）。
 func (r *upstreamLoginRetryRegistry) admit(key string, mode upstreamLoginAttemptMode) (*upstreamLoginRetryTicket, bool) {
 	now := r.currentTime()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	state := r.states[key]
+	inserted := false
 	if state == nil {
 		state = &upstreamLoginRetryState{key: key}
 		r.states[key] = state
-		r.pruneLocked(now)
+		inserted = true
 	}
 	if state.inFlight {
 		return nil, false
 	}
-	if mode == upstreamLoginAttemptAutomatic && state.failures > 0 && now.Before(state.nextAt) {
+	if mode == upstreamLoginAttemptAutomatic && state.backoffWindowActive(now) {
 		return nil, false
 	}
 	state.inFlight = true
 	state.attempts++
+	r.touchLocked(state, now)
+	if inserted {
+		// 先接纳再裁剪；pruneLocked 会跳过本次接纳键、所有在途键和未到期窗口键。
+		r.pruneLocked(now, key)
+	}
 	return &upstreamLoginRetryTicket{registry: r, key: key, state: state}, true
 }
 
+// touchLocked 记录一次使用：刷新 LRU 时间和单调序号。裁剪以序号为主序，时间戳
+// 只用于 TTL 判断，因此同一合成时刻的多次接纳也能得到确定的淘汰顺序。
+func (r *upstreamLoginRetryRegistry) touchLocked(state *upstreamLoginRetryState, now time.Time) {
+	r.useSeq++
+	state.useSeq = r.useSeq
+	state.lastUsedAt = now
+}
+
+// backoffWindowActive 报告该状态是否还有未到期的退避窗口。窗口内的键是正在生效
+// 的退避契约，容量裁剪淘汰它会让自动登录立刻重试。
+func (s *upstreamLoginRetryState) backoffWindowActive(now time.Time) bool {
+	return !s.nextAt.IsZero() && now.Before(s.nextAt)
+}
+
 // settle 提交一次真实尝试的结果。成功清零；无身份/取消保持既有窗口；其他失败
-// 累加次数并按策略设置 nextAt。状态若已被裁剪或替换（旧 client 的迟到结果），
-// 这里什么都不写。
+// 累加次数并按策略设置 nextAt。状态若已被替换（旧 client 的迟到结果），这里不写；
+// 若本次 ticket 的状态已从表里消失，则按 ticket 安全重建后照常结算：本次拒绝的
+// 结果不能因为容量裁剪而丢失。
 func (t *upstreamLoginRetryTicket) settle(outcome upstreamLoginOutcome) upstreamLoginRetryStatus {
 	if t == nil || t.registry == nil {
 		return upstreamLoginRetryStatus{}
@@ -331,11 +362,24 @@ func (t *upstreamLoginRetryTicket) settle(outcome upstreamLoginOutcome) upstream
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
 	current := registry.states[t.key]
-	if current == nil || current != t.state {
+	rebuilt := false
+	if current == nil {
+		if t.state == nil {
+			return upstreamLoginRetryStatus{}
+		}
+		// 正常情况下裁剪不会淘汰在途键；这里仍重建 ticket 的状态，保证首个拒绝
+		// 一定写入窗口，而不是静默丢失。
+		current = t.state
+		registry.states[t.key] = current
+		rebuilt = true
+	} else if current != t.state {
+		// 同键状态已被替换：旧 ticket 的迟到结果只能结算它自己的旧状态，不能让
+		// 新键继承窗口，也不能凭旧 ticket 重建已不属于它的键。
 		return upstreamLoginRetryStatus{}
 	}
 	current.inFlight = false
 	current.lastAttemptAt = now
+	registry.touchLocked(current, now)
 	switch outcome.Kind {
 	case upstreamLoginOutcomeSuccess:
 		current.failures = 0
@@ -348,6 +392,10 @@ func (t *upstreamLoginRetryTicket) settle(outcome upstreamLoginOutcome) upstream
 		current.lastKind = outcome.Kind
 		current.lastFailureAt = now
 		current.nextAt = now.Add(registry.policy.delay(outcome, current.failures, now))
+	}
+	if rebuilt {
+		// 重建可能让表暂时超限；结算后立刻恢复容量约束，本次结算键受保护。
+		registry.pruneLocked(now, t.key)
 	}
 	return current.status()
 }
@@ -362,35 +410,50 @@ func (r *upstreamLoginRetryRegistry) status(key string) upstreamLoginRetryStatus
 }
 
 // pruneLocked 限制状态数量：配置和身份版本的变化会不断产生新键，旧键在长时间
-// 没有尝试后可以安全丢弃。在途状态不能被裁剪，否则迟到结果会落空。
-func (r *upstreamLoginRetryRegistry) pruneLocked(now time.Time) {
+// 没有尝试后可以安全丢弃。裁剪分两步：
+//
+//  1. TTL：既不在途、也没有未到期窗口、且超过 TTL 未使用的状态可以丢弃。
+//  2. 容量：超出上限时淘汰最久未用（lastUsedAt 最早、useSeq 最小）且非在途、
+//     窗口已过的键。
+//
+// protectedKey 是本次接纳键，永不淘汰，避免出现「先插入再裁剪把新键自己删掉」
+// 的旧缺陷。在途键和未到期窗口键同样受保护：它们分别还有待结算的真实结果和正在
+// 生效的退避契约，淘汰会让结果落空或自动登录立刻重试。若表满且全部键都受保护，
+// 允许暂时超出上限；等这些键结算/窗口到期后，下一次接纳会重新裁剪回上限。
+func (r *upstreamLoginRetryRegistry) pruneLocked(now time.Time, protectedKey string) {
 	for key, state := range r.states {
+		if key == protectedKey {
+			continue
+		}
 		if state == nil {
 			delete(r.states, key)
 			continue
 		}
-		if state.inFlight || state.lastAttemptAt.IsZero() {
+		if state.inFlight || state.backoffWindowActive(now) {
 			continue
 		}
-		if now.Sub(state.lastAttemptAt) > upstreamLoginRetryStateTTL {
+		if now.Sub(state.lastUsedAt) > upstreamLoginRetryStateTTL {
 			delete(r.states, key)
 		}
 	}
-	if len(r.states) <= upstreamLoginRetryStateLimit {
-		return
-	}
-	var oldestKey string
-	var oldest time.Time
-	for key, state := range r.states {
-		if state == nil || state.inFlight {
-			continue
+	for len(r.states) > upstreamLoginRetryStateLimit {
+		var victimKey string
+		var victimUsedAt time.Time
+		var victimSeq uint64
+		for key, state := range r.states {
+			if key == protectedKey || state == nil || state.inFlight || state.backoffWindowActive(now) {
+				continue
+			}
+			if victimKey == "" || state.lastUsedAt.Before(victimUsedAt) ||
+				(state.lastUsedAt.Equal(victimUsedAt) && state.useSeq < victimSeq) {
+				victimKey, victimUsedAt, victimSeq = key, state.lastUsedAt, state.useSeq
+			}
 		}
-		if oldestKey == "" || state.lastAttemptAt.Before(oldest) {
-			oldestKey, oldest = key, state.lastAttemptAt
+		if victimKey == "" {
+			// 表里全是受保护键：宁可暂时超限，也不能丢掉在途结算或退避窗口。
+			return
 		}
-	}
-	if oldestKey != "" {
-		delete(r.states, oldestKey)
+		delete(r.states, victimKey)
 	}
 }
 
