@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -22,7 +23,12 @@ type localListUpstream struct {
 
 	mu    sync.Mutex
 	paths []string
-	items map[string]map[string]any
+	// rawRequests records "METHOD path?query" for the requests whose query an
+	// assertion needs (currently the AddToPlaylistInfo compatibility path).
+	rawRequests []string
+	// addInfoResponse, when set, overrides the computed AddToPlaylistInfo answer.
+	addInfoResponse map[string]any
+	items           map[string]map[string]any
 }
 
 func newLocalListUpstream(t *testing.T, name string) *localListUpstream {
@@ -42,6 +48,7 @@ func newLocalListUpstream(t *testing.T, name string) *localListUpstream {
 		}
 		upstream.mu.Lock()
 		upstream.paths = append(upstream.paths, r.Method+" "+r.URL.Path)
+		upstream.rawRequests = append(upstream.rawRequests, r.Method+" "+r.URL.Path+"?"+r.URL.RawQuery)
 		upstream.mu.Unlock()
 
 		path := r.URL.Path
@@ -51,11 +58,15 @@ func newLocalListUpstream(t *testing.T, name string) *localListUpstream {
 				"PlaySessionId": "play-" + name,
 				"MediaSources":  []any{map[string]any{"Id": "source-" + name, "Container": "mp4"}},
 			})
+		case strings.HasSuffix(path, "/AddToPlaylistInfo"):
+			upstream.respondAddToPlaylistInfo(w, r)
 		case strings.Contains(path, "/Images/"):
 			w.Header().Set("Content-Type", "image/png")
 			_, _ = w.Write([]byte("image-" + name))
 		case strings.HasPrefix(path, "/Users/") && strings.Contains(path, "/Items/"):
 			upstream.respondItem(w, strings.TrimPrefix(path[strings.Index(path, "/Items/"):], "/Items/"))
+		case strings.HasPrefix(path, "/Users/") && strings.HasSuffix(path, "/Items"):
+			upstream.respondItemsList(w, r)
 		case strings.HasPrefix(path, "/Items/") && !strings.Contains(strings.TrimPrefix(path, "/Items/"), "/"):
 			upstream.respondItem(w, strings.TrimPrefix(path, "/Items/"))
 		default:
@@ -64,6 +75,102 @@ func newLocalListUpstream(t *testing.T, name string) *localListUpstream {
 	}))
 	t.Cleanup(upstream.server.Close)
 	return upstream
+}
+
+// respondItemsList answers a plain item listing (the aggregated root listing
+// scans every upstream through it). IncludeItemTypes is honoured so a typed
+// directory query returns only matching physical items; local-container discovery
+// results can then be asserted without upstream movies mixing in.
+func (u *localListUpstream) respondItemsList(w http.ResponseWriter, r *http.Request) {
+	includeTypes := map[string]bool{}
+	if raw := strings.TrimSpace(r.URL.Query().Get("IncludeItemTypes")); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				includeTypes[strings.ToLower(trimmed)] = true
+			}
+		}
+	}
+	u.mu.Lock()
+	items := make([]map[string]any, 0, len(u.items))
+	for _, item := range u.items {
+		clone := map[string]any{}
+		for key, value := range item {
+			clone[key] = value
+		}
+		if _, exists := clone["Type"]; !exists {
+			clone["Type"] = "Movie"
+		}
+		if _, exists := clone["UserData"]; !exists {
+			clone["UserData"] = map[string]any{}
+		}
+		if len(includeTypes) > 0 {
+			itemType, _ := clone["Type"].(string)
+			if !includeTypes[strings.ToLower(itemType)] {
+				continue
+			}
+		}
+		items = append(items, clone)
+	}
+	u.mu.Unlock()
+	sort.Slice(items, func(i, j int) bool {
+		left, _ := items[i]["Id"].(string)
+		right, _ := items[j]["Id"].(string)
+		return left < right
+	})
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"Items":            items,
+		"TotalRecordCount": len(items),
+		"StartIndex":       0,
+	})
+}
+
+// respondAddToPlaylistInfo answers the official PlaylistService lookup. The
+// computed answer counts the requested Ids this upstream actually knows, which
+// makes the translated physical IDs observable: a proxy that forwarded virtual
+// IDs would report no duplicates.
+func (u *localListUpstream) respondAddToPlaylistInfo(w http.ResponseWriter, r *http.Request) {
+	u.mu.Lock()
+	override := u.addInfoResponse
+	known := make(map[string]bool, len(u.items))
+	for id := range u.items {
+		known[id] = true
+	}
+	u.mu.Unlock()
+	if override != nil {
+		_ = json.NewEncoder(w).Encode(override)
+		return
+	}
+	itemCount := 0
+	raw := r.URL.Query().Get("Ids")
+	for _, part := range strings.Split(raw, ",") {
+		if id := strings.TrimSpace(part); id != "" && known[id] {
+			itemCount++
+		}
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ItemCount":          itemCount,
+		"ContainsDuplicates": itemCount > 0,
+	})
+}
+
+// setAddToPlaylistInfoResponse pins the AddToPlaylistInfo answer of this upstream.
+func (u *localListUpstream) setAddToPlaylistInfoResponse(payload map[string]any) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.addInfoResponse = payload
+}
+
+// rawRequestContaining reports the first recorded "METHOD path?query" containing
+// needle, and whether one exists.
+func (u *localListUpstream) rawRequestContaining(needle string) (string, bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for _, request := range u.rawRequests {
+		if strings.Contains(request, needle) {
+			return request, true
+		}
+	}
+	return "", false
 }
 
 func (u *localListUpstream) respondItem(w http.ResponseWriter, originalID string) {

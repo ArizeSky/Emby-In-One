@@ -435,6 +435,59 @@ func (s *localMediaListsStore) ListsByOwner(ownerID, kind string) ([]localMediaL
 	return snapshots, nil
 }
 
+// SnapshotsOfKind reads every container of one kind together with its members in
+// display order. Shared collections have no owner row, so they cannot be read
+// through ListsByOwner; directory discovery (H1) needs all of them in one bounded
+// read instead of a Get call per container.
+func (s *localMediaListsStore) SnapshotsOfKind(kind string) ([]localMediaListSnapshot, error) {
+	if err := s.ensureAvailable(); err != nil {
+		return nil, err
+	}
+	if !validLocalMediaListKind(kind) {
+		return nil, fmt.Errorf("%w: unknown list kind", ErrLocalMediaListInvalid)
+	}
+	snapshots := []localMediaListSnapshot{}
+	err := s.db.withReadLock(func() error {
+		stmt, err := s.db.prepare(`
+			SELECT id, kind, owner_id, name, media_type, revision, created_at, updated_at
+			FROM local_media_lists
+			WHERE kind = ?
+			ORDER BY created_at, id`)
+		if err != nil {
+			return err
+		}
+		if err := stmt.bindAll(kind); err != nil {
+			stmt.finalize()
+			return err
+		}
+		lists := []localMediaList{}
+		for {
+			hasRow, err := stmt.step()
+			if err != nil {
+				stmt.finalize()
+				return err
+			}
+			if !hasRow {
+				break
+			}
+			lists = append(lists, scanLocalMediaList(stmt))
+		}
+		stmt.finalize()
+		for _, list := range lists {
+			entries, err := queryLocalMediaListEntries(s.db, list.ID)
+			if err != nil {
+				return err
+			}
+			snapshots = append(snapshots, localMediaListSnapshot{List: list, Entries: entries})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return snapshots, nil
+}
+
 // AddEntries appends members in order. It re-checks the list kind/owner and the
 // caller's revision inside the transaction, so a batch built from a stale member
 // set is refused rather than appended to a list that already moved.

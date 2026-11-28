@@ -190,6 +190,12 @@ func (a *App) serveCatalogRootListing(w http.ResponseWriter, r *http.Request, li
 			localItemSort(kept, query, recency)
 			return kept, incompleteOut, true
 		}
+		// 本地列表/合集没有上游物理容器，只能在这里并入候选集：卡片随本轮快照一起冻结，
+		// 续页和总数沿用既有目录合同，不会因为之后新建容器而增长。
+		if containers, containersIncomplete := a.localContainerDiscoveryItems(r, query); len(containers) > 0 {
+			items = append(items, containers...)
+			incompleteOut = incompleteOut || containersIncomplete
+		}
 		if incompleteOut {
 			a.warnTruncatedMerge(len(items))
 		}

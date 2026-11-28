@@ -22,9 +22,10 @@ import (
 
 // registerLocalMediaListRoutes wires the local Playlist surface. The GET
 // two-segment pattern is a dispatcher instead of two literal patterns because
-// "GET /Playlists/{id}/Items" and "GET /Playlists/AddToPlaylistInfo/{itemId}"
-// overlap on /Playlists/AddToPlaylistInfo/Items and are therefore rejected by
-// Go's ServeMux as conflicting patterns.
+// "GET /Playlists/{id}/Items", "GET /Playlists/{id}/AddToPlaylistInfo" and
+// "GET /Playlists/AddToPlaylistInfo/{itemId}" overlap on
+// /Playlists/AddToPlaylistInfo/Items (and the literal forms conflict in net/http's
+// ServeMux), so one wildcard handler resolves all three forms.
 func (a *App) registerLocalMediaListRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /Playlists", a.withContext(a.requireAuth(a.handleLocalPlaylistCreate)))
 	mux.HandleFunc("GET /Playlists/{id}", a.withContext(a.requireAuth(a.handleLocalPlaylistDetail)))
@@ -249,13 +250,18 @@ func (a *App) handleLocalPlaylistDetail(w http.ResponseWriter, r *http.Request) 
 }
 
 // handleLocalPlaylistSubresource dispatches the two 3-segment GET read forms:
-// {id}/Items (the official member listing) and AddToPlaylistInfo/{itemId} (the
-// member-list lookup the add-to-playlist UI needs).
+// {id}/Items (the official member listing), {id}/AddToPlaylistInfo (the official
+// duplicate-warning lookup) and AddToPlaylistInfo/{itemId} (the reverse
+// member-list compatibility form).
 func (a *App) handleLocalPlaylistSubresource(w http.ResponseWriter, r *http.Request) {
 	first := r.PathValue("first")
 	second := r.PathValue("second")
 	if strings.EqualFold(first, "AddToPlaylistInfo") {
 		a.handleLocalPlaylistsAddToPlaylistInfo(w, r, second)
+		return
+	}
+	if strings.EqualFold(second, "AddToPlaylistInfo") {
+		a.handleLocalPlaylistAddToPlaylistInfo(w, r, first)
 		return
 	}
 	if strings.EqualFold(second, "Items") {

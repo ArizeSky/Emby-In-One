@@ -44,10 +44,14 @@ const (
 
 // localContainerMember is one member the requesting user may currently see.
 // EntryID is the PlaylistItemId; VirtualID is the identity all existing item
-// routes already resolve and authorize.
+// routes already resolve and authorize. ServerID/OriginalID name the physical copy
+// the freeze-time visibility decision was made against, so a continuation page can
+// tell "still the validated copy" from "a new copy took over after failover".
 type localContainerMember struct {
-	EntryID   string
-	VirtualID string
+	EntryID    string
+	VirtualID  string
+	ServerID   string
+	OriginalID string
 }
 
 // localContainerVisibleTo reports whether reqCtx may read the container at all.
@@ -131,18 +135,33 @@ func (a *App) visibleLocalContainerMembers(r *http.Request, snapshot *localMedia
 				seenFamilies[key] = true
 			}
 		}
-		members = append(members, localContainerMember{EntryID: entry.ID, VirtualID: virtualID})
+		members = append(members, localContainerMember{
+			EntryID:    entry.ID,
+			VirtualID:  virtualID,
+			ServerID:   resolved.ServerID,
+			OriginalID: resolved.OriginalID,
+		})
 	}
 	return members, incomplete
 }
 
-// localContainerStub is the frozen member record a round stores: only the
-// virtual ID and the occurrence ID. The upstream copy is re-resolved when the
-// page is hydrated, so a later failover is picked up without changing membership.
+// localContainerStub is the frozen member record a round stores: the virtual ID,
+// the occurrence ID and the physical copy the freeze-time decision was made
+// against. The upstream copy is re-resolved when the page is hydrated, so a later
+// failover is picked up without changing membership; the stored copy identity is
+// what tells the hydrate stage whether that failover actually changed the copy.
 func localContainerStub(member localContainerMember, kind string) map[string]any {
 	stub := map[string]any{"Id": member.VirtualID}
 	if kind == localMediaListKindPlaylist && member.EntryID != "" {
 		stub["PlaylistItemId"] = member.EntryID
+	}
+	// The physical copy the freeze decision was made against. These keys never
+	// reach the client: the page hydration builds every visible DTO from the
+	// upstream payload (or from localContainerStubItem, which copies only the
+	// public fields), so they are internal round state only.
+	if member.ServerID != "" && member.OriginalID != "" {
+		stub["EioFreezeServerId"] = member.ServerID
+		stub["EioFreezeItemId"] = member.OriginalID
 	}
 	return stub
 }
@@ -269,6 +288,16 @@ func localContainerStubItem(stub map[string]any, kind, proxyServerID string) map
 // from their current copies. Details are fetched concurrently under the existing
 // global request timeout; a failed member becomes its stub plus an incomplete
 // marker rather than vanishing from the page and shifting the count.
+//
+// A frozen round stores the member identity plus the physical copy whose visibility
+// was validated when the round was built. A continuation page resolves the member
+// again; when a different copy took over (the validated one went offline, an alias
+// changed, ...), that new copy is re-checked with the same access and parental
+// helpers before its DTO is released: a round frozen while an allowed copy was
+// online must not hand out a restricted copy that failed over. A member whose
+// selected copy fails the check is omitted and the page is marked incomplete,
+// because the frozen total was counted with the old copy and is now a lower bound
+// (the existing filter/incomplete contract).
 func (a *App) hydrateLocalContainerPage(r *http.Request, kind string, stubs []map[string]any) ([]map[string]any, bool) {
 	items := make([]map[string]any, len(stubs))
 	if len(stubs) == 0 {
@@ -284,6 +313,7 @@ func (a *App) hydrateLocalContainerPage(r *http.Request, kind string, stubs []ma
 	defer cancel()
 
 	incomplete := make([]bool, len(stubs))
+	dropped := make([]bool, len(stubs))
 	for index := range stubs {
 		items[index] = localContainerStubItem(stubs[index], kind, cfg.Server.ID)
 	}
@@ -296,8 +326,10 @@ func (a *App) hydrateLocalContainerPage(r *http.Request, kind string, stubs []ma
 		if virtualID == "" {
 			continue
 		}
+		freezeServerID, _ := stub["EioFreezeServerId"].(string)
+		freezeItemID, _ := stub["EioFreezeItemId"].(string)
 		waitGroup.Add(1)
-		go func(index int, virtualID, entryID string) {
+		go func(index int, virtualID, entryID, freezeServerID, freezeItemID string) {
 			defer waitGroup.Done()
 			select {
 			case sem <- struct{}{}:
@@ -314,6 +346,19 @@ func (a *App) hydrateLocalContainerPage(r *http.Request, kind string, stubs []ma
 			if status != 0 || resolved == nil {
 				incomplete[index] = true
 				return
+			}
+			// 冻结轮次只记录成员身份与当时校验过的物理副本；续页重新解析后如果换到了
+			// 另一份副本（掉线切换、别名变化），必须用同一套访问/家长 helper 复核新副本。
+			// 同一份已校验副本不再重复校验：轮次的 policy/view 摘要已经保证权限与查看
+			// 身份没有变化。复核不通过时剔除该成员并标 incomplete（冻结总数按旧副本计
+			// 算，现在是下界），不把受限副本的 DTO 泄漏给客户端。
+			if freezeServerID == "" || freezeItemID == "" ||
+				freezeServerID != resolved.ServerID || freezeItemID != resolved.OriginalID {
+				if allowed, _ := a.checkInstanceParentalAccess(r.WithContext(ctx), resolved.Client, resolved.OriginalID); !allowed {
+					dropped[index] = true
+					incomplete[index] = true
+					return
+				}
 			}
 			payload, err := resolved.Client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet,
 				"/Users/"+resolved.Client.clientUserID()+"/Items/"+resolved.OriginalID,
@@ -338,14 +383,21 @@ func (a *App) hydrateLocalContainerPage(r *http.Request, kind string, stubs []ma
 				delete(item, "PlaylistItemId")
 			}
 			items[index] = item
-		}(index, virtualID, entryID)
+		}(index, virtualID, entryID, freezeServerID, freezeItemID)
 	}
 	waitGroup.Wait()
 	partial := false
-	for _, missing := range incomplete {
-		partial = partial || missing
+	kept := make([]map[string]any, 0, len(items))
+	for index := range items {
+		if incomplete[index] {
+			partial = true
+		}
+		if dropped[index] {
+			continue
+		}
+		kept = append(kept, items[index])
 	}
-	return items, partial
+	return kept, partial
 }
 
 // localContainerMemberDetailQuery is the upstream read used to hydrate one

@@ -57,11 +57,17 @@ func (a *App) serveLocalMediaContainerDetail(w http.ResponseWriter, r *http.Requ
 	if created := localMediaListDateCreated(snapshot.List.CreatedAt); created != "" {
 		dto["DateCreated"] = created
 	}
-	if snapshot.List.Kind == localMediaListKindPlaylist && snapshot.List.MediaType != "" {
-		dto["MediaType"] = snapshot.List.MediaType
-	}
+	cover := map[string]any(nil)
 	if len(members) > 0 {
-		a.addLocalContainerCoverTags(r, dto, members[0].VirtualID)
+		cover = a.addLocalContainerCoverTags(r, dto, members[0].VirtualID)
+	}
+	// A playlist created through the official client often carries no MediaType of
+	// its own; Emby derives it from the items, so the cover member is used as the
+	// same fact here and the card/detail agree on it.
+	if snapshot.List.Kind == localMediaListKindPlaylist {
+		if mediaType := localContainerPlaylistMediaType(snapshot.List.MediaType, cover); mediaType != "" {
+			dto["MediaType"] = mediaType
+		}
 	}
 	// The container's own watch state is local (normally absent): the same strict
 	// privacy rebuild every other detail response uses applies here too.
@@ -74,6 +80,29 @@ func (a *App) serveLocalMediaContainerDetail(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, dto)
 }
 
+// localContainerPlaylistMediaType resolves the official Playlist.MediaType: the
+// stored creation value wins, then the cover member's own media type/type. Emby's
+// playlist DTOs carry "Video"/"Audio" and the official client creates playlists
+// without sending a MediaType, so most playlists need the derived value.
+func localContainerPlaylistMediaType(stored string, cover map[string]any) string {
+	if stored != "" {
+		return stored
+	}
+	if cover == nil {
+		return ""
+	}
+	if mediaType, _ := cover["MediaType"].(string); mediaType != "" {
+		return mediaType
+	}
+	switch itemText(cover, "Type") {
+	case "Audio", "MusicAlbum":
+		return "Audio"
+	case "Movie", "Episode", "Video", "MusicVideo", "Trailer", "TvChannel", "Program":
+		return "Video"
+	}
+	return ""
+}
+
 // localContainerItemType is the Emby BaseItemDto type of a local container.
 func localContainerItemType(kind string) string {
 	if kind == localMediaListKindCollection {
@@ -83,30 +112,32 @@ func localContainerItemType(kind string) string {
 }
 
 // addLocalContainerCoverTags copies the cover/image facts of the container's
-// first visible member onto the container DTO. A failed read only omits the tags;
-// the client can still request the cover URL, which resolves the same member.
-func (a *App) addLocalContainerCoverTags(r *http.Request, dto map[string]any, coverVirtualID string) {
+// first visible member onto the container DTO and returns that member's detail, or
+// nil when the read failed. A failed read only omits the tags; the client can still
+// request the cover URL, which resolves the same member.
+func (a *App) addLocalContainerCoverTags(r *http.Request, dto map[string]any, coverVirtualID string) map[string]any {
 	reqCtx := requestContextFrom(r.Context())
 	resolved, status := a.resolveRouteForRequest(reqCtx, coverVirtualID)
 	if status != 0 || resolved == nil {
-		return
+		return nil
 	}
 	query := url.Values{}
 	query.Set("UserId", resolved.Client.clientUserID())
 	payload, err := resolved.Client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet,
 		"/Users/"+resolved.Client.clientUserID()+"/Items/"+resolved.OriginalID, query, nil)
 	if err != nil {
-		return
+		return nil
 	}
 	item, ok := payload.(map[string]any)
 	if !ok {
-		return
+		return nil
 	}
 	for _, key := range []string{"ImageTags", "BackdropImageTags", "PrimaryImageAspectRatio"} {
 		if value, exists := item[key]; exists && value != nil {
 			dto[key] = value
 		}
 	}
+	return item
 }
 
 func (a *App) handleMergedItemDetail(w http.ResponseWriter, r *http.Request, instances []seriesInstance) {
