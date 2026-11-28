@@ -103,6 +103,13 @@
         var resolve;
         var reject;
         var promise = new Promise(function (res, rej) { resolve = res; reject = rej; });
+        // Ordinary playback never awaits this result: its public entry point
+        // keeps the historical "failure is shown in the in-page error card and
+        // the returned promise resolves" contract. A rejected generation (start
+        // failure, supersede, cancel) must therefore not surface as an unhandled
+        // rejection. Consumers (the room layer's awaitPlaybackStart) still
+        // observe the rejection through the returned promise.
+        promise.catch(function () {});
         var record = {
           generation: generation,
           settled: false,
