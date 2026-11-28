@@ -10,6 +10,7 @@
 
   const HIDE_DELAY = 3000;
   const CLICK_DELAY = 220;
+  const CONTROL_SURFACE = 'button, a, input, select, textarea, [role="menu"], .eio-menu, .eio-play-top, .eio-play-bottom';
   // Frozen server fault-number format (12 random bytes as lowercase hex). The
   // number is display-only text: it never changes a message, a status or a retry
   // decision, so anything else is dropped here even if a caller forwards it.
@@ -147,8 +148,11 @@
     function isNarrow() { return typeof window !== 'undefined' && window.innerWidth < 768; }
     function onScreenClick(event) {
       if (disposed) return;
-      const target = event.target;
-      if (target && target.closest && target.closest('button, a, input, select, textarea, [role="menu"], .eio-menu, .eio-play-top, .eio-play-bottom')) return;
+      // Replacing an SVG icon during the click can detach its target before
+      // the event reaches the stage. The original event path still has the button.
+      const path = event.composedPath?.();
+      if (path ? path.some(node => node.matches?.(CONTROL_SURFACE))
+        : event.target?.closest?.(CONTROL_SURFACE)) return;
       // A blank stage click dismisses an open menu first, so that dismissing
       // (e.g.) the rate menu does not also pause playback.
       if (closeMenu()) return;

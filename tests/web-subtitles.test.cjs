@@ -4,6 +4,29 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
+test('embedded SubRip sends alignment to the renderer and leaves only cue text visible', () => {
+  const self = {};
+  const chunk = fs.readFileSync(path.join(__dirname, '../public/vendor/web/libmedia/630.avplayer.js'), 'utf8');
+  vm.runInNewContext(chunk, { self });
+  let codec = 94225;
+  const requireModule = id => id === 56238 ? { f: { 15: () => codec } } : {};
+  requireModule.r = () => {};
+  requireModule.d = (exports, getters) => Object.defineProperties(exports,
+    Object.fromEntries(Object.entries(getters).map(([name, get]) => [name, { get }])));
+  const exports = {};
+  self.webpackChunkAVPlayer[0][1][17630]({}, exports, requireModule);
+  const parse = text => exports.default.prototype.text2AssEvent.call({ options: { codecpar: 0 } }, text, 1n, 2n);
+
+  const marked = parse('{\\an8}Top cue');
+  assert.equal(marked.Text.combined, 'Top cue');
+  assert.equal(marked.Text.parsed[0].tags[0].an, 8);
+  assert.equal(marked.Start, 1n);
+  assert.equal(marked.End, 2n);
+  assert.equal(parse('Plain {text}').Text.combined, 'Plain {text}');
+  codec = 94226;
+  assert.equal(parse('{\\an8}Literal').Text.combined, '{\\an8}Literal');
+});
+
 function harness() {
   const drawings = [];
   function canvas() {

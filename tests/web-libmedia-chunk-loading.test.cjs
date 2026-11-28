@@ -117,6 +117,8 @@ test('main and actual generated Worker resolve identical named and upstream chun
     assert.equal(runtime.require.u(id), id + '.avplayer.js?v=eio-native-clock-1');
     assert.equal(context.collected.u(id), runtime.require.u(id));
   }
+  assert.equal(runtime.require.u(630), '630.avplayer.js?v=eio-subrip-align-1');
+  assert.equal(context.collected.u(630), runtime.require.u(630));
 });
 
 test('page registers all ownership chunks before AVPlayer', () => {

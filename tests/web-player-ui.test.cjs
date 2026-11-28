@@ -219,6 +219,20 @@ test('screen click ignores control surfaces and narrow screens', () => {
   assert.equal(narrow.ui.controlsVisible.value, true);
 });
 
+test('replacing a clicked icon does not make the stage immediately dismiss its menu', () => {
+  const { container, ui } = harness();
+  const detachedIcon = { closest: () => null };
+  const trigger = { matches: selector => selector.includes('button') };
+  ui.toggleMenu('playback-info');
+  container.dispatch('click', {
+    target: detachedIcon,
+    composedPath: () => [detachedIcon, trigger, container],
+  });
+  assert.equal(ui.openMenu.value, 'playback-info');
+  container.dispatch('click', clickEvent());
+  assert.equal(ui.openMenu.value, null);
+});
+
 test('keyboard shortcuts map to player actions and prevent default', () => {
   const { win, actions } = harness();
   const cases = [
