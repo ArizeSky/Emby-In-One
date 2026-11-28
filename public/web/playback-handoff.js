@@ -18,8 +18,11 @@
  *     external scheme. This module never fetches it, never reports playback
  *     state, never guesses a position and writes nothing to client storage,
  *     the router, telemetry or logs;
- *   - expiry: `OpenBefore` is the server-side pending-activation deadline. An
- *     expired ticket is never reused; the UI asks for a fresh one instead;
+ *   - expiry: `OpenBefore` is the server-side pending-activation deadline, not
+ *     the link's final lifetime. It only bounds handing an unopened ticket out
+ *     again: past that deadline the UI asks for a fresh link instead of reusing
+ *     one whose activation this page cannot observe. Revocation is deliberately
+ *     exempt (see the revocation bullet);
  *   - fault number: the injected request function's errors may already carry a
  *     validated `traceId` (app.js `api()` reads X-Eio-Trace-Id); the controller
  *     keeps that field on its own error state instead of dropping it. It is not
@@ -33,6 +36,12 @@
  *   - copy with a selectable-link fallback, and a frozen scheme allow-table
  *     (`iina:` on macOS only in the first version) whose launch URL encodes the
  *     absolute media address exactly once.
+ *
+ * 语义约束（审查 F：已激活的外放链接仍需可撤销）：`OpenBefore` 是 pending TTL，
+ * 已激活票据由服务端的活动窗口与 8 小时绝对期限约束，二者不可混用。因此只要
+ * 本会话持有已验证的 `LinkId`，撤销就不因 `OpenBefore` 过期而拒绝，最终以服务端
+ * 终态为准（204 成功、404 视为已失效/已清理）；`isExpired()` 只用于未打开链接的
+ * 提示与过期展示。
  *
  * The module is dependency-injected for tests: `api`, `ref`, platform,
  * location, clipboard, opener and clock can all be replaced.
@@ -388,6 +397,11 @@
         setStatus(STATUS.ERROR);
       }
 
+      // `OpenBefore` 只是「首次打开期限」（pending TTL）。本页不会去取流，无法
+      // 确认外部播放器是否已经激活票据，所以超过该期限后只把链接当作未打开的
+      // 票据，不再分发并要求刷新；已激活链接的真实期限由服务端活跃窗口与绝对
+      // 期限决定。撤销不能使用本判断，否则首次打开期限过后就无法停用仍在活动
+      // 的链接（审查 F）。
       function isExpired() {
         var deadline = state.openBefore.value;
         if (deadline == null) return false;
@@ -409,6 +423,7 @@
         if (!adapter) return '';
         if (adapter.platform !== platform) return '';
         if (state.status.value !== STATUS.READY || !state.link.value) return '';
+        // 未打开的链接过了首次打开期限就不再构造唤起地址；这只影响分发，不影响撤销。
         if (revokedLink() || isExpired()) return '';
         return adapter.build(state.link.value);
       }
@@ -549,7 +564,8 @@
           return Promise.resolve('revoked');
         }
         if (isExpired()) {
-          state.notice.value = '链接已过期，请先刷新再复制';
+          // 超过首次打开期限的链接按未打开的票据处理：提示刷新，不复制。
+          state.notice.value = '首次打开期限已过期，请先刷新再复制';
           state.copyState.value = '';
           return Promise.resolve('expired');
         }
@@ -586,7 +602,8 @@
           return false;
         }
         if (isExpired()) {
-          state.notice.value = '链接已过期，请先刷新再打开';
+          // 同上：这里只拒绝分发未打开且已过首次打开期限的链接，不影响撤销。
+          state.notice.value = '首次打开期限已过期，请先刷新再打开';
           return false;
         }
         var url = buildSchemeUrl(schemeId);
@@ -614,11 +631,14 @@
       }
 
       /**
-       * Retires the link currently on screen through this session. It is only
-       * offered when the validated LinkId exists (an older server returns none)
-       * and never runs on an expired link: there is nothing left to revoke.
-       * Pending/success/error are the only visible states; a response for a
-       * superseded generation or another link is discarded.
+       * 撤销当前展示的链接。只有本会话持有已验证的 LinkId 时才提供（旧服务器
+       * 不返回 LinkId；404 传统语义保持）。
+       *
+       * 撤销不读取 OpenBefore：它只是未打开链接的 pending 期限，已激活链接在
+       * 服务端按活跃窗口与 8 小时绝对期限继续有效，只有服务端知道终态。因此首次
+       * 打开期限过后仍必须能停用仍在活动的链接（审查 F）。服务端 404 表示链接已
+       * 不可识别/已清理/属于其他会话，按终态处理为已失效；pending/success/error
+       * 是仅有的可见状态；被更新代次或新链接取代的响应一律丢弃。
        */
       function revoke() {
         if (disposed) return Promise.resolve('unavailable');
@@ -626,10 +646,6 @@
         if (state.revokeState.value === REVOKE.PENDING) return Promise.resolve('pending');
         if (state.status.value !== STATUS.READY || !state.link.value) return Promise.resolve('idle');
         if (!state.linkId.value) return Promise.resolve('unavailable');
-        if (isExpired()) {
-          state.notice.value = '链接已过期，无需撤销；请先刷新获取新链接';
-          return Promise.resolve('expired');
-        }
         var accountKey = text(getAccountKey());
         var targetLinkId = state.linkId.value;
         var requestGeneration = generation;
@@ -691,9 +707,11 @@
         get mediaSourceId() { return state.mediaSourceId.value; },
         get openBefore() { return state.openBefore.value; },
         get linkId() { return state.linkId.value; },
+        // 是否提供撤销只看本会话是否持有已验证的 LinkId，与 OpenBefore 无关：
+        // 已激活链接可能早已超过首次打开期限，但仍在服务端活跃窗口内有效。
         get revocable() {
           return state.status.value === STATUS.READY && !!state.linkId.value
-            && state.revokeState.value !== REVOKE.SUCCESS && !isExpired();
+            && state.revokeState.value !== REVOKE.SUCCESS;
         },
         get revoked() { return revokedLink(); },
         get revokeState() { return state.revokeState.value; },
@@ -709,7 +727,10 @@
         get expired() { return isExpired(); },
         get expiryText() {
           if (state.openBefore.value == null) return '';
-          return '链接有效期至 ' + formatClock(state.openBefore.value) + '（过期后需刷新）';
+          // 明确这是首次打开期限而不是链接的最终有效期，避免用户误以为已激活
+          // 链接在此时刻必然失效（撤销仍可用）。
+          return '首次打开期限 ' + formatClock(state.openBefore.value)
+            + '（仅未打开的链接需在此前使用；已激活链接按服务端活跃窗口续期）';
         },
         get platform() { return platform; },
         get schemes() { return allowedSchemes(); },

@@ -12,6 +12,10 @@
  *  - single-encoding of `iina://open?url=...`, platform gating and the frozen
  *    scheme allow-table;
  *  - copy success, clipboard-unavailable fallback and the selectable link;
+ *  - single-link revoke (plan F): LinkId validation, DELETE path/method, the
+ *    server-terminal convergence after OpenBefore passed (404 included), the
+ *    next-Range/HEAD rejection contract, old-DTO hiding, and the
+ *    source-switch/close/late-response races;
  *  - app.js wiring for both entries (detail item/version, series guidance,
  *    player snapshot/error retry context) and the markup/binding contract in
  *    web.html (panel states, Esc, both entries, script order).
@@ -161,7 +165,8 @@ test('issuing a ticket is a POST to the fixed path with the virtual version id',
   assert.equal(handoff.mediaSourceId, 'src-a');
   assert.equal(handoff.link, ORIGIN + MEDIA_PREFIX + 'media-1/video.mp4?api_key=ticket-1');
   assert.equal(handoff.mediaMethod, 'GET');
-  assert.match(handoff.expiryText, /^链接有效期至 \d{2}:\d{2}:\d{2}/);
+  assert.match(handoff.expiryText, /^首次打开期限 \d{2}:\d{2}:\d{2}/);
+  assert.match(handoff.expiryText, /未打开/, 'the deadline is presented as the first-open window only');
   assert.ok(!calls.some(call => call.path.indexOf('/Media/') !== -1), 'the media address is never fetched');
 });
 
@@ -344,7 +349,9 @@ test('launching is impossible before a ticket is ready', async () => {
 
 /* ------------------------------------------------------------- expiry */
 
-test('an expired link is never reused and refresh issues a new ticket', async () => {
+// 未打开的票据超过首次打开期限后不再分发（复制/唤起提示刷新）：这是
+// isExpired() 保留的用途，与撤销无关；撤销必须按服务端终态收敛，见下方 plan F。
+test('an expired unopened link is never reused and refresh issues a new ticket', async () => {
   let respondWith = () => payload({ OpenBefore: new Date(NOW + 60000).toISOString() });
   const { handoff, calls, setNow } = setup({ respond: () => respondWith() });
   await handoff.open({ panel: 'detail', itemId: 'item-1', mediaSourceId: 'src-a' });
@@ -460,9 +467,10 @@ test('the module never touches client storage, routing, telemetry or logs', () =
 /* -------------------------------------------------- web.html contract */
 
 test('web.html loads the module before app.js with a matching cache buster', () => {
-  // The single-link revoke changes this module, so only its cache buster moves;
-  // the release version itself is untouched by this work package.
-  const scriptTag = /<script src="\/web\/web\/playback-handoff\.js\?v=v1\.4\.4-rc6-handoff1"><\/script>/;
+  // The single-link revoke and the OpenBefore/revoke convergence (review F) both
+  // change this module, so only its cache buster moves; the release version
+  // itself is untouched by this work package.
+  const scriptTag = /<script src="\/web\/web\/playback-handoff\.js\?v=v1\.4\.4-rc6-handoff2"><\/script>/;
   assert.match(HTML_SRC, scriptTag);
   const handoffIndex = HTML_SRC.search(/playback-handoff\.js/);
   const appIndex = HTML_SRC.search(/\/web\/web\/app\.js/);
@@ -646,8 +654,70 @@ const LINK_ID_A = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
 const LINK_ID_B = '0f1e2d3c4b5a69788796a5b4c3d2e1f0';
 const LINK_PREFIX = '/eio/handoff/v1/Links/';
 
+// 最小化的 A1 服务端契约模型（仅组件测试用）。它只表达本模块依赖的两种期限：
+// 201 的 OpenBefore 是 pending TTL（未打开链接的首次打开期限）；一次成功的
+// Range GET 会把票据激活进服务端活跃窗口，之后不再受 OpenBefore 约束；DELETE 由
+// 签发会话按 LinkId 退休票据，退休/未知票据在随后的 Range/HEAD 上返回 401
+// （后端 "invalid or has ended" 映射）。用它断言「撤销成功 => 下一次取流失败」
+// 的真实契约，同时避免测试真的发出 HTTP 请求。
+function fakeHandoffBackend(options = {}) {
+  const pendingMs = options.pendingMs === undefined ? 120000 : options.pendingMs;
+  const activeIdleMs = options.activeIdleMs === undefined ? 60 * 60000 : options.activeIdleMs;
+  return {
+    linkId: options.linkId || LINK_ID_A,
+    ownerSession: options.ownerSession || 'session-1',
+    createdAt: options.createdAt === undefined ? NOW : options.createdAt,
+    state: 'pending', // pending | active | retired
+    lastMediaAt: null,
+    issue() {
+      return payload({
+        LinkId: this.linkId,
+        OpenBefore: new Date(this.createdAt + pendingMs).toISOString(),
+      });
+    },
+    revoke(linkId, session) {
+      // 未知、他用户和同一用户的其他登录会话在服务端合并为同一个 404，
+      // 撤销路由不能用来探测或取消其他会话的链接。
+      if (linkId !== this.linkId || session !== this.ownerSession) {
+        return Promise.reject(Object.assign(new Error('not found'), { status: 404 }));
+      }
+      this.state = 'retired';
+      return Promise.resolve({});
+    },
+    media(method, at) {
+      if (this.state === 'retired') return { status: 401, kind: 'handoff-ticket-invalid' };
+      if (this.state === 'pending' && at >= this.createdAt + pendingMs) {
+        return { status: 410, kind: 'handoff-ticket-expired' };
+      }
+      if (this.state === 'active' && at >= this.lastMediaAt + activeIdleMs) {
+        return { status: 410, kind: 'handoff-ticket-expired' };
+      }
+      if (method === 'GET') {
+        this.state = 'active';
+        this.lastMediaAt = at;
+        return { status: 206, kind: 'handoff-media-range' };
+      }
+      return { status: 200, kind: 'handoff-media-probe' };
+    },
+  };
+}
+
+// 把控制器的 api() 接到假后端：POST 出票、DELETE 撤销；媒体请求由测试显式调用，
+// 因为本模块从不访问 MediaPath。
+function backendSetup(backend, session = 'session-1') {
+  return setup({
+    respond: requestPath => {
+      const target = String(requestPath);
+      if (target.startsWith(LINK_PREFIX)) {
+        return backend.revoke(target.slice(LINK_PREFIX.length), session);
+      }
+      return backend.issue();
+    },
+  });
+}
+
 test('a server without LinkId keeps open/copy and offers no revoke action', async () => {
-  const { handoff, calls } = setup();
+  const { handoff, calls, setNow } = setup();
   await handoff.open({ panel: 'detail', itemId: 'item-1', mediaSourceId: 'src-a' });
   assert.equal(handoff.status, 'ready');
   assert.equal(handoff.linkId, '', 'the older DTO has no validated handle');
@@ -657,6 +727,25 @@ test('a server without LinkId keeps open/copy and offers no revoke action', asyn
   assert.equal(calls.length, 1, 'no DELETE is attempted for an older server');
   assert.equal(await handoff.copyLink(), 'copied');
   assert.equal(handoff.openWith('iina'), true);
+  // 旧 DTO 没有 LinkId：即使过了首次打开期限也不会发出 DELETE，撤销操作保持隐藏。
+  setNow(NOW + 600000);
+  assert.equal(handoff.revocable, false);
+  assert.equal(await handoff.revoke(), 'unavailable');
+  assert.equal(calls.length, 1, 'an older server never sees a DELETE, even after OpenBefore');
+});
+
+test('before the first open the panel describes the first-open deadline, not a final expiry', async () => {
+  const { handoff } = setup({ respond: () => payload({ LinkId: LINK_ID_A }) });
+  await handoff.open({ panel: 'detail', itemId: 'item-1', mediaSourceId: 'src-a' });
+  // OpenBefore 只是 pending TTL：文案必须说清它只约束未打开链接，不能写成
+  // 「链接有效期至」，否则会把首次打开期限误当成最终到期时间（审查 F）。
+  assert.match(handoff.expiryText, /^首次打开期限 \d{2}:\d{2}:\d{2}/);
+  assert.match(handoff.expiryText, /未打开/);
+  assert.match(handoff.expiryText, /活跃窗口/, 'an activated link renews on the server-side active window');
+  assert.equal(handoff.expired, false);
+  assert.equal(handoff.revocable, true, 'a validated LinkId is revocable before any media request');
+  assert.equal(handoff.revokeLabel, '撤销链接');
+  assert.equal(await handoff.copyLink(), 'copied', 'inside the window an unopened link can still be copied');
 });
 
 test('revoke retires the validated LinkId and blocks further open/copy', async () => {
@@ -742,16 +831,78 @@ test('closing the panel drops a pending revoke binding', async () => {
   assert.equal(handoff.revocable, true, 'a fresh link is revocable again');
 });
 
-test('an expired link is never revoked and asks for a refresh', async () => {
-  const { handoff, calls, setNow } = setup({
-    respond: () => payload({ LinkId: LINK_ID_A, OpenBefore: new Date(NOW + 60000).toISOString() }),
-  });
-  await handoff.open({ panel: 'detail', itemId: 'item-1' });
-  setNow(NOW + 120000);
-  assert.equal(handoff.revocable, false);
-  assert.equal(await handoff.revoke(), 'expired');
-  assert.equal(calls.length, 1, 'nothing is sent for an expired link');
-  assert.match(handoff.notice, /过期/);
+test('an activated link past OpenBefore is still revoked and its next Range/HEAD fail', async () => {
+  const backend = fakeHandoffBackend();
+  const { handoff, calls, setNow } = backendSetup(backend);
+  await handoff.open({ panel: 'detail', itemId: 'item-1', mediaSourceId: 'src-a' });
+  assert.equal(handoff.revocable, true);
+  // 外部播放器在 pending 期限内完成首次 Range 请求，票据进入服务端活跃窗口。
+  assert.equal(backend.media('GET', NOW + 1000).status, 206);
+  assert.equal(backend.media('HEAD', NOW + 1000).status, 200);
+  // 首次打开期限（NOW + 120s）已过，但链接仍在活跃窗口内有效：撤销必须可用，
+  // 否则已激活的外放链接就永远停不下来（审查 F）。
+  setNow(NOW + 180000);
+  assert.equal(handoff.expired, true, 'the page knows only that the pending deadline passed');
+  assert.equal(handoff.revocable, true, 'revocation does not consult OpenBefore');
+  assert.equal(handoff.revokeLabel, '撤销链接');
+
+  const revoking = handoff.revoke();
+  assert.equal(handoff.revokeState, 'pending');
+  assert.equal(calls.at(-1).path, LINK_PREFIX + LINK_ID_A);
+  assert.equal(calls.at(-1).options.method, 'DELETE');
+  assert.equal(await revoking, 'success');
+  assert.equal(backend.state, 'retired');
+  assert.equal(handoff.revoked, true);
+
+  // 契约：撤销从外部播放器的下一次取流请求起生效，Range 与 HEAD 都被服务端以
+  // 终态 401（invalid or has ended）拒绝；本页从不自己访问媒体地址。
+  assert.deepEqual(backend.media('GET', NOW + 190000), { status: 401, kind: 'handoff-ticket-invalid' });
+  assert.deepEqual(backend.media('HEAD', NOW + 190000), { status: 401, kind: 'handoff-ticket-invalid' });
+  assert.ok(!calls.some(call => String(call.path).indexOf('/Media/') !== -1));
+  assert.equal(await handoff.copyLink(), 'revoked');
+  assert.equal(handoff.openWith('iina'), false);
+});
+
+test('an unopened link past OpenBefore keeps the refresh hint and is still retired terminally', async () => {
+  const backend = fakeHandoffBackend();
+  const { handoff, setNow } = backendSetup(backend);
+  await handoff.open({ panel: 'detail', itemId: 'item-1', mediaSourceId: 'src-a' });
+  setNow(NOW + 600000);
+  // 未激活的 pending 票据在服务端已经过期（410）：页面据此不再分发链接。
+  assert.deepEqual(backend.media('GET', NOW + 600000), { status: 410, kind: 'handoff-ticket-expired' });
+  assert.equal(handoff.expired, true);
+  assert.match(handoff.expiryText, /^首次打开期限/);
+  assert.equal(handoff.buildOpenUrl('iina'), '');
+  assert.equal(handoff.openWith('iina'), false);
+  assert.match(handoff.notice, /首次打开期限/);
+  assert.equal(await handoff.copyLink(), 'expired');
+  // 但撤销不因 OpenBefore 过期而拒绝：链接在墓碑期内仍可被本会话识别，DELETE
+  // 按服务端终态收敛为成功。
+  assert.equal(handoff.revocable, true);
+  assert.equal(await handoff.revoke(), 'success');
+  assert.equal(backend.state, 'retired');
+  assert.deepEqual(backend.media('HEAD', NOW + 600000), { status: 401, kind: 'handoff-ticket-invalid' });
+});
+
+test('a 404 (other session or cleaned-up link) after OpenBefore is terminal, not retryable', async () => {
+  const backend = fakeHandoffBackend();
+  // LinkId 签发给 session-1，这次 DELETE 从另一个登录会话发出：服务端对未知、
+  // 他用户和其他会话统一返回 404，前端按终态处理，不提供无意义的重复重试。
+  const { handoff, calls, setNow } = backendSetup(backend, 'session-2');
+  await handoff.open({ panel: 'detail', itemId: 'item-1', mediaSourceId: 'src-a' });
+  setNow(NOW + 180000);
+  assert.equal(handoff.revocable, true, 'a validated LinkId keeps the action visible');
+  assert.equal(await handoff.revoke(), 'success');
+  assert.equal(handoff.revoked, true);
+  assert.equal(handoff.revokeError, '');
+  assert.match(handoff.notice, /失效/);
+  assert.equal(handoff.revocable, false, 'the terminal state hides the action');
+  const deletes = calls.filter(call => call.options.method === 'DELETE').length;
+  assert.equal(deletes, 1, 'exactly one DELETE was sent');
+  assert.equal(await handoff.revoke(), 'revoked');
+  assert.equal(calls.filter(call => call.options.method === 'DELETE').length, deletes,
+    'a terminal 404 is never retried');
+  assert.equal(backend.state, 'pending', 'the front-end never invents server state');
 });
 
 test('a failed revoke can be retried without losing the link', async () => {
