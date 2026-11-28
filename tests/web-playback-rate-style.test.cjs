@@ -51,7 +51,9 @@ test('web.html: the rate trigger is a player text button, not a page .eio-btn', 
 test('web.html: disabled, busy, ARIA, click and label expressions are preserved', () => {
   const trigger = triggerTag();
   const content = triggerContent();
-  assert.match(trigger, /:disabled="!playerAlive \|\| ratePending \|\| playerUI\.busy \|\| trackBusy"/);
+  // The room lock (execution ticket I2) prefixes the ordinary disabled chain: a
+  // watch-party member must not change the room timeline rate locally.
+  assert.match(trigger, /:disabled="roomTransportLocked \|\| !playerAlive \|\| ratePending \|\| playerUI\.busy \|\| trackBusy"/);
   assert.match(trigger, /aria-label="播放倍速"/);
   assert.match(trigger, /aria-haspopup="menu"/);
   assert.match(trigger, /aria-controls="eio-menu-rate"/);

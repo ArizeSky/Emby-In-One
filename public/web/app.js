@@ -381,7 +381,7 @@
         home.cancel(); search.cancel();
         if (handoff) handoff.close();
         toasts.clear();
-        stopPlayer(); playerUI.reset(); playerUI.detach();
+        stopPlayer('logout'); playerUI.reset(); playerUI.detach();
         // Drop back to the anonymous appearance before clearing the token so a
         // later logout cannot expose the previous account's cached choice.
         if (appearance) appearance.leaveSession();
@@ -764,6 +764,8 @@
         playItem, startPlayerFromRoute, stopPlayer, exitPlayer, retryPlayback, selectErrorSource,
         retryEpisodeQueue, switchVersion, selectAudio, selectSubtitle, previewSeek, endScrub,
         cancelScrub, onWasmSeek, changeVolume, toggleMute, toggleFullscreen, wasmTogglePause,
+        playAdjacent, selectPlaybackRate, roomTransportLocked, setWatchRoomControl,
+        awaitPlaybackStart,
         playbackSnapshot, externalPlay, externalPause, externalSeek, onSessionEnd,
         pendingSelection,
       } = EIOPlaybackSession.create({
@@ -789,6 +791,9 @@
           playback: {
             playItem, stopPlayer, exitPlayer,
             playbackSnapshot, externalPlay, externalPause, externalSeek, onSessionEnd,
+            // I1/I2 seams: the waitable route startup result and the local
+            // transport lock the room controller owns.
+            awaitPlaybackStart, setWatchRoomControl,
           },
           getToken: () => localStorage.getItem('eio_token'),
           features: () => playbackFeatures,
@@ -960,7 +965,7 @@
         home.cancel(); search.cancel();
         library.cancel(); itemRequest?.abort(); collectionRequest?.abort();
         if (handoff) handoff.close();
-        stopPlayer(); playerUI.reset(); playerUI.detach(); pendingSelection.clear();
+        stopPlayer('route-leave'); playerUI.reset(); playerUI.detach(); pendingSelection.clear();
         page.value = 'login';
       }
 
@@ -979,7 +984,7 @@
         if (target !== 'item') itemRequest?.abort();
         if (target !== 'resume' && target !== 'favorites') collectionRequest?.abort();
         if (navPage.value === 'player' && target !== 'player') {
-          stopPlayer(); playerUI.reset(); playerUI.detach(); pendingSelection.clear();
+          stopPlayer('route-leave'); playerUI.reset(); playerUI.detach(); pendingSelection.clear();
         }
         page.value = 'app';
         navPage.value = target;
@@ -1050,7 +1055,7 @@
         home.dispose(); search.dispose(); hero.dispose(); toasts.dispose();
         libraryView.dispose(); library.dispose(); playerUI.dispose(); rateUI.dispose();
         itemRequest?.abort(); collectionRequest?.abort();
-        stopPlayer();
+        stopPlayer('unmount');
         if (appearance) appearance.destroy();
         if (themeTransport) themeTransport.destroy();
       });
@@ -1086,7 +1091,7 @@
         onSearchInput, submitSearch, useRecent, removeRecent, recordRecent,
         imageUrl, backdropUrl, heroImageUrl,
         playerContainer, playerUI, playerTelemetry, playerAlive, playerMode,
-        rateUI, playbackRate: rateUI.playbackRate, ratePending: rateUI.ratePending, rateError: rateUI.rateError, selectPlaybackRate: rateUI.selectPlaybackRate, playItem, playItemId, playSrc, playingItem, playVersions, playMediaSourceId,
+        rateUI, playbackRate: rateUI.playbackRate, ratePending: rateUI.ratePending, rateError: rateUI.rateError, selectPlaybackRate, roomTransportLocked, playAdjacent, playItem, playItemId, playSrc, playingItem, playVersions, playMediaSourceId,
         playAudioIndex, audioTracks, subtitleTracks, versionOptions, audioOptions, subtitleOptions,
         previousEpisode, nextEpisode, queueError, retryEpisodeQueue, episodeQueue, episodeQueueLoading, episodeQueuePartial, trackBusy, subtitleBusy, switchVersion, selectAudio, selectSubtitle,
         wasmSubTrack, seekPreview, seekTitle, seekPercent, playerVolume, previewSeek, changeVolume, toggleMute, toggleFullscreen,

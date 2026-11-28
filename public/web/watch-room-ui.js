@@ -143,6 +143,20 @@
           panel.value = null;
           pushToast('一起看房间已结束', 'error');
         }
+        syncLocalControlLock(state.status === 'active' && !!state.roomId);
+      }
+
+      // I2: while a room is active the room timeline is authoritative, so the
+      // ordinary player controls (progress, play/pause, episode stepping, rate)
+      // must not move the local engine directly. The playback session turns this
+      // flag into disabled template controls plus behavioural guards; the room's
+      // own command channel never passes through it. Leaving/teardown emits an
+      // idle state, which restores the ordinary controls.
+      function syncLocalControlLock(active) {
+        if (!playback || typeof playback.setWatchRoomControl !== 'function') return;
+        try {
+          playback.setWatchRoomControl(active === true);
+        } catch (e) { /* presentation lock must never break the room */ }
       }
 
       var unsubscribe = engine.subscribe(applyState);
@@ -464,6 +478,10 @@
       // no API call carries a token any more, so only local state is cleared.
       function onSessionEnded() {
         try { engine.leaveRoom(); } catch (e) {}
+        // The engine's leave path emits an idle state that normally unlocks the
+        // local player controls; force it again because the session token is
+        // already gone and this hook must not depend on an emit landing.
+        syncLocalControlLock(false);
         reset();
         enabled.value = false;
       }
@@ -484,6 +502,9 @@
         }
         try { unsubscribe(); } catch (e) {}
         engine.destroy();
+        // No further engine emit can arrive after destroy: leave the ordinary
+        // player controls unlocked for whatever page remains mounted.
+        syncLocalControlLock(false);
       }
 
       // One reactive view for the template: Vue unwraps the nested refs and

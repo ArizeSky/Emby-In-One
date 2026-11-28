@@ -105,6 +105,11 @@
       var commandSerial = 0;
       var destroyed = false;
       var unsubscribeSessionEnd = null;
+      // One serial per startRoomPlayback attempt. The route generation settles
+      // asynchronously (and may be superseded by a source change or a leave),
+      // so every continuation checks that it is still the newest attempt before
+      // it may submit Ready.
+      var playbackStartSerial = 0;
 
       var state = blankState();
 
@@ -388,6 +393,10 @@
         if (previousEpoch && previousEpoch !== state.sourceEpoch) {
           state.ready = false;
           state.local.attemptId = '';
+          state.local.generation = 0;
+          // A route generation that started against the previous frozen source
+          // must never submit Ready for the new epoch.
+          playbackStartSerial += 1;
           setNotice('播放源已更新，请重新准备');
         }
         scheduleTransition();
@@ -404,7 +413,25 @@
       }
 
       function refreshSnapshotQuiet() {
-        return refreshSnapshot().catch(function () { return null; });
+        return refreshSnapshot().catch(function (error) {
+          // The server may remove a member during the SSE permission re-check
+          // (a hidden library or a parental ceiling tightened, or the room was
+          // closed). The member can no longer read the room, so retrying the
+          // reconnect loop forever would keep a dead session on screen. End the
+          // local session once and tell the user why.
+          var payload = error && error.payload;
+          if (payload && payload.kind === 'watch-room-not-found') {
+            onMembershipLost();
+          }
+          return null;
+        });
+      }
+
+      function onMembershipLost() {
+        teardownSession('removed');
+        state.status = STATUS.CLOSED;
+        setNotice('房间权限已变更，已退出一看');
+        emit();
       }
 
       /* ---------------- transitions ---------------- */
@@ -569,14 +596,17 @@
 
       /* ---------------- ready ---------------- */
 
-      function sendReady(ready) {
+      function sendReady(ready, localOverride) {
         if (!isActive()) return Promise.resolve(false);
         if (!ready) {
           state.ready = false;
           var attemptId = '';
           return submitReady(state.sourceEpoch, attemptId, false);
         }
-        var local = localSnapshot();
+        // The route startup result is authoritative when the caller has it:
+        // it was confirmed by the engine generation that is actually starting,
+        // which is exactly the fact Ready must transport.
+        var local = localOverride || localSnapshot();
         if (!local || !local.attemptId) {
           setNotice('播放器尚未准备好，未提交准备状态');
           emit();
@@ -625,29 +655,63 @@
           emit();
           return Promise.resolve(false);
         }
+        var serial = ++playbackStartSerial;
+        // A start attempt may only continue while it is still the newest one for
+        // this room session. A source change or a leave bumps the serial so a
+        // late route generation cannot submit Ready for a newer epoch.
+        function current() {
+          return serial === playbackStartSerial && generation === sessionGeneration && isActive();
+        }
         var item = { Id: state.itemId };
         var startSeconds = currentPositionTicks() / TICKS_PER_SECOND;
         return Promise.resolve(playback.playItem(item, state.mediaSourceId, {
           requireExactSource: true,
-          startSeconds: startSeconds > 0 ? startSeconds : undefined,
+          // 0 is explicit: a room at the very beginning must not fall back to
+          // the account's resume position (the session treats undefined as
+          // "resume from UserData").
+          startSeconds: startSeconds,
           paused: true
         })).then(function () {
-          if (generation !== sessionGeneration) return false;
-          var local = localSnapshot();
-          if (!local || (local.mediaSourceId && local.mediaSourceId !== state.mediaSourceId)) {
-            setError('播放器没有使用房间选定的版本，已停止同步');
-            state.ready = false;
-            emit();
-            return false;
+          if (!current()) return false;
+          // playItem only navigates. The real player generation is created by
+          // the router and confirms load/exact-source/pause asynchronously, so
+          // the room waits for that result instead of reading a snapshot that
+          // is still null, and never decides from the navigation promise alone.
+          if (typeof playback.awaitPlaybackStart === 'function') {
+            return Promise.resolve(playback.awaitPlaybackStart());
           }
-          state.local.attemptId = local.attemptId || '';
-          return sendReady(true).then(function (ok) {
-            if (!ok || generation !== sessionGeneration) return false;
+          return localSnapshot();
+        }).then(function (ready) {
+          if (!current()) return false;
+          if (!ready || !ready.attemptId) {
+            throw new Error('播放器没有确认房间版本的就绪状态');
+          }
+          if (ready.itemId && state.itemId && ready.itemId !== state.itemId) {
+            throw new Error('播放器启动的条目与房间选定的条目不一致');
+          }
+          if (ready.mediaSourceId && state.mediaSourceId && ready.mediaSourceId !== state.mediaSourceId) {
+            throw new Error('播放器没有使用房间选定的版本');
+          }
+          // Initialise the local state from the confirmed generation; it is a
+          // copy, so a later room mutation cannot reach the engine.
+          state.local = {
+            generation: number(ready.generation),
+            attemptId: ready.attemptId,
+            playing: !!ready.playing,
+            buffering: ready.started === false,
+            positionTicks: number(ready.positionTicks),
+            expectedTicks: state.local.expectedTicks,
+            driftTicks: state.local.driftTicks,
+            corrections: state.local.corrections
+          };
+          emit();
+          return sendReady(true, ready).then(function (ok) {
+            if (!ok || !current()) return false;
             alignPlayback('start');
             return true;
           });
         }).catch(function (error) {
-          if (generation !== sessionGeneration) return false;
+          if (!current()) return false;
           state.ready = false;
           setError('无法按房间版本启动播放：' + safeMessage(error));
           emit();
@@ -1068,6 +1132,12 @@
             number(event.generation) < number(state.local.generation)) {
           return; // a superseded generation's teardown is not the room's attempt
         }
+        // 'stop' is the session's internal "replace this generation" teardown:
+        // the route entry emits it just before the new generation starts, so
+        // the pending start attempt must survive it. A real player-page exit
+        // cancels the pending start so no late Ready can be submitted.
+        var reason = event && typeof event.reason === 'string' ? event.reason : '';
+        if (reason !== 'stop') playbackStartSerial += 1;
         state.ready = false;
         state.local.attemptId = '';
         state.local.playing = false;

@@ -478,17 +478,18 @@ func (s *watchRoomStore) Snapshot(roomID string, identity watchRoomIdentity) (wa
 	return room.snapshot(s.bootID, nowMs), nil
 }
 
-// SourceServerID returns the physical server the room's source is frozen on.
-// The SSE handler needs it to re-validate the member's live grants on a timer;
-// it is never serialized.
-func (s *watchRoomStore) SourceServerID(roomID string, identity watchRoomIdentity) (string, error) {
+// Source returns the frozen media identity of a room to one of its members.
+// The SSE handler uses it for the periodic re-check of the member's live
+// server grant plus the frozen item's hidden-library and parental visibility;
+// the returned value carries physical ids but is never serialized.
+func (s *watchRoomStore) Source(roomID string, identity watchRoomIdentity) (watchRoomSource, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	room, _, err := s.memberRoomLocked(roomID, identity)
 	if err != nil {
-		return "", err
+		return watchRoomSource{}, err
 	}
-	return room.source.ServerID, nil
+	return room.source, nil
 }
 
 // watchRoomReadyContext is the room-side data a Ready request must validate

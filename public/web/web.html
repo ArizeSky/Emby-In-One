@@ -734,6 +734,7 @@
           <button type="button" class="eio-play-btn eio-play-text-btn" :disabled="watchRoom.busy"
                   @click="watchRoom.toggleReady()">{{ watchRoom.room.ready ? '取消准备' : '准备' }}</button>
           <button type="button" class="eio-play-btn eio-play-text-btn" @click="watchRoom.restartPlayback()">重新播放</button>
+          <span v-if="roomTransportLocked" class="eio-muted">普通播放控件已锁定，由房主/房间命令控制</span>
           <template v-if="watchRoom.room.isOwner">
             <button type="button" class="eio-play-btn eio-play-text-btn" :disabled="!watchRoom.room.canCommand" @click="watchRoom.play()">播放</button>
             <button type="button" class="eio-play-btn eio-play-text-btn" :disabled="!watchRoom.room.canCommand" @click="watchRoom.pause()">暂停</button>
@@ -792,16 +793,16 @@
               <div class="eio-seek-played" :style="{ width: (playerTelemetry.layers?.played?.widthPercent || 0) + '%' }"></div>
             </div>
             <input type="range" class="eio-seek-input" min="0" step="any" :max="Number.isFinite(wasmDuration) && wasmDuration > 0 ? wasmDuration : 0" :value="seekPreview ?? wasmTime"
-                   :disabled="!playerAlive || !(Number.isFinite(wasmDuration) && wasmDuration > 0)" aria-label="播放进度" :aria-valuetext="wasmTimeHuman + ' / ' + wasmDurationHuman"
+                   :disabled="roomTransportLocked || !playerAlive || !(Number.isFinite(wasmDuration) && wasmDuration > 0)" aria-label="播放进度" :aria-valuetext="wasmTimeHuman + ' / ' + wasmDurationHuman"
                    @input="previewSeek($event.target.value)" @change="onWasmSeek($event.target.value)" @pointerup="endScrub" @pointercancel="cancelScrub">
           </div>
           <div class="eio-play-row">
-            <button class="eio-play-btn" :aria-label="wasmPlaying ? '暂停' : '播放'" @click="wasmTogglePause()">
+            <button class="eio-play-btn" :disabled="roomTransportLocked" :aria-label="wasmPlaying ? '暂停' : '播放'" @click="wasmTogglePause()">
               <svg v-if="wasmPlaying" viewBox="0 0 24 24" class="w-5 h-5" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
               <svg v-else viewBox="0 0 24 24" class="w-5 h-5" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
             </button>
-            <button class="eio-play-btn" aria-label="上一集" :disabled="!previousEpisode || trackBusy || episodeQueueLoading" @click="playItem(previousEpisode)"><svg viewBox="0 0 24 24" class="w-5 h-5" fill="currentColor" aria-hidden="true"><path d="M6 4H4v16h2zM20 4 8 12l12 8z"/></svg></button>
-            <button class="eio-play-btn" aria-label="下一集" :disabled="!nextEpisode || trackBusy || episodeQueueLoading" @click="playItem(nextEpisode)"><svg viewBox="0 0 24 24" class="w-5 h-5" fill="currentColor" aria-hidden="true"><path d="M18 4h2v16h-2zM4 4l12 8-12 8z"/></svg></button>
+            <button class="eio-play-btn" aria-label="上一集" :disabled="roomTransportLocked || !previousEpisode || trackBusy || episodeQueueLoading" @click="playAdjacent(previousEpisode)"><svg viewBox="0 0 24 24" class="w-5 h-5" fill="currentColor" aria-hidden="true"><path d="M6 4H4v16h2zM20 4 8 12l12 8z"/></svg></button>
+            <button class="eio-play-btn" aria-label="下一集" :disabled="roomTransportLocked || !nextEpisode || trackBusy || episodeQueueLoading" @click="playAdjacent(nextEpisode)"><svg viewBox="0 0 24 24" class="w-5 h-5" fill="currentColor" aria-hidden="true"><path d="M18 4h2v16h-2zM4 4l12 8-12 8z"/></svg></button>
             <span class="eio-time">{{ wasmTimeHuman }} / {{ wasmDurationHuman }}</span>
 
             <eio-track-menu v-if="playVersions.length > 1" label="版本" menu-id="eio-menu-version" :options="versionOptions"
@@ -815,13 +816,13 @@
                             @toggle="playerUI.toggleMenu('subtitle')" @select="selectSubtitle" @close="playerUI.closeMenu()"></eio-track-menu>
 
             <div class="eio-menu-btn">
-              <button type="button" class="eio-play-btn eio-play-text-btn" :disabled="!playerAlive || ratePending || playerUI.busy || trackBusy"
+              <button type="button" class="eio-play-btn eio-play-text-btn" :disabled="roomTransportLocked || !playerAlive || ratePending || playerUI.busy || trackBusy"
                       aria-label="播放倍速" aria-haspopup="menu" aria-controls="eio-menu-rate" :aria-expanded="playerUI.isMenuOpen('rate') ? 'true' : 'false'"
                       @click="playerUI.toggleMenu('rate')">{{ ratePending ? '设置中…' : rateError ? '倍速未确认' : ('倍速 ' + playbackRate + '×') }}</button>
               <div v-if="playerUI.isMenuOpen('rate')" class="eio-menu" id="eio-menu-rate" role="menu" aria-label="播放倍速">
                 <button v-for="rate in [0.5, 1, 1.25, 1.5, 2]" :key="rate" type="button" class="eio-menu-item"
                         :aria-pressed="!rateError && !ratePending && rate === playbackRate ? 'true' : 'false'"
-                        :disabled="ratePending" @click="selectPlaybackRate(rate)">{{ rate }}×<span v-if="!rateError && !ratePending && rate === playbackRate">✓</span></button>
+                        :disabled="roomTransportLocked || ratePending" @click="selectPlaybackRate(rate)">{{ rate }}×<span v-if="!rateError && !ratePending && rate === playbackRate">✓</span></button>
               </div>
               <span v-if="rateError" role="alert" style="color:#f87171;font-size:12px">{{ rateError }}</span>
             </div>
@@ -889,11 +890,12 @@
 <script src="/web/web/request-trace.js?v=v1.4.4-rc6"></script>
 <script src="/web/web/playback-identity.js?v=v1.4.4-rc6-trace1"></script>
 <script src="/web/web/playback-reporting.js?v=eio-playback-reporting-1"></script>
-<script src="/web/web/playback-session.js?v=eio-playback-trace-1"></script>
+<script src="/web/web/playback-room-seam.js?v=v1.4.4-rc6-watch1"></script>
+<script src="/web/web/playback-session.js?v=eio-playback-watch-1"></script>
 <script src="/web/web/playback-handoff.js?v=v1.4.4-rc6-handoff2"></script>
-<script src="/web/web/watch-room.js?v=v1.4.4-rc6"></script>
-<script src="/web/web/watch-room-ui.js?v=v1.4.4-rc6"></script>
+<script src="/web/web/watch-room.js?v=v1.4.4-rc6-watch1"></script>
+<script src="/web/web/watch-room-ui.js?v=v1.4.4-rc6-watch1"></script>
 <script src="/web/web/pwa-install.js?v=v1.4.4-rc6"></script>
-<script src="/web/web/app.js?v=v1.4.4-rc6-cinema13"></script>
+<script src="/web/web/app.js?v=v1.4.4-rc6-cinema14"></script>
 </body>
 </html>

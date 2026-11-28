@@ -2,11 +2,13 @@ package backend
 
 // SSE transport for a watch party room. The store owns the bounded replay ring
 // and the per-connection queue; this file only turns events into the HTTP
-// stream, keeps the connection healthy and re-validates the local session on a
-// timer. No room state is written from here.
+// stream, keeps the connection healthy and re-validates the local session and
+// the frozen source's visibility on a timer. No room state is written from
+// here beyond the existing unified member-removal path.
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -18,13 +20,18 @@ const (
 	// watchRoomSSEHeartbeat keeps intermediaries from closing an idle stream.
 	// It is deliberately independent of the room revision.
 	watchRoomSSEHeartbeat = 10 * time.Second
-	// watchRoomSSERevalidate re-checks the local token, account and current
-	// source grant of a long-lived connection. A revoked member must stop
-	// receiving room state even if it never issues another POST.
-	watchRoomSSERevalidate = 20 * time.Second
+	// watchRoomSSERevalidateDefault re-checks the local token, the account, the
+	// member's live server grants and the frozen source's hidden-library and
+	// parental visibility of a long-lived connection. A revoked or tightened
+	// member must stop receiving room state even if it never issues another POST.
+	watchRoomSSERevalidateDefault = 20 * time.Second
 	// watchRoomSSEWriteTimeout bounds one blocked write; a client that cannot
 	// drain its socket is dropped instead of pinning the handler forever.
 	watchRoomSSEWriteTimeout = 15 * time.Second
+	// watchRoomRevalidateTimeout bounds the upstream reads of one re-check
+	// (library ancestry and parental metadata) so a slow upstream cannot stall
+	// the stream loop forever.
+	watchRoomRevalidateTimeout = 5 * time.Second
 )
 
 // handleWatchRoomEvents is `GET /eio/watch/v1/Rooms/{roomID}/Events`.
@@ -84,7 +91,11 @@ func (a *App) handleWatchRoomEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	heartbeat := time.NewTicker(watchRoomSSEHeartbeat)
 	defer heartbeat.Stop()
-	revalidate := time.NewTicker(watchRoomSSERevalidate)
+	revalidateInterval := watchRoomSSERevalidateDefault
+	if a.watchRoomSSERevalidate > 0 {
+		revalidateInterval = a.watchRoomSSERevalidate
+	}
+	revalidate := time.NewTicker(revalidateInterval)
 	defer revalidate.Stop()
 	for {
 		select {
@@ -164,9 +175,12 @@ func (a *App) watchRoomHeartbeat(w http.ResponseWriter, controller *http.Respons
 	return true
 }
 
-// watchRoomAccessRevoked re-checks the three facts a long-lived stream must
-// uphold: the local token still resolves to the same account, that account is
-// still enabled, and the room's frozen source is still one this account may use.
+// watchRoomAccessRevoked re-checks every fact a long-lived stream must uphold:
+// the local token still resolves to the same account, that account is still
+// enabled, the room's frozen source is still on a server this account may use,
+// and the frozen item is still visible under the account's current hidden
+// libraries and parental policy. A tightened policy therefore takes effect on
+// the next tick, before any further room event is delivered.
 func (a *App) watchRoomAccessRevoked(r *http.Request, reqCtx *RequestContext, identity watchRoomIdentity) bool {
 	if reqCtx.ProxyToken == "" || identity.UserID == "" {
 		return true
@@ -175,38 +189,90 @@ func (a *App) watchRoomAccessRevoked(r *http.Request, reqCtx *RequestContext, id
 	if current == nil || current.UserID != identity.UserID || current.Role != reqCtx.ProxyUser.Role {
 		return true
 	}
+	source, err := a.WatchRooms.Source(r.PathValue("roomID"), identity)
+	if err != nil {
+		return true
+	}
+	if !a.isServerAggregationEnabled(source.ServerID) {
+		return true
+	}
 	if current.Role == "user" {
 		if a.UserStore == nil {
 			return true
 		}
-		if _, ok := a.UserStore.LiveGrants(identity.UserID); !ok {
+		grants, ok := a.UserStore.LiveGrants(identity.UserID)
+		if !ok {
+			return true
+		}
+		// nil grants means every server in this permission model.
+		if grants != nil && !watchRoomGrantAllowsServer(grants, source.ServerID) {
 			return true
 		}
 	}
-	serverID, err := a.WatchRooms.SourceServerID(r.PathValue("roomID"), identity)
-	if err != nil {
-		return true
-	}
-	if !a.isServerAggregationEnabled(serverID) {
-		return true
-	}
-	if current.Role != "user" {
-		// Admin tokens are not limited by per-user server grants.
-		return false
-	}
-	grants, ok := a.UserStore.LiveGrants(identity.UserID)
-	if !ok {
-		return true
-	}
-	if grants == nil {
-		return false // nil means every server in this permission model
-	}
+	// The frozen source must also still be visible: hidden libraries and the
+	// account's current parental ceiling are re-read through the same interfaces
+	// room creation and join use, so a member cannot keep watching content that
+	// became hidden while the connection stayed open. An unreadable proof fails
+	// closed, matching the create/join semantics.
+	return a.watchRoomFrozenSourceRevoked(r, reqCtx, source)
+}
+
+// watchRoomGrantAllowsServer reports whether one live grant list covers the
+// given aggregation server.
+func watchRoomGrantAllowsServer(grants []string, serverID string) bool {
 	for _, granted := range grants {
 		if granted == serverID {
-			return false
+			return true
 		}
 	}
-	return true
+	return false
+}
+
+// watchRoomFrozenSourceRevoked re-checks the frozen item's hidden-library and
+// parental visibility for the current request. The parental read session of a
+// long-lived request is a snapshot taken when the stream opened, so a fresh
+// session is built from the live user record; hidden libraries are read from
+// their store on every check. Any failure to verify the source is treated as
+// revoked (fail closed), the same rule room creation and join apply.
+func (a *App) watchRoomFrozenSourceRevoked(r *http.Request, reqCtx *RequestContext, source watchRoomSource) bool {
+	if a.Upstream == nil || source.OriginalItemID == "" {
+		return true
+	}
+	client := a.Upstream.ClientByID(source.ServerID)
+	if client == nil || !client.IsOnline() {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), watchRoomRevalidateTimeout)
+	defer cancel()
+	revalReq := r.WithContext(ctx)
+	revalCtx := reqCtx
+	if reqCtx != nil {
+		// A copy keeps the shared request context immutable while swapping in a
+		// live parental session for the visibility reads.
+		clone := *reqCtx
+		clone.Parental = a.liveParentalReadSession(reqCtx)
+		revalCtx = &clone
+		revalReq = r.WithContext(context.WithValue(ctx, requestContextKey{}, revalCtx))
+	}
+	if hidden, err := a.watchRoomSourceHidden(revalReq, revalCtx, client, source.OriginalItemID); err != nil || hidden {
+		return true
+	}
+	allowed, confirmed := a.checkInstanceParentalAccess(revalReq, client, source.OriginalItemID)
+	return !allowed || !confirmed
+}
+
+// liveParentalReadSession rebuilds the per-request parental read session from
+// the live user record. A long-lived SSE request keeps the session it captured
+// when the connection opened; a ceiling tightened later must apply to the next
+// periodic check instead of surviving until reconnect.
+func (a *App) liveParentalReadSession(reqCtx *RequestContext) *parentalReadSession {
+	if reqCtx == nil || reqCtx.ProxyUser == nil || a.UserStore == nil {
+		return newParentalReadSession(0, false)
+	}
+	if user := a.UserStore.Get(reqCtx.ProxyUser.UserID); user != nil {
+		return newParentalReadSession(user.MaxParentalRating, user.BlockUnratedItems)
+	}
+	return newParentalReadSession(0, false)
 }
 
 // watchRoomIdentityFor builds the authenticated member handle of a request.

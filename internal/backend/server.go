@@ -63,6 +63,11 @@ type App struct {
 	// rings and SSE subscribers. Memory-only: every room ends with the process,
 	// and Close removes the ticker and every live connection.
 	WatchRooms *watchRoomStore
+	// watchRoomSSERevalidate overrides the periodic access re-check interval of
+	// a live room stream. Zero keeps watchRoomSSERevalidateDefault; tests shorten
+	// it so the frozen-source hidden-library/parental re-check is exercised
+	// without waiting twenty seconds.
+	watchRoomSSERevalidate time.Duration
 	// EpisodeInventory is the shared, physical per-series episode catalog (N-4).
 	// It is nil when the shared SQLite handle or its schema is unavailable; the
 	// unplayed count then answers unknown instead of a shared upstream number.

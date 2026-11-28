@@ -591,7 +591,9 @@ test('web.html: the seek bar keeps the native input, ARIA and every existing han
   assert.match(markup, /step="any"/);
   assert.match(markup, /:max="Number\.isFinite\(wasmDuration\) && wasmDuration > 0 \? wasmDuration : 0"/);
   assert.match(markup, /:value="seekPreview \?\? wasmTime"/);
-  assert.match(markup, /:disabled="!playerAlive \|\| !\(Number\.isFinite\(wasmDuration\) && wasmDuration > 0\)"/, 'only a finite positive duration enables the bar');
+  // The watch-room lock (execution ticket I2) prefixes the ordinary disabled
+  // chain: a room member's local progress bar is always disabled.
+  assert.match(markup, /:disabled="roomTransportLocked \|\| !playerAlive \|\| !\(Number\.isFinite\(wasmDuration\) && wasmDuration > 0\)"/, 'only a finite positive duration enables the bar');
   assert.doesNotMatch(markup, /Math\.max\(wasmDuration/, 'an infinite duration must not reach max');
   assert.match(markup, /aria-label="播放进度"/);
   assert.match(markup, /:aria-valuetext="wasmTimeHuman \+ ' \/ ' \+ wasmDurationHuman"/);
@@ -616,8 +618,8 @@ test('web.html: an unusable duration leaves max at 0 and the seek bar disabled',
   // The template expressions are evaluated in a VM (not a browser) so the
   // truth table is real code, not a visual claim.
   const { max, disabled } = seekRangeExprs();
-  const run = (expr, wasmDuration, playerAlive) => vm.runInContext(
-    expr, vm.createContext({ wasmDuration, playerAlive, Number }));
+  const run = (expr, wasmDuration, playerAlive, roomTransportLocked) => vm.runInContext(
+    expr, vm.createContext({ wasmDuration, playerAlive, roomTransportLocked: !!roomTransportLocked, Number }));
   const cases = [
     ['negative', -1, 0, true],
     ['-Infinity', Number.NEGATIVE_INFINITY, 0, true],
@@ -631,6 +633,7 @@ test('web.html: an unusable duration leaves max at 0 and the seek bar disabled',
     assert.equal(run(disabled, duration, true), expectedDisabled, 'disabled for ' + name);
   }
   assert.equal(run(disabled, 120, false), true, 'a dead player stays disabled');
+  assert.equal(run(disabled, 120, true, true), true, 'an active room keeps the local bar disabled');
 });
 
 test('web.html: module and stylesheet order is progress -> buffer -> telemetry -> libmedia', () => {

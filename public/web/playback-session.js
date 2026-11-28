@@ -34,6 +34,18 @@
       DETAIL_FIELDS, STARTUP_SEEK_TIMEOUT_MS,
     } = deps;
 
+    // Watch party seam module (I1 waitable route startup + I2 local-control
+    // lock). It lives in public/web/playback-room-seam.js (loaded before this
+    // script) so this file stays inside the repository size limit; it owns only
+    // that state and never touches the engine. Ordinary playback never calls it.
+    const roomSeamFactory = (typeof window !== 'undefined' && window.EIOPlaybackRoomSeam)
+      || (typeof globalThis !== 'undefined' && globalThis.EIOPlaybackRoomSeam)
+      || null;
+    if (!roomSeamFactory || typeof roomSeamFactory.create !== 'function') {
+      throw new Error('播放房间接缝模块不可用，已拒绝启动播放器');
+    }
+    const roomSeam = roomSeamFactory.create({ ref, computed, toasts });
+
     /* ---- player ---- */
     const playerContainer = ref(null);
     // Template-visible liveness flag: the raw `player` variable is a plain
@@ -103,6 +115,11 @@
     let playbackStarted = false;
     let playerItemId = null;
     let playbackGeneration = 0;
+    // Watch party seams (I1 route startup / I2 local-transport lock): every real
+    // route generation has one waitable startup result, and an active room locks
+    // the ordinary local controls. Both live in `roomSeam` above; the template
+    // reads `roomTransportLocked` and the guards below are the behavioural
+    // counterpart for keyboard/programmatic paths.
     // Watch party seam: every generation teardown notifies the room layer, so it
     // can revoke its Ready confirmation and clear its timers instead of keeping
     // a stale attempt alive. Normal playback registers no listener.
@@ -299,6 +316,9 @@
       // episode A can resolve after the user already picked episode B and
       // overwrite the newer selection.
       const serial = ++playItemSerial;
+      // A new play request is a new route generation; a remembered failure of
+      // the previous attempt must not reject it.
+      roomSeam.clearRememberedFailure();
       if (navPage.value !== 'player') playerReturnRoute = window.location.hash || '#/home';
       // A series has no media sources of its own: PlaybackInfo against a
       // series fails upstream. Resolve to NextUp or the first episode.
@@ -390,12 +410,20 @@
         // with no loading and no error overlay: #/play (empty id) and a
         // session whose token vanished mid-navigation are both blackboards
         // (W-4). Show the existing error card instead.
+        //
+        // No route generation begins in this branch, so a room waiting for the
+        // startup result must be rejected here instead of waiting forever.
         stopPlayer();
         playerUI.fail('failed',
           !id
             ? '播放地址缺少条目 ID，请从详情页重新选择要播放的内容'
             : '登录状态已失效，请重新登录后播放',
           null);
+        const entryError = new Error(!id
+          ? '播放地址缺少条目 ID，请从详情页重新选择要播放的内容'
+          : '登录状态已失效，请重新登录后播放');
+        roomSeam.rememberFailure(entryError);
+        roomSeam.failWaiters(entryError);
         refreshIcons();
         return;
       }
@@ -403,6 +431,11 @@
       const operation = playerUI.operation; // preserve an in-flight switch across stopPlayer
       stopPlayer();
       const generation = playbackGeneration;
+      // The route generation owns exactly one waitable startup result, created
+      // before any await so a room that asked just after playItem() navigated
+      // can attach to this generation (and a previous in-flight one is
+      // rejected as superseded).
+      const startup = roomSeam.beginStartup(generation);
       playbackRequest = new AbortController();
       const signal = playbackRequest.signal;
       // Consume the router handoff immediately: a failure, a route switch or
@@ -437,7 +470,20 @@
         const playback = startPlayback(item, sourceId, generation, signal, options);
         loadEpisodeQueue(item, signal, () => generation === playbackGeneration);
         await playback;
+        // startPlayback returns only after the engine confirmed the payload,
+        // the exact media source and the initial pause/rate; resolve the
+        // startup result here so the room can report Ready on a real fact.
+        if (generation === playbackGeneration && playbackStarted) {
+          startup.succeed(buildStartupResult(player, generation));
+        }
       } catch (e) {
+        // Settle the route generation before handlePlaybackFailure tears it
+        // down, otherwise the teardown would replace the real error with a
+        // generic superseded one.
+        if (generation === playbackGeneration) {
+          startup.fail(e);
+          roomSeam.rememberFailure(e);
+        }
         handlePlaybackFailure(e, generation, buildRetryContext(item || playingItem.value, sourceId, options));
       } finally {
         if (generation === playbackGeneration) pendingSelection.clear();
@@ -732,6 +778,10 @@
       const endedInstance = player;
       const endedGeneration = playbackGeneration;
       playbackGeneration++;
+      // Fail the in-flight route generation before the room layer is notified:
+      // a room waiting on this startup must observe the cancellation, and a
+      // page leave must also settle callers still waiting for a next start.
+      roomSeam.cancelStartup(endReason, roomSeam.leavesPlayerPage(endReason));
       if (endedInstance) notifySessionEnd(endReason, endedInstance, endedGeneration);
       rateUI.reset();
       // Leaves and reloads must not keep a previous generation's buffer or
@@ -949,7 +999,13 @@
     // event some browsers still fire afterwards; the next input event
     // starts a new interaction and clears the flag.
     let scrubCancelled = false;
-    function previewSeek(value) { scrubCancelled = false; seekPreview.value = Number(value); }
+    function previewSeek(value) {
+      // Room mode: the progress bar is disabled in the template, and a
+      // keyboard/programmatic preview must not start a local scrub either.
+      if (roomSeam.roomTransportBlocked()) { roomSeam.notifyRoomLocked(); return; }
+      scrubCancelled = false;
+      seekPreview.value = Number(value);
+    }
 
     // The browser fires pointerup before change on a range slider. Clearing the
     // preview on pointerup would let Vue rewrite the input value to the stale
@@ -957,6 +1013,7 @@
     // pre-drag position. Commit from the authoritative preview instead; the
     // change event that follows re-commits the same value harmlessly.
     function endScrub() {
+      if (roomSeam.roomTransportBlocked()) { cancelScrub(); return; }
       if (seekPreview.value == null) return;
       commitScrubValue(seekPreview.value);
     }
@@ -964,12 +1021,14 @@
     function cancelScrub() { scrubCancelled = true; seekPreview.value = null; }
 
     function onWasmSeek(value) {
+      if (roomSeam.roomTransportBlocked()) { roomSeam.notifyRoomLocked(); cancelScrub(); return; }
       if (scrubCancelled) { scrubCancelled = false; return; }
       const seconds = seekPreview.value != null ? seekPreview.value : parseFloat(value);
       commitScrubValue(seconds);
     }
 
     function commitScrubValue(seconds) {
+      if (roomSeam.roomTransportBlocked()) { roomSeam.notifyRoomLocked(); return; }
       if (!Number.isFinite(seconds)) return;
       seekPreview.value = null;
       wasmTime.value = seconds;
@@ -977,12 +1036,13 @@
     }
 
     function commitSeek(seconds) {
+      if (roomSeam.roomTransportBlocked()) return;
       seekTarget = seconds;
       if (seekCommitTimer != null) return;
       seekCommitTimer = setTimeout(() => {
         seekCommitTimer = null;
         const target = seekTarget; seekTarget = null;
-        if (player) runEngineSeek(target);
+        if (player && !roomSeam.roomTransportBlocked()) runEngineSeek(target);
       }, 0);
     }
 
@@ -1061,6 +1121,29 @@
       }
     }
 
+    /* ---- watch party startup result (I1) ---- */
+    // buildStartupResult is a copy of the confirmed engine facts: the caller
+    // cannot reach the engine instance through it. The normalization lives in
+    // playback-room-seam.js next to the per-generation startup registry.
+    function buildStartupResult(instance, generation) {
+      const attempt = instance && instance.eioAttempt ? instance.eioAttempt : null;
+      return roomSeam.buildResult(generation, {
+        itemId: (instance && instance.eioItemId) || playerItemId || null,
+        mediaSourceId: playMediaSourceId.value || null,
+        attemptId: attempt && attempt.attemptId ? attempt.attemptId : null,
+        playing: !!(instance && instance.playing),
+        positionTicks: Number(instance && instance.positionTicks) || 0,
+        durationTicks: Math.round((Number(instance && instance.duration) || 0) * 10000000),
+        rate: Number(instance && instance.playbackRate) || 1,
+      });
+    }
+
+    // The seam module is generation-agnostic: the session binds the live
+    // playbackGeneration when a caller (the room layer) waits for a start.
+    function awaitPlaybackStart() {
+      return roomSeam.awaitPlaybackStart(playbackGeneration);
+    }
+
     /* ---- watch party seams (read-only snapshot + confirmed transport) ---- */
     // The room layer reads this snapshot to compare its own engine against the
     // server anchor. It is a copy: no caller can reach the engine through it.
@@ -1127,6 +1210,7 @@
     }
 
     function seekBy(delta) {
+      if (roomSeam.roomTransportBlocked()) { roomSeam.notifyRoomLocked(); return; }
       if (!player) return;
       const duration = wasmDuration.value;
       if (!duration || !Number.isFinite(duration) || duration <= 0) return;
@@ -1135,6 +1219,25 @@
       seekPreview.value = null;
       wasmTime.value = target;
       commitSeek(target);
+    }
+
+    // Adjacent-episode stepping is an ordinary player control; in a room the
+    // frozen source must not be replaced by the local next/previous queue.
+    function playAdjacent(episode) {
+      if (roomSeam.roomTransportBlocked()) { roomSeam.notifyRoomLocked(); return Promise.resolve(false); }
+      if (!episode) return Promise.resolve(false);
+      return Promise.resolve(playItem(episode)).then(() => true, () => false);
+    }
+
+    // Playback rate participates in the room timeline (rate 1), so in a room it
+    // is only changed through the host command channel. Ordinary playback keeps
+    // the existing rateUI contract and return value.
+    function selectPlaybackRate(rate) {
+      if (roomSeam.roomTransportBlocked()) {
+        roomSeam.notifyRoomLocked();
+        return Promise.resolve(false);
+      }
+      return Promise.resolve(rateUI.selectPlaybackRate(rate));
     }
 
     function changeVolume(value) {
@@ -1152,6 +1255,7 @@
       result?.catch(e => toasts.push({ message: '无法进入全屏：' + safeError(e), kind: 'error' }));
     }
     function wasmTogglePause() {
+      if (roomSeam.roomTransportBlocked()) { roomSeam.notifyRoomLocked(); return; }
       if (!player) return;
       Promise.resolve(player.playing ? player.pause() : player.play())
         .catch(e => toasts.push({ message: '播放失败：' + safeError(e), kind: 'error' }));
@@ -1172,9 +1276,13 @@
       retryEpisodeQueue, switchVersion, selectAudio, selectSubtitle,
       // Transport controls driven by the template and playerUI actions.
       previewSeek, endScrub, cancelScrub, onWasmSeek, changeVolume, toggleMute, toggleFullscreen,
-      wasmTogglePause, seekBy, toggleSubtitleKey,
-      // Watch party seams: read-only engine snapshot, confirmed transport and
-      // the teardown notification. Ordinary players never call onSessionEnd.
+      wasmTogglePause, seekBy, toggleSubtitleKey, playAdjacent, selectPlaybackRate,
+      // Watch party seams: waitable route startup (I1), local-control lock (I2),
+      // read-only engine snapshot, confirmed transport and the teardown
+      // notification. Ordinary players never call onSessionEnd.
+      awaitPlaybackStart,
+      setWatchRoomControl: roomSeam.setRoomActive,
+      roomTransportLocked: roomSeam.roomTransportLocked,
       playbackSnapshot, externalPlay, externalPause, externalSeek, onSessionEnd,
       // Shared router handoff: the page lifecycle clears it on leaves/logout.
       pendingSelection,

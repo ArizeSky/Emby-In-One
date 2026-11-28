@@ -3,13 +3,18 @@
  *
  * No browser and no real server: public/web/watch-room.js is a dependency
  * injected UMD controller, so this file drives it with a fake room API, a fake
- * fetch-stream SSE, a fake clock/timer pair and a fake playback-session adapter
- * (the frozen seam contract of playback-session.js).
+ * fetch-stream SSE, a fake clock/timer pair and a fake playback-session adapter.
+ * The adapter models the real route-generation seam introduced for I1: playItem
+ * only navigates, the router starts a generation in a later task, and
+ * awaitPlaybackStart() settles only after the fake engine confirmed
+ * load/source/pause. It is not a pre-ready player stub.
  *
  * Covered:
  *  - UMD surface and the window-rooted export;
  *  - create/join flow: clock calibration (lowest RTT), exact virtual source,
- *    paused start, Ready bound to the reported attempt id;
+ *    paused start, Ready bound to the confirmed route generation;
+ *  - I1 first entry, zero start, delayed start, startup failure, source switch
+ *    (old generation cancelled) and exit cancellation;
  *  - late generation: a delayed create response cannot replace a newer join;
  *  - clock calibration: EMA 0.4 and authoritative position from the anchor;
  *  - host command idempotency: the same commandId is retried after a network
@@ -20,10 +25,12 @@
  *    engine is still buffering;
  *  - autoplay rejection keeps Ready false instead of faking success;
  *  - web.html/app.js/playback-session wiring (script order, cache buster,
- *    entry points, four seams).
+ *    entry points, room seams and the local-control lock).
  *
- * Not covered here (reported, never claimed): two real browsers, real media,
- * autoplay policy, network jitter and touch gestures.
+ * The genuine browser↔router integration (real app.js + playback-session.js)
+ * lives in tests/web-watch-room-route.test.cjs. Not covered anywhere here
+ * (reported, never claimed): two real browsers, real media, autoplay policy,
+ * network jitter and touch gestures.
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -35,11 +42,13 @@ const WEB_DIR = path.join(__dirname, '..', 'public', 'web');
 const MODULE_PATH = path.join(WEB_DIR, 'watch-room.js');
 const UI_PATH = path.join(WEB_DIR, 'watch-room-ui.js');
 const SESSION_PATH = path.join(WEB_DIR, 'playback-session.js');
+const SEAM_PATH = path.join(WEB_DIR, 'playback-room-seam.js');
 const HTML_PATH = path.join(WEB_DIR, 'web.html');
 const APP_PATH = path.join(WEB_DIR, 'app.js');
 const MODULE_SRC = fs.readFileSync(MODULE_PATH, 'utf8');
 const UI_SRC = fs.readFileSync(UI_PATH, 'utf8');
 const SESSION_SRC = fs.readFileSync(SESSION_PATH, 'utf8');
+const SEAM_SRC = fs.readFileSync(SEAM_PATH, 'utf8');
 const HTML_SRC = fs.readFileSync(HTML_PATH, 'utf8');
 const APP_SRC = fs.readFileSync(APP_PATH, 'utf8');
 
@@ -144,35 +153,165 @@ function fakeTimers(state) {
 }
 
 async function settle(rounds) {
-  for (let i = 0; i < (rounds || 40); i++) {
+  // The controller chains several API awaits (clock calibration, snapshot, SSE,
+  // route startup) before it submits Ready, so one "settle" drains a generous
+  // number of microtasks rather than the previous 40.
+  for (let i = 0; i < (rounds || 120); i++) {
     await Promise.resolve();
   }
 }
 
+// playbackStub models the real playback-session route handoff rather than an
+// already-ready player: playItem only navigates, the route generation starts in
+// a later task, and awaitPlaybackStart() settles only once the fake engine
+// confirmed load/source/pause. Until then playbackSnapshot() is null, which is
+// exactly the state the old room code mis-read as "version mismatch".
 function playbackStub(options) {
   options = options || {};
-  const calls = { playItem: [], externalPlay: 0, externalPause: 0, externalSeek: [], stopPlayer: [] };
+  const calls = {
+    playItem: [], externalPlay: 0, externalPause: 0, externalSeek: [], stopPlayer: [],
+    awaitStartup: 0
+  };
   const local = Object.assign({
     generation: 1,
     itemId: 'virt-item',
     mediaSourceId: 'virt-src',
     attemptId: 'attempt-1',
-    started: true,
-    buffering: false,
+    started: false,
+    buffering: true,
     playing: false,
     positionTicks: 5 * TICKS,
     durationTicks: 3600 * TICKS,
     rate: 1
   }, options.local || {});
-  return {
+  const sessionEndListeners = new Set();
+  let started = false;
+  let startup = null;
+  let lastStartup = null;
+  let startupSerial = 0;
+  let pendingConfirm = null;
+  let nextStartupError = options.startupError || null;
+  const waiters = new Set();
+
+  function confirmedResult() {
+    return {
+      generation: local.generation,
+      itemId: local.itemId,
+      mediaSourceId: local.mediaSourceId,
+      attemptId: local.attemptId,
+      started: true,
+      buffering: false,
+      paused: !local.playing,
+      playing: !!local.playing,
+      positionTicks: local.positionTicks,
+      durationTicks: local.durationTicks,
+      rate: local.rate
+    };
+  }
+
+  function cancelledError() {
+    const error = new Error('播放启动已取消');
+    error.name = 'PlaybackStartupError';
+    error.reason = 'cancelled';
+    return error;
+  }
+
+  function supersededError() {
+    const error = new Error('播放启动已被更新的一代取代');
+    error.name = 'PlaybackStartupError';
+    error.reason = 'superseded';
+    return error;
+  }
+
+  // beginRoute is the router's startPlayerFromRoute: a new generation begins and
+  // its engine confirmation is deliberately asynchronous. An in-flight previous
+  // generation is rejected as superseded, like playback-session.js does.
+  function beginRoute() {
+    if (startup && !startup.settled) {
+      const previous = startup;
+      startup = null;
+      previous.fail(supersededError());
+    }
+    pendingConfirm = null;
+    started = false;
+    const serial = ++startupSerial;
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    const record = {
+      serial: serial,
+      settled: false,
+      promise: promise,
+      succeed(value) {
+        if (record.settled) return;
+        record.settled = true;
+        if (record.serial === startupSerial) {
+          started = true;
+          local.started = true;
+          local.buffering = false;
+        }
+        const result = value || confirmedResult();
+        lastStartup = { ok: true, result: result };
+        resolve(result);
+      },
+      fail(error) {
+        if (record.settled) return;
+        record.settled = true;
+        lastStartup = { ok: false, error: error };
+        reject(error);
+      }
+    };
+    startup = record;
+    for (const waiter of Array.from(waiters)) {
+      waiters.delete(waiter);
+      record.promise.then(waiter.resolve, waiter.reject);
+    }
+    if (nextStartupError) {
+      const error = nextStartupError;
+      nextStartupError = null;
+      Promise.resolve().then(() => record.fail(error));
+      return record;
+    }
+    if (options.delayStartup) {
+      pendingConfirm = () => record.succeed(options.startupResult);
+      return record;
+    }
+    // The engine confirmation is a later task than the navigation promise: the
+    // room's awaitPlaybackStart() must wait for it instead of reading snapshot.
+    Promise.resolve().then(() => record.succeed(options.startupResult));
+    return record;
+  }
+
+  const stub = {
     calls: calls,
     local: local,
     playItem(item, mediaSourceId, playOptions) {
       calls.playItem.push({ item: item, mediaSourceId: mediaSourceId, options: playOptions });
       if (options.playItemError) return Promise.reject(options.playItemError);
+      if (options.route === 'manual') return Promise.resolve();
+      if (options.syncRoute) {
+        // Same-route entry: playItem awaits startPlayerFromRoute, which settles
+        // the generation's startup result before playItem resolves.
+        const record = beginRoute();
+        return record.promise.then(function () { return undefined; }, function () { return undefined; });
+      }
+      // A real playItem resolves right after changing the hash; the router
+      // creates the player generation afterwards (microtask here).
+      Promise.resolve().then(beginRoute);
       return Promise.resolve();
     },
-    playbackSnapshot() { return Object.assign({}, local); },
+    awaitPlaybackStart() {
+      calls.awaitStartup += 1;
+      if (startup) return startup.promise;
+      if (lastStartup) {
+        return lastStartup.ok ? Promise.resolve(lastStartup.result) : Promise.reject(lastStartup.error);
+      }
+      return new Promise((resolve, reject) => { waiters.add({ resolve: resolve, reject: reject }); });
+    },
+    playbackSnapshot() {
+      if (!started) return null;
+      return Object.assign({}, local);
+    },
     externalPlay() {
       calls.externalPlay += 1;
       if (options.playError) return Promise.reject(options.playError);
@@ -190,10 +329,57 @@ function playbackStub(options) {
       local.positionTicks = Math.round(seconds * TICKS);
       return Promise.resolve({ positionTicks: local.positionTicks, generation: local.generation });
     },
-    stopPlayer(reason) { calls.stopPlayer.push(reason); },
+    stopPlayer(reason) {
+      calls.stopPlayer.push(reason);
+      started = false;
+      pendingConfirm = null;
+      if (startup) {
+        const record = startup;
+        startup = null;
+        record.fail(cancelledError());
+      }
+      const leaving = reason === 'exit' || String(reason || '').indexOf('watch-room-') === 0;
+      if (leaving) {
+        for (const waiter of Array.from(waiters)) {
+          waiters.delete(waiter);
+          waiter.reject(cancelledError());
+        }
+      }
+      for (const listener of Array.from(sessionEndListeners)) {
+        listener({
+          reason: reason,
+          generation: local.generation,
+          itemId: local.itemId,
+          mediaSourceId: local.mediaSourceId,
+          attemptId: local.attemptId
+        });
+      }
+    },
     exitPlayer() {},
-    onSessionEnd() { return function () {}; }
+    onSessionEnd(listener) {
+      sessionEndListeners.add(listener);
+      return function () { sessionEndListeners.delete(listener); };
+    },
+    // Test controls for the route generation: start it manually when
+    // `route: 'manual'`, fail the next start, and confirm a delayed start.
+    startRoute() { return beginRoute(); },
+    failNextStartup(error) { nextStartupError = error || new Error('engine start failed'); },
+    releaseStartup() {
+      const confirm = pendingConfirm;
+      pendingConfirm = null;
+      if (!confirm) return false;
+      confirm();
+      return true;
+    },
+    failStartup(error) {
+      if (!startup) return false;
+      const record = startup;
+      pendingConfirm = null;
+      record.fail(error || new Error('engine start failed'));
+      return true;
+    }
   };
+  return stub;
 }
 
 // makeApi answers the watch routes the controller uses. options can override any
@@ -252,6 +438,44 @@ function makeApi(options) {
   };
   api.calls = calls;
   return api;
+}
+
+// readyCalls returns the Ready requests the controller actually sent; the
+// startup tests assert on that count rather than on internal flags.
+function readyCalls(env) {
+  return env.api.calls.filter(call => /\/Ready$/.test(call.path) && call.options && call.options.method === 'POST');
+}
+
+// snapshotAt freezes the room timeline at one position, so the start position a
+// room asks the player for is observable.
+function snapshotAt(positionTicks) {
+  return snapshot({ timeline: { positionTicks: positionTicks, rate: 1, playing: false, serverTimeMs: NOW } });
+}
+
+// apiWithRoomSnapshot answers every room read with the given snapshot: it drives
+// the create response, the Ready response and the refresh read consistently.
+function apiWithRoomSnapshot(roomSnapshot) {
+  return makeApi({
+    overrides: {
+      [PREFIX + '/Rooms/room-1/Ready']: () => ({ snapshot: roomSnapshot }),
+      [PREFIX + '/Rooms/room-1']: pathname => (pathname === PREFIX + '/Rooms/room-1'
+        ? { snapshot: roomSnapshot } : undefined),
+      [PREFIX + '/Rooms']: (pathname, requestOptions) => (pathname === PREFIX + '/Rooms'
+        && requestOptions && requestOptions.method === 'POST'
+        ? { roomId: 'room-1', memberId: 'm-host', invite: 'invite-1', inviteExpiresAtMs: NOW + 600000, snapshot: roomSnapshot }
+        : undefined)
+    }
+  });
+}
+
+// waitFor yields microtasks until the predicate holds (bounded): the controller
+// chains several API awaits before it reaches the route generation.
+async function waitFor(predicate, rounds) {
+  for (let i = 0; i < (rounds || 200); i++) {
+    if (predicate()) return true;
+    await Promise.resolve();
+  }
+  return predicate();
 }
 
 // playingApi keeps every room read on a playing timeline, so member-side
@@ -428,6 +652,156 @@ test('late generation: a delayed create response cannot replace a newer join', a
   assert.notEqual(env.latest().roomId, 'room-old');
 });
 
+/* ------------------------------------- I1: real route-generation startup */
+
+// The room must never decide readiness from the navigation promise: playItem
+// only changes the hash, the real player generation (and its attempt) is created
+// by the router later. This is the first-entry timing the review reproduced.
+test('I1 first entry: Ready waits for the real route generation, not the navigation promise', async () => {
+  const env = await makeController({
+    playback: playbackStub({ route: 'manual' }),
+    fetch: () => Promise.resolve(streamResponse([], { stayOpen: true }))
+  });
+  const creating = env.controller.createRoom({ itemId: 'virt-item', mediaSourceId: 'virt-src', positionTicks: 0 });
+  await waitFor(() => env.playback.calls.playItem.length === 1);
+  await settle(10);
+  // playItem navigated, but the router has not created a player generation yet:
+  // reading this null snapshot is exactly what produced the false version
+  // mismatch. The room now waits for the startup result instead.
+  assert.equal(env.playback.playbackSnapshot(), null);
+  assert.equal(env.playback.calls.awaitStartup, 1, 'the room asks for the route startup result');
+  assert.equal(readyCalls(env).length, 0, 'no Ready before the engine generation exists');
+
+  env.playback.startRoute();
+  await creating;
+  await settle();
+  assert.equal(env.latest().status, 'active');
+  const ready = readyCalls(env);
+  assert.equal(ready.length, 1, 'exactly one Ready is submitted after the engine confirmed');
+  assert.deepEqual(JSON.parse(ready[0].options.body), { sourceEpoch: 1, attemptId: 'attempt-1', ready: true });
+  assert.equal(env.latest().ready, true);
+  assert.equal(env.latest().local.attemptId, 'attempt-1');
+});
+
+test('I1 zero start: a room at position 0 asks the engine for 0, not the account resume point', async () => {
+  const env = await makeController({
+    api: apiWithRoomSnapshot(snapshotAt(0)),
+    fetch: () => Promise.resolve(streamResponse([], { stayOpen: true }))
+  });
+  await env.controller.createRoom({ itemId: 'virt-item', mediaSourceId: 'virt-src', positionTicks: 0 });
+  await settle();
+  const played = env.playback.calls.playItem[0];
+  assert.equal(played.options.startSeconds, 0);
+  assert.equal(played.options.paused, true);
+  assert.equal(played.options.requireExactSource, true);
+  assert.deepEqual(JSON.parse(readyCalls(env)[0].options.body),
+    { sourceEpoch: 1, attemptId: 'attempt-1', ready: true });
+});
+
+test('I1 delayed startup: no Ready until the engine confirms load and pause', async () => {
+  const env = await makeController({
+    playback: playbackStub({ delayStartup: true }),
+    fetch: () => Promise.resolve(streamResponse([], { stayOpen: true }))
+  });
+  const creating = env.controller.createRoom({ itemId: 'virt-item', mediaSourceId: 'virt-src', positionTicks: 5 });
+  await waitFor(() => env.playback.calls.awaitStartup === 1);
+  await settle(10);
+  assert.equal(readyCalls(env).length, 0, 'a pending engine start is not ready');
+  assert.equal(env.playback.calls.playItem[0].options.paused, true, 'the room starts the engine paused');
+
+  assert.equal(env.playback.releaseStartup(), true);
+  await creating;
+  await settle();
+  assert.equal(readyCalls(env).length, 1);
+  assert.equal(JSON.parse(readyCalls(env)[0].options.body).attemptId, 'attempt-1');
+  assert.equal(env.latest().ready, true);
+});
+
+test('I1 startup failure: the room surfaces the real error and never reports Ready', async () => {
+  const env = await makeController({
+    playback: playbackStub({ startupError: new Error('播放信息服务未返回可用媒体源') }),
+    fetch: () => Promise.resolve(streamResponse([], { stayOpen: true }))
+  });
+  await env.controller.createRoom({ itemId: 'virt-item', mediaSourceId: 'virt-src', positionTicks: 0 });
+  await settle();
+  assert.equal(env.latest().ready, false);
+  assert.match(env.latest().error, /无法按房间版本启动播放/);
+  assert.match(env.latest().error, /播放信息服务未返回可用媒体源/);
+  assert.equal(readyCalls(env).length, 0, 'a failed start never claims Ready');
+});
+
+test('I1 same-route restart failure: the room reports the error instead of waiting forever', async () => {
+  // 重新播放 on the already-open player route: playItem awaits
+  // startPlayerFromRoute, whose failure also tears the generation down. The
+  // room must still receive that error (a pending-startup failure), not hang.
+  const playback = playbackStub({ syncRoute: true });
+  const env = await makeController({
+    playback: playback,
+    fetch: () => Promise.resolve(streamResponse([], { stayOpen: true }))
+  });
+  await env.controller.createRoom({ itemId: 'virt-item', mediaSourceId: 'virt-src', positionTicks: 0 });
+  await settle();
+  assert.equal(env.latest().ready, true, 'the first start succeeded');
+
+  playback.failNextStartup(new Error('转码会话创建失败'));
+  const result = await env.controller.restartPlayback();
+  await settle();
+  assert.equal(result, false);
+  assert.match(env.latest().error, /无法按房间版本启动播放/);
+  assert.match(env.latest().error, /转码会话创建失败/);
+  assert.equal(env.latest().ready, false);
+});
+
+test('I1 source switch: a startup from the previous epoch can never submit Ready for the new one', async () => {
+  let currentSnapshot = snapshot();
+  const api = makeApi({
+    overrides: {
+      [PREFIX + '/Rooms/room-1']: pathname => (pathname === PREFIX + '/Rooms/room-1'
+        ? { snapshot: currentSnapshot } : undefined)
+    }
+  });
+  const playback = playbackStub({ delayStartup: true });
+  const env = await makeController({
+    api: api, playback: playback,
+    fetch: () => Promise.resolve(streamResponse([], { stayOpen: true }))
+  });
+  const creating = env.controller.createRoom({ itemId: 'virt-item', mediaSourceId: 'virt-src', positionTicks: 0 });
+  await waitFor(() => playback.calls.awaitStartup === 1);
+
+  // The room source changes while the old generation is still starting.
+  currentSnapshot = snapshot({ sourceEpoch: 2, revision: 9 });
+  await env.controller.refresh();
+  await settle();
+  assert.equal(env.latest().sourceEpoch, 2);
+  assert.match(env.latest().notice, /播放源已更新/);
+
+  playback.releaseStartup();
+  await creating;
+  await settle();
+  assert.equal(readyCalls(env).length, 0, 'the superseded startup cannot Ready the new epoch');
+  assert.equal(env.latest().ready, false);
+  assert.equal(env.latest().local.attemptId, '');
+});
+
+test('I1 exit cancels a pending startup: the late confirmation never submits Ready', async () => {
+  const playback = playbackStub({ delayStartup: true });
+  const env = await makeController({
+    playback: playback,
+    fetch: () => Promise.resolve(streamResponse([], { stayOpen: true }))
+  });
+  const creating = env.controller.createRoom({ itemId: 'virt-item', mediaSourceId: 'virt-src', positionTicks: 0 });
+  await waitFor(() => playback.calls.awaitStartup === 1);
+
+  await env.controller.leaveRoom();
+  await creating;
+  await settle();
+  assert.equal(env.latest().status, 'idle');
+  assert.equal(readyCalls(env).length, 0, 'leaving the room cancels the pending Ready');
+  assert.equal(playback.calls.stopPlayer.indexOf('watch-room-leave') >= 0, true,
+    'the session teardown is told to cancel the route generation');
+  assert.equal(env.latest().error, '');
+});
+
 /* -------------------------------------------------------------- clock */
 
 test('clock calibration keeps the lowest-RTT sample and smooths later samples with EMA 0.4', async () => {
@@ -596,6 +970,40 @@ test('reconnect re-calibrates the clock, refreshes the snapshot and replays with
   assert.match(fetchCalls[1].url, /lastEventId=4/);
 });
 
+test('I2 membership removed by the server re-check ends the reconnect loop', async () => {
+  // The SSE re-validation removes a member when the frozen source's visibility
+  // tightened. The next snapshot read answers "room not found": the client must
+  // end the local session instead of reconnecting forever.
+  let removed = false;
+  const api = makeApi({
+    overrides: {
+      [PREFIX + '/Rooms/room-1']: () => {
+        if (!removed) return undefined;
+        const error = new Error('404: 房间不存在或无权访问');
+        error.status = 404;
+        error.payload = { kind: 'watch-room-not-found', message: '房间不存在或无权访问' };
+        throw error;
+      }
+    }
+  });
+  const env = await makeController({
+    api: api,
+    fetch: () => Promise.resolve(streamResponse([]))
+  });
+  await env.controller.createRoom({ itemId: 'virt-item', mediaSourceId: 'virt-src', positionTicks: 0 });
+  await settle();
+  assert.equal(env.latest().status, 'active');
+  assert.equal(env.latest().streamState, 'reconnecting', 'the ended stream scheduled a reconnect');
+
+  removed = true;
+  await env.timers.advance(600);
+  await settle();
+  assert.equal(env.latest().status, 'closed');
+  assert.match(env.latest().notice, /房间权限已变更/);
+  assert.equal(env.playback.calls.stopPlayer.indexOf('watch-room-removed') >= 0, true,
+    'the local player is stopped when the membership is gone');
+});
+
 test('duplicate and out-of-order SSE events never move the room backwards', async () => {
   const stream = streamResponse([
     sseFrame('snapshot', 4, { snapshot: snapshot({ eventSeq: 4, revision: 5 }) }),
@@ -702,9 +1110,11 @@ test('web.html loads the watch room scripts before app.js with the rc6 cache bus
   const watchIndex = HTML_SRC.indexOf('/web/web/watch-room.js?v=v1.4.4-rc6');
   const uiIndex = HTML_SRC.indexOf('/web/web/watch-room-ui.js?v=v1.4.4-rc6');
   const sessionIndex = HTML_SRC.indexOf('/web/web/playback-session.js?');
+  const seamIndex = HTML_SRC.indexOf('/web/web/playback-room-seam.js?');
   const appIndex = HTML_SRC.indexOf('/web/web/app.js?');
   assert.ok(watchIndex > 0, 'watch-room.js script tag exists');
   assert.ok(uiIndex > watchIndex, 'watch-room-ui.js follows watch-room.js');
+  assert.ok(seamIndex > 0 && seamIndex < sessionIndex, 'the room seam module loads before the session');
   assert.ok(sessionIndex > 0 && sessionIndex < watchIndex, 'session loads before the room scripts');
   assert.ok(appIndex > uiIndex, 'app.js loads last');
   // The entry lives on the item detail page and the room strip in the player.
@@ -714,26 +1124,93 @@ test('web.html loads the watch room scripts before app.js with the rc6 cache bus
   assert.match(HTML_SRC, /eio-watch-room-panel/);
 });
 
-test('app.js wires the room controller with only the four playback-session seams', () => {
+test('app.js wires the room controller with the playback-session watch seams', () => {
   assert.match(APP_SRC, /window\.EIOWatchRoomUI/);
   assert.match(APP_SRC, /playbackSnapshot, externalPlay, externalPause, externalSeek, onSessionEnd/);
+  // I1/I2 seams: the waitable route startup result and the local-control lock.
+  assert.match(APP_SRC, /awaitPlaybackStart, setWatchRoomControl/);
+  assert.match(APP_SRC, /roomTransportLocked/);
   assert.match(APP_SRC, /playbackFeatures\.watchParty = data\?\.watchParty === true/);
   assert.match(APP_SRC, /watchRoom\.consumeInviteFragment\(\)/);
   assert.match(APP_SRC, /\bwatchRoom,/);
 });
 
-test('playback-session.js keeps the four narrow watch party seams', () => {
+test('playback-session.js keeps the narrow watch party seams plus the I1/I2 ones', () => {
   assert.match(SESSION_SRC, /function playbackSnapshot\(\)/);
   assert.match(SESSION_SRC, /function externalPlay\(\)/);
   assert.match(SESSION_SRC, /function externalPause\(\)/);
   assert.match(SESSION_SRC, /function externalSeek\(seconds\)/);
   assert.match(SESSION_SRC, /function onSessionEnd\(listener\)/);
+  // I1: one waitable startup result per real route generation, settled after the
+  // engine confirmed load/source/pause and rejected on failure. The registry
+  // lives in the extracted seam module; the session owns the settle call sites.
+  assert.match(SESSION_SRC, /const startup = roomSeam\.beginStartup\(generation\)/);
+  assert.match(SESSION_SRC, /startup\.succeed\(buildStartupResult\(player, generation\)\)/);
+  assert.match(SESSION_SRC, /startup\.fail\(e\)/);
+  assert.match(SESSION_SRC, /function buildStartupResult\(instance, generation\)/);
+  assert.match(SESSION_SRC, /function awaitPlaybackStart\(\)/);
+  assert.match(SESSION_SRC, /roomSeam\.awaitPlaybackStart\(playbackGeneration\)/);
+  assert.match(SESSION_SRC, /roomSeam\.cancelStartup\(endReason, roomSeam\.leavesPlayerPage\(endReason\)\)/);
+  // I2: the room lock gates the ordinary local transport controls.
+  assert.match(SESSION_SRC, /roomTransportLocked: roomSeam\.roomTransportLocked/);
+  assert.match(SESSION_SRC, /setWatchRoomControl: roomSeam\.setRoomActive/);
+  assert.match(SESSION_SRC, /roomSeam\.roomTransportBlocked\(\)/);
+  assert.match(SESSION_SRC, /function playAdjacent\(episode\)/);
   // Exact-source entry: only the watch party path forbids the first-source fallback.
   assert.match(SESSION_SRC, /requireExactSource/);
   assert.match(SESSION_SRC, /function stopPlayer\(endReason = 'stop'\)/);
   assert.match(SESSION_SRC, /stopPlayer\('exit'\)/);
   // The settled engine seek, not the enqueue, confirms an external Seek.
   assert.match(SESSION_SRC, /runEngineSeek\(target, settle\)/);
+});
+
+test('playback-room-seam.js owns the waitable startup registry and the transport lock', () => {
+  // UMD surface: loaded by web.html before playback-session.js.
+  assert.match(SEAM_SRC, /root\.EIOPlaybackRoomSeam = api/);
+  assert.match(SEAM_SRC, /function create\(deps\)/);
+  delete require.cache[require.resolve(SEAM_PATH)];
+  const seam = require(SEAM_PATH);
+  assert.equal(typeof seam.create, 'function');
+  assert.ok(Object.isFrozen(seam));
+  assert.equal(globalThis.EIOPlaybackRoomSeam, seam, 'the browser page finds the module on window');
+  assert.throws(() => seam.create({}), /ref\/computed are required/);
+  // I1: one record per route generation; supersede, success, failure and the
+  // remembered failure that outlives a teardown.
+  assert.match(SEAM_SRC, /function beginStartup\(generation\)/);
+  assert.match(SEAM_SRC, /function awaitPlaybackStart\(currentGeneration\)/);
+  assert.match(SEAM_SRC, /startupRecord\.fail\(startupError\('superseded'\)\)/);
+  assert.match(SEAM_SRC, /function rememberFailure\(error\)/);
+  assert.match(SEAM_SRC, /function buildResult\(generation, facts\)/);
+  assert.match(SEAM_SRC, /function leavesPlayerPage\(endReason\)/);
+  // I2: the room-active ref/computed and the behavioural guard.
+  assert.match(SEAM_SRC, /var roomActive = ref\(false\)/);
+  assert.match(SEAM_SRC, /var roomTransportLocked = computed\(/);
+  assert.match(SEAM_SRC, /function setRoomActive\(active\)/);
+  assert.match(SEAM_SRC, /function roomTransportBlocked\(\)/);
+  assert.match(SEAM_SRC, /function notifyRoomLocked\(\)/);
+  assert.match(SEAM_SRC, /roomTransportLocked: roomTransportLocked/);
+});
+
+test('web.html locks the ordinary player controls while a room is active', () => {
+  // The progress slider, play/pause button, episode stepping and rate controls
+  // carry the lock; episode buttons call the guarded playAdjacent() wrapper.
+  assert.match(HTML_SRC, /:disabled="roomTransportLocked \|\| !playerAlive/);
+  assert.match(HTML_SRC, /:disabled="roomTransportLocked" :aria-label="wasmPlaying/);
+  assert.match(HTML_SRC, /@click="playAdjacent\(nextEpisode\)"/);
+  assert.match(HTML_SRC, /@click="playAdjacent\(previousEpisode\)"/);
+  assert.match(HTML_SRC, /:disabled="roomTransportLocked \|\| !playerAlive \|\| ratePending/);
+  // The room strip still exposes the host command channel and explains the lock.
+  assert.match(HTML_SRC, /watchRoom\.play\(\)/);
+  assert.match(HTML_SRC, /watchRoom\.pause\(\)/);
+  assert.match(HTML_SRC, /普通播放控件已锁定/);
+});
+
+test('watch-room-ui.js pushes the room lock into the playback session', () => {
+  assert.match(UI_SRC, /function syncLocalControlLock\(active\)/);
+  assert.match(UI_SRC, /playback\.setWatchRoomControl\(active === true\)/);
+  assert.match(UI_SRC, /syncLocalControlLock\(state\.status === 'active' && !!state\.roomId\)/);
+  // Leaving/teardown restores the ordinary controls.
+  assert.match(UI_SRC, /syncLocalControlLock\(false\)/);
 });
 
 test('watch-room-ui.js reads the invite fragment once and strips it from the address bar', () => {
