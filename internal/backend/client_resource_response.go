@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -97,6 +98,8 @@ const (
 	clientResourceReasonUpstreamOriginFollow clientResourceReason = "upstream-origin-follow"
 	clientResourceReasonSharedCredential     clientResourceReason = "shared-credential-in-target"
 	clientResourceReasonUnprovenTarget       clientResourceReason = "unproven-external-target"
+	clientResourceReasonUnprovenSignature    clientResourceReason = "unproven-target-signature"
+	clientResourceReasonUnsignedTarget       clientResourceReason = "unsigned-external-target"
 	clientResourceReasonPublicOrigin         clientResourceReason = "public-profile-private-origin"
 	clientResourceReasonPublicCredential     clientResourceReason = "public-profile-credential"
 	clientResourceReasonExactTarget          clientResourceReason = "target-own-signature"
@@ -213,9 +216,23 @@ func decideTrustedClientResource(req clientResourceRequest, decision clientResou
 }
 
 // decideExternalClientResource handles a target outside the configured origins.
-// Only the target's own signature may reach the client: a credential value this
-// proxy knows to be private (or one the upstream delegated into a media Location)
-// would expose the shared account, so it is server-followed or refused instead.
+// Only the target's own delivery evidence may reach the client: a credential
+// value this proxy knows to be private (or one the upstream delegated into a
+// media Location) would expose the shared account, so it is server-followed or
+// refused instead.
+//
+// Beyond the exact-URL provenance record, a media target must independently
+// prove that its own signature belongs to the bytes about to be emitted:
+//   - a target carrying a signed query is only exposed from the exact URI bytes
+//     the issuing answer carried (a re-encoded or reordered query would not
+//     verify against the signature), and
+//   - an unsigned external target is only exposed when the provenance is an
+//     authoritative resource registration, not a hop derived while resolving a
+//     redirect.
+//
+// Anything else is followed server-side or fails explicitly; a guessed or
+// partially sanitized external URL is never returned.
+// 中文：外域媒体只能交付目标自身签名的原始字节，或已登记来源证明；否则服务端跟随/失败。
 func decideExternalClientResource(req clientResourceRequest, decision clientResourceDecision) clientResourceDecision {
 	if req.Purpose == clientResourceForResourceDTO {
 		// A MediaSource field must address this proxy for the fixed item; an
@@ -227,22 +244,43 @@ func decideExternalClientResource(req clientResourceRequest, decision clientReso
 	if clientResourceExposesSharedCredential(req.Target, req.Provenance, req.PrivateValues) {
 		return decideUnprovenExternalClientResource(req, decision, clientResourceReasonSharedCredential)
 	}
-	proven := req.Provenance != nil && req.Provenance.matches(req.Target)
+	issuedURL := clientResourceIssuedBytes(req.ResourceURI, req.Target)
+	// issuedExact means the caller can still render the exact byte sequence the
+	// issuing answer carried, which is the only form a signature can cover.
+	issuedExact := req.ResourceURI != "" && issuedURL == req.ResourceURI
 	if req.Purpose == clientResourceForPublicProfile {
-		// Display-only link: no exact-URL authority is needed, but it must be a
-		// plain public address and it must not be issued from a trusted media
-		// answer with our credential attached.
+		// Display-only link: it is never fetched by this proxy, so the evidence is
+		// only that the address itself is a clean public one. It must not be a
+		// loopback/private address literal, must not carry a credential parameter,
+		// and is emitted with its original bytes so it still opens as authored.
+		if !clientResourcePublicAddressAllowed(req.Target) {
+			decision.Outcome, decision.Reason = clientResourceUnavailable, clientResourceReasonPublicOrigin
+			return decision
+		}
 		if clientResourceHasCredentialQuery(req.Target) {
 			decision.Outcome, decision.Reason = clientResourceUnavailable, clientResourceReasonPublicCredential
 			return decision
 		}
-		decision.Outcome, decision.URL, decision.Reason = clientResourceExactURL, clientResourceIssuedBytes(req.ResourceURI, req.Target), clientResourceReasonExactTarget
+		decision.Outcome, decision.URL, decision.Reason = clientResourceExactURL, issuedURL, clientResourceReasonExactTarget
 		return decision
 	}
+	proven := req.Provenance != nil && req.Provenance.attested() && req.Provenance.matches(req.Target)
 	if !proven {
 		return decideUnprovenExternalClientResource(req, decision, clientResourceReasonUnprovenTarget)
 	}
-	decision.Outcome, decision.URL, decision.Reason = clientResourceExactURL, clientResourceIssuedBytes(req.ResourceURI, req.Target), clientResourceReasonExactTarget
+	signed := clientResourceHasTargetSignature(req.Target)
+	if signed && !issuedExact {
+		// The signature covers the issued bytes; re-serializing the URL would
+		// change them and silently break the target's own verification.
+		return decideUnprovenExternalClientResource(req, decision, clientResourceReasonUnprovenSignature)
+	}
+	if !signed && !req.Provenance.registeredResourceAnswer() {
+		// A redirect hop's derivation is not delivery authority: without the
+		// target's own signed query or an authoritative resource registration,
+		// the URL has no evidence that it may be handed to the client.
+		return decideUnprovenExternalClientResource(req, decision, clientResourceReasonUnsignedTarget)
+	}
+	decision.Outcome, decision.URL, decision.Reason = clientResourceExactURL, issuedURL, clientResourceReasonExactTarget
 	return decision
 }
 
@@ -255,6 +293,76 @@ func decideUnprovenExternalClientResource(req clientResourceRequest, decision cl
 	}
 	decision.Outcome, decision.Reason = clientResourceUnavailable, reason
 	return decision
+}
+
+// clientResourceTargetSignatureKeys are the query parameter names a target's own
+// origin uses to sign one delivery URL. The list mirrors the signed-query
+// classification of outbound_resource_query.go so a URL that the outbound policy
+// treats as signed is also treated as signed for client delivery: its bytes must
+// be preserved exactly.
+var clientResourceTargetSignatureKeys = map[string]bool{
+	"sig": true, "signature": true, "hmac": true, "hash": true, "policy": true,
+	"key-pair-id": true, "x-amz-signature": true, "x-goog-signature": true,
+	"expires": true, "expire": true, "sv": true, "se": true,
+}
+
+// clientResourceHasTargetSignature reports whether the target carries a query
+// parameter its own origin used to sign the delivery. A malformed escape is
+// treated as signed (fail closed): the bytes are then only emitted when the
+// issued byte sequence can be preserved exactly.
+// 中文：签名参数只有配合原始字节一起交付才成立，重排 query 会让签名失效。
+func clientResourceHasTargetSignature(target *url.URL) bool {
+	if target == nil || target.RawQuery == "" {
+		return false
+	}
+	for _, field := range strings.Split(target.RawQuery, "&") {
+		key, _, _ := strings.Cut(field, "=")
+		decoded, err := url.QueryUnescape(key)
+		if err != nil {
+			return true
+		}
+		if clientResourceTargetSignatureKeys[strings.ToLower(strings.TrimSpace(decoded))] {
+			return true
+		}
+	}
+	return false
+}
+
+// registeredResourceAnswer reports whether this provenance bound the exact URL as
+// an authoritative registration — a validated PlaybackInfo answer, a manifest
+// this proxy fetched itself, or a resource this proxy minted — rather than by
+// merely deriving one redirect hop. A derived hop is not independent evidence
+// that an unsigned external target may be delivered.
+func (p *resourceQueryProvenance) registeredResourceAnswer() bool {
+	if !p.attested() {
+		return false
+	}
+	switch p.source {
+	case resourceQueryProvenancePlaybackInfo, resourceQueryProvenanceManifest, resourceQueryProvenanceStreamRedirect:
+		return true
+	default:
+		return false
+	}
+}
+
+// clientResourcePublicAddressAllowed rejects a display-only link whose host is a
+// loopback, private, link-local or multicast address literal. External hostnames
+// are not resolved here (this is not an outbound fetch); a private upstream
+// origin is already rejected by the trusted-origin classification.
+func clientResourcePublicAddressAllowed(target *url.URL) bool {
+	if target == nil {
+		return false
+	}
+	host := strings.Trim(target.Hostname(), "[]")
+	if host == "" {
+		return false
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return true
+	}
+	return !(ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast())
 }
 
 // parseClientResourceTarget parses an absolute http(s) URL for a decision; a
@@ -472,4 +580,179 @@ func (a *App) mintStreamRedirectMediaURL(reqCtx *RequestContext, client *Upstrea
 		proxyToken = reqCtx.ProxyToken
 	}
 	return streamResourceClientURL(routeRoot, virtualItemID, ids[0], container, proxyToken), true
+}
+
+// --- Client DTO exits -------------------------------------------------------
+//
+// The two helpers below are the callable entries for response DTOs that carry
+// URLs a client would render or fetch. Both run every known field through
+// decideClientResource, log only the safe decision triple and never emit a URL
+// this proxy cannot account for. They do not decide authorization: the caller
+// has already proven the account may read the item.
+
+// clientMediaSourceFieldKeys are the MediaSource keys that carry a fetchable
+// media address. Path exposes the upstream node's filesystem layout; it and the
+// two delivery URLs are the same keys the detail/playback privacy layers already
+// treat as controlled resource addresses.
+var clientMediaSourceFieldKeys = []string{playbackPathField, directStreamField, "TranscodingUrl"}
+
+// clientDeliveryStreamFieldKey is the MediaStream key that names a fetchable
+// subtitle/attachment resource.
+const clientDeliveryStreamFieldKey = "DeliveryUrl"
+
+// sanitizeClientItemMediaFields is the media-field controlled exit for a list of
+// item DTOs (the attachment/Intros/AdditionalParts children were the known gap).
+// IDs, Container, UserData and stream metadata stay intact; only a media address
+// the single client-URL policy can prove as this proxy's own controlled route is
+// kept. In the current policy that means every upstream Path / DirectStreamUrl /
+// TranscodingUrl / DeliveryUrl is removed: the client negotiates playback through
+// its normal PlaybackInfo call, which registers controlled routes with their own
+// per-request re-authorization. Removing rather than rewriting is deliberate —
+// an attachment child DTO has no planner registration of its own.
+//
+// The caller must pass the upstream client that issued the DTOs so a private
+// upstream origin is classified as such; a nil client fails every field closed.
+// 中文：附件/Intros 子 DTO 的媒体地址没有自己的注册计划，只能删除，客户端改走 PlaybackInfo。
+func (a *App) sanitizeClientItemMediaFields(r *http.Request, sourceClient *UpstreamClient, items []map[string]any) []clientResourceDecision {
+	decisions := make([]clientResourceDecision, 0, len(items))
+	for _, item := range items {
+		decisions = append(decisions, a.sanitizeClientDTOMediaFields(r, sourceClient, item)...)
+	}
+	return decisions
+}
+
+// sanitizeClientDTOMediaFields is the single-DTO form of
+// sanitizeClientItemMediaFields: the DTO's own media keys, every MediaSources
+// entry and every MediaStreams DeliveryUrl are adjudicated and cleared when the
+// policy cannot prove them.
+func (a *App) sanitizeClientDTOMediaFields(r *http.Request, sourceClient *UpstreamClient, dto map[string]any) []clientResourceDecision {
+	if dto == nil {
+		return nil
+	}
+	reqCtx := requestContextFrom(r.Context())
+	authToken := ""
+	if sourceClient != nil {
+		authToken = sourceClient.authSnapshot().AccessToken
+	}
+	privateValues := resourceQueryPrivateTokens(reqCtx, authToken)
+	decisions := make([]clientResourceDecision, 0, 4)
+	decideField := func(raw string) bool {
+		var target *url.URL
+		if raw != "" {
+			target = parseClientResourceTarget(raw)
+		}
+		decision := decideClientResource(clientResourceRequest{
+			Purpose:       clientResourceForResourceDTO,
+			Client:        sourceClient,
+			Authorized:    true,
+			ProxyHost:     r.Host,
+			ResourceURI:   raw,
+			Target:        target,
+			PrivateValues: privateValues,
+		})
+		a.logClientResourceDecision(r, "item-media-field", decision)
+		decisions = append(decisions, decision)
+		return decision.Outcome == clientResourceExactURL
+	}
+	sanitizeKeys := func(target map[string]any, keys ...string) {
+		if target == nil {
+			return
+		}
+		for _, key := range keys {
+			raw, exists := target[key]
+			if !exists {
+				continue
+			}
+			value, _ := raw.(string)
+			if value == "" || !decideField(value) {
+				delete(target, key)
+			}
+		}
+	}
+	sanitizeKeys(dto, clientMediaSourceFieldKeys...)
+	for _, source := range clientMediaSourceMaps(dto["MediaSources"]) {
+		sanitizeKeys(source, clientMediaSourceFieldKeys...)
+		for _, stream := range clientMediaSourceMaps(source["MediaStreams"]) {
+			sanitizeKeys(stream, clientDeliveryStreamFieldKey)
+		}
+	}
+	return decisions
+}
+
+// clientMediaSourceMaps normalizes the []any / []map shapes a DTO list can have.
+// Upstream JSON decodes to []any; tests and in-process builders may hand over the
+// typed slice directly, and a field the sanitizer cannot enumerate must fail
+// closed rather than be skipped.
+func clientMediaSourceMaps(raw any) []map[string]any {
+	switch typed := raw.(type) {
+	case []any:
+		maps := make([]map[string]any, 0, len(typed))
+		for _, entry := range typed {
+			if item, ok := entry.(map[string]any); ok {
+				maps = append(maps, item)
+			}
+		}
+		return maps
+	case []map[string]any:
+		return typed
+	default:
+		return nil
+	}
+}
+
+// 中文：资料链接只做展示，不代理抓取；只放行 http(s)、无 userinfo、无凭据参数、
+// 非私有源/私网地址，并保留原始字节。
+// sanitizeClientPublicProfileLinks is the production entry for display-only
+// profile links (BaseItemDto.ExternalUrls, e.g. a Person/Studio page linking to
+// IMDb). They are not fetched by this proxy, so the public-profile purpose only
+// validates the address: http(s) only, no userinfo, no credential query value, no
+// private upstream origin, no loopback/private address literal, and no bounce
+// back to this proxy. A link that passes keeps its original bytes so it still
+// opens exactly as authored; the rest are dropped.
+func (a *App) sanitizeClientPublicProfileLinks(r *http.Request, sourceClient *UpstreamClient, dto map[string]any) []clientResourceDecision {
+	raw, exists := dto["ExternalUrls"]
+	if !exists {
+		return nil
+	}
+	entries := clientMediaSourceMaps(raw)
+	if len(entries) == 0 {
+		// An already empty list is clean and keeps its shape; a value this
+		// sanitizer cannot enumerate fails closed instead of passing through.
+		switch raw.(type) {
+		case []any, []map[string]any:
+		default:
+			delete(dto, "ExternalUrls")
+		}
+		return nil
+	}
+	kept := make([]any, 0, len(entries))
+	decisions := make([]clientResourceDecision, 0, len(entries))
+	for _, link := range entries {
+		linkURL, _ := link["Url"].(string)
+		var target *url.URL
+		if linkURL != "" {
+			target = parseClientResourceTarget(linkURL)
+		}
+		decision := decideClientResource(clientResourceRequest{
+			Purpose:     clientResourceForPublicProfile,
+			Client:      sourceClient,
+			Authorized:  true,
+			ProxyHost:   r.Host,
+			ResourceURI: linkURL,
+			Target:      target,
+		})
+		a.logClientResourceDecision(r, "public-profile-link", decision)
+		decisions = append(decisions, decision)
+		if decision.Outcome != clientResourceExactURL || decision.URL == "" {
+			continue
+		}
+		link["Url"] = decision.URL
+		kept = append(kept, link)
+	}
+	if len(kept) == 0 {
+		delete(dto, "ExternalUrls")
+	} else {
+		dto["ExternalUrls"] = kept
+	}
+	return decisions
 }

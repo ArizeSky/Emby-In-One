@@ -146,10 +146,16 @@ func copyStreamBody(w io.Writer, req streamCopyRequest) streamCopyResult {
 	case req.PrefixErr == nil:
 	case ctx.Err() != nil || errors.Is(req.PrefixErr, context.Canceled):
 		return finish(streamCopyOutcomeDownstreamCanceled, ctx.Err())
-	case errors.Is(req.PrefixErr, io.EOF), errors.Is(req.PrefixErr, io.ErrUnexpectedEOF):
-		// The prefetched read already ended the body; the trusted-length check
-		// below still applies, so a short first read is not silently success.
+	case errors.Is(req.PrefixErr, io.EOF):
+		// The prefetched read reached the body's natural end; the trusted-length
+		// check still applies, so a short first read is not silently success.
 		return finish(streamCopyLengthOutcome(written, req.ExpectedLen), nil)
+	case errors.Is(req.PrefixErr, io.ErrUnexpectedEOF):
+		// ErrUnexpectedEOF is the transport reporting that a response body ended
+		// before the length it promised. It is truncation only when a trusted
+		// length is short; without one it is a failed read, never a completion.
+		outcome, cause := streamCopyEarlyEnd(written, req.ExpectedLen, req.PrefixErr)
+		return finish(outcome, cause)
 	default:
 		// n>0 was written above; the same read's failure is handled afterwards.
 		return finish(streamCopyOutcomeUpstreamReadFailed, req.PrefixErr)
@@ -177,6 +183,10 @@ func copyStreamBody(w io.Writer, req streamCopyRequest) streamCopyResult {
 			if errors.Is(readErr, io.EOF) {
 				return finish(streamCopyLengthOutcome(written, req.ExpectedLen), nil)
 			}
+			if errors.Is(readErr, io.ErrUnexpectedEOF) {
+				outcome, cause := streamCopyEarlyEnd(written, req.ExpectedLen, readErr)
+				return finish(outcome, cause)
+			}
 			if errors.Is(readErr, context.Canceled) && ctx.Err() == nil {
 				// The proxy's own idle guard canceled the upstream fetch; a client
 				// cancel was already attributed above.
@@ -195,6 +205,22 @@ func streamCopyLengthOutcome(written, expected int64) streamCopyOutcome {
 		return streamCopyOutcomeLengthTruncated
 	}
 	return streamCopyOutcomeComplete
+}
+
+// streamCopyEarlyEnd classifies a body that io.ErrUnexpectedEOF ended before the
+// read returned a natural EOF. With a trusted length a short body is truncation;
+// a full trusted body that still reported the error is complete. Without a
+// trusted length the response framing was chunked/unknown, so the error is not a
+// legal end: it stays an upstream read failure instead of becoming a success.
+// 中文：有可信长度承诺时，短体是截断；没有可信长度时，读错误必须算失败，不能当完成。
+func streamCopyEarlyEnd(written, expected int64, readErr error) (streamCopyOutcome, error) {
+	if expected >= 0 {
+		if written < expected {
+			return streamCopyOutcomeLengthTruncated, nil
+		}
+		return streamCopyOutcomeComplete, nil
+	}
+	return streamCopyOutcomeUpstreamReadFailed, readErr
 }
 
 // streamCopyExpectedLength returns the trusted byte length of this response
@@ -273,24 +299,72 @@ func (w *streamIdleWatch) read(body io.Reader, buffer []byte) (int, error, bool)
 	return read, err, timedOut
 }
 
-// streamCopyIdleTimeout is the single place a configured upstream read-idle
-// timeout would come from. TimeoutsConfig has no StreamIdle field (plan §C keeps
-// the default unconfigured and does not widen the config surface here), so the
-// value is zero and the per-read watchdog stays inert. A future field only has
-// to be read here.
-func streamCopyIdleTimeout(*App) time.Duration { return 0 }
+// streamCopyIdleTimeout is the single source of the configured upstream read-idle
+// timeout: timeouts.streamIdle milliseconds, 0 (default) disables the watchdog.
+// 中文：读空闲来自 timeouts.streamIdle（毫秒），默认 0 关闭，并做上界钳制防溢出。
+// The value is clamped to the same one-hour ceiling the other timeout options use,
+// so a hand-edited config cannot overflow the duration or arm an absurd timer. The
+// admin panel/README surface is deliberately left to the parent integration.
+func streamCopyIdleTimeout(a *App) time.Duration {
+	if a == nil || a.ConfigStore == nil {
+		return 0
+	}
+	millis := a.ConfigStore.Snapshot().Timeouts.StreamIdle
+	if millis <= 0 {
+		return 0
+	}
+	if millis > maxTimeoutMillis {
+		millis = maxTimeoutMillis
+	}
+	return time.Duration(millis) * time.Millisecond
+}
+
+// streamCopyReadIdlePrefix performs the bounded first read of a successful media
+// response before its status is committed, under the same per-read idle deadline
+// copyStreamBody uses. It returns the bytes read, the error that same read
+// returned, and whether the idle deadline (rather than the reader) ended the
+// read. Callers that see no bytes and a deadline can still answer 504; once bytes
+// exist the response is committed and the shared copy entry writes them before
+// handling the same read's error.
+// 中文：首读在提交状态行前进行；只有已读出字节才提交，否则超时可明确回 504。
+func streamCopyReadIdlePrefix(body io.Reader, buffer []byte, idle time.Duration, cancelRead func()) (int, error, bool) {
+	watch := newStreamIdleWatch(streamCopyRequest{IdleTimeout: idle, CancelRead: cancelRead})
+	if watch == nil {
+		return 0, nil, false
+	}
+	for {
+		read, err, timedOut := watch.read(body, buffer)
+		// A reader is allowed to return (0, nil); keep reading until it produces
+		// something, ends or the idle deadline aborts the fetch.
+		if read > 0 || err != nil || timedOut {
+			return read, err, timedOut
+		}
+	}
+}
 
 // copyMediaStreamBody relays one upstream media body through the shared copy
-// entry and records its safe accounting line. When an idle timeout is eventually
-// configured, the exit must create the upstream request context with a cancel
-// func before the fetch and pass that func as CancelRead: the copy layer only
-// arms the per-read timer, it never creates the request.
+// entry and records its safe accounting line. It is the no-prefix/no-cancel form
+// kept for callers whose fetch lifetime is already bounded (handoff reads and the
+// unit fixture); exits that implement the configurable read idle use the cancelable
+// form below.
 func (a *App) copyMediaStreamBody(w http.ResponseWriter, r *http.Request, resp *http.Response, exit string) streamCopyResult {
+	return a.copyMediaStreamBodyWithCancel(w, r, resp, exit, nil, nil, nil)
+}
+
+// copyMediaStreamBodyWithCancel relays one upstream media body with an optional
+// prefetched first segment and the cancel func of the upstream fetch. The copy
+// layer never creates the fetch; it only arms the per-read timer and calls
+// cancelRead when a blocked read exceeds timeouts.streamIdle, so the caller must
+// have created the upstream request from a cancelable child context.
+func (a *App) copyMediaStreamBodyWithCancel(w http.ResponseWriter, r *http.Request, resp *http.Response, exit string, prefix []byte, prefixErr error, cancelRead func()) streamCopyResult {
 	result := copyStreamBody(w, streamCopyRequest{
 		Ctx:         r.Context(),
 		Body:        resp.Body,
+		Prefix:      prefix,
+		PrefixErr:   prefixErr,
 		ExpectedLen: streamCopyExpectedLength(resp),
 		IdleTimeout: streamCopyIdleTimeout(a),
+		CancelRead:  cancelRead,
 	})
 	a.logStreamCopy(r, exit, result)
 	return result

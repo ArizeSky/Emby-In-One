@@ -54,6 +54,11 @@ type TimeoutsConfig struct {
 	SearchGracePeriod   int // 搜索/批量聚合宽恕期 (ms)，默认 3000
 	MetadataGracePeriod int // 元数据多实例获取宽恕期 (ms)，默认 3000
 	LatestGracePeriod   int // 最新添加宽恕期 (ms)，0=禁用
+	// 中文：streamIdle 是单个上游媒体 Read 的空闲上限，默认 0=关闭。
+	// StreamIdle bounds one blocking upstream media Read. 0 (the default) keeps
+	// the previous behavior: no per-read watchdog. The admin panel surface is
+	// intentionally not wired yet; the value comes from the config file.
+	StreamIdle int // 媒体上游读取空闲超时 (ms)，0=关闭
 }
 
 type ProxyConfig struct {
@@ -573,6 +578,8 @@ func assignSectionField(cfg *Config, section, key, value string) {
 			cfg.Timeouts.MetadataGracePeriod = parseIntValue(value)
 		case "latestGracePeriod":
 			cfg.Timeouts.LatestGracePeriod = parseIntValue(value)
+		case "streamIdle":
+			cfg.Timeouts.StreamIdle = parseIntValue(value)
 		}
 	}
 }
@@ -686,7 +693,8 @@ func renderConfigYAML(cfg *Config) string {
 	fmt.Fprintf(&b, "  healthInterval: %d\n", cfg.Timeouts.HealthInterval)
 	fmt.Fprintf(&b, "  searchGracePeriod: %d\n", cfg.Timeouts.SearchGracePeriod)
 	fmt.Fprintf(&b, "  metadataGracePeriod: %d\n", cfg.Timeouts.MetadataGracePeriod)
-	fmt.Fprintf(&b, "  latestGracePeriod: %d\n\n", cfg.Timeouts.LatestGracePeriod)
+	fmt.Fprintf(&b, "  latestGracePeriod: %d\n", cfg.Timeouts.LatestGracePeriod)
+	fmt.Fprintf(&b, "  streamIdle: %d\n\n", cfg.Timeouts.StreamIdle)
 
 	if len(cfg.Proxies) == 0 {
 		b.WriteString("proxies: []\n\n")

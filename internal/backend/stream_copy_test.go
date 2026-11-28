@@ -3,10 +3,12 @@ package backend
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -444,6 +446,307 @@ func TestCopyMediaStreamBodyLogsSafeAccounting(t *testing.T) {
 		}
 		if !found {
 			t.Fatal("no media_copy accounting line was recorded")
+		}
+	})
+}
+
+// --- C2/C3 regressions ------------------------------------------------------
+
+// streamCopyHTTPResponse performs one real GET against a synthetic upstream and
+// returns the response whose body is a genuine net/http body.
+func streamCopyHTTPResponse(t *testing.T, serverURL string) *http.Response {
+	t.Helper()
+	resp, err := http.Get(serverURL)
+	if err != nil {
+		t.Fatalf("GET %s: %v", serverURL, err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	return resp
+}
+
+// streamIdleUpstreamConfig is singleUpstreamConfig plus timeouts.streamIdle. The
+// fake upstream is reachable and isolated; no real server or upstream is used.
+func streamIdleUpstreamConfig(upstreamURL string, idleMillis int) string {
+	config := singleUpstreamConfig(upstreamURL)
+	return strings.Replace(config, "timeouts:\n  api: 30000",
+		"timeouts:\n  streamIdle: "+strconv.Itoa(idleMillis)+"\n  api: 30000", 1)
+}
+
+// testStreamIdleUpstream builds the isolated fake Emby used by the idle tests: a
+// normal login and a /Videos handler that flushes its headers, writes the given
+// first chunk and then blocks until the proxy's fetch context is canceled.
+func testStreamIdleUpstream(t *testing.T, token, firstChunk string, started chan<- struct{}, aborted chan<- struct{}) *httptest.Server {
+	t.Helper()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": token, "User": map[string]any{"Id": "up-user"}})
+		case strings.HasPrefix(r.URL.Path, "/Videos/"):
+			if started != nil {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+			}
+			w.Header().Set("Content-Type", "video/mp4")
+			w.Header().Set("Content-Length", "1048576")
+			w.WriteHeader(http.StatusOK)
+			if firstChunk != "" {
+				_, _ = io.WriteString(w, firstChunk)
+			}
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+				if aborted != nil {
+					select {
+					case aborted <- struct{}{}:
+					default:
+					}
+				}
+			case <-time.After(5 * time.Second):
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	return upstream
+}
+
+// TestStreamCopyTruncatedHTTPResponseClassification uses real synthetic HTTP: a
+// response that declares Content-Length but ends its body early is truncation,
+// while a chunked response that ends naturally is a complete copy.
+func TestStreamCopyTruncatedHTTPResponseClassification(t *testing.T) {
+	truncated := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Length", "10")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "abcd")
+	}))
+	defer truncated.Close()
+	resp := streamCopyHTTPResponse(t, truncated.URL)
+	if resp.ContentLength != 10 {
+		t.Fatalf("synthetic response ContentLength = %d, want the declared 10", resp.ContentLength)
+	}
+	var out bytes.Buffer
+	result := copyStreamBody(&out, streamCopyRequest{
+		Ctx:         context.Background(),
+		Body:        resp.Body,
+		ExpectedLen: streamCopyExpectedLength(resp),
+	})
+	if result.Outcome != streamCopyOutcomeLengthTruncated {
+		t.Fatalf("short Content-Length outcome = %s, want length-truncated (err=%v)", result.Outcome, result.Err)
+	}
+	if result.BytesWritten != 4 || out.String() != "abcd" {
+		t.Fatalf("truncated copy wrote %d bytes %q, want the 4 received bytes", result.BytesWritten, out.String())
+	}
+
+	chunked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		w.WriteHeader(http.StatusOK)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush() // forces chunked framing: no trustworthy length
+		}
+		_, _ = io.WriteString(w, "chunked-bytes")
+	}))
+	defer chunked.Close()
+	resp = streamCopyHTTPResponse(t, chunked.URL)
+	if resp.ContentLength >= 0 {
+		t.Fatalf("synthetic chunked response unexpectedly carries ContentLength=%d", resp.ContentLength)
+	}
+	out.Reset()
+	result = copyStreamBody(&out, streamCopyRequest{
+		Ctx:         context.Background(),
+		Body:        resp.Body,
+		ExpectedLen: streamCopyExpectedLength(resp),
+	})
+	if !result.Complete() || out.String() != "chunked-bytes" {
+		t.Fatalf("chunked natural EOF = %s/%q, want complete/copy of the body", result.Outcome, out.String())
+	}
+}
+
+// TestStreamCopyNoTrustedLengthReadErrorIsNotSuccess pins the first-read gap: a
+// read error without a trusted length is a failed upstream read, never a
+// completed copy. The same bytes plus ErrUnexpectedEOF are truncation only when a
+// trusted length proves bytes missing.
+func TestStreamCopyNoTrustedLengthReadErrorIsNotSuccess(t *testing.T) {
+	readErr := &streamCopyErrorReader{payload: []byte("abcd"), err: io.ErrUnexpectedEOF}
+	var out bytes.Buffer
+	result := copyStreamBody(&out, streamCopyRequest{
+		Ctx:         context.Background(),
+		Body:        readErr,
+		ExpectedLen: -1,
+	})
+	if result.Outcome != streamCopyOutcomeUpstreamReadFailed || !errors.Is(result.Err, io.ErrUnexpectedEOF) {
+		t.Fatalf("no-length ErrUnexpectedEOF = %s/%v, want upstream-read-failed", result.Outcome, result.Err)
+	}
+	if out.String() != "abcd" {
+		t.Fatalf("bytes before the same read's error were lost: %q", out.String())
+	}
+
+	out.Reset()
+	result = copyStreamBody(&out, streamCopyRequest{
+		Ctx:         context.Background(),
+		Body:        &streamCopyErrorReader{payload: []byte("abcd"), err: io.ErrUnexpectedEOF},
+		ExpectedLen: 10,
+	})
+	if result.Outcome != streamCopyOutcomeLengthTruncated {
+		t.Fatalf("trusted-length ErrUnexpectedEOF = %s, want length-truncated", result.Outcome)
+	}
+
+	// The prefetched first read follows the same rule: with no trusted length the
+	// error is a failure, with a short trusted length it is truncation and a
+	// natural EOF is a legal (possibly empty) end.
+	out.Reset()
+	result = copyStreamBody(&out, streamCopyRequest{
+		Ctx:         context.Background(),
+		Body:        strings.NewReader(""),
+		Prefix:      []byte("ab"),
+		PrefixErr:   io.ErrUnexpectedEOF,
+		ExpectedLen: -1,
+	})
+	if result.Outcome != streamCopyOutcomeUpstreamReadFailed {
+		t.Fatalf("no-length prefix ErrUnexpectedEOF = %s, want upstream-read-failed", result.Outcome)
+	}
+	result = copyStreamBody(&bytes.Buffer{}, streamCopyRequest{
+		Ctx:         context.Background(),
+		Body:        strings.NewReader(""),
+		Prefix:      []byte("ab"),
+		PrefixErr:   io.ErrUnexpectedEOF,
+		ExpectedLen: 10,
+	})
+	if result.Outcome != streamCopyOutcomeLengthTruncated {
+		t.Fatalf("trusted-length prefix ErrUnexpectedEOF = %s, want length-truncated", result.Outcome)
+	}
+}
+
+// TestStreamIdleConfigParseAndRender drives the minimal config surface: the new
+// timeouts.streamIdle key is parsed, saved back and defaults to 0 (disabled).
+func TestStreamIdleConfigParseAndRender(t *testing.T) {
+	cfg, err := parseConfigYAML("server:\n  port: 8096\n  id: srv\nadmin:\n  username: admin\n  password: secret\ntimeouts:\n  api: 30000\n  streamIdle: 250\n")
+	if err != nil {
+		t.Fatalf("parse config: %v", err)
+	}
+	if cfg.Timeouts.StreamIdle != 250 {
+		t.Fatalf("streamIdle = %d, want 250", cfg.Timeouts.StreamIdle)
+	}
+	rendered := renderConfigYAML(cfg)
+	if !strings.Contains(rendered, "  streamIdle: 250\n") {
+		t.Fatalf("rendered config is missing the streamIdle value:\n%s", rendered)
+	}
+	roundTrip, err := parseConfigYAML(rendered)
+	if err != nil || roundTrip.Timeouts.StreamIdle != 250 {
+		t.Fatalf("streamIdle did not round-trip: value=%d err=%v", roundTrip.Timeouts.StreamIdle, err)
+	}
+	cfg, err = parseConfigYAML("server:\n  port: 8096\n  id: srv\nadmin:\n  username: admin\n  password: secret\ntimeouts:\n  api: 30000\n")
+	if err != nil || cfg.Timeouts.StreamIdle != 0 {
+		t.Fatalf("default streamIdle = %d (err=%v), want 0/disabled", cfg.Timeouts.StreamIdle, err)
+	}
+}
+
+// TestStreamIdleFirstReadTimeoutAnswers504 covers the uncommitted first read: a
+// stalled upstream body before the status line is an explicit 504, the upstream
+// fetch is aborted and the response/log carry no URL or credential.
+func TestStreamIdleFirstReadTimeoutAnswers504(t *testing.T) {
+	const upstreamToken = "eio-stream-idle-upstream-token"
+	started := make(chan struct{}, 1)
+	aborted := make(chan struct{}, 1)
+	upstream := testStreamIdleUpstream(t, upstreamToken, "", started, aborted)
+	withTempAppConfig(t, streamIdleUpstreamConfig(upstream.URL, 40), func(app *App, handler http.Handler) {
+		token := loginToken(t, handler, "secret")
+		virtualItem := app.IDStore.GetOrCreateVirtualID("idle-item", app.Upstream.Clients()[0].ID)
+		startedAt := time.Now()
+		rr := doJSONRequest(t, handler, http.MethodGet,
+			"/Videos/"+virtualItem+"/stream.mp4?api_key="+token, nil, "")
+		if rr.Code != http.StatusGatewayTimeout {
+			t.Fatalf("first-read timeout status = %d, want 504; body=%s", rr.Code, rr.Body.String())
+		}
+		if elapsed := time.Since(startedAt); elapsed > 3*time.Second {
+			t.Fatalf("first-read timeout took %v, want the configured idle bound", elapsed)
+		}
+		if location := rr.Header().Get("Location"); location != "" {
+			t.Fatalf("a Location leaked to the client: %q", location)
+		}
+		if lines := findLogContaining(app, "exit=stream-first-read"); len(lines) == 0 {
+			t.Fatal("the uncommitted first-read timeout was not recorded")
+		}
+		if lines := findLogContaining(app, "outcome=upstream-idle-timeout"); len(lines) == 0 {
+			t.Fatal("the idle timeout classification was not recorded")
+		}
+		assertNoSensitiveLeak(t, rr, app, upstreamToken)
+		select {
+		case <-aborted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the upstream fetch was not aborted after the first-read timeout")
+		}
+	})
+}
+
+// TestStreamIdleAfterCommitTerminatesBody covers the committed case: the first
+// bytes are proved and the status is written, then a stalled read is terminated
+// and classified without fabricating a status change or leaking the URL.
+func TestStreamIdleAfterCommitTerminatesBody(t *testing.T) {
+	const upstreamToken = "eio-stream-idle-committed-token"
+	const firstChunk = "first-media-chunk"
+	upstream := testStreamIdleUpstream(t, upstreamToken, firstChunk, nil, nil)
+	withTempAppConfig(t, streamIdleUpstreamConfig(upstream.URL, 100), func(app *App, handler http.Handler) {
+		token := loginToken(t, handler, "secret")
+		virtualItem := app.IDStore.GetOrCreateVirtualID("idle-committed-item", app.Upstream.Clients()[0].ID)
+		rr := doJSONRequest(t, handler, http.MethodGet,
+			"/Videos/"+virtualItem+"/stream.mp4?api_key="+token, nil, "")
+		if rr.Code != http.StatusOK {
+			t.Fatalf("committed stream status = %d, want 200; body=%s", rr.Code, rr.Body.String())
+		}
+		if got := rr.Body.String(); got != firstChunk {
+			t.Fatalf("committed body = %q, want the bytes before the stalled read %q", got, firstChunk)
+		}
+		if lines := findLogContaining(app, "exit=stream"); len(lines) == 0 {
+			t.Fatal("the committed media copy was not accounted")
+		}
+		if lines := findLogContaining(app, "outcome=upstream-idle-timeout"); len(lines) == 0 {
+			t.Fatal("the stalled committed copy was not classified as an idle timeout")
+		}
+		assertNoSensitiveLeak(t, rr, app, upstreamToken)
+	})
+}
+
+// TestStreamIdleClientCancelAbortsUpstream pins the parent-cancel wiring: the
+// inbound request context aborts the upstream media fetch through the cancelable
+// child context even with the read idle disabled.
+func TestStreamIdleClientCancelAbortsUpstream(t *testing.T) {
+	const upstreamToken = "eio-stream-cancel-upstream-token"
+	started := make(chan struct{}, 1)
+	aborted := make(chan struct{}, 1)
+	upstream := testStreamIdleUpstream(t, upstreamToken, "", started, aborted)
+	withTempAppConfig(t, singleUpstreamConfig(upstream.URL), func(app *App, handler http.Handler) {
+		token := loginToken(t, handler, "secret")
+		virtualItem := app.IDStore.GetOrCreateVirtualID("cancel-item", app.Upstream.Clients()[0].ID)
+		req := httptest.NewRequest(http.MethodGet,
+			"/Videos/"+virtualItem+"/stream.mp4?api_key="+token, nil)
+		ctx, cancel := context.WithCancel(req.Context())
+		req = req.WithContext(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+		}()
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("the upstream media request was never started")
+		}
+		cancel()
+		select {
+		case <-aborted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("canceling the client request did not abort the upstream media fetch")
+		}
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("the stream handler did not return after the client canceled")
 		}
 	})
 }

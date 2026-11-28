@@ -229,7 +229,13 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 	if reqCtx != nil {
 		reqCtx.ResourceQueryProvenance = entry.Provenance.withKnownPrivate(reqCtx.ProxyToken, reqCtx.PlaybackCredential)
 	}
-	resp, err := a.fetchResourceFollowingRedirects(r, client, entry.ResourceURL)
+	// The controlled resource fetch gets the same cancelable child context as the
+	// native stream exit: the parent request cancels the upstream body, and the
+	// copy layer's per-read idle guard can abort one blocked read through the
+	// shared cancel func.
+	resourceCtx, cancelResource := context.WithCancel(r.Context())
+	defer cancelResource()
+	resp, err := a.fetchResourceFollowingRedirects(r.WithContext(resourceCtx), client, entry.ResourceURL)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return
@@ -316,7 +322,7 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 		return
 	}
 	w.WriteHeader(resp.StatusCode)
-	a.copyMediaStreamBody(w, r, resp, "stream-resource")
+	a.copyMediaStreamBodyWithCancel(w, r, resp, "stream-resource", nil, nil, cancelResource)
 }
 
 // streamResourceHandleID strips the cosmetic extension suffix from a resource

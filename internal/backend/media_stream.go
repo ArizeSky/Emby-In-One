@@ -190,6 +190,14 @@ func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, route streamRo
 // rewriting HLS manifests so their URLs keep pointing at this proxy.
 func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *UpstreamClient, upstreamPath string, query url.Values, rest, virtualItemID, originalID string) {
 	reqCtx := requestContextFrom(r.Context())
+	// One cancelable child context covers the upstream fetch and its body for the
+	// whole response. The parent request still cancels the upstream immediately;
+	// the per-read idle guard (timeouts.streamIdle) uses the same cancel func to
+	// abort one blocked read, and the deferred cancel releases the fetch once the
+	// body is done. The copy layer never creates the request; this is the single
+	// place that does.
+	upstreamCtx, cancelUpstream := context.WithCancel(r.Context())
+	defer cancelUpstream()
 	timelineSession := ""
 	if session := queryValue(query, "PlaySessionId"); session != "" {
 		timelineSession = client.ID + "\x00" + virtualItemID + "\x00" + session
@@ -217,7 +225,7 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 	// serves HEAD, and asking the upstream for GET made it stream the whole item
 	// only for net/http to discard the body. r.Method is threaded into every
 	// manual redirect hop below for the same reason (acceptance §5).
-	resp, err := client.StreamMethodWithIdentity(r.Context(), reqCtx, r.Method, upstreamPath, query, snapshot, reqHeaders)
+	resp, err := client.StreamMethodWithIdentity(upstreamCtx, reqCtx, r.Method, upstreamPath, query, snapshot, reqHeaders)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return // client disconnected or timed out — not a server error
@@ -272,7 +280,7 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 		// fetch, so a target that leaves the trusted origin is decided again
 		// instead of inheriting this hop's authority.
 		followRedirect := func(target string) bool {
-			followed, ferr := client.fetchMediaRedirectTarget(r.Context(), reqCtx, r.Method, target, snapshot, streamRequestHeaders(r), resp.Request)
+			followed, ferr := client.fetchMediaRedirectTarget(upstreamCtx, reqCtx, r.Method, target, snapshot, streamRequestHeaders(r), resp.Request)
 			if ferr != nil {
 				if errors.Is(ferr, context.Canceled) || errors.Is(ferr, context.DeadlineExceeded) {
 					return false
@@ -431,17 +439,51 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 		writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Failed to read HLS segment"})
 		return
 	}
-	copyStreamResponseHeaders(w, resp)
 	if rewritten {
+		copyStreamResponseHeaders(w, resp)
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(body)
 		return
 	}
+	// 中文：启用读空闲时先探测首段可读性，未提交前超时回 504，已提交后由拷贝层
+	// 终止 body 并记录安全分类。
+	// With the optional read idle enabled, prove the media answer is readable
+	// before its status line is committed: a stalled first read is a 504 instead
+	// of a 200 that never sends a byte. Once bytes exist the response is
+	// committed and the shared copy entry writes them before the same read's
+	// error is handled (a trusted short length stays truncation). The probe is
+	// skipped for error statuses so an upstream 404/416 body keeps its status.
+	var prefix []byte
+	var prefixErr error
+	if idle := streamCopyIdleTimeout(a); idle > 0 && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		buffer := make([]byte, streamCopyBufferSize)
+		read, readErr, timedOut := streamCopyReadIdlePrefix(resp.Body, buffer, idle, cancelUpstream)
+		if r.Context().Err() != nil {
+			return
+		}
+		if timedOut && read == 0 {
+			a.logStreamCopy(r, "stream-first-read", streamCopyResult{Outcome: streamCopyOutcomeUpstreamIdleTimeout})
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusGatewayTimeout, map[string]any{"message": "Upstream media read timed out"})
+			return
+		}
+		if read == 0 && readErr != nil && !errors.Is(readErr, io.EOF) {
+			if errors.Is(readErr, context.Canceled) {
+				return // the client canceled while the first read was blocked
+			}
+			a.logStreamCopy(r, "stream-first-read", streamCopyResult{Outcome: streamCopyOutcomeUpstreamReadFailed, Err: readErr})
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Failed to read upstream media"})
+			return
+		}
+		prefix, prefixErr = buffer[:read], readErr
+	}
+	copyStreamResponseHeaders(w, resp)
 	w.WriteHeader(resp.StatusCode)
 	// The final media body goes through the shared copy entry so this exit gets
 	// the same bounded buffer, truncation/cancel attribution and safe accounting
 	// as the resource and handoff exits.
-	a.copyMediaStreamBody(w, r, resp, "stream")
+	a.copyMediaStreamBodyWithCancel(w, r, resp, "stream", prefix, prefixErr, cancelUpstream)
 }
 
 // resolveStreamTarget returns the client and the original item id to stream from.
