@@ -14,14 +14,19 @@ package backend
 // children that provably belong to another upstream copy are dropped, each
 // surviving child is re-checked against the account's parental policy, IDs are
 // rewritten to virtual IDs, and the local per-user UserData overlay replaces the
-// shared upstream account's watch state. Bare arrays and QueryResult bodies keep
-// their documented shapes; empty, not-found, upstream failure and unsupported
-// capability are distinct answers.
+// shared upstream account's watch state. Media addresses inside the child DTOs
+// (Path/DirectStreamUrl/TranscodingUrl/DeliveryUrl) are not forwarded either:
+// after the ID/UserData cleanup they go through the single client resource
+// policy at the response boundary, and only an address that policy can prove is
+// kept. Bare arrays and QueryResult bodies keep their documented shapes; empty,
+// not-found, upstream failure and unsupported capability are distinct answers.
 
 import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 )
 
@@ -192,6 +197,12 @@ func (a *App) handleItemAuxiliary(w http.ResponseWriter, r *http.Request, spec i
 	if selection.sourceOriginal != "" {
 		setQueryValue(query, "MediaSourceId", selection.sourceOriginal)
 	}
+	// 附件列表的分页归属：Intros 在本地完成过滤/重写后才切页，所以客户端分页参数
+	// 只用于最终 paginateItems，不能同时发给上游；否则上游先按 offset 切一刀、本地
+	// 再切一刀，一页会被切两次。其余三种裸数组响应没有本地分页，保持既有透传形状。
+	if spec.shape == itemAuxiliaryQueryResult {
+		stripAuxiliaryPagingQuery(query)
+	}
 	// One bounded budget for the whole detail attachment read, like the merged
 	// detail path: a stalled upstream must answer as a timeout instead of
 	// holding the client's detail page open for the full API timeout.
@@ -219,13 +230,20 @@ func (a *App) handleItemAuxiliary(w http.ResponseWriter, r *http.Request, spec i
 	if !a.strictSanitizedUserDataItems(w, r, items) {
 		return
 	}
+	// 媒体字段的受控出口（client_resource_response.go）：ID/UserData 清理完成后，
+	// 顶层 Path/DirectStreamUrl/TranscodingUrl、MediaSources 同名字段与
+	// MediaStreams.DeliveryUrl 逐项走 client_resource_response.go 的单一裁决；无法
+	// 证明的地址直接删除，附件 DTO 绝不直接输出上游媒体地址或共享凭据。播放由客户端
+	// 重新请求 PlaybackInfo 获得受控路由。
+	a.sanitizeClientItemMediaFields(r, selection.client, items)
 	if !a.parentalResponseReady(w, r, nil) {
 		return
 	}
 	if spec.shape == itemAuxiliaryQueryResult {
 		// The intros contract is a paged object; the local list is the whole
-		// candidate set, so paging is applied after filtering and rewriting.
-		writeJSON(w, http.StatusOK, paginateItems(items, query))
+		// candidate set, so paging is applied after filtering and rewriting. 这里
+		// 使用客户端原始 query：上游请求已剥离过 StartIndex/Limit，本地只切一次。
+		writeJSON(w, http.StatusOK, paginateItems(items, r.URL.Query()))
 		return
 	}
 	writeJSON(w, http.StatusOK, toAnySlice(items))
@@ -314,6 +332,18 @@ func auxiliaryPayloadItems(payload any) ([]map[string]any, *itemAuxiliaryError) 
 	}
 }
 
+// stripAuxiliaryPagingQuery 从发往上游的 query 中删除客户端分页窗口。附件列表的
+// 过滤、ID 重写与家长控制都在本地完成，切页只能在最后做一次；上游也落实 offset
+// 时同一个窗口会被切两次。大小写变体一并删除，避免上游按不区分大小写再合并出
+// 第二个窗口。
+func stripAuxiliaryPagingQuery(query url.Values) {
+	for key := range query {
+		if strings.EqualFold(key, "StartIndex") || strings.EqualFold(key, "Limit") {
+			delete(query, key)
+		}
+	}
+}
+
 // auditAuxiliaryItems keeps only well-formed children that can belong to the
 // selected instance of the parent item.
 //
@@ -343,17 +373,27 @@ func (a *App) auditAuxiliaryItems(client *UpstreamClient, parentOriginalID strin
 }
 
 // auxiliaryItemRelationsBelongToInstance rejects a child whose parent/series
-// relation is already mapped to another upstream server. A relation this proxy
-// has never mapped is left alone: it may be an upstream-internal parent that
-// simply has not been seen yet, and dropping it would lose real content.
+// relation is provably known only on another upstream server. A relation this
+// proxy has never mapped is left alone: it may be an upstream-internal parent
+// that simply has not been seen yet, and dropping it would lose real content.
+//
+// 校验必须按固定服务器的作用域查询原始 ID：同一个原始 ID 可能已被另一服先映射，
+// 全局 ResolveByOriginalID 会返回最早那条映射，若只看它就会把当前副本合法的附件
+// 误判成别服内容而丢弃。只有当本服完全不认识该 ID、而全局又存在别服映射时才拒绝。
 func (a *App) auxiliaryItemRelationsBelongToInstance(client *UpstreamClient, item map[string]any) bool {
+	serverID := ""
+	if client != nil {
+		serverID = client.ID
+	}
 	for _, field := range []string{"ParentId", "SeriesId", "SeasonId", "AlbumId"} {
 		raw, _ := item[field].(string)
 		if raw == "" {
 			continue
 		}
-		resolved := a.IDStore.ResolveByOriginalID(raw)
-		if resolved != nil && resolved.ServerID != client.ID {
+		if serverID != "" && a.IDStore.KnownOriginalIDOnServer(raw, serverID) {
+			continue
+		}
+		if a.IDStore.ResolveByOriginalID(raw) != nil {
 			return false
 		}
 	}

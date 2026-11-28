@@ -257,3 +257,136 @@ func TestItemAuxiliaryUpstreamTimeout(t *testing.T) {
 		}
 	})
 }
+
+// TestItemAuxiliaryRelationServerScope 固定附件关系校验的服务器作用域：同一个原始
+// ID 可能先被另一服映射，全局最早的映射不等于“本副本的关系”。本测试先在另一服
+// 建同名物理 ID，再让当前服也拥有它，并让子项引用它——修复后子项保留；只有完全
+// 不被当前服认识、且已存在于别服的关系才被丢弃。
+func TestItemAuxiliaryRelationServerScope(t *testing.T) {
+	withClientCompatFixture(t, 5000, func(f *compatClientFixture) {
+		movieVirtual := f.app.IDStore.GetOrCreateVirtualID("scope-movie", f.serverA)
+		f.upstreamA.addItem("scope-movie", map[string]any{"Name": "Scope Movie", "Type": "Movie"})
+		// 先写 serverB 的映射（全局 ResolveByOriginalID 会返回 B），再写当前服的映射。
+		f.app.IDStore.GetOrCreateVirtualID("shared-parent", f.serverB)
+		f.app.IDStore.GetOrCreateVirtualID("shared-parent", f.serverA)
+		f.app.IDStore.GetOrCreateVirtualID("only-on-b", f.serverB)
+		f.upstreamA.setAux("SpecialFeatures", "scope-movie", []map[string]any{
+			{"Id": "scope-child-kept", "Name": "Current Copy Feature", "Type": "Video", "ParentId": "shared-parent"},
+			{"Id": "scope-child-foreign", "Name": "Foreign Feature", "Type": "Video", "ParentId": "only-on-b"},
+		})
+		// 先证明测试前提：全局解析确实会先看到另一服的那条映射。
+		if resolved := f.app.IDStore.ResolveByOriginalID("shared-parent"); resolved == nil || resolved.ServerID != f.serverB {
+			t.Fatalf("global original-ID lookup = %#v, want the server-B mapping first", resolved)
+		}
+		hitsA := f.upstreamA.hitCount()
+		hitsB := f.upstreamB.hitCount()
+		rr := doClientCompatRequest(t, f.handler, http.MethodGet,
+			"/Users/"+f.user.ID+"/Items/"+movieVirtual+"/SpecialFeatures", f.userToken, nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("SpecialFeatures status = %d, body=%s", rr.Code, rr.Body.String())
+		}
+		var items []any
+		if err := json.Unmarshal(rr.Body.Bytes(), &items); err != nil {
+			t.Fatalf("decode special features: %v body=%s", err, rr.Body.String())
+		}
+		if len(items) != 1 {
+			t.Fatalf("SpecialFeatures = %#v, want only the current-copy child", items)
+		}
+		entry, _ := items[0].(map[string]any)
+		childID, _ := entry["Id"].(string)
+		resolvedChild := f.app.IDStore.ResolveVirtualID(childID)
+		if resolvedChild == nil || resolvedChild.OriginalID != "scope-child-kept" || resolvedChild.ServerID != f.serverA {
+			t.Fatalf("kept child resolves to %#v, want scope-child-kept on the fixed instance", resolvedChild)
+		}
+		if f.upstreamB.hitCount() != hitsB {
+			t.Fatalf("relation audit contacted the other upstream")
+		}
+		if f.upstreamA.hitCount() != hitsA+1 {
+			t.Fatalf("upstream A hits = %d, want %d", f.upstreamA.hitCount(), hitsA+1)
+		}
+	})
+}
+
+// TestItemAuxiliaryMediaFieldsUseControlledExit 固定附件 DTO 媒体字段的受控出口：
+// 完成 ID/UserData 清理后不能直接输出上游 Path/DirectStreamUrl/TranscodingUrl/
+// DeliveryUrl，每个字段都走 client_resource_response.go 的单一裁决（当前策略下
+// 无法证明的地址一律删除），Id/Container/MediaStreams 元数据保留，上游凭据不得
+// 出现在响应里。客户端播放仍通过 PlaybackInfo 重新协商受控路由。
+func TestItemAuxiliaryMediaFieldsUseControlledExit(t *testing.T) {
+	withClientCompatFixture(t, 5000, func(f *compatClientFixture) {
+		movieVirtual := f.app.IDStore.GetOrCreateVirtualID("media-movie", f.serverA)
+		f.upstreamA.addItem("media-movie", map[string]any{"Name": "Media Movie", "Type": "Movie"})
+		const childOriginal = "media-child-1"
+		f.upstreamA.setAux("SpecialFeatures", "media-movie", []map[string]any{
+			{
+				"Id":   childOriginal,
+				"Name": "Trailer One",
+				"Type": "Video",
+				// 本机文件路径：不是可证明的客户端媒体地址，必须删除。
+				"Path": "/mnt/upstream/library/secret-file.mkv",
+				"MediaSources": []map[string]any{
+					{
+						"Id":              "media-child-source",
+						"Container":       "mkv",
+						"Path":            "/Videos/" + childOriginal + "/stream.mkv?api_key=upstream-secret",
+						"DirectStreamUrl": "/Videos/" + childOriginal + "/stream.mkv?api_key=upstream-secret",
+						"MediaStreams": []map[string]any{
+							{"Type": "Subtitle", "DeliveryUrl": "/Videos/" + childOriginal + "/media-child-source/Subtitles/0/Stream.srt?api_key=upstream-secret"},
+						},
+					},
+				},
+			},
+		})
+		rr := doClientCompatRequest(t, f.handler, http.MethodGet,
+			"/Users/"+f.user.ID+"/Items/"+movieVirtual+"/SpecialFeatures", f.userToken, nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("SpecialFeatures status = %d, body=%s", rr.Code, rr.Body.String())
+		}
+		body := rr.Body.String()
+		if strings.Contains(body, "upstream-secret") {
+			t.Fatalf("upstream credential leaked into the auxiliary DTO: %s", body)
+		}
+		if strings.Contains(body, "/mnt/upstream") {
+			t.Fatalf("upstream file path leaked into the auxiliary DTO: %s", body)
+		}
+		var items []any
+		if err := json.Unmarshal(rr.Body.Bytes(), &items); err != nil || len(items) != 1 {
+			t.Fatalf("SpecialFeatures = %s err=%v", body, err)
+		}
+		entry, _ := items[0].(map[string]any)
+		if _, present := entry["Path"]; present {
+			t.Fatalf("unproven item Path survived: %#v", entry["Path"])
+		}
+		virtualChild, _ := entry["Id"].(string)
+		if virtualChild == "" || virtualChild == childOriginal {
+			t.Fatalf("child Id was not rewritten: %#v", entry["Id"])
+		}
+		sources, _ := entry["MediaSources"].([]any)
+		if len(sources) != 1 {
+			t.Fatalf("MediaSources = %#v, want the source metadata to survive", entry["MediaSources"])
+		}
+		source, _ := sources[0].(map[string]any)
+		if source["Container"] != "mkv" {
+			t.Fatalf("MediaSource metadata was lost: %#v", source)
+		}
+		if sourceID, _ := source["Id"].(string); sourceID == "" || sourceID == "media-child-source" {
+			t.Fatalf("MediaSource Id was not rewritten: %#v", source["Id"])
+		}
+		for _, key := range []string{"Path", "DirectStreamUrl", "TranscodingUrl"} {
+			if _, present := source[key]; present {
+				t.Fatalf("unproven MediaSource %s survived: %#v", key, source[key])
+			}
+		}
+		streams, _ := source["MediaStreams"].([]any)
+		if len(streams) != 1 {
+			t.Fatalf("MediaStreams = %#v, want the stream metadata to survive", source["MediaStreams"])
+		}
+		stream, _ := streams[0].(map[string]any)
+		if stream["Type"] != "Subtitle" {
+			t.Fatalf("MediaStream metadata was lost: %#v", stream)
+		}
+		if _, present := stream["DeliveryUrl"]; present {
+			t.Fatalf("unproven MediaStreams DeliveryUrl survived: %#v", stream["DeliveryUrl"])
+		}
+	})
+}

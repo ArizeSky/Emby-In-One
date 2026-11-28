@@ -13,9 +13,16 @@ package backend
 // "usersettings", or a visible library/container virtual ID) and the client's own
 // name. The payload is the normalized DTO as JSON, with a per-row revision and
 // an update timestamp for diagnostics. Writes go through the shared SQLite
-// connection's read/write locks exactly like the other stores, and a patch
-// reads, merges, validates and writes inside one transaction so two concurrent
-// patches of the same key cannot lose one another.
+// connection's read/write locks exactly like the other stores.
+//
+// 锁顺序约定（sqlite_cgo.go）：withWriteTx 持有共享连接的写锁，期间绝不能回调
+// 别的存储。历史实现把 Partial 的合并/规范化放在 withWriteTx 内，而 UserSettings
+// 的 HomeSections 校验会调用 IDStore.ResolveVirtualID / PhysicalInstances：IDStore
+// 创建映射时先拿自己的 mutex、再写同一个 SQLite，于是形成
+// 「SQLite 写锁 → IDStore.mu」与「IDStore.mu → SQLite 写锁」的反序等待。现在
+// Patch 改为：锁外读旧行 → 锁外执行合并/规范化回调（可安全调用 IDStore）→ 锁内
+// 按行 revision 比较更新；revision 变了就重新读、重新合并（有界重试），因此并发
+// Partial 不会互相覆盖，也不会与目录新 ID 写入互相阻塞到死锁。
 
 import (
 	"errors"
@@ -161,44 +168,79 @@ func (s *clientPreferencesStore) Replace(userID, namespace, targetID, client str
 	return record, nil
 }
 
+// maxClientPreferencePatchAttempts bounds the optimistic-concurrency retries of
+// one partial write. 同键并发只有极短窗口会撞 revision，有界重试既避免无限
+// 循环，也保证极端争用下仍以明确的存储失败（503）收场而不是静默丢写。
+const maxClientPreferencePatchAttempts = 16
+
+// errClientPreferenceRevisionChanged 是 Patch 内部的乐观并发信号：合并所基于的
+// 行在写回前被别人改过。它永远不会传给 handler，只触发一次重新读取与重跑合并。
+var errClientPreferenceRevisionChanged = errors.New("client preferences: row revision changed")
+
 // Patch is the read-merge-write pair of a partial update. merge receives the
-// stored bytes (nil when the key is new) and returns the complete new payload;
-// running it inside the transaction means the merged result is based on the row
-// that is actually overwritten, so two concurrent patches both survive.
+// stored bytes (nil when the key is new) and returns the complete new payload.
+//
+// merge 在 SQLite 锁外执行，因为 UserSettings 的 HomeSections 规范化需要调用
+// IDStore（解析库引用、裁剪不可见项），而 IDStore 会在自己的 mutex 内写同一个
+// SQLite；在写事务里回调它会造成锁序反转（见文件头）。写回使用行 revision 做
+// 比较交换：若期间行已变化，就重新读最新行并重跑 merge，因此同键并发 Partial
+// 仍会合并而不是丢失其中一笔。
 func (s *clientPreferencesStore) Patch(userID, namespace, targetID, client string, merge func(old []byte, found bool) ([]byte, error)) (*clientPreferenceRecord, error) {
 	if s == nil || s.db == nil {
 		return nil, errClientPreferencesUnavailable
 	}
-	record := &clientPreferenceRecord{
-		UserID:    userID,
-		Namespace: namespace,
-		TargetID:  targetID,
-		Client:    client,
-	}
-	err := s.db.withWriteTx(func() error {
-		old, err := s.getLocked(userID, namespace, targetID, client)
+	for attempt := 0; attempt < maxClientPreferencePatchAttempts; attempt++ {
+		// 1) 只在连接读锁内读旧行；这一步不做任何跨存储调用。
+		old, err := s.Get(userID, namespace, targetID, client)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		var oldJSON []byte
 		found := old != nil
-		record.Revision = 1
+		var oldJSON []byte
+		baseRevision := int64(0)
 		if found {
 			oldJSON = old.JSON
-			record.Revision = old.Revision + 1
+			baseRevision = old.Revision
 		}
+		// 2) 锁外合并/规范化：回调可能需要 IDStore（另一把 mutex、会写同一个
+		// SQLite），所以绝不能在 withWriteTx 内执行。
 		merged, err := merge(oldJSON, found)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		record.JSON = append([]byte(nil), merged...)
-		record.UpdatedAt = time.Now().UnixMilli()
-		return s.writeLocked(record)
-	})
-	if err != nil {
-		return nil, err
+		record := &clientPreferenceRecord{
+			UserID:    userID,
+			Namespace: namespace,
+			TargetID:  targetID,
+			Client:    client,
+			JSON:      append([]byte(nil), merged...),
+			Revision:  baseRevision + 1,
+			UpdatedAt: time.Now().UnixMilli(),
+		}
+		// 3) 锁内按 revision 比较更新：行还是合并所基于的那一版才写入。
+		err = s.db.withWriteTx(func() error {
+			current, err := s.getLocked(userID, namespace, targetID, client)
+			if err != nil {
+				return err
+			}
+			currentFound := current != nil
+			if currentFound != found {
+				return errClientPreferenceRevisionChanged
+			}
+			if currentFound && current.Revision != baseRevision {
+				return errClientPreferenceRevisionChanged
+			}
+			return s.writeLocked(record)
+		})
+		if err == nil {
+			return record, nil
+		}
+		if !errors.Is(err, errClientPreferenceRevisionChanged) {
+			return nil, err
+		}
+		// 4) 有界重试：重新读取最新行，基于它重跑合并，另一笔并发写入才会保留。
 	}
-	return record, nil
+	return nil, fmt.Errorf("client preferences: patch revision conflict persisted after %d attempts", maxClientPreferencePatchAttempts)
 }
 
 // writeLocked upserts one row under an already-held write transaction.

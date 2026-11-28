@@ -9,12 +9,15 @@ package backend
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // startClientPreferencesApp starts one App in a caller-owned data directory so a
@@ -508,6 +511,227 @@ func TestClientPreferencesStorePersistence(t *testing.T) {
 		}
 		if record, err := store.Get(userID, ns, target, client); err != nil || record != nil {
 			t.Fatalf("Get after DeleteUser = (%#v, %v)", record, err)
+		}
+	})
+}
+
+// TestClientPreferencesMergeOutsideWriteLock 固定“Partial 合并回调不得在 SQLite 写
+// 事务内执行”的锁顺序修复：UserSettings 的 HomeSections 规范化会调用 IDStore，而
+// IDStore 会先拿自己的 mutex、再写同一个 SQLite；回调若在写事务里执行就形成
+// 「SQLite 写锁 → IDStore.mu」与「IDStore.mu → SQLite 写锁」的反序等待。这里在
+// 回调内尝试立即获取同一连接的写锁：能拿到才说明回调运行在事务之外。旧实现会
+// 一直等不到，用 goroutine + 超时报成断言而不是让整个测试挂住。
+func TestClientPreferencesMergeOutsideWriteLock(t *testing.T) {
+	withTempApp(t, func(app *App, _ http.Handler) {
+		store := app.ClientPreferences
+		if store == nil {
+			t.Fatalf("ClientPreferences store missing with a usable database")
+		}
+		const (
+			userID     = "lock-order-user"
+			target     = clientPreferenceUserSettingsTarget
+			clientName = clientPreferenceUserSettingsClient
+		)
+		if _, err := store.Replace(userID, clientPreferenceNamespaceUser, target, clientName,
+			[]byte(`{"Playback":{"IntroSkip":true}}`)); err != nil {
+			t.Fatalf("seed preference row: %v", err)
+		}
+		patched, err := store.Patch(userID, clientPreferenceNamespaceUser, target, clientName,
+			func(old []byte, found bool) ([]byte, error) {
+				if !found {
+					return nil, fmt.Errorf("patch did not see the seeded row")
+				}
+				acquired := make(chan struct{})
+				go func() {
+					_ = store.db.withWriteLock(func() error { return nil })
+					close(acquired)
+				}()
+				select {
+				case <-acquired:
+				case <-time.After(3 * time.Second):
+					return nil, fmt.Errorf("merge callback ran while holding the SQLite write lock")
+				}
+				var payload map[string]any
+				if err := json.Unmarshal(old, &payload); err != nil {
+					return nil, err
+				}
+				payload["Playback"] = map[string]any{"IntroSkip": false}
+				return json.Marshal(payload)
+			})
+		if err != nil {
+			t.Fatalf("Patch: %v", err)
+		}
+		if patched.Revision != 2 {
+			t.Fatalf("patched revision = %d, want 2", patched.Revision)
+		}
+		stored, err := store.Get(userID, clientPreferenceNamespaceUser, target, clientName)
+		if err != nil || stored == nil {
+			t.Fatalf("Get after Patch = (%#v, %v)", stored, err)
+		}
+		payload := compatDecode(t, stored.JSON)
+		if playback, _ := payload["Playback"].(map[string]any); playback["IntroSkip"] != false {
+			t.Fatalf("patched payload = %#v", payload)
+		}
+	})
+}
+
+// TestClientPreferencesPatchRetriesAndRerunsMerge 证明乐观并发实现的两点：写到一半
+// 被另一笔 Replace 抢先时不会覆盖它，而是重新读最新行、重跑合并回调；因此同键并发
+// Partial 的字段都能保留（旧实现把合并放在写事务里，甚至无法在回调期间完成另一笔写）。
+func TestClientPreferencesPatchRetriesAndRerunsMerge(t *testing.T) {
+	withTempApp(t, func(app *App, _ http.Handler) {
+		store := app.ClientPreferences
+		if store == nil {
+			t.Fatalf("ClientPreferences store missing with a usable database")
+		}
+		const (
+			userID     = "retry-user"
+			target     = clientPreferenceUserSettingsTarget
+			clientName = clientPreferenceUserSettingsClient
+		)
+		if _, err := store.Replace(userID, clientPreferenceNamespaceUser, target, clientName,
+			[]byte(`{"count":1,"seed":true}`)); err != nil {
+			t.Fatalf("seed preference row: %v", err)
+		}
+		mergeStarted := make(chan struct{})
+		replaced := make(chan error, 1)
+		go func() {
+			<-mergeStarted
+			_, err := store.Replace(userID, clientPreferenceNamespaceUser, target, clientName,
+				[]byte(`{"count":2,"concurrent":true}`))
+			replaced <- err
+		}()
+		calls := 0
+		patched, err := store.Patch(userID, clientPreferenceNamespaceUser, target, clientName,
+			func(old []byte, found bool) ([]byte, error) {
+				calls++
+				if calls == 1 {
+					// 在合并回调与 CAS 写回之间插入一笔并发写入，模拟同键竞争。
+					close(mergeStarted)
+					select {
+					case replaceErr := <-replaced:
+						if replaceErr != nil {
+							return nil, replaceErr
+						}
+					case <-time.After(5 * time.Second):
+						return nil, fmt.Errorf("concurrent Replace did not finish; merge callback likely holds the SQLite write lock")
+					}
+				}
+				var payload map[string]any
+				if err := json.Unmarshal(old, &payload); err != nil {
+					return nil, err
+				}
+				payload["mergedByCall"] = calls
+				return json.Marshal(payload)
+			})
+		if err != nil {
+			t.Fatalf("Patch: %v", err)
+		}
+		if calls < 2 {
+			t.Fatalf("merge callback ran %d time(s); want a retry on the newer revision", calls)
+		}
+		if patched.Revision != 3 {
+			t.Fatalf("patched revision = %d, want 3", patched.Revision)
+		}
+		stored, err := store.Get(userID, clientPreferenceNamespaceUser, target, clientName)
+		if err != nil || stored == nil {
+			t.Fatalf("Get after Patch = (%#v, %v)", stored, err)
+		}
+		payload := compatDecode(t, stored.JSON)
+		if payload["concurrent"] != true || payload["count"] != float64(2) {
+			t.Fatalf("retry did not merge on the newer row: %#v", payload)
+		}
+		if _, stale := payload["seed"]; stale {
+			t.Fatalf("retry merged on the stale row: %#v", payload)
+		}
+		if payload["mergedByCall"] != float64(calls) {
+			t.Fatalf("retry merge result = %#v, want mergedByCall=%d", payload, calls)
+		}
+	})
+}
+
+// TestClientPreferencesConcurrentPartialAndCatalogIDWrites 复现审查中的并发场景：
+// 一边是带库引用的 UserSettings Partial 保存（合并回调会调用 IDStore 解析虚拟库
+// ID），一边是目录侧同时为新物理 ID 创建映射（IDStore 先持自己的 mutex 再写同一
+// SQLite）。修复前存在锁序反转；测试用 channel + 超时证明两边都能结算，并检查
+// 并发 Partial 的字段合并没有互相覆盖。
+func TestClientPreferencesConcurrentPartialAndCatalogIDWrites(t *testing.T) {
+	withClientCompatFixture(t, 5000, func(f *compatClientFixture) {
+		libraryVirtual := f.app.IDStore.GetOrCreateVirtualID("concurrent-library", f.serverA)
+		settingsTarget := "/UserSettings/" + f.user.ID
+		partialTarget := settingsTarget + "/Partial"
+
+		type outcome struct {
+			kind string
+			code int
+			body string
+			err  error
+		}
+		const rounds = 4
+		results := make(chan outcome, rounds*2+1)
+		var workers sync.WaitGroup
+		for round := 0; round < rounds; round++ {
+			round := round
+			workers.Add(2)
+			go func() {
+				defer workers.Done()
+				rr := doClientCompatRequest(t, f.handler, http.MethodPost, partialTarget, f.userToken, map[string]any{
+					"HomeSections": []any{map[string]any{"LibraryId": libraryVirtual, "Name": "concurrent-row"}},
+				})
+				results <- outcome{kind: "partial-home", code: rr.Code, body: rr.Body.String()}
+			}()
+			go func() {
+				defer workers.Done()
+				id := f.app.IDStore.GetOrCreateVirtualID(fmt.Sprintf("concurrent-catalog-%d", round), f.serverA)
+				if id == "" {
+					results <- outcome{kind: "catalog-id", err: fmt.Errorf("empty virtual ID")}
+					return
+				}
+				if resolved := f.app.IDStore.ResolveVirtualID(id); resolved == nil || resolved.ServerID != f.serverA {
+					results <- outcome{kind: "catalog-id", err: fmt.Errorf("mapping %q resolved to %#v", id, resolved)}
+					return
+				}
+				results <- outcome{kind: "catalog-id", code: http.StatusOK}
+			}()
+		}
+		// 另一字段的 Partial 与 HomeSections 并发：修复后最终行必须同时保留两者。
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			rr := doClientCompatRequest(t, f.handler, http.MethodPost, partialTarget, f.userToken, map[string]any{
+				"Playback": map[string]any{"IntroSkip": true},
+			})
+			results <- outcome{kind: "partial-playback", code: rr.Code, body: rr.Body.String()}
+		}()
+		done := make(chan struct{})
+		go func() {
+			workers.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(60 * time.Second):
+			t.Fatalf("concurrent partial saves and catalog ID writes did not settle after 60s (lock-order deadlock?)")
+		}
+		close(results)
+		for res := range results {
+			if res.err != nil {
+				t.Fatalf("%s failed: %v", res.kind, res.err)
+			}
+			if res.code != http.StatusOK {
+				t.Fatalf("%s status = %d, want 200 (body=%s)", res.kind, res.code, res.body)
+			}
+		}
+		settingsRR := doClientCompatRequest(t, f.handler, http.MethodGet, settingsTarget, f.userToken, nil)
+		if settingsRR.Code != http.StatusOK {
+			t.Fatalf("read back settings: status=%d body=%s", settingsRR.Code, settingsRR.Body.String())
+		}
+		settings := compatDecode(t, settingsRR.Body.Bytes())
+		if playback, _ := settings["Playback"].(map[string]any); playback["IntroSkip"] != true {
+			t.Fatalf("concurrent partial saves lost Playback: %#v", settings["Playback"])
+		}
+		if sections, _ := settings["HomeSections"].([]any); len(sections) != 1 {
+			t.Fatalf("concurrent HomeSections partial = %#v, want the single saved row", settings["HomeSections"])
 		}
 	})
 }
