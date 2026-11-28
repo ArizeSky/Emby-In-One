@@ -8,7 +8,7 @@
 
 - rc6 的发布日为 2026-11-29；`Update.md`、README 与本文的日期保持一致，发布 tag 必须指向包含这些文档的受审提交。
 - rc6 的准确源码提交在打 tag 时确定（tag 解析到的 commit 即发布身份），不要用默认分支的某个提交冒充。
-- 镜像 `ghcr.io/arizesky/emby-in-one:v1.4.4-rc6` 的多架构 digest 在 publish job 完成后记录到本节与 `DOCKER.md`/`DOCKER_EN.md`；在 digest 写入前，文档只引用已核验的 rc4 digest（`sha256:9ec1107f451a226cb0b5f6b46771765b9e7b7637f8a989ac69e79ab0c3e13b0c`）。
+- 镜像 `ghcr.io/arizesky/emby-in-one:v1.4.4-rc6` 的多架构 digest 为 `sha256:33ac6b1c6cb4af1841963fd4e1b0cba8fa8ee3219e7bdcfa24b9e736a659b634`，已记录到本节与 `DOCKER.md`/`DOCKER_EN.md`；rc4 的旧 digest 为 `sha256:33ac6b1c6cb4af1841963fd4e1b0cba8fa8ee3219e7bdcfa24b9e736a659b634`。
 - 发布 tag 为 `V1.4.4-rc6`，程序和镜像版本为 `v1.4.4-rc6`；标记为 Pre-release，稳定 Latest 保持 V1.4.3，Docker 不提升 `latest`。
 - 发布任务核验同一提交的公开 CI 成功后才公开 Release。Go 普通回归与 6 组后端 race 独立运行，汇总核对完整清单，不删除竞态门禁。
 - Docker 采用准确 tag/SHA、原生 amd64/arm64 验收和独立 publish job；发布后记录实际多架构 digest，再更新中英文镜像示例。

@@ -107,7 +107,7 @@ The script initializes `/opt/emby-in-one/{config,data,log}`, generates a random 
 
 ### Method 2: Prebuilt Docker Image (No Local Compilation)
 
-**`ghcr.io/arizesky/emby-in-one:v1.4.4-rc6`** ships with the 2026-11-29 Release for **linux/amd64 and linux/arm64**; Docker selects the matching architecture automatically. **The multi-platform digest is recorded from that Release's publish job**; until it appears in this guide, use the verified `v1.4.4-rc4` index digest (see the [Docker guide](DOCKER_EN.md)).
+**`ghcr.io/arizesky/emby-in-one:v1.4.4-rc6`** ships with the 2026-11-29 Release for **linux/amd64 and linux/arm64**; Docker selects the matching architecture automatically. The multi-platform index digest is `sha256:33ac6b1c6cb4af1841963fd4e1b0cba8fa8ee3219e7bdcfa24b9e736a659b634`, verified by an anonymous pull (see the [Docker guide](DOCKER_EN.md)).
 
 Get the current repository's installation tools and explicitly select image mode:
 

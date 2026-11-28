@@ -107,7 +107,7 @@ sudo bash release-install.sh V1.4.4-rc6
 
 ### 方式二：Docker 预构建镜像（无需本机编译）
 
-**`ghcr.io/arizesky/emby-in-one:v1.4.4-rc6`** 随 2026-11-29 的 Release 一同发布，支持 **linux/amd64、linux/arm64**，Docker 会自动选择对应架构。**镜像多架构摘要以该版本 publish 结果为准**，写入本文档前请使用已核验的 `v1.4.4-rc4` 及其多平台摘要（见 [Docker 文档](DOCKER.md)）。
+**`ghcr.io/arizesky/emby-in-one:v1.4.4-rc6`** 随 2026-11-29 的 Release 一同发布，支持 **linux/amd64、linux/arm64**，Docker 会自动选择对应架构。该版本多架构索引 digest 为 `sha256:33ac6b1c6cb4af1841963fd4e1b0cba8fa8ee3219e7bdcfa24b9e736a659b634`，已匿名拉取核验（见 [Docker 文档](DOCKER.md)）。
 
 获取当前仓库中的安装工具，然后明确选择镜像安装模式：
 
