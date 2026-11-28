@@ -65,7 +65,18 @@
         engine.eioAttempt = attempt;
         engine._canNativePlay = () => false;
         engine.setVolume(0);
+        let sampledStartup = false;
+        engine.onState = () => {
+          const state = engine.playbackState;
+          if (engine.core?.getSelectedAudioStreamId() === -1) {
+            if ('AudioStreamIndex' in state) throw new Error('unselected audio track was reported');
+            sampledStartup = true;
+          }
+        };
         await deadline(engine.load(url,source,{Id:'__ITEM_ID__',RunTimeTicks:80000000}));
+        if (!sampledStartup || engine.playbackState.AudioStreamIndex !== 1) {
+          throw new Error('audio reporting did not transition from unknown to confirmed');
+        }
         const core = engine.core;
         if (!core.isMSE()) throw new Error('synthetic MSE path not reached');
         if (index === 2 && window.fixtureWorkers <= beforeWorkers) throw new Error('generated Worker was not constructed');

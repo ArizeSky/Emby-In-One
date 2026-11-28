@@ -922,8 +922,12 @@
       }
       if (core && !core.isHls?.()) {
         const selected = core.getSelectedAudioStreamId?.();
-        const audio = core.getStreams?.().find(s => s.id === selected && s.mediaType?.toLowerCase() === 'audio');
-        if (audio) state.AudioStreamIndex = audio.index;
+        // The loading state is emitted before libmedia creates its format context.
+        // Until it selects an audio stream, getStreams() is unsafe to call.
+        if (selected != null && selected !== -1) {
+          const audio = core.getStreams?.().find(s => s.id === selected && s.mediaType?.toLowerCase() === 'audio');
+          if (audio) state.AudioStreamIndex = audio.index;
+        }
       } else if (video && state.PlayMethod !== 'Transcode') {
         const tracks = this.mediaSource?.MediaStreams?.filter(s => s.Type === 'Audio') || [];
         if (tracks.length === 1) state.AudioStreamIndex = tracks[0].Index;

@@ -109,7 +109,7 @@ function selectedVersion() {
 
 test('the zero-build script list loads the view model before the player session', () => {
   const infoIndex = HTML_SRC.indexOf('<script src="/web/web/player-playback-info.js?v=v1.4.4-rc6"></script>');
-  const libmediaIndex = HTML_SRC.indexOf('<script src="/web/web/player-libmedia.js?v=v1.4.4-rc6"></script>');
+  const libmediaIndex = HTML_SRC.indexOf('<script src="/web/web/player-libmedia.js?');
   const sessionIndex = HTML_SRC.indexOf('<script src="/web/web/playback-session.js?');
   const appIndex = HTML_SRC.indexOf('<script src="/web/web/app.js?');
   assert.ok(infoIndex > 0, 'the module has a script tag');
