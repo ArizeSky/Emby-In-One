@@ -77,6 +77,8 @@ func (a *App) registerMediaRoutes(mux *http.ServeMux) {
 	// Intros, AdditionalParts) are item-scoped reads; item_auxiliary.go owns
 	// their identity checks, instance locking and DTO cleanup.
 	a.registerItemAuxiliaryRoutes(mux)
+	// User-scoped PlaybackInfo and top-level Resume reuse the canonical handlers.
+	a.registerUserScopedRoutes(mux)
 }
 
 // localMediaContainer reports whether id names an existing proxy-local playlist

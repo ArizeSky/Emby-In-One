@@ -283,6 +283,8 @@ metadataDone:
 	rewriteResponseIDs(base, baseServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
 	base["Id"] = r.PathValue("itemId")
 	base["MediaSources"] = mediaSources
+	// The merged base still carries the winning copy's own upstream Path.
+	privacyDetailItem(r, base)
 	// 中文：资料链接由客户端展示但本代理不抓取，仍要按展示用途单独校验后再输出。
 	// Display-only profile links are rendered by the client but never fetched by
 	// this proxy: they still pass the public-profile response decision, so only a

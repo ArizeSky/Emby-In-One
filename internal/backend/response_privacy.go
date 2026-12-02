@@ -89,6 +89,31 @@ func (a *App) writeLocalWatchReadError(w http.ResponseWriter, err error) {
 // Ids and stream list intact without dropping the whole block.
 var restrictedMediaSourceFields = []string{"Path", "DirectStreamUrl", "TranscodingUrl"}
 
+// restrictedMediaStreamFields are the MediaStreams keys a restricted viewer must
+// not receive: an external track's Path is a file on the upstream node.
+var restrictedMediaStreamFields = []string{"Path"}
+
+// scrubRestrictedMediaSource removes the restricted keys from one MediaSource
+// and from each of its MediaStreams. keepDelivery retains a stream's
+// DeliveryUrl, which only detail responses may do because they have already
+// rewritten it to this proxy's own subtitle route (or dropped it).
+func scrubRestrictedMediaSource(source map[string]any, keepDelivery bool) {
+	if source == nil {
+		return
+	}
+	for _, key := range restrictedMediaSourceFields {
+		delete(source, key)
+	}
+	for _, stream := range asItems(map[string]any{"Items": source["MediaStreams"]}) {
+		for _, key := range restrictedMediaStreamFields {
+			delete(stream, key)
+		}
+		if !keepDelivery {
+			delete(stream, "DeliveryUrl")
+		}
+	}
+}
+
 // privacyDetailMediaSources strips the restricted MediaSource fields a detail
 // response would otherwise leak to a non-admin viewer, handing back the same
 // list so callers do not have to restructure their payloads. Admins and
@@ -98,20 +123,31 @@ func privacyDetailMediaSources(r *http.Request, sources []map[string]any) []map[
 		return sources
 	}
 	for _, source := range sources {
-		if source == nil {
-			continue
-		}
-		for _, key := range restrictedMediaSourceFields {
-			delete(source, key)
-		}
+		scrubRestrictedMediaSource(source, true)
 	}
 	return sources
 }
 
-// privacyItemMediaSources is the per-item list form: the MediaSources inside
-// each item are cleaned the same way privacyDetailMediaSources does. Admins and
-// anonymous callers keep the shape they already had.
-func privacyItemMediaSources(r *http.Request, items []map[string]any) {
+// privacyDetailItem applies the detail media privacy rules to a whole item DTO:
+// its own upstream Path and every MediaSource it carries. Single-copy and
+// multi-copy detail responses share this rule so switching between one and
+// several versions never changes what a restricted viewer receives.
+func privacyDetailItem(r *http.Request, item map[string]any) {
+	if item == nil || !isUserRestricted(r) {
+		return
+	}
+	delete(item, "Path")
+	for _, source := range asItems(map[string]any{"Items": item["MediaSources"]}) {
+		scrubRestrictedMediaSource(source, true)
+	}
+}
+
+// privacyListItemMedia is the list form for item DTOs whose subtitle addresses
+// were never rewritten to local routes (Resume enrichment): the item Path, the
+// MediaSource paths/URLs and every stream DeliveryUrl are removed, while IDs,
+// Container and track metadata stay. Playback negotiates its own controlled
+// URLs through PlaybackInfo.
+func privacyListItemMedia(r *http.Request, items []map[string]any) {
 	if !isUserRestricted(r) {
 		return
 	}
@@ -119,26 +155,10 @@ func privacyItemMediaSources(r *http.Request, items []map[string]any) {
 		if item == nil {
 			continue
 		}
-		sources, ok := item["MediaSources"].([]any)
-		if !ok {
-			continue
+		delete(item, "Path")
+		for _, source := range asItems(map[string]any{"Items": item["MediaSources"]}) {
+			scrubRestrictedMediaSource(source, false)
 		}
-		cleaned := make([]map[string]any, 0, len(sources))
-		for _, raw := range sources {
-			source, ok := raw.(map[string]any)
-			if !ok {
-				continue
-			}
-			for _, key := range restrictedMediaSourceFields {
-				delete(source, key)
-			}
-			cleaned = append(cleaned, source)
-		}
-		rebuilt := make([]any, 0, len(cleaned))
-		for _, source := range cleaned {
-			rebuilt = append(rebuilt, source)
-		}
-		item["MediaSources"] = rebuilt
 	}
 }
 

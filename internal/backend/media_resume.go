@@ -118,6 +118,7 @@ func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *
 	incomplete := false
 	groups := watchIdentityGroups{store: a.IDStore}
 	seenItems, seenSeries := map[string]bool{}, map[string]bool{}
+	sources := map[string]resumeItemSource{}
 	for offset := 0; offset < localResumeRecordScanLimit; offset += batchSize {
 		if r.Context().Err() != nil {
 			incomplete = true
@@ -171,6 +172,10 @@ func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *
 			candidates = append(candidates, page[i])
 			seenItems[key] = true
 		}
+		recordedCopies := make(map[string]watchMetadataKey, len(candidates))
+		for _, candidate := range candidates {
+			recordedCopies[candidate.VirtualItemID] = watchMetadataKey{candidate.ServerID, candidate.OriginalItemID}
+		}
 		batchItems := a.enrichWatchItems(r, reqCtx, candidates)
 		progressByID := make(map[string]WatchProgress, len(candidates))
 		for _, candidate := range candidates {
@@ -201,6 +206,10 @@ func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *
 			}
 			seenSeries[groups.seriesKey(progress)] = true
 			enriched = append(enriched, item)
+			sources[itemID(item)] = resumeItemSource{
+				progress: progress,
+				sameCopy: recordedCopies[progress.VirtualItemID] == watchMetadataKey{progress.ServerID, progress.OriginalItemID},
+			}
 		}
 		if !fullOrder && desiredEnd > 0 && len(enriched) >= desiredEnd {
 			if len(page) == batchSize {
@@ -220,15 +229,76 @@ func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *
 	if scope != nil && scope.incomplete {
 		incomplete = true
 	}
+	// The enriched DTOs still carry the shared upstream account's UserData and
+	// the upstream media layout. A requested global order may sort on watch
+	// state, so it must see the local values; otherwise only the returned page
+	// is rebuilt, which bounds the extra local reads.
+	if fullOrder && !a.sanitizeLocalResumeItems(w, r, enriched, sources) {
+		return
+	}
 	if err := sortCatalogItems(enriched, query); err != nil {
 		writeCatalogSortError(w, err)
 		return
 	}
 	payload := paginateItems(enriched, pageQuery)
+	if !fullOrder && !a.sanitizeLocalResumeItems(w, r, asItems(payload), sources) {
+		return
+	}
 	if incomplete {
 		markIncompleteResults(w, payload)
 	}
 	a.writeParentalItemsResponse(w, r, payload)
+}
+
+// resumeItemSource ties one Resume DTO to the progress row that selected it.
+// sameCopy reports that the metadata came from the very copy the row was
+// recorded against, so that copy's RunTimeTicks describes the row's position.
+type resumeItemSource struct {
+	progress WatchProgress
+	sameCopy bool
+}
+
+// sanitizeLocalResumeItems rebuilds every UserData block from the viewer's own
+// records and removes upstream paths and media URLs. A failed local read
+// answers 502 instead of shipping the shared state.
+func (a *App) sanitizeLocalResumeItems(w http.ResponseWriter, r *http.Request, items []map[string]any, sources map[string]resumeItemSource) bool {
+	if !a.strictSanitizedUserDataItems(w, r, items) {
+		return false
+	}
+	privacyListItemMedia(r, items)
+	for _, item := range items {
+		applyLegacyResumePercentage(item, sources[itemID(item)])
+	}
+	return true
+}
+
+// applyLegacyResumePercentage fills PlayedPercentage for a progress row that
+// predates runtime recording. The item's runtime is only trusted when the
+// metadata came from the copy the row was recorded on and the rebuilt position
+// is that row's own position; any other case keeps the rebuilt value.
+func applyLegacyResumePercentage(item map[string]any, source resumeItemSource) {
+	if !source.sameCopy || source.progress.RuntimeTicks > 0 {
+		return
+	}
+	ud, _ := item["UserData"].(map[string]any)
+	if ud == nil {
+		return
+	}
+	position, _ := ud["PlaybackPositionTicks"].(int64)
+	played, _ := ud["Played"].(bool)
+	if played || position <= 0 || position != source.progress.PositionTicks {
+		return
+	}
+	runtime := int64(0)
+	switch typed := item["RunTimeTicks"].(type) {
+	case float64:
+		runtime = int64(typed)
+	case int64:
+		runtime = typed
+	}
+	if runtime > 0 {
+		ud["PlayedPercentage"] = durationPercentage(position, runtime, false)
+	}
 }
 
 // localResumeHiddenRows reports which of one WatchStore resume page's candidates
@@ -269,6 +339,8 @@ func (a *App) localResumeHiddenRows(userID string, rows []WatchProgress) ([]bool
 
 // enrichWatchItems fetches fresh metadata from upstream for a list of WatchProgress items,
 // groups by server, batch-fetches via GET /Items?Ids=..., overlays local UserData.
+// The overlay only serves ordering inside the handler; the response is rebuilt
+// by sanitizeLocalResumeItems before it is written.
 // When a recorded server is offline, items are remapped to an online OtherInstance via IDStore.
 func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []WatchProgress) []map[string]any {
 	cfg := a.ConfigStore.Snapshot()
