@@ -15,8 +15,14 @@ const localResumeRecordScanLimit = 5000
 
 func (a *App) handleUserItemsResume(w http.ResponseWriter, r *http.Request) {
 	reqCtx := requestContextFrom(r.Context())
-	// Non-admin users: serve resume from local WatchStore
-	if a.WatchStore != nil && reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role != "admin" {
+	// Non-admin users: serve resume from local WatchStore. Without it there is
+	// no per-user history to answer from; the shared upstream account's list
+	// (its items, order and media fields) must never stand in for it.
+	if reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role != "admin" {
+		if a.WatchStore == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"message": "Local watch history is unavailable"})
+			return
+		}
 		a.handleLocalResume(w, r, reqCtx)
 		return
 	}

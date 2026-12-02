@@ -441,7 +441,7 @@ func (a *App) handleUserItemByID(w http.ResponseWriter, r *http.Request) {
 		a.prepareDetailSubtitleURLs(r, payload, resolved.ServerID, resolved.OriginalID)
 		rewriteResponseIDs(payload, resolved.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
 		if item, ok := payload.(map[string]any); ok {
-			privacyDetailItem(r, item)
+			privacyDetailItem(r, item, r.PathValue("itemId"))
 		}
 		if !a.strictSanitizedUserData(w, r, r.PathValue("itemId"), payload) {
 			return
@@ -481,7 +481,7 @@ func (a *App) handleItemByID(w http.ResponseWriter, r *http.Request) {
 	a.prepareDetailSubtitleURLs(r, payload, resolved.ServerID, resolved.OriginalID)
 	rewriteResponseIDs(payload, resolved.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
 	if item, ok := payload.(map[string]any); ok {
-		privacyDetailItem(r, item)
+		privacyDetailItem(r, item, r.PathValue("itemId"))
 	}
 	if !a.strictSanitizedUserData(w, r, r.PathValue("itemId"), payload) {
 		return

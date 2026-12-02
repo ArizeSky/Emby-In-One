@@ -274,7 +274,7 @@ metadataDone:
 	// direct URLs are intentionally separate from the container/track data
 	// the client needs to issue its own PlaybackInfo call.
 	mediaSources := make([]any, 0, len(allMediaSources))
-	for _, mediaSource := range privacyDetailMediaSources(r, allMediaSources) {
+	for _, mediaSource := range privacyDetailMediaSources(r, allMediaSources, r.PathValue("itemId")) {
 		mediaSources = append(mediaSources, mediaSource)
 	}
 	// delete-and-restore: prevent rewriteResponseIDs from double-wrapping
@@ -284,7 +284,7 @@ metadataDone:
 	base["Id"] = r.PathValue("itemId")
 	base["MediaSources"] = mediaSources
 	// The merged base still carries the winning copy's own upstream Path.
-	privacyDetailItem(r, base)
+	privacyDetailItem(r, base, r.PathValue("itemId"))
 	// 中文：资料链接由客户端展示但本代理不抓取，仍要按展示用途单独校验后再输出。
 	// Display-only profile links are rendered by the client but never fetched by
 	// this proxy: they still pass the public-profile response decision, so only a
