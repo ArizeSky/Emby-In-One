@@ -94,13 +94,15 @@ var restrictedMediaSourceFields = []string{"Path", "DirectStreamUrl", "Transcodi
 var restrictedMediaStreamFields = []string{"Path"}
 
 // scrubRestrictedMediaSource removes the restricted keys from one MediaSource
-// and from each of its MediaStreams. A stream DeliveryUrl survives only when it
-// is a route this proxy generated for localItemID; an empty localItemID drops
-// every DeliveryUrl. A detail source without an Id never had its subtitle URL
-// rewritten, so the upstream address must not survive on trust.
+// and from each of its MediaStreams. Only identified detail sources go through
+// subtitle rewriting. An unidentified source or an empty localItemID therefore
+// drops every DeliveryUrl, even when it matches a local route's shape.
 func scrubRestrictedMediaSource(source map[string]any, localItemID string) {
 	if source == nil {
 		return
+	}
+	if itemID(source) == "" {
+		localItemID = ""
 	}
 	for _, key := range restrictedMediaSourceFields {
 		delete(source, key)
