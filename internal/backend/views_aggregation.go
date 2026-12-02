@@ -2,9 +2,29 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 )
+
+// errViewsPayloadShape marks a 200 answer that carries no library list: it is
+// a malformed response, not a server that has no libraries.
+var errViewsPayloadShape = errors.New("views response carries no library list")
+
+// viewsPayloadItems returns the library list of a Views answer. Only an Items
+// array (or a bare array) is a list; a missing or non-array Items is reported
+// as malformed so it can never pass as a confirmed empty answer.
+func viewsPayloadItems(payload any) ([]map[string]any, bool) {
+	switch typed := payload.(type) {
+	case []any:
+		return asItems(typed), true
+	case map[string]any:
+		if raw, ok := typed["Items"].([]any); ok {
+			return asItems(raw), true
+		}
+	}
+	return nil, false
+}
 
 // viewsFetchResult is one upstream's answer to /Users/{id}/Views: the raw
 // library DTOs, or the error that kept the server from answering.
@@ -53,8 +73,13 @@ func (a *App) collectUserViews(r *http.Request, clients []*UpstreamClient, visib
 				resultCh <- viewsFetchResult{index: index, err: err}
 				return
 			}
+			listed, ok := viewsPayloadItems(payload)
+			if !ok {
+				resultCh <- viewsFetchResult{index: index, err: errViewsPayloadShape}
+				return
+			}
 			var items []map[string]any
-			for _, item := range asItems(payload) {
+			for _, item := range listed {
 				if visible(c, item) {
 					items = append(items, item)
 				}
@@ -88,6 +113,23 @@ func (a *App) collectUserViews(r *http.Request, clients []*UpstreamClient, visib
 	return collection
 }
 
+// unavailablePermittedServers counts the servers this user may aggregate that
+// are not among the online candidates. A server paused by the administrator or
+// outside the user's grants is not a candidate and is not counted.
+func (a *App) unavailablePermittedServers(reqCtx *RequestContext, online []*UpstreamClient) int {
+	onlineIDs := make(map[string]bool, len(online))
+	for _, client := range online {
+		onlineIDs[client.ID] = true
+	}
+	missing := 0
+	for _, client := range a.Upstream.Clients() {
+		if !onlineIDs[client.ID] && a.canUseAggregatedServer(reqCtx, client.ID) {
+			missing++
+		}
+	}
+	return missing
+}
+
 // handleUserViews merges the visible libraries of every permitted server in
 // configured order. A server that answers with no libraries is a successful
 // empty answer; when every candidate fails the request answers 502 instead of
@@ -102,7 +144,11 @@ func (a *App) handleUserViews(w http.ResponseWriter, r *http.Request) {
 	collection := a.collectUserViews(r, onlineClients, func(c *UpstreamClient, item map[string]any) bool {
 		return !isHiddenLibraryItem(hidden, c.ID, item)
 	})
-	if len(onlineClients) > 0 && collection.succeeded == 0 {
+	// A permitted server that is offline is an unanswered candidate, not one
+	// without libraries: the list is incomplete, and with no answer at all the
+	// request fails instead of claiming the user has no libraries.
+	collection.failed += a.unavailablePermittedServers(reqCtx, onlineClients)
+	if collection.succeeded == 0 && collection.failed > 0 {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream request failed"})
 		return
 	}
