@@ -38,6 +38,18 @@
   function cancelWaits(task){
     if(task&&task.eioMuxCallbackWaits)for(const cancel of Array.from(task.eioMuxCallbackWaits))cancel();
   }
+  /* A strict planner refusal carries a typed reason. Only a short slug and a
+     bounded, clone-safe detail cross the RPC boundary; nothing URL-like. */
+  function planFacts(error){
+    const reason=error&&typeof error.planReason==='string'&&/^[a-z0-9][a-z0-9-]{0,63}$/.test(error.planReason)?error.planReason:null;
+    if(!reason)return null;
+    const raw=error.planDetail;
+    let detail=null;
+    if(typeof raw==='number'&&Number.isFinite(raw))detail=raw;
+    else if(typeof raw==='string')detail=raw.replace(/https?:\/\/\S+/g,'[redacted-url]').slice(0,80);
+    else if(raw&&typeof raw==='object'){try{detail=JSON.stringify(raw).replace(/https?:\/\/\S+/g,'[redacted-url]').slice(0,160)}catch(ignored){detail=null}}
+    return {planReason:reason,planDetail:detail};
+  }
   function sourceHandler(task,callback){
     const startup={result:null};
     task.eioSourceStartup=startup;
@@ -54,9 +66,10 @@
       const failed=error=>{
         if(task.mediaSource!==source||task.eioSourceStartup!==startup||owner.snapshot().retired||owner.snapshot().closed||owner.snapshot().epoch!==startup.epoch)return;
         const code=error&&typeof error.code==='string'&&/^(?:EIO_[A-Z0-9_]+|capacity-exceeded|busy|entries-exhausted)$/.test(error.code)?error.code:'EIO_MSE_STARTUP_FAILED';
-        task.eioSourceOpenError={code,message:code};
+        const plan=planFacts(error);
+        task.eioSourceOpenError=plan?{code,message:code,planReason:plan.planReason,planDetail:plan.planDetail}:{code,message:code};
         owner.close('sourceOpen-failed');
-        startup.result={ok:false,code};
+        startup.result=plan?{ok:false,code,planReason:plan.planReason,planDetail:plan.planDetail}:{ok:false,code};
       };
       // DOM event dispatch does not observe a returned rejected promise.
       try{return Promise.resolve(callback(...args)).then(()=>{if(task.mediaSource===source&&task.eioSourceStartup===startup&&!owner.snapshot().closed&&!owner.snapshot().retired&&owner.snapshot().epoch===startup.epoch)startup.result={ok:true}},failed)}catch(error){failed(error)}

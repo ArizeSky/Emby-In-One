@@ -429,7 +429,7 @@ eioOwnedManager(){const t=__eioMseOwnedRequire();return t&&"function"==typeof t.
 eioCreateOwnedResources(t){const e=this.eioOwnedManager();if(!e||!t)return null;try{return e.createOwnedResources(t)||null}catch(err){return null}}
 
 eioRecordPullError(task,stage,error){
-  task.eioPullLastError={stage,code:error&&error.code||null,message:String(error&&error.message||error).replace(/https?:\/\/\S+/g,"[redacted-url]").slice(0,240)};
+  task.eioPullLastError={stage,code:error&&error.code||null,planReason:error&&typeof error.planReason==="string"?error.planReason.slice(0,64):null,message:String(error&&error.message||error).replace(/https?:\/\/\S+/g,"[redacted-url]").slice(0,240)};
 }
 async getEioPullStatus(id){
   const task=this.tasks.get(id);

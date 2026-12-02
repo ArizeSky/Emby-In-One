@@ -102,6 +102,7 @@
       active: '启用',
       disabled: '关闭',
       'not-applicable': '不适用',
+      declined: '未启用（该媒体不在严格计账范围内）',
     });
     var UPSTREAM_REASON_TEXT = Object.freeze({
       ContainerNotSupported: '容器不支持',
@@ -239,6 +240,9 @@
         api: value.api === 'available' ? 'available' : 'missing',
         candidate: typeof value.candidate === 'boolean' ? value.candidate : null,
         active: typeof value.active === 'boolean' ? value.active : null,
+        declined: value.declined === true,
+        planReason: typeof value.planReason === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(value.planReason)
+          ? value.planReason : null,
       };
     }
 
@@ -496,6 +500,8 @@
         if (state.hls === true) return 'not-applicable';
         var facts = state.dualCacheFacts;
         if (!facts || typeof facts !== 'object') return 'unknown';
+        // Requested, refused by the strict planner, running baseline MSE.
+        if (facts.declined === true && facts.active !== true) return 'declined';
         if (facts.candidate === false) return 'not-applicable';
         if (facts.candidate !== true) return 'unknown';
         if (facts.active === true) return 'active';
@@ -503,6 +509,13 @@
         // candidate exists but nobody asked to activate it. A requested feature
         // that came back empty is not "disabled" but unexplained/unknown.
         return facts.requested === false ? 'disabled' : 'unknown';
+      }
+
+      // The declined row names the planner's typed reason for diagnosis.
+      function dualCacheRowText() {
+        var value = dualCacheValue();
+        var reason = value === 'declined' && state.dualCacheFacts ? state.dualCacheFacts.planReason : null;
+        return DUAL_CACHE_TEXT[value] + (reason ? '：' + reason : '');
       }
 
       function reasonValue() {
@@ -588,7 +601,7 @@
           row('audioCodec', '音轨编码', audioCodec.value, audioCodec.source),
           row('bitrate', '码率', bitrate.value, bitrate.source),
           row('buffer', '缓冲', state.bufferText || UNKNOWN_TEXT),
-          row('dualCache', '双缓存', DUAL_CACHE_TEXT[dualCacheValue()]),
+          row('dualCache', '双缓存', dualCacheRowText()),
         ]);
       }
 
@@ -641,6 +654,8 @@
             buffer: state.bufferText || UNKNOWN_TEXT,
             dualCache: dualCacheValue(),
             dualCacheText: DUAL_CACHE_TEXT[dualCacheValue()],
+            dualCachePlanReason: dualCacheValue() === 'declined' && state.dualCacheFacts
+              ? state.dualCacheFacts.planReason : null,
             unknown: UNKNOWN_TEXT,
           });
         },

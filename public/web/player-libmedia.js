@@ -173,8 +173,18 @@
       try { await this._attempt(this.url, options.playbackChoice); }
       catch (error) {
         this._checkAlive();
-        if (!this.fallbackUrl || this.fallbackUrl === this.url) throw error;
-        await this._fallback('engine-start-failed');
+        let failure = error;
+        // A strict-plan refusal means this media is outside strict dual-cache
+        // coverage, not that the stream is unplayable: retry the same stream
+        // once on baseline MSE before spending a server transcode.
+        if (this._declinesStrictDualCache(failure)) {
+          try { await this._restartEngine(this.url, options.playbackChoice); failure = null; }
+          catch (retryError) { this._checkAlive(); failure = retryError; }
+        }
+        if (failure) {
+          if (!this.fallbackUrl || this.fallbackUrl === this.url) throw failure;
+          await this._fallback('engine-start-failed');
+        }
       }
       this._checkAlive();
       // A player can be loaded again after a wedged engine finally releases.
@@ -200,6 +210,23 @@
 
     _checkAlive() {
       if (this._destroyed) throw abortError();
+    }
+
+    // Strict dual-cache is requested for this player and not yet declined.
+    _strictDualCacheRequested() {
+      return this.options?.eioDualCache?.enabled === true && !this._dualCacheDecline;
+    }
+
+    // EIO_MSE_PLAN_UNSUPPORTED is a typed capability refusal raised before any
+    // mutation (ordinary budget pressure never throws it). Records the decline
+    // once so every later engine of this player runs baseline MSE.
+    _declinesStrictDualCache(error) {
+      if (!this._strictDualCacheRequested() || error?.code !== 'EIO_MSE_PLAN_UNSUPPORTED') return false;
+      const planReason = typeof error.planReason === 'string' ? error.planReason : null;
+      this._dualCacheDecline = Object.freeze({ code: error.code, planReason });
+      console.warn('[eio] EIO_MSE_PLAN_UNSUPPORTED' + (planReason ? ' (' + planReason + ')' : '')
+        + ': strict dual-cache does not cover this media; retrying the same stream on baseline MSE');
+      return true;
     }
 
     // Cleanup-gate interface for the host app: a wedged engine means the old
@@ -451,6 +478,8 @@
         api: 'missing',
         candidate: null,
         active: null,
+        declined: !!this._dualCacheDecline,
+        planReason: this._dualCacheDecline?.planReason || null,
       };
       if (!core) return facts;
       try {
@@ -658,7 +687,7 @@
       const generation = this._bumpEngineGeneration();
       this.mode = 'libmedia';
       const core = this.core = new AVPlayer({
-        ...(this.options?.eioDualCache?.enabled === true ? {
+        ...(this._strictDualCacheRequested() ? {
           eioDualCache: { ...this.options.eioDualCache },
           ...(this._eioOwnershipDomain ? { eioSharedMediaDomain: this._eioOwnershipDomain } : {}),
         } : {}),
@@ -767,6 +796,13 @@
 
     async _fallback(reason) {
       this._fallbackUsed = true;
+      // The compatibility stream is displayed only once this attempt succeeds;
+      // until then the trace stays on the "attempting" compatibility branch.
+      await this._restartEngine(this.fallbackUrl, { transport: 'compatibility', reason: reason });
+    }
+
+    // Rebuilds the engine on `url` and restores position, volume and pause.
+    async _restartEngine(url, choice) {
       const seconds = this.positionTicks / 10000000;
       // Capture user intent before replacing the engine. The new engine gets
       // its own default state, so restoring only the timestamp would resume
@@ -778,9 +814,7 @@
       this._subtitleStateKnown = this.subtitleIndex < 0;
       await this._resetEngine();
       this._checkAlive();
-      // The compatibility stream is displayed only once this attempt succeeds;
-      // until then the trace stays on the "attempting" compatibility branch.
-      await this._attempt(this.fallbackUrl, { transport: 'compatibility', reason: reason });
+      await this._attempt(url, choice);
       this._checkAlive();
       this.setVolume(volume);
       if (seconds > 0) await this.seek(seconds);
@@ -790,6 +824,17 @@
 
     async _runtimeError(error) {
       if (this._destroyed || this._recovering) return;
+      if (!this._fallbackUsed && this._declinesStrictDualCache(error)) {
+        this._recovering = true;
+        try {
+          await this._restartEngine(this.url, this.options.playbackChoice);
+          if (this.subtitleIndex >= 0) this._startDefaultSubtitle(this.subtitleIndex);
+          this._recovering = false;
+          this._emitState({ loading: false });
+          return;
+        } catch (retryError) { error = retryError; }
+        finally { this._recovering = false; }
+      }
       if (!this._fallbackUsed && this.fallbackUrl && this.fallbackUrl !== this.url) {
         this._recovering = true;
         try {

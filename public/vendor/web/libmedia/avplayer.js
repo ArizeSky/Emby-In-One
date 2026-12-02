@@ -231,7 +231,10 @@ eioBeginMseStartup(){
   if(!this.eioMseStrictAttach)return;
   const taskId=this.taskId;
   const pending=Ue.MSEThread.waitEioSourceOpen(taskId).then(result=>{
-    if(!result||result.ok!==true){const error=new Error(result&&result.code||"EIO_MSE_STARTUP_FAILED");error.code=error.message;throw error}
+    if(!result||result.ok!==true){const error=new Error(result&&result.code||"EIO_MSE_STARTUP_FAILED");error.code=error.message;
+      /* The Worker reply is a plain object: re-attach the typed planner refusal. */
+      if(result&&typeof result.planReason==="string"){error.planReason=result.planReason;error.planDetail=void 0===result.planDetail?null:result.planDetail;error.capability=!0}
+      throw error}
   });
   const own=pending.catch(error=>{if(this.taskId===taskId&&this.eioMseStartup===own){this.eioMseStartupError=error;try{if(error.code!=="EIO_MSE_STARTUP_CANCELLED")this.onError(error)}catch(ignored){}}throw error});
   this.eioMseStartup=own;
