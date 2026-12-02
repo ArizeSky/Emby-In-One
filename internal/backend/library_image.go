@@ -498,6 +498,7 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 	// recoverableStatus remembers the last 429/5xx or transport failure so the
 	// next eligible copy is tried; it is answered only if no copy succeeds.
 	recoverableStatus := 0
+	var served imageCandidate
 	for _, candidate := range candidates {
 		if r.Context().Err() != nil {
 			return
@@ -599,6 +600,7 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 			resp = nil
 			continue
 		}
+		served = candidate
 		break
 	}
 	if resp == nil {
@@ -614,15 +616,27 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 	// A 304 is reached only after current source, grant and rating checks.
+	// Validators are only ever evaluated by the copy that owns the requested
+	// tag, so only that copy's representation may hand them to the client. A
+	// fallback copy's ETag/Last-Modified at this URL would later be sent to the
+	// recovered owner, which could answer 304 and pin the fallback image.
+	fromTagOwner := hasTagOwner && served == tagOwner
+	fallbackRepresentation := hasTagOwner && !fromTagOwner
 	switch {
 	case resp.StatusCode >= 400:
 		w.Header().Set("Cache-Control", "no-store")
 	case authenticated:
 		w.Header().Set("Cache-Control", "private, no-store")
+	case fallbackRepresentation:
+		w.Header().Set("Cache-Control", "no-store")
 	default:
 		w.Header().Set("Cache-Control", "public, max-age=0, must-revalidate")
 	}
-	for _, header := range []string{"Content-Type", "Content-Length", "ETag", "Last-Modified", "Content-Range"} {
+	forwarded := []string{"Content-Type", "Content-Length", "Content-Range"}
+	if fromTagOwner {
+		forwarded = append(forwarded, "ETag", "Last-Modified")
+	}
+	for _, header := range forwarded {
 		if value := resp.Header.Get(header); value != "" {
 			w.Header().Set(header, value)
 		}
