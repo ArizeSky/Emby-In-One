@@ -626,7 +626,7 @@ This priority solely affects which metadata to display—all servers' MediaSourc
 | **Series** | TMDB ID, or Title + Year | Deduplicated at the series layer |
 | **Seasons** | Season Number `IndexNumber` | Deduplication by season number |
 | **Episodes** | Season:Episode number | Deduplicated; greatest metadata grabbed by the priority algorithm above |
-| **Libraries (Views)** | — | Fully preserved, appending server names as suffixes for distinction |
+| **Libraries (Views)** | — | Keeps available libraries and adds server name suffixes when multiple sources are available. Missing or truncated upstream results are marked incomplete. |
 
 Cross-server entries are initially interleaved (Round-Robin) before duplicated merging.
 

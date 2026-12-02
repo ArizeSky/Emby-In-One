@@ -7,40 +7,61 @@ import (
 	"time"
 )
 
-// errViewsPayloadShape marks a 200 answer that carries no library list: it is
-// a malformed response, not a server that has no libraries.
-var errViewsPayloadShape = errors.New("views response carries no library list")
+var errViewsPayloadShape = errors.New("invalid upstream Views library list")
 
-// viewsPayloadItems returns the library list of a Views answer. Only an Items
-// array (or a bare array) is a list; a missing or non-array Items is reported
-// as malformed so it can never pass as a confirmed empty answer.
-func viewsPayloadItems(payload any) ([]map[string]any, bool) {
-	switch typed := payload.(type) {
-	case []any:
-		return asItems(typed), true
-	case map[string]any:
-		if raw, ok := typed["Items"].([]any); ok {
-			return asItems(raw), true
+// viewsPayloadItems keeps usable libraries from a partial upstream response.
+// Completeness is checked before applying the viewer's hidden-library filter.
+func viewsPayloadItems(payload any) ([]map[string]any, bool, error) {
+	envelope, _ := payload.(map[string]any)
+	raw, ok := payload.([]any)
+	if envelope != nil {
+		list, present := envelope["Items"]
+		if !present {
+			list = envelope["items"]
+		}
+		raw, ok = list.([]any)
+	}
+	if !ok {
+		return nil, false, errViewsPayloadShape
+	}
+	items := make([]map[string]any, 0, len(raw))
+	for _, row := range raw {
+		if item, ok := row.(map[string]any); ok && itemID(item) != "" {
+			items = append(items, item)
 		}
 	}
-	return nil, false
+	if len(raw) > 0 && len(items) == 0 {
+		return nil, false, errViewsPayloadShape
+	}
+	total, hasTotal := totalRecordCount(envelope)
+	if !hasTotal {
+		total, hasTotal = numericInt(envelope["totalRecordCount"])
+	}
+	start, hasStart := numericInt(envelope["StartIndex"])
+	if !hasStart {
+		start, _ = numericInt(envelope["startIndex"])
+	}
+	incomplete := len(items) < len(raw) || (hasTotal && total > len(raw)) || start > 0 || payloadMarksIncomplete(envelope)
+	return items, incomplete, nil
 }
 
 // viewsFetchResult is one upstream's answer to /Users/{id}/Views: the raw
 // library DTOs, or the error that kept the server from answering.
 type viewsFetchResult struct {
-	index int
-	items []map[string]any
-	err   error
+	index      int
+	items      []map[string]any
+	incomplete bool
+	err        error
 }
 
 // viewsCollection is what the request-scoped Views collector obtained.
 // results is indexed by the configured client order; a nil entry means the
 // server failed or was cut off.
 type viewsCollection struct {
-	results   [][]map[string]any
-	succeeded int
-	failed    int
+	results    [][]map[string]any
+	succeeded  int
+	failed     int
+	incomplete bool
 }
 
 // collectUserViews queries every candidate server under one request-scoped
@@ -73,9 +94,9 @@ func (a *App) collectUserViews(r *http.Request, clients []*UpstreamClient, visib
 				resultCh <- viewsFetchResult{index: index, err: err}
 				return
 			}
-			listed, ok := viewsPayloadItems(payload)
-			if !ok {
-				resultCh <- viewsFetchResult{index: index, err: errViewsPayloadShape}
+			listed, incomplete, err := viewsPayloadItems(payload)
+			if err != nil {
+				resultCh <- viewsFetchResult{index: index, err: err}
 				return
 			}
 			var items []map[string]any
@@ -84,7 +105,7 @@ func (a *App) collectUserViews(r *http.Request, clients []*UpstreamClient, visib
 					items = append(items, item)
 				}
 			}
-			resultCh <- viewsFetchResult{index: index, items: items}
+			resultCh <- viewsFetchResult{index: index, items: items, incomplete: incomplete}
 		}(index, client)
 	}
 
@@ -98,6 +119,7 @@ func (a *App) collectUserViews(r *http.Request, clients []*UpstreamClient, visib
 				continue
 			}
 			collection.succeeded++
+			collection.incomplete = collection.incomplete || res.incomplete
 			collection.results[res.index] = res.items
 			if graceTimer == nil && len(res.items) > 0 && grace > 0 {
 				graceTimer = time.After(grace)
@@ -171,7 +193,7 @@ func (a *App) handleUserViews(w http.ResponseWriter, r *http.Request) {
 		"TotalRecordCount": len(allViews),
 		"StartIndex":       0,
 	}
-	if collection.failed > 0 {
+	if collection.failed > 0 || collection.incomplete {
 		markIncompleteResults(w, payload)
 	}
 	writeJSON(w, http.StatusOK, payload)
