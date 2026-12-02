@@ -75,6 +75,12 @@ type catalogBrowseRequest struct {
 	// entries that became one logical entry after the round was frozen cannot
 	// both appear inside the same round.
 	Alias catalogBrowseAliasDigest
+	// AliasGeneration, when set, reports a counter that changes whenever any
+	// alias family the digest reads may have changed. It is read before the
+	// digest is computed, so a recorded generation never claims a newer state
+	// than the digest saw; while it is unchanged the digest cannot have moved
+	// and recomputing it is skipped. Without it every page recomputes.
+	AliasGeneration func() uint64
 }
 
 // catalogBrowseMember is one frozen member: its id and its encoded JSON. The
@@ -109,12 +115,16 @@ type catalogBrowseView struct {
 }
 
 type catalogBrowseSnapshot struct {
-	id            string
-	owner         string
-	query         string
-	policy        string
-	view          string
-	alias         string
+	id     string
+	owner  string
+	query  string
+	policy string
+	view   string
+	alias  string
+	// aliasGen is the generation the alias digest is known to hold at. It only
+	// moves forward, and only after a recomputation confirmed the digest.
+	aliasGen      uint64
+	hasAliasGen   bool
 	members       []catalogBrowseMember
 	bytes         int64
 	incomplete    bool
@@ -309,7 +319,12 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 	// The alias digest reads the ID store, not the round store; computing it
 	// before taking the lock keeps the two locks unnested.
 	alias := ""
+	var aliasGen uint64
+	hasAliasGen := false
 	if req.Alias != nil {
+		if req.AliasGeneration != nil {
+			aliasGen, hasAliasGen = req.AliasGeneration(), true
+		}
 		alias = req.Alias(browseMemberIDs(kept))
 	}
 
@@ -329,6 +344,8 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 		policy:        req.Policy,
 		view:          req.View,
 		alias:         alias,
+		aliasGen:      aliasGen,
+		hasAliasGen:   hasAliasGen,
 		members:       kept,
 		bytes:         bytes,
 		incomplete:    incomplete,
@@ -368,10 +385,11 @@ func (s *catalogBrowseStore) setImplicitLocked(req catalogBrowseRequest, id stri
 	s.implicit[key] = id
 }
 
-// matchLocked validates one resolved snapshot against the caller's identity.
-// A round is only served while the caller's permissions, its content view and
-// its alias families still describe the frozen members; anything else is a
-// changed round, never a silently re-scanned page.
+// matchLocked validates one resolved snapshot against the caller's identity,
+// permissions and content view. The alias families are checked separately (see
+// resolveWindow) because recomputing them must not hold the store lock.
+// Anything that no longer matches is a changed round, never a silently
+// re-scanned page.
 func (s *catalogBrowseStore) matchLocked(snap *catalogBrowseSnapshot, req catalogBrowseRequest, now time.Time) catalogBrowseStatus {
 	if !now.Before(snap.expiresAt) {
 		s.dropLocked(snap.id)
@@ -383,10 +401,17 @@ func (s *catalogBrowseStore) matchLocked(snap *catalogBrowseSnapshot, req catalo
 	if snap.policy != req.Policy || snap.view != req.View {
 		return catalogBrowseChanged
 	}
-	if req.Alias != nil && snap.alias != req.Alias(browseMemberIDs(snap.members)) {
-		return catalogBrowseChanged
-	}
 	return catalogBrowseOK
+}
+
+// aliasCurrentLocked reports whether the round's alias digest is known to be
+// current without recomputing it: the caller does not verify aliases, or the
+// generation recorded with the digest is still the store's generation.
+func aliasCurrentLocked(snap *catalogBrowseSnapshot, req catalogBrowseRequest) bool {
+	if req.Alias == nil {
+		return true
+	}
+	return req.AliasGeneration != nil && snap.hasAliasGen && req.AliasGeneration() == snap.aliasGen
 }
 
 // pageOfLocked selects the requested window. A start past the end returns an
@@ -433,16 +458,61 @@ func (s *catalogBrowseStore) Lookup(id string, req catalogBrowseRequest, start, 
 }
 
 func (s *catalogBrowseStore) lookupWindow(id string, req catalogBrowseRequest, start, limit int) (catalogBrowseView, []catalogBrowseMember, catalogBrowseStatus) {
+	return s.resolveWindow(req, start, limit, func() (*catalogBrowseSnapshot, catalogBrowseStatus) {
+		snap, ok := s.entries[id]
+		if !ok || id == "" {
+			return nil, catalogBrowseExpired
+		}
+		return snap, catalogBrowseOK
+	})
+}
+
+// resolveWindow locates a round (locate runs under the lock), validates it and
+// selects the page window. When the alias digest is not known to be current it
+// is recomputed with the lock released, then the round is re-validated: it may
+// have been dropped, evicted or expired meanwhile. A digest that differs from
+// the frozen one is a changed round; a confirmed one records the generation
+// read before the recomputation, so later pages can skip it.
+func (s *catalogBrowseStore) resolveWindow(req catalogBrowseRequest, start, limit int, locate func() (*catalogBrowseSnapshot, catalogBrowseStatus)) (catalogBrowseView, []catalogBrowseMember, catalogBrowseStatus) {
+	s.mu.Lock()
+	s.ensureLocked()
+	snap, status := locate()
+	if status == catalogBrowseOK {
+		status = s.matchLocked(snap, req, s.nowTime())
+	}
+	if status != catalogBrowseOK {
+		s.mu.Unlock()
+		return catalogBrowseView{}, nil, status
+	}
+	if aliasCurrentLocked(snap, req) {
+		view, members := s.pageOfLocked(snap, start, limit)
+		s.mu.Unlock()
+		return view, members, catalogBrowseOK
+	}
+	frozen, recorded := snap.members, snap.alias
+	s.mu.Unlock()
+
+	var gen uint64
+	hasGen := req.AliasGeneration != nil
+	if hasGen {
+		gen = req.AliasGeneration()
+	}
+	digest := req.Alias(browseMemberIDs(frozen))
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.ensureLocked()
-	now := s.nowTime()
-	snap, ok := s.entries[id]
-	if !ok || id == "" {
+	if s.entries[snap.id] != snap {
 		return catalogBrowseView{}, nil, catalogBrowseExpired
 	}
-	if status := s.matchLocked(snap, req, now); status != catalogBrowseOK {
-		return catalogBrowseView{}, nil, status
+	if !s.nowTime().Before(snap.expiresAt) {
+		s.dropLocked(snap.id)
+		return catalogBrowseView{}, nil, catalogBrowseExpired
+	}
+	if digest != recorded {
+		return catalogBrowseView{}, nil, catalogBrowseChanged
+	}
+	if hasGen && (!snap.hasAliasGen || gen > snap.aliasGen) {
+		snap.aliasGen, snap.hasAliasGen = gen, true
 	}
 	view, members := s.pageOfLocked(snap, start, limit)
 	return view, members, catalogBrowseOK
@@ -459,25 +529,19 @@ func (s *catalogBrowseStore) LookupImplicit(req catalogBrowseRequest, start, lim
 }
 
 func (s *catalogBrowseStore) lookupImplicitWindow(req catalogBrowseRequest, start, limit int) (catalogBrowseView, []catalogBrowseMember, catalogBrowseStatus) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ensureLocked()
-	now := s.nowTime()
 	key := req.Owner + "\x00" + req.Query
-	id, ok := s.implicit[key]
-	if !ok {
-		return catalogBrowseView{}, nil, catalogBrowseRequired
-	}
-	snap, ok := s.entries[id]
-	if !ok {
-		delete(s.implicit, key)
-		return catalogBrowseView{}, nil, catalogBrowseExpired
-	}
-	if status := s.matchLocked(snap, req, now); status != catalogBrowseOK {
-		return catalogBrowseView{}, nil, status
-	}
-	view, members := s.pageOfLocked(snap, start, limit)
-	return view, members, catalogBrowseOK
+	return s.resolveWindow(req, start, limit, func() (*catalogBrowseSnapshot, catalogBrowseStatus) {
+		id, ok := s.implicit[key]
+		if !ok {
+			return nil, catalogBrowseRequired
+		}
+		snap, ok := s.entries[id]
+		if !ok {
+			delete(s.implicit, key)
+			return nil, catalogBrowseExpired
+		}
+		return snap, catalogBrowseOK
+	})
 }
 
 // Drop forgets one round, e.g. when a client explicitly refreshes.

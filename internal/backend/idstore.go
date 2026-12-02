@@ -90,6 +90,12 @@ type IDStore struct {
 	// answers a client with such a binding has to persist it itself. Guarded by
 	// IDStore.mu.
 	resourceParentsDurable map[resourceRelationKey]map[string]bool
+	// aliasGen changes whenever an existing alias family may have changed: an
+	// entry gained or lost a physical copy, a mapping was dropped, or the indexes
+	// were rebuilt. Minting a mapping for a pair no entry holds yet cannot join an
+	// existing family and leaves it alone. It is bumped under the write lock and
+	// read without it; see AliasGeneration.
+	aliasGen atomic.Uint64
 }
 
 func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore, error) {
@@ -636,9 +642,16 @@ func (s *IDStore) getOrCreateVirtualID(originalID, serverID, kind string, batch 
 		entry.persisted = true
 		entry.lastSeenPersisted = row.lastSeen
 	}
+	// The index answered "no mapping" for this pair, so normally no entry holds
+	// it and the new entry starts its own family. Should an entry hold it anyway
+	// (an index out of step), the new entry joins that family: mark the change.
+	joinsFamily := s.pairHeldLocked(originalID, serverID)
 	s.virtualToOriginal[virtualID] = entry
 	s.originalToVirtual[key] = virtualID
 	s.originalIDToVirtual[originalID] = append(s.originalIDToVirtual[originalID], virtualID)
+	if joinsFamily {
+		s.bumpAliasGenerationLocked()
+	}
 	return virtualID
 }
 
@@ -700,10 +713,16 @@ func (s *IDStore) associateAdditionalInstance(virtualID, originalID, serverID st
 			}
 		}
 	}
+	before := len(entry.OtherInstances)
 	entry.OtherInstances = appendIfMissing(entry.OtherInstances, AdditionalInstance{OriginalID: originalID, ServerID: serverID})
+	changed := len(entry.OtherInstances) != before
 	s.originalToVirtual[compositeKey(originalID, serverID)] = virtualID
 	if !containsString(s.originalIDToVirtual[originalID], virtualID) {
 		s.originalIDToVirtual[originalID] = append(s.originalIDToVirtual[originalID], virtualID)
+		changed = true
+	}
+	if changed {
+		s.bumpAliasGenerationLocked()
 	}
 }
 
@@ -1100,6 +1119,8 @@ func (s *IDStore) rebuildIndexesLocked() {
 	}
 	s.originalToVirtual = rebuilt
 	s.originalIDToVirtual = byOriginal
+	// Callers rebuild after replacing entries wholesale (load, server removal).
+	s.bumpAliasGenerationLocked()
 }
 
 func randomHex(byteLen int) string {

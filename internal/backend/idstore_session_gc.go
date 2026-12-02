@@ -291,6 +291,7 @@ func (s *IDStore) dropMappingLocked(virtualID string) {
 		return
 	}
 	delete(s.virtualToOriginal, virtualID)
+	s.bumpAliasGenerationLocked()
 	if s.originalToVirtual[compositeKey(entry.OriginalID, entry.ServerID)] == virtualID {
 		delete(s.originalToVirtual, compositeKey(entry.OriginalID, entry.ServerID))
 	}

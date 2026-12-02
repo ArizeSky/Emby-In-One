@@ -165,6 +165,8 @@ func (a *App) catalogBrowseRequest(reqCtx *RequestContext, path string, query ur
 		Policy: a.browsePolicyDigest(reqCtx),
 		View:   a.browseContentViewDigest(servers),
 		Alias:  a.browseAliasFamilyDigest,
+		// A method value on a nil store is valid; AliasGeneration reports 0.
+		AliasGeneration: a.IDStore.AliasGeneration,
 	}
 }
 
@@ -208,43 +210,6 @@ func (a *App) browseContentViewDigest(serverIDs []string) string {
 	sort.Strings(pairs)
 	sum := sha256.Sum256([]byte(strings.Join(pairs, "\n")))
 	return hex.EncodeToString(sum[:16])
-}
-
-// browseAliasFamilyDigest includes every related public ID and its physical
-// mappings. A new copy can change the family while its representative stays put.
-func (a *App) browseAliasFamilyDigest(memberIDs []string) string {
-	if a.IDStore == nil {
-		return ""
-	}
-	store := a.IDStore
-	store.mu.RLock()
-	defer store.mu.RUnlock()
-
-	seen := make(map[string]bool, len(memberIDs))
-	var families []string
-	for _, id := range memberIDs {
-		if id == "" || seen[id] {
-			continue
-		}
-		var members []string
-		for _, alias := range store.aliasVirtualIDsLocked(id) {
-			seen[alias] = true
-			fields := []string{alias}
-			if entry := store.virtualToOriginal[alias]; entry != nil {
-				pairs := []string{episodeInventoryDigest([]string{entry.ServerID, entry.OriginalID})}
-				for _, copy := range entry.OtherInstances {
-					pairs = append(pairs, episodeInventoryDigest([]string{copy.ServerID, copy.OriginalID}))
-				}
-				sort.Strings(pairs)
-				fields = append(fields, pairs...)
-			}
-			members = append(members, episodeInventoryDigest(fields))
-		}
-		sort.Strings(members)
-		families = append(families, episodeInventoryDigest(members))
-	}
-	sort.Strings(families)
-	return episodeInventoryDigest(families)
 }
 
 // freezeBrowseItems removes the upstream account's personal state from a frozen
