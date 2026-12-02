@@ -389,55 +389,9 @@
   margin-bottom: 12px;
 }
 
-.eio-incomplete {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 14px;
-  margin-bottom: 12px;
-  border-radius: var(--r-btn);
-  background: rgba(245, 181, 68, .12);
-  border: 1px solid rgba(245, 181, 68, .32);
-  font-size: 13px;
-}
-
-.eio-versions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  border: none;
-  padding: 0;
-}
-
-.eio-version {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
-  border-radius: var(--r-btn);
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  cursor: pointer;
-  font-size: 13px;
-  transition: border-color var(--dur-micro) var(--ease), background var(--dur-micro) var(--ease);
-}
-
-.eio-version input { accent-color: var(--ac); }
-.eio-version.active {
-  border-color: var(--ac);
-  background: var(--ac-soft);
-}
-
-.eio-version-tags { display: inline-flex; gap: 6px; margin-left: 8px; }
-.eio-version-rate { margin-left: 8px; font-size: 12px; color: var(--t3); font-variant-numeric: tabular-nums; }
-.eio-version-mobile { display: none; }
-
 @media (max-width: 720px) {
   .eio-detail-inner { flex-direction: column; align-items: flex-start; }
   .eio-detail-poster { width: 136px; }
-  .eio-versions { display: none; }
-  .eio-version-mobile { display: flex; }
 }
 
 .eio-season-tabs {
@@ -527,37 +481,7 @@
 
 .eio-ep-play button:hover { background: var(--ac); border-color: transparent; color: var(--ac-on); }
 
-.eio-info-list { display: flex; flex-direction: column; gap: 8px; }
-.eio-info-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
-  border-radius: var(--r-btn);
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  font-size: 13px;
-}
-
 .eio-track-list { display: flex; flex-wrap: wrap; gap: 8px; }
-.eio-track {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 13px;
-  border-radius: var(--r-btn);
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  color: var(--t1);
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.eio-track.selected {
-  background: var(--ac-soft);
-  border-color: var(--ac);
-}
 
 /* ---- search ---- */
 .eio-search-wrap { max-width: 820px; margin: 0 auto; }

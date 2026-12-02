@@ -1,0 +1,392 @@
+/* Emby-in-One Web client — floating panels.
+ *
+ * Detail-page floating layers (version / audio / subtitle picker, external
+ * player and watch-party forms) and the player's external-player menu.
+ * Detail layers are teleported under <body>: desktop anchors them with the
+ * --eio-pop-x / --eio-pop-y / --eio-pop-w variables set by detail-tracks.js,
+ * phones dock them as a bottom sheet and ignore the variables.
+ */
+
+/* ---- external playback handoff (plan A2) ---------------------------------
+ * The player entry reuses the existing `.eio-menu` surface: it only needs to
+ * open downward from the top-bar trigger and to stay inside the viewport.
+ */
+.eio-handoff-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.eio-menu.eio-handoff-panel {
+  right: 0;
+  left: auto;
+  bottom: auto;
+  top: calc(100% + 8px);
+  width: min(360px, calc(100vw - 40px));
+  max-height: min(70vh, 460px);
+}
+
+.eio-handoff-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px 6px;
+}
+
+.eio-handoff-title { font-size: 13px; font-weight: 600; }
+
+.eio-play-btn.eio-handoff-close { width: 28px; height: 28px; }
+
+.eio-player .eio-handoff-panel .eio-hint { color: rgba(248, 250, 252, .78); }
+
+/* ---- detail floating layer shell ---- */
+.eio-layer-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: transparent;
+}
+
+.eio-pop {
+  position: absolute;
+  z-index: 101;
+  top: var(--eio-pop-y, 120px);
+  left: var(--eio-pop-x, 12px);
+  width: var(--eio-pop-w, min(440px, calc(100vw - 24px)));
+  max-height: min(70vh, 560px);
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--r-card);
+  background: var(--surface-menu);
+  border: 1px solid var(--line-2);
+  box-shadow: var(--shadow-float), var(--ring-specular);
+  backdrop-filter: blur(22px) saturate(150%);
+  -webkit-backdrop-filter: blur(22px) saturate(150%);
+  color: var(--t1);
+  overflow: hidden;
+  outline: none;
+  animation: eio-pop-in var(--dur-micro) var(--ease);
+}
+
+/* Panels take programmatic focus (tabindex=-1) only to anchor keyboard
+ * navigation; the global focus ring would outline the whole sheet. */
+body.eio-web .eio-pop:focus,
+body.eio-web .eio-pop:focus-visible { outline: none; }
+
+.eio-pop-grab { display: none; }
+
+.eio-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 14px 10px 18px;
+}
+
+.eio-pop-head h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.eio-pop-count {
+  padding: 1px 8px;
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--t2);
+  font-variant-numeric: tabular-nums;
+}
+
+.eio-pop-close {
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--t2);
+  cursor: pointer;
+}
+
+.eio-pop-close:hover { background: var(--hover-overlay); color: var(--t1); }
+
+.eio-pop-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 8px 8px;
+}
+
+.eio-pop-pad {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 0 18px 18px;
+}
+
+.eio-pop-pad .eio-field,
+.eio-pop-pad .eio-hint,
+.eio-pop-pad .eio-inline-error { margin: 0; }
+
+.eio-pop-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--t2);
+}
+
+.eio-pop-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid var(--line-2);
+  border-top-color: var(--ac);
+  animation: eio-spin .75s linear infinite;
+}
+
+.eio-pop-context {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: var(--r-btn);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+
+.eio-pop-context .eio-config-text { font-size: 13px; }
+
+.eio-pop-secondary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+}
+
+.eio-pop-link-btn {
+  padding: 2px 0;
+  border: none;
+  background: none;
+  color: var(--ac-text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.eio-pop-link-btn:hover:not(:disabled) { text-decoration: underline; }
+.eio-pop-link-btn:disabled { opacity: .5; cursor: not-allowed; }
+
+.eio-pop-expiry {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--t3);
+}
+
+.eio-pop-foot {
+  margin: 2px 0 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--t3);
+}
+
+/* ---- version / audio / subtitle picker ---- */
+.eio-pick-search {
+  position: relative;
+  margin: 0 14px 8px;
+}
+
+.eio-pick-search svg {
+  position: absolute;
+  left: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--t3);
+  pointer-events: none;
+}
+
+.eio-pick-search .eio-input {
+  min-height: 36px;
+  padding: 6px 12px 6px 34px;
+  border-radius: var(--r-pill);
+  font-size: 13px;
+}
+
+.eio-pick-group + .eio-pick-group { margin-top: 2px; }
+
+.eio-pick-group-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 8px;
+  background: var(--surface-menu);
+  color: var(--t2);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: .03em;
+  text-align: left;
+  cursor: pointer;
+}
+
+.eio-pick-group-head:hover { color: var(--t1); }
+.eio-pick-group-head .eio-config-chevron { margin-left: auto; transform: rotate(-90deg); }
+.eio-pick-group-head[aria-expanded="true"] .eio-config-chevron { transform: none; }
+
+.eio-pick-group-count {
+  font-weight: 600;
+  color: var(--t3);
+  font-variant-numeric: tabular-nums;
+}
+
+.eio-pick-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.eio-pick-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 9px 10px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--t1);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--dur-micro) var(--ease);
+}
+
+.eio-pick-option:hover { background: var(--hover-overlay); }
+.eio-pick-option:focus-visible { outline: 2px solid var(--ac); outline-offset: -2px; }
+.eio-pick-option[aria-checked="true"] { background: var(--ac-soft); }
+
+.eio-pick-dot {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border-radius: 50%;
+  border: 1.5px solid var(--t3);
+  transition: border-color var(--dur-micro) var(--ease), box-shadow var(--dur-micro) var(--ease);
+}
+
+.eio-pick-option[aria-checked="true"] .eio-pick-dot {
+  border-color: var(--ac);
+  box-shadow: inset 0 0 0 3.5px var(--surface-menu), inset 0 0 0 8px var(--ac);
+}
+
+.eio-pick-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.eio-pick-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.eio-pick-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--t3);
+  font-variant-numeric: tabular-nums;
+}
+
+.eio-pick-tags {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  flex: none;
+  max-width: 45%;
+}
+
+.eio-pick-tags .eio-chip { padding: 1px 7px; font-size: 10px; }
+
+.eio-pick-flag {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--t2);
+}
+
+.eio-pick-empty { padding: 18px 10px; text-align: center; }
+
+@keyframes eio-pop-in {
+  from { opacity: 0; transform: translate3d(0, -4px, 0) scale(.985); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes eio-sheet-in {
+  from { transform: translate3d(0, 100%, 0); }
+  to { transform: none; }
+}
+
+/* ---- phones: bottom sheet ---- */
+@media (max-width: 720px) {
+  .eio-layer-scrim {
+    background: rgba(0, 0, 0, .5);
+    backdrop-filter: blur(2px);
+    -webkit-backdrop-filter: blur(2px);
+  }
+
+  .eio-pop {
+    position: fixed;
+    top: auto;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100%;
+    max-height: 82dvh;
+    border-radius: 18px 18px 0 0;
+    border-bottom: none;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    animation: eio-sheet-in var(--dur-base) var(--ease);
+  }
+
+  .eio-pop-grab {
+    display: block;
+    width: 38px;
+    height: 4px;
+    margin: 8px auto 0;
+    border-radius: var(--r-pill);
+    background: var(--line-2);
+  }
+
+  .eio-pick-option { padding: 12px 10px; }
+  .eio-pick-tags { max-width: 40%; }
+}

@@ -691,7 +691,9 @@
       }
       function audioTrackLabel(stream) {
         const parts = [stream.DisplayTitle || stream.Language || stream.Codec || '未知'];
-        if (stream.ChannelLayout || stream.Channels) parts.push(stream.ChannelLayout || (stream.Channels + 'ch'));
+        const layout = stream.ChannelLayout || (stream.Channels ? stream.Channels + 'ch' : '');
+        // Emby display titles usually already carry the layout ("… 7.1").
+        if (layout && !String(parts[0]).toLowerCase().includes(String(layout).toLowerCase())) parts.push(layout);
         return parts.filter(Boolean).join(' · ');
       }
 
@@ -850,9 +852,10 @@
       function openDetailHandoff() {
         if (!handoff) return;
         if (handoff.panel === 'detail') { closeHandoff(); return; }
-        playerUI.closeMenu();
+        playerUI.closeMenu(); detailPicker.close(); closeWatchRoomForm();
         handoff.open(handoffDetailContext());
         nextTick(() => {
+          anchorDetailActions();
           const panel = detailHandoffPanel.value;
           if (panel && typeof panel.focus === 'function') panel.focus();
         });
@@ -890,6 +893,46 @@
       });
       watch(() => playerUIValue('openMenu'), (open) => {
         if (handoff && handoff.panel === 'player' && open !== 'handoff') handoff.close(); });
+
+      /* ---- detail selection picker + floating action layers ---- */
+      // detail-tracks.js only presents the version/audio/subtitle choices; the
+      // refs above stay the single source for playDetail() and the external
+      // player context. At most one floating detail layer is open at a time.
+      const watchRoomFormOpen = computed(() => !!watchRoom && (watchRoom.panel === 'create' || watchRoom.panel === 'join'));
+      function closeWatchRoomForm() { if (watchRoomFormOpen.value) watchRoom.panel = null; }
+      function closeDetailHandoff() { if (handoff && handoff.panel === 'detail') closeHandoff(); }
+      const pickerApi = window.EIODetailTracks.createPicker({
+        vue: { ref, computed, nextTick }, navigator: window.navigator,
+        getSource: () => currentSource.value, getSources: () => itemDetail.value?.MediaSources || [],
+        getSourceId: () => currentMediaSourceId.value, getAudioIndex: () => detailAudioIndex.value,
+        getSubtitleIndex: () => detailSubtitleIndex.value, chooseSource: chooseDetailSource,
+        setAudioIndex: (index) => { detailAudioIndex.value = index; },
+        setSubtitleIndex: (index) => { detailSubtitleIndex.value = index; },
+        mediaSourceTags, sourceRate, isAtmos, audioTrackLabel,
+        onOpen: () => { closeDetailHandoff(); closeWatchRoomForm(); },
+      });
+      const detailPicker = reactive(pickerApi);
+      const detailActionsRow = ref(null);
+      const detailActionStyle = ref({});
+      const detailLayerOpen = computed(() => !!detailPicker.kind || (!!handoff && handoff.panel === 'detail') || watchRoomFormOpen.value);
+      function anchorDetailActions() {
+        detailActionStyle.value = window.EIODetailTracks.anchorStyle(detailActionsRow.value, 440);
+      }
+      function closeDetailLayers() { detailPicker.close(); closeDetailHandoff(); closeWatchRoomForm(); }
+      // An active room keeps its inline status strip; the button only opens
+      // the create form when no room exists.
+      function toggleDetailWatchRoom() {
+        if (!watchRoom) return;
+        if (watchRoomFormOpen.value) { watchRoom.panel = null; return; }
+        detailPicker.close(); closeDetailHandoff();
+        if (watchRoom.room.roomId) { watchRoom.panel = 'room'; return; }
+        watchRoom.openCreate(itemDetail.value, currentMediaSourceId.value);
+      }
+      watch(() => (handoff && handoff.panel === 'detail') || watchRoomFormOpen.value, (open) => {
+        if (open) { detailPicker.close(); nextTick(anchorDetailActions); }
+      });
+      watch(() => itemDetail.value?.Id, () => detailPicker.close());
+      function repositionDetailLayers() { detailPicker.reposition(); if (detailLayerOpen.value) anchorDetailActions(); }
 
       /* ---- fault number (plan §F) ---- */
       // The player error card displays the server-side fault number of the
@@ -1002,6 +1045,7 @@
       onMounted(async () => {
         window.addEventListener('hashchange', onHashChange);
         window.addEventListener('scroll', onScroll, { passive: true });
+        window.addEventListener('resize', repositionDetailLayers, { passive: true });
         lucide.createIcons();
         if (localStorage.getItem('eio_token')) {
           try {
@@ -1049,6 +1093,7 @@
       onBeforeUnmount(() => {
         window.removeEventListener('hashchange', onHashChange);
         window.removeEventListener('scroll', onScroll);
+        window.removeEventListener('resize', repositionDetailLayers);
         if (notifySessionExpired === handleSessionExpired) notifySessionExpired = null;
         if (handoff) handoff.dispose();
         if (watchRoom) watchRoom.dispose();
@@ -1098,6 +1143,8 @@
         wasmTime, wasmDuration, wasmTimeHuman, wasmDurationHuman, wasmPlaying, playerLoadingText,
         exitPlayer, retryPlayback, selectErrorSource, wasmTogglePause, onWasmSeek, endScrub, cancelScrub,
         handoff, detailHandoffPanel, openDetailHandoff, closeHandoff, openPlayerHandoff,
+        detailPicker, detailPickerEl: pickerApi.el, detailActionsRow, detailActionStyle, detailLayerOpen,
+        closeDetailLayers, toggleDetailWatchRoom,
         refreshHandoff, copyHandoffLink, openHandoffWith, revokeHandoff,
         playerTraceCopyLabel, copyPlayerTraceId,
         watchRoom,

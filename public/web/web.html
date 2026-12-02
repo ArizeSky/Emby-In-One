@@ -8,14 +8,16 @@
 <script src="/web/web/theme-boot.js?v=v1.4.4-rc6"></script>
 <link rel="stylesheet" href="/web/vendor/inter.css?v=v1.4.4-rc6">
 <link rel="stylesheet" href="/web/vendor/tailwind.css?v=v1.4.4-rc6">
-<link rel="stylesheet" href="/web/web/ui.css?v=v1.4.4-rc6-cinema16">
-<link rel="stylesheet" href="/web/web/ui-views.css?v=v1.4.4-rc6-cinema17">
-<link rel="stylesheet" href="/web/web/home-library-rows.css?v=v1.4.4-rc6-cinema16">
+<link rel="stylesheet" href="/web/web/ui.css?v=v1.4.4-rc6-cinema17">
+<link rel="stylesheet" href="/web/web/ui-views.css?v=v1.4.4-rc6-cinema18">
+<link rel="stylesheet" href="/web/web/detail-config.css?v=v1.4.4-rc6-detail1">
+<link rel="stylesheet" href="/web/web/floating-panels.css?v=v1.4.4-rc6-detail1">
+<link rel="stylesheet" href="/web/web/home-library-rows.css?v=v1.4.4-rc6-cinema17">
 <link rel="stylesheet" href="/web/web/player-progress.css?v=v1.4.4-rc6-cinema16">
 <link rel="stylesheet" href="/web/web/pwa-install.css?v=v1.4.4-rc6">
 </head>
 <body class="eio-web font-sans">
-<div id="app" v-cloak @keydown.esc="handoff && handoff.panel ? closeHandoff() : null">
+<div id="app" v-cloak @keydown.esc="detailLayerOpen ? closeDetailLayers() : (handoff && handoff.panel ? closeHandoff() : null)">
   <!-- ===== LOGIN ===== -->
   <div v-if="page==='login'" class="eio-login">
     <eio-appearance v-if="appearance" :controller="appearance" surface="login"></eio-appearance>
@@ -319,7 +321,7 @@
                 <button v-if="itemDetail.Overview && itemDetail.Overview.length > 120" class="eio-link-more" @click="detailView.toggleOverview()">
                   {{ detailView.overviewExpanded ? '收起' : '展开' }}
                 </button>
-                <div class="eio-detail-actions">
+                <div class="eio-detail-actions" ref="detailActionsRow">
                   <button class="eio-btn eio-btn-primary" @click="playDetail()"><i data-lucide="play" class="w-4 h-4"></i>{{ playButtonLabel }}</button>
                   <button v-if="!isFavorite" class="eio-btn eio-btn-ghost" :disabled="favoriteBusyId===itemDetail.Id" @click="toggleFavorite(itemDetail, false)">
                     <i data-lucide="heart" class="w-4 h-4"></i>收藏
@@ -336,142 +338,74 @@
                   <button v-if="watchRoom && watchRoom.enabled && watchRoom.available && itemDetail && (itemDetail.Type==='Movie' || itemDetail.Type==='Episode' || itemDetail.Type==='Video')"
                           class="eio-btn eio-btn-ghost" type="button"
                           aria-haspopup="dialog" aria-controls="eio-watch-room-panel"
-                          :aria-expanded="watchRoom.panel ? 'true' : 'false'"
-                          @click="watchRoom.openCreate(itemDetail, currentMediaSourceId)">
+                          :aria-expanded="watchRoom.panel==='create' || watchRoom.panel==='join' ? 'true' : 'false'"
+                          @click="toggleDetailWatchRoom()">
                     <i data-lucide="users" class="w-4 h-4"></i>一起看
                   </button>
                 </div>
-              </div>
-            </div>
-          </div>
 
-          <!-- External playback (plan A2). The panel requests its ticket when
-               it opens; IINA/copy only run on the user's next explicit click,
-               so a slow POST cannot swallow the browser activation. -->
-          <div v-if="handoff && handoff.panel==='detail'" id="eio-handoff-detail-panel"
-               ref="detailHandoffPanel" class="eio-detail-section" role="region" aria-label="外部播放器"
-               tabindex="-1" style="outline:none" @keydown.esc.stop="closeHandoff()">
-            <h3>外部播放器</h3>
-            <p class="eio-hint" style="margin-bottom:10px">
-              链接仅供本次外部播放使用，短期有效且请勿分享；网页播放不会自动停止，外部播放也不会写入网页播放进度。
-            </p>
-            <div v-if="handoff.status==='loading'" class="eio-hint">正在准备外部播放链接…</div>
-            <div v-else-if="handoff.status==='error'" class="eio-inline-error" style="margin-bottom:10px">
-              <span>{{ handoff.error }}</span>
-              <button type="button" class="eio-btn eio-btn-sm" @click="refreshHandoff()">重试</button>
-            </div>
-            <div v-else-if="handoff.guidance" class="eio-hint">{{ handoff.guidance }}</div>
-            <template v-else-if="handoff.status==='ready'">
-              <div v-if="handoff.revoked" class="eio-inline-error" style="margin-bottom:10px">
-                <span>{{ handoff.notice || '链接已撤销，外部播放器从下一次取流请求起将失败。' }}</span>
-                <button type="button" class="eio-btn eio-btn-sm" @click="refreshHandoff()">重新获取链接</button>
-                <button type="button" class="eio-btn eio-btn-sm" @click="closeHandoff()">关闭</button>
-              </div>
-              <template v-else>
-                <div class="eio-handoff-actions">
-                  <button v-for="s in handoff.schemes" :key="s.id" type="button" class="eio-btn eio-btn-primary"
-                          @click="openHandoffWith(s.id)">用 {{ s.label }} 打开</button>
-                  <button type="button" class="eio-btn eio-btn-ghost" @click="copyHandoffLink()">{{ handoff.copyLabel }}</button>
-                  <button type="button" class="eio-btn eio-btn-ghost" @click="refreshHandoff()">刷新链接</button>
-                  <button v-if="handoff.revocable" type="button" class="eio-btn eio-btn-ghost"
-                          :disabled="handoff.revokePending" @click="revokeHandoff()">{{ handoff.revokeLabel }}</button>
-                  <button type="button" class="eio-btn eio-btn-ghost" @click="closeHandoff()">关闭</button>
+                <!-- Active watch party: a persistent mode, so it stays an inline
+                     status card instead of a floating layer. -->
+                <div v-if="watchRoom && watchRoom.panel==='room' && watchRoom.room.roomId" class="eio-room-card"
+                     role="region" aria-label="一起看房间">
+                  <div class="eio-room-card-head">
+                    <span class="eio-room-live" aria-hidden="true"></span>
+                    <strong>一起看</strong>
+                    <span class="eio-muted">{{ watchRoom.statusText }}</span>
+                  </div>
+                  <ul class="eio-room-members">
+                    <li v-for="m in watchRoom.room.members" :key="m.memberId" :class="{ offline: !m.online, ready: m.ready }">
+                      <span class="eio-room-avatar" aria-hidden="true">{{ (m.name || '?').charAt(0) }}</span>
+                      <span>{{ m.name }}<span v-if="m.self">（我）</span><span v-if="m.owner">（房主）</span></span>
+                      <span class="eio-room-state">{{ m.online ? (m.ready ? '已准备' : '准备中') : '离线' }}</span>
+                    </li>
+                  </ul>
+                  <div class="eio-handoff-actions">
+                    <button type="button" class="eio-btn eio-btn-primary eio-btn-sm" :disabled="watchRoom.busy" @click="watchRoom.toggleReady()">{{ watchRoom.room.ready ? '取消准备' : '准备' }}</button>
+                    <button type="button" class="eio-btn eio-btn-ghost eio-btn-sm" @click="watchRoom.restartPlayback()">重新播放</button>
+                    <button v-if="watchRoom.room.isOwner" type="button" class="eio-btn eio-btn-ghost eio-btn-sm" @click="watchRoom.copyInvite()">{{ watchRoom.copied ? '已复制邀请' : '复制邀请' }}</button>
+                    <button v-if="watchRoom.room.isOwner" type="button" class="eio-btn eio-btn-ghost eio-btn-sm" @click="watchRoom.closeRoom()">关闭房间</button>
+                    <button type="button" class="eio-btn eio-btn-ghost eio-btn-sm" @click="watchRoom.leaveRoom()">退出房间</button>
+                  </div>
+                  <label v-if="watchRoom.room.inviteLink" class="eio-field">
+                    <span class="eio-label">短期邀请链接</span>
+                    <input class="eio-input" type="text" readonly :value="watchRoom.room.inviteLink"
+                           aria-label="一起看邀请链接" @focus="$event.target.select()">
+                  </label>
+                  <p v-if="watchRoom.notice" class="eio-hint" role="status">{{ watchRoom.notice }}</p>
+                  <p v-if="watchRoom.error" class="eio-inline-error" role="alert">{{ watchRoom.error }}</p>
                 </div>
-                <p v-if="handoff.revokeState==='error'" class="eio-inline-error" role="alert" style="margin-top:8px">
-                  <span>{{ handoff.revokeError }}</span>
-                  <button type="button" class="eio-btn eio-btn-sm" @click="revokeHandoff()">重试撤销</button>
-                </p>
-                <p v-if="handoff.revocable" class="eio-hint">撤销后从下一次取流请求起生效；已开始的传输会在当前响应结束时停止，网页播放不受影响。</p>
-                <p v-if="handoff.notice" class="eio-hint" role="status" style="margin-top:8px">{{ handoff.notice }}</p>
-                <p v-if="handoff.expiryText" class="eio-hint">{{ handoff.expiryText }}</p>
-                <p v-if="!handoff.schemes.length" class="eio-hint">当前平台不提供直接唤起，请复制链接后在本地播放器打开。</p>
-                <label class="eio-field" style="margin-top:10px">
-                  <span class="eio-label">临时链接（自动复制不可用时可全选复制）</span>
-                  <input class="eio-input" type="text" readonly :value="handoff.link" aria-label="临时播放链接"
-                         @focus="$event.target.select()">
-                </label>
-              </template>
-            </template>
-          </div>
 
-          <!-- Watch party (execution ticket I1/I2): create/join/room panels.
-               The invite is a short-lived opaque link; every member plays
-               through their own strict attempt, so nothing here is a media
-               ticket. The room state is a projection of watch-room.js. -->
-          <div v-if="watchRoom && watchRoom.panel==='create'" id="eio-watch-room-panel"
-               class="eio-detail-section" role="region" aria-label="一起看">
-            <h3>一起看</h3>
-            <p class="eio-hint">与房间成员同步播放当前条目和版本；每个人使用自己的登录，邀请短期有效，请勿公开分享。</p>
-            <div class="eio-handoff-actions">
-              <button type="button" class="eio-btn eio-btn-primary" :disabled="watchRoom.busy" @click="watchRoom.createRoom()">创建房间</button>
-              <button type="button" class="eio-btn eio-btn-ghost" @click="watchRoom.openJoin('')">输入邀请加入</button>
+                <!-- Playback setup: one summary row per choice. Long lists open
+                     a grouped picker instead of spreading over the page. -->
+                <div v-if="detailPicker.rows.length" class="eio-play-config" role="group" aria-label="播放设置">
+                  <template v-for="row in detailPicker.rows" :key="row.kind">
+                    <button v-if="row.interactive" type="button" class="eio-config-row"
+                            :class="{ open: detailPicker.kind===row.kind }" aria-haspopup="dialog"
+                            :aria-expanded="detailPicker.kind===row.kind ? 'true' : 'false'"
+                            @click="detailPicker.open(row.kind, $event)">
+                      <span class="eio-config-label">{{ row.label }}</span>
+                      <span class="eio-config-value">
+                        <span class="eio-config-text" :title="row.value">{{ row.value }}</span>
+                        <span v-for="c in row.chips" :key="c" class="eio-chip eio-chip-atmos">{{ c }}</span>
+                      </span>
+                      <span class="eio-config-meta">{{ row.meta }}</span>
+                      <span class="eio-config-count" :aria-label="row.count + ' 个可选'">{{ row.count }}</span>
+                      <svg class="eio-config-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    </button>
+                    <div v-else class="eio-config-row is-static">
+                      <span class="eio-config-label">{{ row.label }}</span>
+                      <span class="eio-config-value"><span class="eio-config-text" :title="row.value">{{ row.value }}</span></span>
+                      <span v-if="row.meta" class="eio-config-meta">{{ row.meta }}</span>
+                    </div>
+                  </template>
+                  <div v-if="itemDetail.EioIncompleteSources" class="eio-config-note">
+                    <span>部分来源未能加载，版本列表可能不完整。</span>
+                    <button class="eio-btn eio-btn-sm eio-btn-ghost" @click="retryItem()">重试</button>
+                  </div>
+                </div>
+              </div>
             </div>
-            <p v-if="watchRoom.error" class="eio-inline-error" role="alert">{{ watchRoom.error }}</p>
-          </div>
-          <div v-if="watchRoom && watchRoom.panel==='join'" class="eio-detail-section"
-               role="region" aria-label="加入一起看">
-            <h3>加入一起看</h3>
-            <p class="eio-hint">粘贴邀请链接或“房间ID:邀请码”。邀请在地址栏片段中读取后会立即从地址栏移除。</p>
-            <label class="eio-field">
-              <span class="eio-label">邀请</span>
-              <input class="eio-input" type="text" v-model="watchRoom.inviteInput"
-                     placeholder="邀请链接或 房间ID:邀请码" aria-label="一起看邀请">
-            </label>
-            <div class="eio-handoff-actions">
-              <button type="button" class="eio-btn eio-btn-primary" :disabled="watchRoom.busy" @click="watchRoom.joinRoom()">加入房间</button>
-              <button type="button" class="eio-btn eio-btn-ghost" @click="watchRoom.panel=null">取消</button>
-            </div>
-            <p v-if="watchRoom.error" class="eio-inline-error" role="alert">{{ watchRoom.error }}</p>
-          </div>
-          <div v-if="watchRoom && watchRoom.panel==='room' && watchRoom.room.roomId" class="eio-detail-section"
-               role="region" aria-label="一起看房间">
-            <h3>一起看 · {{ watchRoom.statusText }}</h3>
-            <ul class="eio-hint" style="list-style:none;padding:0;margin:0 0 10px">
-              <li v-for="m in watchRoom.room.members" :key="m.memberId">
-                {{ m.name }}<span v-if="m.self">（我）</span><span v-if="m.owner">（房主）</span>
-                · {{ m.online ? '在线' : '离线' }} · {{ m.ready ? '已准备' : '准备中' }}
-              </li>
-            </ul>
-            <div class="eio-handoff-actions">
-              <button type="button" class="eio-btn eio-btn-primary" :disabled="watchRoom.busy" @click="watchRoom.toggleReady()">{{ watchRoom.room.ready ? '取消准备' : '准备' }}</button>
-              <button type="button" class="eio-btn eio-btn-ghost" @click="watchRoom.restartPlayback()">重新播放</button>
-              <button v-if="watchRoom.room.isOwner" type="button" class="eio-btn eio-btn-ghost" @click="watchRoom.copyInvite()">{{ watchRoom.copied ? '已复制邀请' : '复制邀请' }}</button>
-              <button v-if="watchRoom.room.isOwner" type="button" class="eio-btn eio-btn-ghost" @click="watchRoom.closeRoom()">关闭房间</button>
-              <button type="button" class="eio-btn eio-btn-ghost" @click="watchRoom.leaveRoom()">退出房间</button>
-            </div>
-            <label v-if="watchRoom.room.inviteLink" class="eio-field" style="margin-top:10px">
-              <span class="eio-label">短期邀请链接</span>
-              <input class="eio-input" type="text" readonly :value="watchRoom.room.inviteLink"
-                     aria-label="一起看邀请链接" @focus="$event.target.select()">
-            </label>
-            <p v-if="watchRoom.notice" class="eio-hint" role="status">{{ watchRoom.notice }}</p>
-            <p v-if="watchRoom.error" class="eio-inline-error" role="alert">{{ watchRoom.error }}</p>
-          </div>
-
-          <!-- versions -->
-          <div v-if="itemDetail.MediaSources && itemDetail.MediaSources.length" class="eio-detail-section">
-            <h3>视频版本</h3>
-            <div v-if="itemDetail.EioIncompleteSources" class="eio-incomplete">
-              <span>部分来源未能加载，版本列表可能不完整。</span>
-              <button class="eio-btn eio-btn-sm" @click="retryItem()">重试</button>
-            </div>
-            <fieldset class="eio-versions">
-              <legend class="eio-sr-only">视频版本</legend>
-              <label v-for="src in itemDetail.MediaSources" :key="src.Id" class="eio-version" :class="{ active: currentMediaSourceId===src.Id }">
-                <input type="radio" name="detail-version" :value="src.Id" :checked="currentMediaSourceId===src.Id" @change="chooseDetailSource(src.Id)">
-                <span>
-                  <span class="eio-version-name">{{ src.Name || '默认版本' }}</span>
-                  <span class="eio-version-tags"><span v-for="t in mediaSourceTags(src)" :key="t" class="eio-chip">{{ t }}</span></span>
-                  <span v-if="sourceRate(src)" class="eio-version-rate">{{ sourceRate(src) }}</span>
-                </span>
-              </label>
-            </fieldset>
-            <label class="eio-version-mobile eio-field">
-              <span class="eio-label">视频版本</span>
-              <select class="eio-select" :value="currentMediaSourceId" @change="chooseDetailSource($event.target.value)">
-                <option v-for="src in itemDetail.MediaSources" :key="src.Id" :value="src.Id">{{ src.Name || '默认版本' }}</option>
-              </select>
-            </label>
           </div>
 
           <!-- series seasons -->
@@ -518,33 +452,178 @@
             </template>
           </div>
 
-          <!-- media info -->
-          <div v-if="currentMediaStreams.length" class="eio-detail-section">
-            <h3>媒体信息</h3>
-            <div class="eio-info-list">
-              <div v-for="s in videoStreams" :key="'v' + s.Index" class="eio-info-row">
-                <span>{{ s.Codec }} · {{ s.Width }}×{{ s.Height }}</span>
-                <span v-if="s.BitRate" class="eio-muted">{{ Math.round(s.BitRate / 1000) }} kbps</span>
-                <span v-if="s.VideoRange==='HDR10'" class="eio-chip eio-chip-hdr">HDR10</span>
-                <span v-if="s.VideoRange==='DOVI'" class="eio-chip eio-chip-dv">Dolby Vision</span>
+          <!-- technical info: read-only, collapsed; selection lives in the rows above -->
+          <details v-if="detailPicker.rows.length" class="eio-detail-section eio-tech">
+            <summary>
+              <span>技术信息</span>
+              <span class="eio-muted">当前版本</span>
+              <svg class="eio-config-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </summary>
+            <dl class="eio-tech-grid">
+              <template v-for="row in detailPicker.techInfo()" :key="row.label">
+                <dt>{{ row.label }}</dt>
+                <dd><span v-for="(v, i) in row.values" :key="i">{{ v }}</span></dd>
+              </template>
+            </dl>
+          </details>
+
+          <!-- Floating detail layers live under <body>: the main column is a
+               size container, which would capture position:fixed sheets. -->
+          <teleport to="body">
+            <div v-if="detailLayerOpen" class="eio-layer-scrim" aria-hidden="true" @click="closeDetailLayers()"></div>
+
+            <div v-if="detailPicker.view" ref="detailPickerEl" class="eio-pop eio-pick" :style="detailPicker.style"
+                 role="dialog" :aria-label="detailPicker.view.title" @keydown.esc.stop="detailPicker.close()">
+              <div class="eio-pop-grab" aria-hidden="true"></div>
+              <div class="eio-pop-head">
+                <h3>{{ detailPicker.view.title }}<span class="eio-pop-count">{{ detailPicker.view.total }}</span></h3>
+                <button type="button" class="eio-pop-close" aria-label="关闭" @click="detailPicker.close()">
+                  <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                </button>
+              </div>
+              <div v-if="detailPicker.view.searchable" class="eio-pick-search">
+                <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="m20 20-3.5-3.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                <input class="eio-input" type="search" v-model="detailPicker.query" placeholder="搜索语言、格式或名称" aria-label="筛选列表">
+              </div>
+              <div class="eio-pop-body" role="radiogroup" :aria-label="detailPicker.view.title">
+                <button v-if="detailPicker.view.kind==='subtitle' && !detailPicker.query" type="button" class="eio-pick-option"
+                        role="radio" :aria-checked="detailPicker.view.offSelected ? 'true' : 'false'" @click="detailPicker.select(-1)">
+                  <span class="eio-pick-dot" aria-hidden="true"></span>
+                  <span class="eio-pick-main"><span class="eio-pick-label">关闭字幕</span></span>
+                </button>
+                <section v-for="group in detailPicker.view.groups" :key="group.id" class="eio-pick-group">
+                  <button v-if="detailPicker.view.grouped" type="button" class="eio-pick-group-head"
+                          :aria-expanded="group.expanded ? 'true' : 'false'" @click="detailPicker.toggleGroup(group)">
+                    <span>{{ group.label }}</span>
+                    <span class="eio-pick-group-count">{{ group.count }}</span>
+                    <svg class="eio-config-chevron" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                  </button>
+                  <div v-show="group.expanded || !detailPicker.view.grouped" class="eio-pick-list">
+                    <button v-for="item in group.items" :key="item.id" type="button" class="eio-pick-option"
+                            role="radio" :aria-checked="item.selected ? 'true' : 'false'" @click="detailPicker.select(item.id)">
+                      <span class="eio-pick-dot" aria-hidden="true"></span>
+                      <span class="eio-pick-main">
+                        <span class="eio-pick-label" :title="item.label">{{ item.label }}</span>
+                        <span v-if="item.meta" class="eio-pick-meta">{{ item.meta }}</span>
+                      </span>
+                      <span v-if="item.chips.length || item.flags.length" class="eio-pick-tags">
+                        <span v-for="c in item.chips" :key="'c' + c" class="eio-chip"
+                              :class="{ 'eio-chip-atmos': c==='Atmos', 'eio-chip-hdr': c==='HDR10', 'eio-chip-dv': c==='DV', 'eio-chip-4k': c==='2160p' }">{{ c }}</span>
+                        <span v-for="f in item.flags" :key="'f' + f" class="eio-pick-flag">{{ f }}</span>
+                      </span>
+                    </button>
+                  </div>
+                </section>
+                <p v-if="detailPicker.view.empty" class="eio-hint eio-pick-empty">没有匹配的结果</p>
               </div>
             </div>
-            <h3 style="margin-top:22px">音频</h3>
-            <div class="eio-track-list">
-              <button v-for="s in audioStreams" :key="'a' + s.Index" class="eio-track" :class="{ selected: detailAudioIndex===s.Index }" :aria-pressed="detailAudioIndex===s.Index" @click="detailAudioIndex=s.Index">
-                <span>{{ audioTrackLabel(s) }}</span>
-                <span v-if="isAtmos(s)" class="eio-chip eio-chip-atmos">Atmos</span>
-              </button>
+
+            <!-- External playback (plan A2). The panel requests its ticket when
+                 it opens; IINA/copy only run on the user's next explicit click,
+                 so a slow POST cannot swallow the browser activation. -->
+            <div v-if="handoff && handoff.panel==='detail'" id="eio-handoff-detail-panel"
+                 ref="detailHandoffPanel" class="eio-pop eio-action-pop" :style="detailActionStyle"
+                 role="region" aria-label="外部播放器" tabindex="-1" @keydown.esc.stop="closeHandoff()">
+              <div class="eio-pop-grab" aria-hidden="true"></div>
+              <div class="eio-pop-head">
+                <h3>外部播放器</h3>
+                <button type="button" class="eio-pop-close" aria-label="关闭" @click="closeHandoff()">
+                  <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                </button>
+              </div>
+              <div class="eio-pop-body eio-pop-pad">
+                <div v-if="handoff.status==='loading'" class="eio-pop-status"><span class="eio-pop-spinner" aria-hidden="true"></span>正在准备外部播放链接…</div>
+                <div v-else-if="handoff.status==='error'" class="eio-inline-error">
+                  <span>{{ handoff.error }}</span>
+                  <button type="button" class="eio-btn eio-btn-sm" @click="refreshHandoff()">重试</button>
+                </div>
+                <div v-else-if="handoff.guidance" class="eio-hint">{{ handoff.guidance }}</div>
+                <template v-else-if="handoff.status==='ready'">
+                  <div v-if="handoff.revoked" class="eio-inline-error">
+                    <span>{{ handoff.notice || '链接已撤销，外部播放器从下一次取流请求起将失败。' }}</span>
+                    <button type="button" class="eio-btn eio-btn-sm" @click="refreshHandoff()">重新获取链接</button>
+                    <button type="button" class="eio-btn eio-btn-sm" @click="closeHandoff()">关闭</button>
+                  </div>
+                  <template v-else>
+                    <p v-if="detailPicker.rows.length" class="eio-pop-context">
+                      <span class="eio-config-label">版本</span><span class="eio-config-text">{{ detailPicker.rows[0].value }}</span>
+                    </p>
+                    <div class="eio-handoff-actions">
+                      <button v-for="s in handoff.schemes" :key="s.id" type="button" class="eio-btn eio-btn-primary"
+                              @click="openHandoffWith(s.id)">用 {{ s.label }} 打开</button>
+                      <button type="button" class="eio-btn eio-btn-ghost" @click="copyHandoffLink()">{{ handoff.copyLabel }}</button>
+                    </div>
+                    <p v-if="!handoff.schemes.length" class="eio-hint">当前平台不提供直接唤起，请复制链接后在本地播放器打开。</p>
+                    <label class="eio-field eio-pop-link">
+                      <span class="eio-label">临时链接（自动复制不可用时可全选复制）</span>
+                      <input class="eio-input" type="text" readonly :value="handoff.link" aria-label="临时播放链接"
+                             @focus="$event.target.select()">
+                    </label>
+                    <div class="eio-pop-secondary">
+                      <button type="button" class="eio-pop-link-btn" @click="refreshHandoff()">刷新链接</button>
+                      <button v-if="handoff.revocable" type="button" class="eio-pop-link-btn"
+                              :disabled="handoff.revokePending" @click="revokeHandoff()">{{ handoff.revokeLabel }}</button>
+                      <span v-if="handoff.expiryText" class="eio-pop-expiry">{{ handoff.expiryText }}</span>
+                    </div>
+                    <p v-if="handoff.revokeState==='error'" class="eio-inline-error" role="alert">
+                      <span>{{ handoff.revokeError }}</span>
+                      <button type="button" class="eio-btn eio-btn-sm" @click="revokeHandoff()">重试撤销</button>
+                    </p>
+                    <p v-if="handoff.notice" class="eio-hint" role="status">{{ handoff.notice }}</p>
+                  </template>
+                </template>
+                <p class="eio-pop-foot">
+                  链接仅供本次外部播放使用，短期有效且请勿分享；外部播放器使用上方版本，音轨与字幕在播放器内选择，不写入网页播放进度。<span v-if="handoff.revocable">撤销从下一次取流请求起生效，网页播放不受影响。</span>
+                </p>
+              </div>
             </div>
-            <h3 style="margin-top:22px">字幕</h3>
-            <div v-if="subtitleStreams.length" class="eio-track-list">
-              <button class="eio-track" :class="{ selected: detailSubtitleIndex===-1 }" :aria-pressed="detailSubtitleIndex===-1" @click="detailSubtitleIndex=-1">关闭字幕</button>
-              <button v-for="s in subtitleStreams" :key="'s' + s.Index" class="eio-track" :class="{ selected: detailSubtitleIndex===s.Index }" :aria-pressed="detailSubtitleIndex===s.Index" @click="detailSubtitleIndex=s.Index">
-                <span>{{ s.DisplayTitle || s.Language || '未知' }}</span><span class="eio-muted">{{ s.Codec }}</span>
-              </button>
+
+            <!-- Watch party (execution ticket I1/I2): create/join forms. The
+                 invite is a short-lived opaque link; every member plays through
+                 their own strict attempt, so nothing here is a media ticket. -->
+            <div v-if="watchRoom && watchRoom.panel==='create'" id="eio-watch-room-panel"
+                 class="eio-pop eio-action-pop" :style="detailActionStyle" role="region" aria-label="一起看"
+                 @keydown.esc.stop="watchRoom.panel=null">
+              <div class="eio-pop-grab" aria-hidden="true"></div>
+              <div class="eio-pop-head">
+                <h3>一起看</h3>
+                <button type="button" class="eio-pop-close" aria-label="关闭" @click="watchRoom.panel=null">
+                  <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                </button>
+              </div>
+              <div class="eio-pop-body eio-pop-pad">
+                <p class="eio-hint">与房间成员同步播放当前条目和版本；每个人使用自己的登录，邀请短期有效，请勿公开分享。</p>
+                <div class="eio-handoff-actions">
+                  <button type="button" class="eio-btn eio-btn-primary" :disabled="watchRoom.busy" @click="watchRoom.createRoom()">创建房间</button>
+                  <button type="button" class="eio-btn eio-btn-ghost" @click="watchRoom.openJoin('')">输入邀请加入</button>
+                </div>
+                <p v-if="watchRoom.error" class="eio-inline-error" role="alert">{{ watchRoom.error }}</p>
+              </div>
             </div>
-            <div v-else class="eio-hint">无字幕</div>
-          </div>
+            <div v-if="watchRoom && watchRoom.panel==='join'" class="eio-pop eio-action-pop" :style="detailActionStyle"
+                 role="region" aria-label="加入一起看" @keydown.esc.stop="watchRoom.panel=null">
+              <div class="eio-pop-grab" aria-hidden="true"></div>
+              <div class="eio-pop-head">
+                <h3>加入一起看</h3>
+                <button type="button" class="eio-pop-close" aria-label="关闭" @click="watchRoom.panel=null">
+                  <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                </button>
+              </div>
+              <div class="eio-pop-body eio-pop-pad">
+                <p class="eio-hint">粘贴邀请链接或“房间ID:邀请码”。邀请在地址栏片段中读取后会立即从地址栏移除。</p>
+                <label class="eio-field">
+                  <span class="eio-label">邀请</span>
+                  <input class="eio-input" type="text" v-model="watchRoom.inviteInput"
+                         placeholder="邀请链接或 房间ID:邀请码" aria-label="一起看邀请">
+                </label>
+                <div class="eio-handoff-actions">
+                  <button type="button" class="eio-btn eio-btn-primary" :disabled="watchRoom.busy" @click="watchRoom.joinRoom()">加入房间</button>
+                  <button type="button" class="eio-btn eio-btn-ghost" @click="watchRoom.panel=null">取消</button>
+                </div>
+                <p v-if="watchRoom.error" class="eio-inline-error" role="alert">{{ watchRoom.error }}</p>
+              </div>
+            </div>
+          </teleport>
         </template>
       </div>
 
@@ -895,7 +974,8 @@
 <script src="/web/web/playback-handoff.js?v=v1.4.4-rc6-handoff2"></script>
 <script src="/web/web/watch-room.js?v=v1.4.4-rc6-watch1"></script>
 <script src="/web/web/watch-room-ui.js?v=v1.4.4-rc6-watch1"></script>
+<script src="/web/web/detail-tracks.js?v=v1.4.4-rc6-detail1"></script>
 <script src="/web/web/pwa-install.js?v=v1.4.4-rc6"></script>
-<script src="/web/web/app.js?v=v1.4.4-rc6-cinema14"></script>
+<script src="/web/web/app.js?v=v1.4.4-rc6-cinema15"></script>
 </body>
 </html>

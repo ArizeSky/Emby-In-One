@@ -1,0 +1,272 @@
+/* Emby-in-One Web client — detail-page playback setup surfaces.
+ *
+ * The compact version / audio / subtitle summary card under the detail
+ * actions, the inline active watch-party card and the collapsed read-only
+ * technical summary. Floating pickers and action panels live in
+ * floating-panels.css. Tokens only: every colour follows the active theme.
+ */
+
+/* ---- playback setup card ---- */
+.eio-play-config {
+  margin-top: 18px;
+  max-width: 600px;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  border-radius: var(--r-card);
+  background: var(--surface-1);
+  box-shadow: var(--ring-specular), var(--shadow-card);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+}
+
+.eio-config-row {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto auto 16px;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 46px;
+  padding: 8px 12px;
+  border: none;
+  border-radius: calc(var(--r-card) - 4px);
+  background: transparent;
+  color: var(--t1);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--dur-micro) var(--ease);
+}
+
+.eio-config-row + .eio-config-row {
+  box-shadow: 0 -1px 0 var(--line);
+}
+
+.eio-config-row:hover,
+.eio-config-row.open {
+  background: var(--hover-overlay);
+  box-shadow: none;
+}
+
+.eio-config-row:hover + .eio-config-row,
+.eio-config-row.open + .eio-config-row {
+  box-shadow: none;
+}
+
+.eio-config-row:focus-visible {
+  outline: 2px solid var(--ac);
+  outline-offset: -2px;
+}
+
+.eio-config-row.is-static {
+  grid-template-columns: 44px minmax(0, 1fr) auto;
+  cursor: default;
+}
+
+.eio-config-row.is-static:hover { background: transparent; }
+
+.eio-config-label {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: .04em;
+  color: var(--t3);
+}
+
+.eio-config-value {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.eio-config-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.eio-config-row.is-static .eio-config-text {
+  font-weight: 500;
+  color: var(--t2);
+}
+
+.eio-config-value .eio-chip { flex: none; padding: 1px 7px; font-size: 10px; }
+
+.eio-config-meta {
+  font-size: 12px;
+  color: var(--t2);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.eio-config-count {
+  min-width: 24px;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  font-size: 11px;
+  font-weight: 600;
+  text-align: center;
+  color: var(--t2);
+  font-variant-numeric: tabular-nums;
+}
+
+.eio-config-chevron {
+  flex: none;
+  color: var(--t3);
+  transition: transform var(--dur-micro) var(--ease), color var(--dur-micro) var(--ease);
+}
+
+.eio-config-row:hover .eio-config-chevron { color: var(--t1); }
+.eio-config-row.open .eio-config-chevron { transform: rotate(180deg); color: var(--ac-text); }
+
+.eio-config-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 4px;
+  padding: 8px 12px;
+  border-radius: calc(var(--r-card) - 4px);
+  background: color-mix(in oklch, var(--gold) 12%, transparent);
+  border: 1px solid color-mix(in oklch, var(--gold) 32%, transparent);
+  font-size: 12px;
+}
+
+/* ---- active watch party card ---- */
+.eio-room-card {
+  margin-top: 16px;
+  max-width: 600px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: var(--r-card);
+  background: var(--surface-1);
+  box-shadow: var(--ring-specular), var(--shadow-card);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  font-size: 13px;
+}
+
+.eio-room-card .eio-field { margin: 0; }
+.eio-room-card .eio-hint,
+.eio-room-card .eio-inline-error { margin: 0; }
+
+.eio-room-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.eio-room-live {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--atmos);
+  box-shadow: 0 0 0 4px color-mix(in oklch, var(--atmos) 22%, transparent);
+}
+
+.eio-room-members {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.eio-room-members li {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px 4px 4px;
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+
+.eio-room-members li.offline { opacity: .55; }
+
+.eio-room-avatar {
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--ac-soft);
+  color: var(--ac-text);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.eio-room-state { font-size: 11px; color: var(--t3); }
+.eio-room-members li.ready .eio-room-state { color: var(--atmos); }
+
+/* ---- collapsed technical summary ---- */
+.eio-tech > summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: fit-content;
+  padding: 6px 0;
+  font-size: 16px;
+  font-weight: 700;
+  cursor: pointer;
+  list-style: none;
+}
+
+.eio-tech > summary::-webkit-details-marker { display: none; }
+.eio-tech > summary .eio-muted { font-size: 12px; font-weight: 500; }
+.eio-tech > summary:hover .eio-config-chevron { color: var(--t1); }
+.eio-tech[open] > summary .eio-config-chevron { transform: rotate(180deg); }
+
+.eio-tech-grid {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr);
+  margin: 10px 0 0;
+  max-width: 920px;
+  border-radius: var(--r-card);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  overflow: hidden;
+  font-size: 13px;
+}
+
+.eio-tech-grid dt,
+.eio-tech-grid dd {
+  margin: 0;
+  padding: 10px 14px;
+}
+
+.eio-tech-grid dt {
+  color: var(--t3);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.eio-tech-grid dd {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--t2);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.eio-tech-grid dt:not(:first-of-type),
+.eio-tech-grid dt:not(:first-of-type) + dd {
+  border-top: 1px solid var(--line);
+}
+
+@media (max-width: 720px) {
+  .eio-play-config,
+  .eio-room-card { max-width: none; width: 100%; }
+  .eio-config-row { grid-template-columns: 40px minmax(0, 1fr) auto 16px; gap: 10px; }
+  .eio-config-row.is-static { grid-template-columns: 40px minmax(0, 1fr); }
+  .eio-config-meta { display: none; }
+}
