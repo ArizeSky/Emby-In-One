@@ -383,44 +383,6 @@ func (a *App) handleUserObject(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, dto)
 }
 
-func (a *App) handleUserViews(w http.ResponseWriter, r *http.Request) {
-	reqCtx := requestContextFrom(r.Context())
-	onlineClients := a.allowedClients(reqCtx)
-	cfg := a.ConfigStore.Snapshot()
-	multiSource := len(onlineClients) > 1
-	hidden := a.hiddenLibrariesFor(reqCtx)
-
-	groups := fanOutClients(onlineClients, func(c *UpstreamClient) []map[string]any {
-		query := cloneValues(r.URL.Query())
-		query.Set("UserId", c.clientUserID())
-		payload, err := c.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Users/"+c.clientUserID()+"/Views", query, nil)
-		if err != nil {
-			return nil
-		}
-		var items []map[string]any
-		for _, item := range asItems(payload) {
-			if isHiddenLibraryItem(hidden, c.ID, item) {
-				continue
-			}
-			rewritten := deepCloneMap(item)
-			rewriteResponseIDs(rewritten, c.ID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
-			if multiSource {
-				if name, _ := rewritten["Name"].(string); name != "" {
-					rewritten["Name"] = name + " (" + c.Name + ")"
-				}
-			}
-			items = append(items, rewritten)
-		}
-		return items
-	})
-	allViews := flattenItems(groups)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"Items":            toAnySlice(allViews),
-		"TotalRecordCount": len(allViews),
-		"StartIndex":       0,
-	})
-}
-
 func (a *App) handleUserGroupingOptions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, []any{})
 }
