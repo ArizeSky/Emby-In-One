@@ -2,6 +2,7 @@ package backend
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -25,10 +26,12 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost && r.Body != nil {
 		// A malformed body must not be silently dropped: forwarding an empty body
 		// upstream would produce a confusing result. Report it as a bad request.
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		decoded, _, ok := readPlaybackInfoBody(r)
+		if !ok {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Invalid request body"})
 			return
 		}
+		body = decoded
 	}
 	var selected bool
 	resolved, selected = a.selectedPlaybackSource(w, r, resolved, body, query)
@@ -339,6 +342,27 @@ func replacePathItemID(path, root, fromID, toID string) string {
 		return path
 	}
 	return path[:idx+1] + canonical + "/" + toID + path[idStart+idEnd:]
+}
+
+// maxPlaybackInfoBody bounds a PlaybackInfo request body; device profiles are
+// a few tens of kilobytes.
+const maxPlaybackInfoBody = 4 << 20
+
+// readPlaybackInfoBody reads a POST PlaybackInfo body and accepts only a JSON
+// object. "null", an array or a scalar would decode into a nil or foreign
+// value that the handler later writes into after a slot has been reserved, so
+// both PlaybackInfo entries reject them here, before any reservation. The raw
+// bytes are returned so a wrapper can replay the body unchanged.
+func readPlaybackInfoBody(r *http.Request) (map[string]any, []byte, bool) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxPlaybackInfoBody+1))
+	if err != nil || len(raw) > maxPlaybackInfoBody {
+		return nil, nil, false
+	}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil || body == nil {
+		return nil, nil, false
+	}
+	return body, raw, true
 }
 
 func deepCloneMap(source map[string]any) map[string]any {

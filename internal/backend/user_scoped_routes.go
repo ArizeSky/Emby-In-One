@@ -12,14 +12,9 @@ package backend
 
 import (
 	"bytes"
-	"encoding/json"
 	"io"
 	"net/http"
 )
-
-// maxUserScopedPlaybackInfoBody bounds the PlaybackInfo body read for the
-// identity check; device profiles are a few tens of kilobytes.
-const maxUserScopedPlaybackInfoBody = 4 << 20
 
 func (a *App) registerUserScopedRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /Users/{userId}/Items/{itemId}/PlaybackInfo", a.withContext(a.requireAuth(a.handleUserScopedPlaybackInfo)))
@@ -33,17 +28,12 @@ func (a *App) registerUserScopedRoutes(mux *http.ServeMux) {
 func (a *App) handleUserScopedPlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	var body map[string]any
 	if r.Method == http.MethodPost && r.Body != nil {
-		raw, err := io.ReadAll(io.LimitReader(r.Body, maxUserScopedPlaybackInfoBody+1))
-		if err != nil || len(raw) > maxUserScopedPlaybackInfoBody {
+		decoded, raw, ok := readPlaybackInfoBody(r)
+		if !ok {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Invalid request body"})
 			return
 		}
-		if len(bytes.TrimSpace(raw)) > 0 {
-			if err := json.Unmarshal(raw, &body); err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Invalid request body"})
-				return
-			}
-		}
+		body = decoded
 		r.Body = io.NopCloser(bytes.NewReader(raw))
 	}
 	if status, message := a.checkSessionCompatUser(r, r.URL.Query(), body); status != 0 {
