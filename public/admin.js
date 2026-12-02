@@ -576,7 +576,8 @@ createApp({
           if (this.userForm.password && (this.userForm.password.length < 8 || this.userForm.password.length > 128)) { alert('密码长度必须介于 8 和 128 之间'); return; }
           if (this.userForm.password) body.password = this.userForm.password;
           body.enabled = this.userForm.enabled;
-          body.allowedServers = this.userForm.allowedServers.length > 0 ? this.userForm.allowedServers : null;
+          // 始终按数组提交勾选结果：空数组表示允许全部服务器；null 会被后端视为“不修改”，旧限制无法清除。
+          body.allowedServers = [...this.userForm.allowedServers];
           body.maxParentalRating = parseInt(this.userForm.maxParentalRating || 0, 10);
           body.blockUnratedItems = !!this.userForm.blockUnratedItems;
           // 离线服务器不提交 key（后端保持原配置），在线服务器提交勾选结果（含空数组 = 全部显示）。

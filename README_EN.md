@@ -69,7 +69,7 @@ Based on Go language, it implements a multi-server Emby aggregation proxy — me
 - **Install to Desktop (PWA)** — `/web/` ships a manifest and install entry, so supported browsers can install the web player as a standalone window app; playback, API and credentials still use the network path.
 - **Watch Together (optional)** — With `playback.watchParty` enabled in `config.yaml`, regular users can create a room and invite others to watch in sync. The owner drives play/pause/seek while every member keeps their own login and playback grants; parental policy, library visibility and concurrency limits stay per member.
 - **Cross-Server Playlists & Collections** — Personal playlists can mix items from several upstream servers and play them in order; administrators can maintain shared collections, and regular users only see members they may access, with permission changes and offline upstreams reflected immediately.
-- **Emby Client Compatibility** — Third-party clients can write played/unplayed through the standard `PlayedItems` / `PlayingItems` legacy routes, report progress and stop, and log out. Played state updates both the upstream account and the user's own local records. Clients can also read the aggregated root and `Items/Counts` (an unprovable count answers an explicit incomplete marker instead of a lower bound), read/write `DisplayPreferences` and `UserSettings`, use `Users/Me` and the special-feature/trailer detail routes, open people/genres/artists by name, and manage personal state through `HideFromResume` / `IsUnplayed`.
+- **Emby Client Compatibility** — Third-party clients can write played/unplayed through the standard `PlayedItems` / `PlayingItems` legacy routes, report progress and stop, and log out. Played state updates both the upstream account and the user's own local records. Clients can also read the aggregated root and `Items/Counts` (an unprovable count answers an explicit incomplete marker instead of a lower bound), read/write `DisplayPreferences` and `UserSettings`, use `Users/Me` and the special-feature/trailer detail routes, open people/genres/artists by name, and manage personal state through `HideFromResume` / `IsUnplayed`. `/Users/{userId}/Items/{itemId}/PlaybackInfo` and the top-level `/Items/Resume` use the same version merging and privacy handling as the standard routes; any user ID in the path or query must be the signed-in user.
 
 ---
 
@@ -494,7 +494,7 @@ Admins can create and manage regular users through the following ways:
 
 ### Configuring Accessible Servers
 
-Each regular user can be assigned a set of accessible upstream servers (via server index list). After the user logs in, they can only see and play content on assigned servers. Users without any assigned servers (empty `allowedServers` list) cannot access any content.
+Each regular user can be assigned a set of accessible upstream servers (via server index list). After the user logs in, they can only see and play content on assigned servers. An empty `allowedServers` list means no restriction: the user can access every server. Unticking every server while editing a user clears an earlier restriction, and tokens already issued follow the new grants on their next request.
 
 ### Concurrent Playback Limits
 
