@@ -487,8 +487,17 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		appendCandidate(src.ServerID, src.OriginalID)
 	}
 
+	// A HEAD probe stays HEAD on the first hop and on every followed hop.
+	method := http.MethodGet
+	if r.Method == http.MethodHead {
+		method = http.MethodHead
+	}
+	conditional := imageConditionalHeaders(r)
 	var resp *http.Response
 	parentalDenied := false
+	// recoverableStatus remembers the last 429/5xx or transport failure so the
+	// next eligible copy is tried; it is answered only if no copy succeeds.
+	recoverableStatus := 0
 	for _, candidate := range candidates {
 		if r.Context().Err() != nil {
 			return
@@ -518,24 +527,28 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		}
 		imageQuery := cloneValues(r.URL.Query())
 		stripProxyCredentialQuery(imageQuery)
+		// Client validators describe one representation: only the copy that
+		// owns the requested tag may evaluate them, never a fallback copy.
+		var transport http.Header
 		if !hasTagOwner || candidate != tagOwner {
 			// A tag belongs to its recorded source only. Reusing it on another
 			// copy can turn a valid fallback into a stale 404 or validator hit.
 			imageQuery.Del("tag")
+		} else {
+			transport = conditional
 		}
 		var err error
 		// The image handler follows redirects itself, so it pins one identity for
 		// the first hop and every follow: a candidate fallback or a concurrent
 		// capture update must not change the client between hops.
 		snapshot := client.resolveIdentitySnapshot(reqCtx, a.Identity, nil)
-		resp, err = client.StreamWithIdentity(r.Context(), reqCtx, imagePath, imageQuery, snapshot)
+		resp, err = client.StreamMethodWithIdentity(r.Context(), reqCtx, method, imagePath, imageQuery, snapshot, transport)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if r.Context().Err() != nil {
 				return
 			}
-			w.Header().Set("Cache-Control", "no-store")
-			w.WriteHeader(http.StatusBadGateway)
-			return
+			resp, recoverableStatus = nil, http.StatusBadGateway
+			continue
 		}
 		if isRedirectStatus(resp.StatusCode) && !client.Config.FollowRedirects {
 			resp.Body.Close()
@@ -556,7 +569,7 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 			if rerr != nil || abs == nil {
 				break
 			}
-			followed, ferr := client.fetchRedirectTarget(r.Context(), reqCtx, abs.String(), snapshot, nil)
+			followed, ferr := client.fetchRedirectTargetMethod(r.Context(), reqCtx, method, abs.String(), snapshot, transport)
 			if ferr != nil {
 				resp.Body.Close()
 				if errors.Is(ferr, context.Canceled) || errors.Is(ferr, context.DeadlineExceeded) {
@@ -580,11 +593,19 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 			resp = nil
 			continue
 		}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			recoverableStatus = resp.StatusCode
+			resp.Body.Close()
+			resp = nil
+			continue
+		}
 		break
 	}
 	if resp == nil {
 		w.Header().Set("Cache-Control", "no-store")
-		if parentalDenied {
+		if recoverableStatus != 0 {
+			w.WriteHeader(recoverableStatus)
+		} else if parentalDenied {
 			writeJSON(w, http.StatusForbidden, map[string]any{"message": "Access denied"})
 		} else {
 			w.WriteHeader(http.StatusNotFound)
@@ -608,6 +629,21 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
+}
+
+// imageConditionalHeaders copies the client's cache validators for the image
+// candidate that owns the requested representation.
+func imageConditionalHeaders(r *http.Request) http.Header {
+	headers := http.Header{}
+	for _, name := range []string{"If-None-Match", "If-Modified-Since"} {
+		if values := r.Header.Values(name); len(values) > 0 {
+			headers[name] = append([]string(nil), values...)
+		}
+	}
+	if len(headers) == 0 {
+		return nil
+	}
+	return headers
 }
 
 func (a *App) handleUserImageNotFound(w http.ResponseWriter, r *http.Request) {

@@ -705,8 +705,18 @@ func (c *UpstreamClient) resolveStreamRedirectTarget(resp *http.Response, proxyH
 // keeps a same-origin follow from degrading to the Go default User-Agent after
 // the first hop.
 func (c *UpstreamClient) fetchRedirectTarget(ctx context.Context, reqCtx *RequestContext, rawURL string, snapshot identitySnapshot, transport http.Header) (*http.Response, error) {
+	return c.fetchRedirectTargetMethod(ctx, reqCtx, http.MethodGet, rawURL, snapshot, transport)
+}
+
+// fetchRedirectTargetMethod is fetchRedirectTarget for a HEAD probe: every
+// follow keeps the client's method, so a HEAD never turns into a GET mid-chain.
+// Any method other than HEAD is sent as GET.
+func (c *UpstreamClient) fetchRedirectTargetMethod(ctx context.Context, reqCtx *RequestContext, method, rawURL string, snapshot identitySnapshot, transport http.Header) (*http.Response, error) {
+	if method != http.MethodHead {
+		method = http.MethodGet
+	}
 	return c.sendOutboundHop(ctx, reqCtx, rawURL, outboundHop{
-		Method:     http.MethodGet,
+		Method:     method,
 		Headers:    snapshot.Headers,
 		Transport:  transport,
 		Provenance: requestContextResourceQueryProvenance(reqCtx).deriveRedirect(rawURL, resourceQueryPrivateTokens(reqCtx, c.authSnapshot().AccessToken)...),
