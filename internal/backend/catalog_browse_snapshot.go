@@ -14,8 +14,9 @@ import (
 // pages through a frozen round sees exactly the members it was promised.
 //
 // The round is deliberately a per-App, in-memory store: the zero value is
-// usable, it owns no goroutine, and every payload handed out is a clone, so a
-// later overlay (personal UserData) can never poison the frozen entry.
+// usable and it owns no goroutine. Members are stored as their encoded JSON,
+// so nothing can mutate a frozen entry and every page decodes a fresh copy
+// that a later overlay (personal UserData) is free to change.
 //
 // A round never holds personal state. Items are stored with UserData removed;
 // the caller re-applies the requesting user's overlay on every page.
@@ -76,13 +77,22 @@ type catalogBrowseRequest struct {
 	Alias catalogBrowseAliasDigest
 }
 
+// catalogBrowseMember is one frozen member: its id and its encoded JSON. The
+// bytes are never modified after Put, which is what isolates a round from every
+// caller; raw is nil only when the item could not be encoded, and decodes back
+// to a nil item exactly as a failed JSON clone did.
+type catalogBrowseMember struct {
+	id  string
+	raw []byte
+}
+
 // browseMemberIDs lists the frozen member ids a round would recompute a digest
 // from. It is the same set at freeze time (the kept members) and at lookup time
 // (the stored members), which is what makes the comparison meaningful.
-func browseMemberIDs(items []map[string]any) []string {
-	ids := make([]string, 0, len(items))
-	for _, item := range items {
-		ids = append(ids, itemID(item))
+func browseMemberIDs(members []catalogBrowseMember) []string {
+	ids := make([]string, 0, len(members))
+	for _, member := range members {
+		ids = append(ids, member.id)
 	}
 	return ids
 }
@@ -105,7 +115,7 @@ type catalogBrowseSnapshot struct {
 	policy        string
 	view          string
 	alias         string
-	items         []map[string]any
+	members       []catalogBrowseMember
 	bytes         int64
 	incomplete    bool
 	partialReason string
@@ -211,26 +221,41 @@ func (s *catalogBrowseStore) evictLocked(now time.Time, needBytes int64, needEnt
 	return len(s.entries)+needEntries <= s.maxEntries && s.bytes+needBytes <= s.maxBytes
 }
 
-// cloneBrowseItems produces the independent copy a response gets to mutate.
-func cloneBrowseItems(items []map[string]any) []map[string]any {
-	if len(items) == 0 {
+// decodeBrowseMembers produces the independent copy a response gets to mutate.
+// It is the same JSON round trip a clone used to perform, so value types and
+// fields are unchanged.
+func decodeBrowseMembers(members []catalogBrowseMember) []map[string]any {
+	if len(members) == 0 {
 		return nil
 	}
-	out := make([]map[string]any, len(items))
-	for i, item := range items {
-		out[i] = deepCloneMap(item)
+	out := make([]map[string]any, len(members))
+	for i, member := range members {
+		var decoded map[string]any
+		if member.raw != nil {
+			_ = json.Unmarshal(member.raw, &decoded)
+		}
+		out[i] = decoded
 	}
 	return out
 }
 
-// browseItemBytes measures the stored payload the same way it will be counted:
-// the encoded size of the frozen item plus a small per-item overhead.
-func browseItemBytes(item map[string]any) int64 {
+// encodeBrowseMember encodes one item once and measures it the way the budget
+// counts it: the encoded size plus a small per-item overhead. An item that
+// cannot be encoded keeps the historical size estimate and freezes as nil.
+func encodeBrowseMember(item map[string]any) (catalogBrowseMember, int64) {
 	raw, err := json.Marshal(item)
 	if err != nil {
-		return int64(len(item)*32) + 64
+		return catalogBrowseMember{}, int64(len(item)*32) + 64
 	}
-	return int64(len(raw)) + 64
+	return catalogBrowseMember{id: itemID(item), raw: raw}, int64(len(raw)) + 64
+}
+
+// browseLimits reads the budget under the lock so encoding can run outside it.
+func (s *catalogBrowseStore) browseLimits() (maxItems int, maxBytes int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLocked()
+	return s.maxItems, s.maxBytes
 }
 
 // Put freezes one listing and returns the published round. A round that cannot
@@ -240,30 +265,29 @@ func browseItemBytes(item map[string]any) int64 {
 // It truncates at the byte/item budget and reports Incomplete with a reason:
 // the stored prefix stays a stable, addressable set of members, and no caller
 // may turn it into an exact total.
+//
+// Each item is encoded exactly once, outside the lock; only eviction and
+// insertion hold it, so other readers never queue behind the encoding.
 func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]any, incomplete bool, reason string) (*catalogBrowseSnapshot, error) {
 	if req.Owner == "" || req.Query == "" {
 		return nil, errCatalogBrowseCapacity
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ensureLocked()
-	now := s.nowTime()
+	limitItems, limitBytes := s.browseLimits()
 
-	kept := make([]map[string]any, 0, len(items))
+	kept := make([]catalogBrowseMember, 0, min(len(items), limitItems))
 	var bytes int64
 	truncated := false
-	limitItems := s.maxItems
 	for _, item := range items {
 		if len(kept) >= limitItems {
 			truncated = true
 			break
 		}
-		size := browseItemBytes(item)
-		if bytes+size > s.maxBytes {
+		member, size := encodeBrowseMember(item)
+		if bytes+size > limitBytes {
 			truncated = true
 			break
 		}
-		kept = append(kept, deepCloneMap(item))
+		kept = append(kept, member)
 		bytes += size
 	}
 	// An empty member set is a legitimate listing (an empty library, a filter
@@ -282,15 +306,22 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 			}
 		}
 	}
+	// The alias digest reads the ID store, not the round store; computing it
+	// before taking the lock keeps the two locks unnested.
+	alias := ""
+	if req.Alias != nil {
+		alias = req.Alias(browseMemberIDs(kept))
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLocked()
+	now := s.nowTime()
 	if !s.evictLocked(now, bytes, 1) {
 		return nil, errCatalogBrowseCapacity
 	}
 
 	s.seq++
-	alias := ""
-	if req.Alias != nil {
-		alias = req.Alias(browseMemberIDs(kept))
-	}
 	snap := &catalogBrowseSnapshot{
 		id:            randomHex(16),
 		owner:         req.Owner,
@@ -298,7 +329,7 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 		policy:        req.Policy,
 		view:          req.View,
 		alias:         alias,
-		items:         kept,
+		members:       kept,
 		bytes:         bytes,
 		incomplete:    incomplete,
 		partialReason: reason,
@@ -352,17 +383,20 @@ func (s *catalogBrowseStore) matchLocked(snap *catalogBrowseSnapshot, req catalo
 	if snap.policy != req.Policy || snap.view != req.View {
 		return catalogBrowseChanged
 	}
-	if req.Alias != nil && snap.alias != req.Alias(browseMemberIDs(snap.items)) {
+	if req.Alias != nil && snap.alias != req.Alias(browseMemberIDs(snap.members)) {
 		return catalogBrowseChanged
 	}
 	return catalogBrowseOK
 }
 
-// pageOf clones the requested window. A start past the end returns an empty
-// page with the frozen total, which is what "this round has no more members"
-// looks like; it never re-opens the round for more candidates.
-func (s *catalogBrowseStore) pageOfLocked(snap *catalogBrowseSnapshot, start, limit int) catalogBrowseView {
-	total := len(snap.items)
+// pageOfLocked selects the requested window. A start past the end returns an
+// empty page with the frozen total, which is what "this round has no more
+// members" looks like; it never re-opens the round for more candidates.
+//
+// It returns the window's encoded members instead of decoded items: the bytes
+// are immutable, so the caller decodes them after releasing the lock.
+func (s *catalogBrowseStore) pageOfLocked(snap *catalogBrowseSnapshot, start, limit int) (catalogBrowseView, []catalogBrowseMember) {
+	total := len(snap.members)
 	if start < 0 {
 		start = 0
 	}
@@ -375,51 +409,75 @@ func (s *catalogBrowseStore) pageOfLocked(snap *catalogBrowseSnapshot, start, li
 	}
 	return catalogBrowseView{
 		ID:            snap.id,
-		Items:         cloneBrowseItems(snap.items[start:end]),
 		Total:         total,
 		StartIndex:    start,
 		Incomplete:    snap.incomplete,
 		PartialReason: snap.partialReason,
 		ExpiresAt:     snap.expiresAt,
-	}
+	}, snap.members[start:end]
+}
+
+// decodedPage finishes a page outside the lock.
+func decodedPage(view catalogBrowseView, members []catalogBrowseMember) (catalogBrowseView, catalogBrowseStatus) {
+	view.Items = decodeBrowseMembers(members)
+	return view, catalogBrowseOK
 }
 
 // Lookup resolves an explicit round id and returns the requested page.
 func (s *catalogBrowseStore) Lookup(id string, req catalogBrowseRequest, start, limit int) (catalogBrowseView, catalogBrowseStatus) {
+	view, members, status := s.lookupWindow(id, req, start, limit)
+	if status != catalogBrowseOK {
+		return catalogBrowseView{}, status
+	}
+	return decodedPage(view, members)
+}
+
+func (s *catalogBrowseStore) lookupWindow(id string, req catalogBrowseRequest, start, limit int) (catalogBrowseView, []catalogBrowseMember, catalogBrowseStatus) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureLocked()
 	now := s.nowTime()
 	snap, ok := s.entries[id]
 	if !ok || id == "" {
-		return catalogBrowseView{}, catalogBrowseExpired
+		return catalogBrowseView{}, nil, catalogBrowseExpired
 	}
 	if status := s.matchLocked(snap, req, now); status != catalogBrowseOK {
-		return catalogBrowseView{}, status
+		return catalogBrowseView{}, nil, status
 	}
-	return s.pageOfLocked(snap, start, limit), catalogBrowseOK
+	view, members := s.pageOfLocked(snap, start, limit)
+	return view, members, catalogBrowseOK
 }
 
 // LookupImplicit resolves the active round for an owner+query, for clients that
 // page with StartIndex only.
 func (s *catalogBrowseStore) LookupImplicit(req catalogBrowseRequest, start, limit int) (catalogBrowseView, catalogBrowseStatus) {
+	view, members, status := s.lookupImplicitWindow(req, start, limit)
+	if status != catalogBrowseOK {
+		return catalogBrowseView{}, status
+	}
+	return decodedPage(view, members)
+}
+
+func (s *catalogBrowseStore) lookupImplicitWindow(req catalogBrowseRequest, start, limit int) (catalogBrowseView, []catalogBrowseMember, catalogBrowseStatus) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureLocked()
 	now := s.nowTime()
-	id, ok := s.implicit[req.Owner+"\x00"+req.Query]
+	key := req.Owner + "\x00" + req.Query
+	id, ok := s.implicit[key]
 	if !ok {
-		return catalogBrowseView{}, catalogBrowseRequired
+		return catalogBrowseView{}, nil, catalogBrowseRequired
 	}
 	snap, ok := s.entries[id]
 	if !ok {
-		delete(s.implicit, req.Owner+"\x00"+req.Query)
-		return catalogBrowseView{}, catalogBrowseExpired
+		delete(s.implicit, key)
+		return catalogBrowseView{}, nil, catalogBrowseExpired
 	}
 	if status := s.matchLocked(snap, req, now); status != catalogBrowseOK {
-		return catalogBrowseView{}, status
+		return catalogBrowseView{}, nil, status
 	}
-	return s.pageOfLocked(snap, start, limit), catalogBrowseOK
+	view, members := s.pageOfLocked(snap, start, limit)
+	return view, members, catalogBrowseOK
 }
 
 // Drop forgets one round, e.g. when a client explicitly refreshes.
