@@ -1,6 +1,6 @@
 # Emby-In-One
 
-> **Current candidate: V1.4.4-rc6 (2026-11-29) · Stable: V1.4.3**
+> **In development: V1.4.4-rc7 (unreleased) · Current candidate: V1.4.4-rc6 (2026-11-29) · Stable: V1.4.3**
 
 [![License: GPL v3](https://img.shields.io/github/license/ArizeSky/Emby-In-One?color=blue)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.23+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
@@ -84,7 +84,7 @@ Choose one route. For an existing deployment, check its directory and ports firs
 | **Method 3: Docker source build** | Code changes or custom image builds | Yes |
 | **Method 4: Run Go source** | Development and debugging | Yes |
 
-> **Version selection:** Stable: **V1.4.3**; the candidate **V1.4.4-rc6** ships on 2026-11-29. The binary installer defaults to the latest stable Release; select prereleases explicitly. See the [changelog](Update.md) for parental-control limitations.
+> **Version selection:** Stable: **V1.4.3**; the candidate **V1.4.4-rc6** ships on 2026-11-29; the main branch is already the in-development V1.4.4-rc7, which has no Release or image yet, so the install examples below still use rc6. The binary installer defaults to the latest stable Release; select prereleases explicitly. See the [changelog](Update.md) for parental-control limitations.
 
 ### Method 1: Release Binary One-Click Install (Primary Recommendation)
 

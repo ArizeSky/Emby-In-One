@@ -1,6 +1,6 @@
 # Emby-In-One
 
-> **当前候选版：V1.4.4-rc6（2026-11-29） · 当前稳定版：V1.4.3**
+> **开发中：V1.4.4-rc7（未发布） · 当前候选版：V1.4.4-rc6（2026-11-29） · 当前稳定版：V1.4.3**
 
 [![License: GPL v3](https://img.shields.io/github/license/ArizeSky/Emby-In-One?color=blue)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.23+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
@@ -84,7 +84,7 @@
 | **方式三：Docker 源码构建** | 修改源码或自行构建镜像 | 是 |
 | **方式四：Go 源码运行** | 开发与调试 | 是 |
 
-> **版本选择：**稳定版为 **V1.4.3**；候选版 **V1.4.4-rc6** 于 2026-11-29 发布。二进制安装默认选择最新稳定 Release，候选版需显式指定。年龄分级限制见[更新日志](Update.md)。
+> **版本选择：**稳定版为 **V1.4.3**；候选版 **V1.4.4-rc6** 于 2026-11-29 发布；源码主分支已是开发中的 V1.4.4-rc7，尚无对应 Release 与镜像，下方安装示例仍使用 rc6。二进制安装默认选择最新稳定 Release，候选版需显式指定。年龄分级限制见[更新日志](Update.md)。
 
 ### 方式一：Release 二进制一键安装（首推）
 
