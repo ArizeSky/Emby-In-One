@@ -123,7 +123,15 @@ check_writers(){
     docker inspect "$id" | python3 -c 'import json,sys,os;x=json.load(sys.stdin)[0];p=sys.argv[1];targets=[p+"/config",p+"/data"];assert all(not z.get("RW",False) or not any(os.path.commonpath([os.path.realpath(z["Source"]),t]) in [os.path.realpath(z["Source"]),t] for t in targets) for z in x["Mounts"] if z.get("Type")=="bind"),"another container writes overlapping data"' "$PROJECT_DIR" || fail 'cannot exclude another writer to deployment data'
   done <<< "$ids"
 }
-stop_checked(){ local id; id=$(cid); [[ -n "$id" ]] || return 0; dc stop -t 60 "$SERVICE" >/dev/null || return 1; ! is_running "$id"; }
+stop_checked(){
+  local id status
+  id=$(cid) || return 1
+  [[ -n "$id" ]] || return 0
+  [[ "$id" != *$'\n'* ]] || return 1
+  dc stop -t 60 "$SERVICE" >/dev/null || return 1
+  status=$(docker inspect -f '{{.State.Status}}' "$id") || return 1
+  [[ "$status" == exited || "$status" == created ]]
+}
 health(){
   local id i actual
   id=$(cid); [[ -n "$id" && "$id" != *$'\n'* ]] || return 1
@@ -372,13 +380,21 @@ reset_password(){
 # restores the previous username and the prior running state. When recovery
 # itself fails the evidence is preserved and the error says where it is.
 change_username(){
-  local username="$PASSWORD_INPUT" cfg tmp config_backup rc=0 running=false id
+  local username="$PASSWORD_INPUT" cfg tmp config_backup rc=0 running=false id status
   unset PASSWORD_INPUT
   [[ "$username" =~ ^[A-Za-z0-9_-]+$ ]] || fail 'invalid username'
   require_state
   cfg="$PROJECT_DIR/config/config.yaml"
-  id=$(cid)
-  if is_running "$id"; then running=true; fi
+  id=$(cid) || fail 'cannot determine the current container state'
+  if [[ -n "$id" ]]; then
+    [[ "$id" != *$'\n'* ]] || fail 'cannot determine the current container state'
+    status=$(docker inspect -f '{{.State.Status}}' "$id") || fail 'cannot determine the current container state'
+    case "$status" in
+      running) running=true ;;
+      exited|created) ;;
+      *) fail 'cannot change username while the container state is unsettled' ;;
+    esac
+  fi
   check_writers "$id"
   # Back up before stopping: a backup failure must leave the running state alone.
   config_backup="$PROJECT_DIR/.eio-username-backup.$$"
@@ -387,12 +403,7 @@ change_username(){
     fail 'cannot back up config.yaml; username unchanged and service untouched'
   fi
   if ! stop_checked; then
-    if [[ "$running" == true ]] && ! is_running "$(cid)"; then
-      dc start "$SERVICE" >/dev/null 2>&1 || true
-      health || printf 'eio-docker: stop failed and the service does not report healthy\n' >&2
-    fi
-    rm -f "$config_backup" 2>/dev/null || true
-    fail 'stop failed; username unchanged and prior running state preserved where possible'
+    fail "cannot verify that the service stopped; username unchanged; evidence preserved at $config_backup"
   fi
   tmp="$cfg.tmp.$$"
   awk -v val="$username" '/^  username:/{print "  username: " val; next}1' "$cfg" > "$tmp" || rc=1
@@ -418,8 +429,9 @@ change_username(){
   fi
   if [[ "$running" == true ]]; then
     if ! dc start "$SERVICE" >/dev/null 2>&1 || ! health; then
-      # The new username is valid config but the instance does not become
-      # healthy: restore the previous username and the original running state.
+      if ! stop_checked; then
+        fail "cannot verify that the failed candidate stopped; config left in place; evidence preserved at $config_backup"
+      fi
       if ! cp -a "$config_backup" "$cfg"; then
         chown 1000:1000 "$cfg" 2>/dev/null || true
         fail "username change did not start and restoring config.yaml failed; evidence preserved at $config_backup; service remains stopped"

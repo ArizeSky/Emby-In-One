@@ -236,8 +236,10 @@ _FRESH_DIR_CREATED=false
 TMP_FILE=""
 # 本轮数据快照覆盖的真实路径（相对 PROJECT_DIR）；由 detect_snapshot_paths 计算。
 _SNAPSHOT_PATHS=()
+_SNAPSHOT_ABSENT_PATHS=()
 _DATA_DIR_RAW=""
 _DATA_DIR_REAL=""
+_CONFIG_PATH=""
 
 cleanup_staging() {
   if [[ -n "${STAGING_DIR:-}" && -d "${STAGING_DIR}" ]]; then
@@ -278,39 +280,96 @@ install_atomic() {
 # 成功时写入 _DATA_DIR_RAW/_DATA_DIR_REAL/_SNAPSHOT_PATHS（相对 PROJECT_DIR），
 # 返回非零表示真实数据目录不是 PROJECT_DIR 的子目录，无法安全纳入快照。
 detect_snapshot_paths() {
-  local cfg="${PROJECT_DIR}/config/config.yaml" raw rel path
+  local cfg rel path lexical
   _SNAPSHOT_PATHS=()
+  _SNAPSHOT_ABSENT_PATHS=()
   _DATA_DIR_RAW=""
   _DATA_DIR_REAL=""
-  if [[ -f "${cfg}" ]]; then
-    raw=$(sed -n 's/^dataDir:[[:space:]]*//p' "${cfg}" 2>/dev/null | head -1 || true)
-    # 去掉行尾注释与首尾空白，再剥一层引号；解析失败按默认目录处理。
-    raw="${raw%%[[:space:]]#*}"
-    raw="${raw#"${raw%%[![:space:]]*}"}"
-    raw="${raw%"${raw##*[![:space:]]}"}"
-    raw="${raw%\"}"; raw="${raw#\"}"
-    raw="${raw%\'}"; raw="${raw#\'}"
-    _DATA_DIR_RAW="${raw}"
-  fi
-  if [[ -z "${_DATA_DIR_RAW}" ]]; then
-    _DATA_DIR_REAL=$(readlink -m -- "${PROJECT_DIR}/data" 2>/dev/null || printf '%s' "${PROJECT_DIR}/data")
-  elif [[ "${_DATA_DIR_RAW}" == /* ]]; then
-    _DATA_DIR_REAL=$(readlink -m -- "${_DATA_DIR_RAW}" 2>/dev/null || printf '%s' "${_DATA_DIR_RAW}")
-  else
-    _DATA_DIR_REAL=$(readlink -m -- "${PROJECT_DIR}/${_DATA_DIR_RAW}" 2>/dev/null || printf '%s/%s' "${PROJECT_DIR}" "${_DATA_DIR_RAW}")
-  fi
-  [[ -n "${PROJECT_REAL:-}" ]] || PROJECT_REAL="${PROJECT_DIR}"
-  if [[ "${_DATA_DIR_REAL}" == "${PROJECT_REAL}" || "${_DATA_DIR_REAL}" != "${PROJECT_REAL}/"* ]]; then
-    return 1
-  fi
-  for path in config data; do
-    if [[ -e "${PROJECT_DIR}/${path}" ]]; then _SNAPSHOT_PATHS+=("${path}"); fi
+  _CONFIG_PATH=""
+  # DetectConfigPath order. Only configuration under this installation can be restored.
+  for cfg in /app/config/config.yaml "${PROJECT_DIR}/config/config.yaml" \
+    "${PROJECT_DIR}/config.yaml" "${PROJECT_DIR}/../config/config.yaml" "${PROJECT_DIR}/../config.yaml"; do
+    [[ -e "${cfg}" || -L "${cfg}" ]] || continue
+    _CONFIG_PATH="${cfg}"
+    case "${cfg}" in
+      "${PROJECT_DIR}/config/config.yaml"|"${PROJECT_DIR}/config.yaml") ;;
+      *) return 1 ;;
+    esac
+    [[ -f "${cfg}" && ! -L "${cfg}" ]] || return 1
+    # Match top-level indentation, last assignment, and the Go scalar quoting rules.
+    # Refuse character ranges where shell and Go whitespace rules differ.
+    _DATA_DIR_RAW=$(LC_ALL=C awk '
+      function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+      BEGIN { single = sprintf("%c", 39); double = sprintf("%c", 34) }
+      /^ / { next }
+      {
+        line = $0; quote = ""
+        for (i = 1; i <= length(line); i++) {
+          char = substr(line, i, 1)
+          if (char == quote) quote = ""
+          else if (quote == "" && (char == single || char == double)) quote = char
+          else if (quote == "" && char == "#") { line = substr(line, 1, i-1); break }
+        }
+        colon = index(line, ":")
+        key = trim(colon ? substr(line, 1, colon-1) : line)
+        if (key ~ /[^ -~]/) { invalid = 1; exit }
+        if (key != "dataDir") next
+        value = trim(colon ? substr(line, colon+1) : "")
+        if (value ~ /[^ -~]/) { invalid = 1; exit }
+        if (value == "null") value = ""
+        first = substr(value, 1, 1)
+        if (length(value) >= 2 && (first == single || first == double) && first == substr(value, length(value), 1)) {
+          value = substr(value, 2, length(value)-2)
+          if (first == single) gsub(single single, single, value)
+        }
+      }
+      END { if (invalid) exit 1; print value }
+    ' "${cfg}") || return 1
+    break
   done
-  rel="${_DATA_DIR_REAL#"${PROJECT_REAL}/"}"
-  rel="${rel%/}"
-  if [[ "${rel}" != "data" && "${rel}" != "config" && "${rel}" != data/* && "${rel}" != config/* ]]; then
-    if [[ -e "${PROJECT_DIR}/${rel}" ]]; then _SNAPSHOT_PATHS+=("${rel}"); fi
+  [[ ! -L "${PROJECT_DIR}/config" && ! -L "${PROJECT_DIR}/data" ]] || return 1
+  if [[ -z "${_DATA_DIR_RAW}" ]]; then
+    if [[ -e /app/data ]]; then _DATA_DIR_REAL=/app/data; return 1; fi
+    path="${PROJECT_DIR}/data"
+  elif [[ "${_DATA_DIR_RAW}" == /* ]]; then
+    path="${_DATA_DIR_RAW}"
+  else
+    path="${PROJECT_DIR}/${_DATA_DIR_RAW}"
   fi
+  _DATA_DIR_REAL=$(readlink -m -- "${path}") || return 1
+  [[ -n "${PROJECT_REAL:-}" ]] || PROJECT_REAL="${PROJECT_DIR}"
+  [[ "${_DATA_DIR_REAL}" == "${PROJECT_REAL}/"* ]] || return 1
+  # Tar preserves symlinks and would not capture the contents of an indirect path.
+  if [[ "${path}" == "${PROJECT_DIR}/"* ]]; then
+    lexical="${PROJECT_REAL}/${path#"${PROJECT_DIR}/"}"
+  else
+    lexical="${path}"
+  fi
+  [[ "${_DATA_DIR_REAL}" == "$(readlink -ms -- "${lexical}")" ]] || return 1
+  for path in config data; do
+    if [[ -e "${PROJECT_DIR}/${path}" ]]; then
+      _SNAPSHOT_PATHS+=("${path}")
+    else
+      _SNAPSHOT_ABSENT_PATHS+=("${path}")
+    fi
+  done
+  if [[ "${_CONFIG_PATH}" == "${PROJECT_DIR}/config.yaml" ]]; then _SNAPSHOT_PATHS+=(config.yaml); fi
+  rel="${_DATA_DIR_REAL#"${PROJECT_REAL}/"}"
+  case "${rel}" in
+    data|config|data/*|config/*) ;;
+    *)
+      if [[ -e "${PROJECT_DIR}/${rel}" ]]; then
+        _SNAPSHOT_PATHS+=("${rel}")
+      else
+        _SNAPSHOT_ABSENT_PATHS+=("${rel}")
+      fi
+      ;;
+  esac
+  for path in "${_SNAPSHOT_PATHS[@]}"; do
+    local indirect
+    indirect=$(find "${PROJECT_DIR}/${path}" -type l -print -quit) || return 1
+    [[ -z "${indirect}" ]] || return 1
+  done
   return 0
 }
 
@@ -363,10 +422,11 @@ restore_data_snapshot() {
     echo -e "${RED}[错误]${NC} 无法创建失败现场目录，未覆盖当前 config/data" >&2
     return 1
   }
-  for path in "${_SNAPSHOT_PATHS[@]}"; do
-    moved_name=$(printf '%s' "${path}" | tr '/' '_')
-    if [[ -e "${PROJECT_DIR}/${path}" ]]; then
-      mv "${PROJECT_DIR}/${path}" "${failed}/${moved_name}" 2>/dev/null || { ok=false; break; }
+  for path in "${_SNAPSHOT_PATHS[@]}" "${_SNAPSHOT_ABSENT_PATHS[@]}"; do
+    moved_name="${path}"
+    if [[ -e "${PROJECT_DIR}/${path}" || -L "${PROJECT_DIR}/${path}" ]]; then
+      mkdir -p "$(dirname "${failed}/${moved_name}")" && \
+        mv "${PROJECT_DIR}/${path}" "${failed}/${moved_name}" 2>/dev/null || { ok=false; break; }
     fi
   done
   if [[ "${ok}" == true ]]; then
@@ -377,9 +437,9 @@ restore_data_snapshot() {
   fi
   if [[ "${ok}" != true ]]; then
     # 尽力把已移走的现场放回；剩下的失败现场保留在备份目录里供人工排查。
-    for path in "${_SNAPSHOT_PATHS[@]}"; do
-      moved_name=$(printf '%s' "${path}" | tr '/' '_')
-      if [[ -e "${failed}/${moved_name}" && ! -e "${PROJECT_DIR}/${path}" ]]; then
+    for path in "${_SNAPSHOT_PATHS[@]}" "${_SNAPSHOT_ABSENT_PATHS[@]}"; do
+      moved_name="${path}"
+      if [[ ( -e "${failed}/${moved_name}" || -L "${failed}/${moved_name}" ) && ! -e "${PROJECT_DIR}/${path}" ]]; then
         mv "${failed}/${moved_name}" "${PROJECT_DIR}/${path}" 2>/dev/null || true
       fi
     done
@@ -460,11 +520,9 @@ stop_started_instance() {
   if command -v systemctl &>/dev/null; then
     systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
     while (( waited < limit )); do
-      state=$(systemctl show -p ActiveState --value "${SERVICE_NAME}" 2>/dev/null || true)
-      case "${state}" in
-        inactive|failed) break ;;
-        '') if ! systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then break; fi ;;
-      esac
+      if state=$(systemctl show -p ActiveState --value "${SERVICE_NAME}" 2>/dev/null); then
+        case "${state}" in inactive|failed) break ;; esac
+      fi
       sleep 1
       waited=$((waited + 1))
     done
@@ -474,51 +532,43 @@ stop_started_instance() {
       systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
       waited=0
       while (( waited < 5 )); do
-        state=$(systemctl show -p ActiveState --value "${SERVICE_NAME}" 2>/dev/null || true)
-        case "${state}" in
-          inactive|failed) break ;;
-          '') if ! systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then break; fi ;;
-        esac
+        if state=$(systemctl show -p ActiveState --value "${SERVICE_NAME}" 2>/dev/null); then
+          case "${state}" in inactive|failed) break ;; esac
+        fi
         sleep 1
         waited=$((waited + 1))
       done
-      case "${state}" in
-        inactive|failed) ;;
-        *) return 1 ;;
-      esac
+      (( waited < 5 )) || return 1
     fi
-    # 兜底：主进程虽已退出但子进程仍持有数据目录的写入者同样必须拦住。
-    if command -v pgrep &>/dev/null; then
-      if pgrep -f "^${PROJECT_DIR}/emby-in-one( |\$)" >/dev/null 2>&1; then
-        warn "检测到仍有进程在运行 ${PROJECT_DIR}/emby-in-one"
-        return 1
-      fi
-    fi
-    return 0
+    verify_no_binary_writer
+    return $?
   fi
-  # 非 systemd 环境：本轮用 nohup 启动的后台进程记录在 _SERVICE_PID。
   pid="${_SERVICE_PID:-}"
-  if [[ -z "${pid}" ]]; then
-    return 0
-  fi
-  if ! kill -0 "${pid}" 2>/dev/null; then
-    return 0
-  fi
-  kill -TERM "${pid}" 2>/dev/null || true
-  while (( waited < limit )); do
-    if ! kill -0 "${pid}" 2>/dev/null; then
-      return 0
+  if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+    kill -TERM "${pid}" 2>/dev/null || true
+    while (( waited < limit )) && kill -0 "${pid}" 2>/dev/null; do
+      sleep 1
+      waited=$((waited + 1))
+    done
+    if kill -0 "${pid}" 2>/dev/null; then
+      warn "候选进程 ${pid} 在 ${limit}s 内没有退出，发送 SIGKILL"
+      kill -KILL "${pid}" 2>/dev/null || true
+      sleep 1
+      if kill -0 "${pid}" 2>/dev/null; then return 1; fi
     fi
-    sleep 1
-    waited=$((waited + 1))
-  done
-  warn "候选进程 ${pid} 在 ${limit}s 内没有退出，发送 SIGKILL"
-  kill -KILL "${pid}" 2>/dev/null || true
-  sleep 1
-  if kill -0 "${pid}" 2>/dev/null; then
-    return 1
   fi
-  return 0
+  verify_no_binary_writer
+}
+
+verify_no_binary_writer() {
+  local rc
+  if pgrep -x emby-in-one >/dev/null 2>&1; then
+    warn "检测到仍有 emby-in-one 进程，无法确认数据目录已停止写入"
+    return 1
+  else
+    rc=$?
+    [[ "$rc" -eq 1 ]]
+  fi
 }
 
 cleanup() {
@@ -574,18 +624,17 @@ cleanup() {
       # 旧部署的 unit 是 User=root，先恢复它再启动才不会再撞上非 root 的目录属主。
       if [[ "$_UNIT_BACKED_UP" == true && -f "${BACKUP_DIR}/unit.service" ]]; then
         if cp -a "${BACKUP_DIR}/unit.service" "/etc/systemd/system/${SERVICE_NAME}.service" 2>/dev/null; then
-          if command -v systemctl &>/dev/null; then
-            systemctl daemon-reload 2>/dev/null || true
+          if systemctl daemon-reload 2>/dev/null; then
+            info "已还原原有 systemd 服务文件"
+          else
+            rollback_ok=false
           fi
-          info "已还原原有 systemd 服务文件"
         else
           rollback_ok=false
         fi
       elif [[ "$_UNIT_INSTALLED" == true ]]; then
         if rm -f "/etc/systemd/system/${SERVICE_NAME}.service" 2>/dev/null; then
-          if command -v systemctl &>/dev/null; then
-            systemctl daemon-reload 2>/dev/null || true
-          fi
+          systemctl daemon-reload 2>/dev/null || rollback_ok=false
           info "已移除本次生成的 systemd 服务文件"
         else
           rollback_ok=false
@@ -609,13 +658,14 @@ cleanup() {
   if [[ "$IS_UPGRADE" == true ]]; then
     warn "原有 config/ data/ log/ 目录已保留；失败现场保留在 ${BACKUP_DIR}"
   fi
-  if [[ "$IS_UPGRADE" == true && "$_SERVICE_WAS_RUNNING" == true && "$_SERVICE_HEALTHY" != true ]] && command -v systemctl &>/dev/null; then
+  if [[ "$IS_UPGRADE" == true && "$_SERVICE_WAS_RUNNING" == true ]] && command -v systemctl &>/dev/null; then
     # 升级过程中服务已被停止，回滚后必须重新拉起，否则用户侧一直停机。
     # 这也覆盖“停在备份阶段、尚未替换文件”的失败路径。
-    if systemctl start "${SERVICE_NAME}" 2>/dev/null; then
+    if systemctl start "${SERVICE_NAME}" 2>/dev/null && service_stays_active "${SERVICE_NAME}"; then
       info "已重新启动服务"
     else
-      warn "旧版本服务启动失败，请手动执行: systemctl start ${SERVICE_NAME}"
+      warn "旧版本服务未能恢复健康；备份和失败现场保留在 ${BACKUP_DIR}"
+      exit 1
     fi
   fi
   # 清理本次运行创建的专用用户/组（安装前已存在的不动）
@@ -642,7 +692,7 @@ echo ""
 # 无法把它恢复，所以必须在改动之前显式拒绝并说明，而不是照常"备份成功"。
 if [[ "$IS_UPGRADE" == true ]]; then
   if ! detect_snapshot_paths; then
-    error "检测到自定义 dataDir 指向安装目录之外（或不是项目目录的子目录）: ${_DATA_DIR_REAL}\n  本轮升级只对 ${PROJECT_DIR} 内的 config/ 与数据目录做快照；目录外的数据无法随升级失败一起恢复，已在改动前中止（未停服、未写入）。\n  请把 config/config.yaml 的 dataDir 改到 ${PROJECT_DIR}/data（或项目目录内的子目录）后重试；确需外部数据目录时请先手动备份该目录。"
+    error "无法对生效配置或数据目录制作可恢复的快照（config: ${_CONFIG_PATH:-未知}，dataDir: ${_DATA_DIR_REAL:-未知}），已在改动前中止（未停服、未写入）。\n  自动升级仅支持安装目录内可直接归档的配置和数据。"
   fi
 fi
 
@@ -688,19 +738,43 @@ fi
 _ROLLBACK_NEEDED=true
 
 if [[ "$IS_UPGRADE" == true ]]; then
-  if command -v systemctl &>/dev/null && systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
-    # 先记录"安装前在运行"，再尝试停止：stop 失败时 cleanup 仍知道要按原状态恢复。
-    _SERVICE_WAS_RUNNING=true
-    info "正在停止服务..."
-    if ! systemctl stop "${SERVICE_NAME}"; then
-      error "无法停止服务 ${SERVICE_NAME}，已中止安装（未改动任何文件）。\n  请手动检查: systemctl status ${SERVICE_NAME}"
+  if command -v systemctl &>/dev/null; then
+    _UNIT_STATE=$(systemctl show -p ActiveState --value "${SERVICE_NAME}" 2>/dev/null) \
+      || error "无法查询 ${SERVICE_NAME} 的运行状态，已中止安装（未停服、未写入）。"
+    _UNIT_LAYOUT=$(systemctl show -p LoadState -p WorkingDirectory -p RootDirectory -p RootImage "${SERVICE_NAME}" 2>/dev/null) \
+      || error "无法核实 ${SERVICE_NAME} 的工作目录，已中止安装（未停服、未写入）。"
+    _UNIT_LOAD_STATE=""
+    _UNIT_WORKDIR=""
+    while IFS='=' read -r _property _value; do
+      case "${_property}" in
+        LoadState) _UNIT_LOAD_STATE="${_value}" ;;
+        WorkingDirectory) _UNIT_WORKDIR="${_value}" ;;
+        RootDirectory) [[ -z "${_value}" || "${_value}" == / ]] || error "服务使用独立根目录，已中止安装。" ;;
+        RootImage) [[ -z "${_value}" ]] || error "服务使用独立根镜像，已中止安装。" ;;
+      esac
+    done <<< "${_UNIT_LAYOUT}"
+    if [[ "${_UNIT_LOAD_STATE}" == loaded ]]; then
+      if [[ -z "${_UNIT_WORKDIR}" || "$(readlink -f -- "${_UNIT_WORKDIR}")" != "${PROJECT_REAL}" ]]; then
+        error "无法核实服务使用本安装目录作为工作目录，已中止安装（未停服、未写入）。"
+      fi
+    elif [[ "${_UNIT_LOAD_STATE}" != not-found || "${_UNIT_STATE}" != inactive ]]; then
+      error "无法核实服务配置，已中止安装（未停服、未写入）。"
     fi
-  elif ! command -v systemctl &>/dev/null; then
-    # 非 systemd 环境按进程名判断（只读检查，不强行结束未知进程）
-    if pgrep -x emby-in-one &>/dev/null; then
-      warn "检测到 emby-in-one 进程但无法用 systemctl 停止；继续安装前请确认它来自本安装目录"
-    fi
+    case "${_UNIT_STATE}" in
+      active|activating|reloading)
+        _SERVICE_WAS_RUNNING=true
+        info "正在停止服务..."
+        systemctl stop "${SERVICE_NAME}" || error "无法停止服务 ${SERVICE_NAME}，已中止安装（未改动任何文件）。"
+        _UNIT_STATE=$(systemctl show -p ActiveState --value "${SERVICE_NAME}" 2>/dev/null) \
+          || error "停服后无法确认服务状态，已中止安装（未改动任何文件）。"
+        ;;
+    esac
+    case "${_UNIT_STATE}" in
+      inactive|failed) ;;
+      *) error "无法确认 ${SERVICE_NAME} 已停止，已中止安装（未改动任何文件）。" ;;
+    esac
   fi
+  verify_no_binary_writer || error "无法确认安装目录没有写入者，已中止安装（未改动任何文件）。"
 fi
 
 mkdir -p "${BACKUP_DIR}" || error "无法创建备份目录 ${BACKUP_DIR}"
@@ -727,7 +801,7 @@ if [[ "$IS_UPGRADE" == true ]]; then
   if [[ -n "${_AVAIL_BYTES}" ]] && (( _SNAPSHOT_BYTES > 0 )) && (( _AVAIL_BYTES < _SNAPSHOT_BYTES + _SNAPSHOT_BYTES / 5 + 64 * 1024 * 1024 )); then
     error "可用磁盘空间不足，无法安全备份 config/data（需要约 $((_SNAPSHOT_BYTES / 1024 / 1024)) MiB 余量），已中止安装。"
   fi
-  tar -cpf "${BACKUP_DIR}/config-data.tar" -C "${PROJECT_DIR}" "${_SNAPSHOT_PATHS[@]}" 2>/dev/null \
+  tar -cpf "${BACKUP_DIR}/config-data.tar" -C "${PROJECT_DIR}" -- "${_SNAPSHOT_PATHS[@]}" 2>/dev/null \
     || error "备份 ${PROJECT_DIR} 的 ${_SNAPSHOT_PATHS[*]} 失败，已中止安装（未替换任何文件）。"
   # 分阶段验证：归档必须可读，而且本轮记录的每个真实数据路径都确实在归档里。
   _SNAPSHOT_LISTING=$(tar -tf "${BACKUP_DIR}/config-data.tar" 2>/dev/null) \
@@ -778,7 +852,7 @@ if [[ -n "${_ACTUAL_VERSION}" && "${_ACTUAL_VERSION}" != "dev" && "${_ACTUAL_VER
 fi
 
 # ── 生成默认配置（仅首次安装） ──
-if [[ ! -f "${PROJECT_DIR}/config/config.yaml" ]]; then
+if [[ -z "${_CONFIG_PATH}" && ! -f "${PROJECT_DIR}/config/config.yaml" ]]; then
   ADMIN_PASS=$(head -c 24 /dev/urandom | base64 | tr -d '/+=' | head -c 16)
   if [[ ${#ADMIN_PASS} -lt 12 ]]; then
     error "生成初始管理员密码失败，将回滚"
@@ -884,10 +958,11 @@ if [[ "$_DIR_PREEXISTED" == true && -n "$_OLD_OWNER" && "$_OLD_OWNER" != "${SERV
   _MIGRATED_FROM_ROOT=true
   info "检测到旧部署属主为 ${_OLD_OWNER}，正在迁移到 ${SERVICE_USER}"
 fi
-if ! chown -R "${SERVICE_USER}:${SERVICE_USER}" "${PROJECT_DIR}" 2>/dev/null; then
-  chown -R "${SERVICE_USER}" "${PROJECT_DIR}" 2>/dev/null \
-    || error "无法将 ${PROJECT_DIR} 属主改为 ${SERVICE_USER}"
-fi
+chown "${SERVICE_USER}:${SERVICE_USER}" "${PROJECT_DIR}" \
+  || error "无法将 ${PROJECT_DIR} 属主改为 ${SERVICE_USER}"
+find "${PROJECT_DIR}" -mindepth 1 -maxdepth 1 ! -name '.eio-install-backup-*' \
+  -exec chown -R "${SERVICE_USER}:${SERVICE_USER}" {} + \
+  || error "无法变更安装文件属主，将回滚"
 # 运行期数据目录只给服务用户可写，其他本地用户不可读（库内含口令哈希与观看历史）。
 chmod 700 "${PROJECT_DIR}/data" 2>/dev/null || true
 chmod 700 "${BACKUP_DIR}" 2>/dev/null || true
@@ -1007,8 +1082,8 @@ echo -e "${BOLD}${GREEN}╚═════════════════�
 echo ""
 
 PORT=${DEFAULT_PORT}
-if [[ -f "${PROJECT_DIR}/config/config.yaml" ]]; then
-  CONFIGURED_PORT=$(grep "^  port:" "${PROJECT_DIR}/config/config.yaml" 2>/dev/null | head -1 | sed 's/.*port:[[:space:]]*//' | tr -d "'\"")
+if [[ -f "${_CONFIG_PATH:-${PROJECT_DIR}/config/config.yaml}" ]]; then
+  CONFIGURED_PORT=$(grep "^  port:" "${_CONFIG_PATH:-${PROJECT_DIR}/config/config.yaml}" 2>/dev/null | head -1 | sed 's/.*port:[[:space:]]*//' | tr -d "'\"" || true)
   if [[ -n "$CONFIGURED_PORT" ]]; then
     PORT=$CONFIGURED_PORT
   fi
