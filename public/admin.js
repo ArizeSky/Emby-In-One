@@ -301,11 +301,22 @@ createApp({
         this.settingsError = e.message || '加载设置失败';
       }
     },
-    // 清空超时输入框时 v-model.number 得到 ''（或 NaN）。原样发送会被服务端的
-    // parseTimeoutInteger 判为“非整数”并整次 400，连同一批其它修改一起丢失；
-    // 这里剔除这些字段，服务端对该键保持现有配置。
+    // 全局设置保存只提交写入字段：GET /admin/api/settings 还返回 port 等只读
+    // 运行状态，整份回传会被严格 JSON 写入接口当作未知字段拒绝（COMPLETION-REVIEW
+    // §3）。口令字段仅在确实要修改时提交。
     settingsPayload() {
-      const payload = { ...this.settings, timeouts: { ...this.settings.timeouts } };
+      const payload = {
+        serverName: this.settings.serverName,
+        playbackMode: this.settings.playbackMode,
+        dualCache: this.settings.dualCache === true,
+        adminUsername: this.settings.adminUsername,
+        timeouts: { ...this.settings.timeouts },
+      };
+      if (this.settings.adminPassword) payload.adminPassword = this.settings.adminPassword;
+      if (this.settings.currentPassword) payload.currentPassword = this.settings.currentPassword;
+      // 清空超时输入框时 v-model.number 得到 ''（或 NaN）。原样发送会被服务端的
+      // parseTimeoutInteger 判为“非整数”并整次 400，连同一批其它修改一起丢失；
+      // 这里剔除这些字段，服务端对该键保持现有配置。
       for (const key of Object.keys(payload.timeouts)) {
         const value = payload.timeouts[key];
         if (value === '' || value === null || value === undefined || (typeof value === 'number' && !Number.isFinite(value))) delete payload.timeouts[key];
@@ -375,31 +386,99 @@ createApp({
     },
     async clearLogs() { if(!confirm('确认清空所有日志？')) return; try { await this.api('/admin/api/logs', { method:'DELETE' }); this.logs = []; } catch(e) { alert('清空失败：' + (e.message || '未知错误')); } },
     getProxyName(id) { const p = this.proxyList.find(x => x.id === id); return p ? p.name : '不使用'; },
-    openAddServer() { this.editID = null; this.editIndex = null; this.serverForm = { name:'', url:'', streamingUrlsText:'', authType:'password', spoofClient:'passthrough', uaProfileId:'', expectedIdentityBinding:null, followRedirects:true, proxyId:null, priorityMetadata:false, directRedirect:false, pagedScan:false, maxConcurrent:0, clearPassword:false, customUserAgent:'', customClient:'', customClientVersion:'', customDeviceName:'', customDeviceId:'' }; this.showModal = true; this.refreshServerUAOptions(); },
-    editServer(s) { this.editID = s.id || s.index; this.editIndex = s.index; this.serverForm = { ...s, password:'', apiKey:'', clearPassword:false, maxConcurrent: s.maxConcurrent || 0, uaProfileId: s.uaProfileId || '', expectedIdentityBinding: { spoofClient: s.spoofClient, uaProfileId: s.uaProfileId || '' }, streamingUrlsText: (s.streamingUrls && s.streamingUrls.length ? s.streamingUrls : (s.streamingUrl ? [s.streamingUrl] : [])).join('\n'), customUserAgent: s.customUserAgent || '', customClient: s.customClient || '', customClientVersion: s.customClientVersion || '', customDeviceName: s.customDeviceName || '', customDeviceId: s.customDeviceId || '' }; this.showModal = true; this.refreshServerUAOptions(); },
+    openAddServer() { this.editID = null; this.editIndex = null; this.serverForm = { name:'', url:'', username:'', password:'', apiKey:'', streamingUrlsText:'', authType:'password', spoofClient:'passthrough', uaProfileId:'', expectedIdentityBinding:null, followRedirects:true, proxyId:null, priorityMetadata:false, directRedirect:false, pagedScan:false, maxConcurrent:0, clearPassword:false, customUserAgent:'', customClient:'', customClientVersion:'', customDeviceName:'', customDeviceId:'' }; this.showModal = true; this.refreshServerUAOptions(); },
+    // 列表行同时携带只读运行状态（loginRetryFailure、activity、常驻 UA 元数据
+    // 等），保存时不能把整行展开回传。编辑表单只取写入字段，expectedIdentityBinding
+    // 固定为“打开表单时看到的绑定”，用于服务端识别过期保存（COMPLETION-REVIEW §3）。
+    editServer(s) {
+      this.editID = s.id || s.index;
+      this.editIndex = s.index;
+      const streaming = (s.streamingUrls && s.streamingUrls.length ? s.streamingUrls : (s.streamingUrl ? [s.streamingUrl] : []));
+      const spoofClient = s.spoofClient || 'passthrough';
+      const uaProfileId = s.uaProfileId || '';
+      this.serverForm = {
+        name: s.name || '', url: s.url || '',
+        username: s.username || '', password: '', apiKey: '',
+        authType: s.authType || 'password',
+        playbackMode: s.playbackMode || 'proxy',
+        spoofClient,
+        uaProfileId,
+        expectedIdentityBinding: { spoofClient, uaProfileId },
+        followRedirects: s.followRedirects !== false,
+        proxyId: s.proxyId || null,
+        priorityMetadata: !!s.priorityMetadata,
+        directRedirect: !!s.directRedirect,
+        pagedScan: !!s.pagedScan,
+        maxConcurrent: s.maxConcurrent || 0,
+        clearPassword: false,
+        customUserAgent: s.customUserAgent || '',
+        customClient: s.customClient || '',
+        customClientVersion: s.customClientVersion || '',
+        customDeviceName: s.customDeviceName || '',
+        customDeviceId: s.customDeviceId || '',
+        streamingUrlsText: streaming.join('\n'),
+      };
+      this.showModal = true;
+      this.refreshServerUAOptions();
+    },
+    // 提交体按写入 DTO 显式构造，不能包含列表 DTO 的只读字段。
+    serverWritePayload(form, isEdit) {
+      const maxConcurrent = parseInt(form.maxConcurrent, 10);
+      const payload = {
+        name: form.name || '',
+        url: form.url || '',
+        username: form.username || '',
+        password: form.password || '',
+        apiKey: form.apiKey || '',
+        authType: form.authType || 'password',
+        playbackMode: form.playbackMode || 'proxy',
+        spoofClient: form.spoofClient || 'passthrough',
+        followRedirects: form.followRedirects !== false,
+        // 空串表示“不使用代理”，编辑时才能把已绑定的代理清掉（null 会被服务端
+        // 视为“未提供”而保持原值）。
+        proxyId: form.proxyId || '',
+        priorityMetadata: form.priorityMetadata === true,
+        directRedirect: form.directRedirect === true,
+        pagedScan: form.pagedScan === true,
+        customUserAgent: form.customUserAgent || '',
+        customClient: form.customClient || '',
+        customClientVersion: form.customClientVersion || '',
+        customDeviceName: form.customDeviceName || '',
+        customDeviceId: form.customDeviceId || '',
+        maxConcurrent: Number.isFinite(maxConcurrent) ? Math.max(0, maxConcurrent) : 0,
+        uaProfileId: form.uaProfileId || '',
+        streamingUrls: (form.streamingUrlsText || '').split(/[\n,]/).map(x => x.trim()).filter(x => x !== ''),
+      };
+      if (isEdit) {
+        // 只有操作者显式勾选“清除已保存的密码”时才带这个标记；普通保存不能把
+        // 已存凭据清掉。
+        if (form.clearPassword === true) payload.clearPassword = true;
+        payload.expectedIdentityBinding = {
+          spoofClient: (form.expectedIdentityBinding && form.expectedIdentityBinding.spoofClient) || 'passthrough',
+          uaProfileId: (form.expectedIdentityBinding && form.expectedIdentityBinding.uaProfileId) || '',
+        };
+      }
+      return payload;
+    },
     async saveServer() {
       // Double-click protection: a second submit while the first is in flight
       // would create a duplicate entry (review A-5); the server-side duplicate
       // checks are the second line of defence.
       if (this._savingServer) return;
-      this._savingServer = true;
+      const form = this.serverForm || {};
       const target = this.editID !== null && this.editID !== undefined ? this.editID : this.editIndex;
-      const m = target === null || target === undefined ? 'POST' : 'PUT';
-      const payload = { ...this.serverForm, streamingUrls: (this.serverForm.streamingUrlsText || '').split(/[\n,]/).map(x => x.trim()).filter(x => x !== '') };
-      delete payload.streamingUrlsText;
-      delete payload.aggregationEnabled;
-      // Only an edit can clear a stored secret; otherwise the flag would remove
-      // the credential on every ordinary save.
-      if (target === null || target === undefined) delete payload.clearPassword;
-      else payload.clearPassword = this.serverForm.clearPassword === true;
-      payload.uaProfileId = this.serverForm.uaProfileId || '';
+      const isEdit = target !== null && target !== undefined;
+      const payload = this.serverWritePayload(form, isEdit);
+      // 本地校验必须发生在设置 _savingServer 之前：这里的提前 return 不能让标志
+      // 永久留在 true，否则用户选好常驻 UA 后无法重试保存（COMPLETION-REVIEW §3）。
       if (payload.spoofClient === 'resident') {
         const resident = (this.uaResident || []).find(r => r.id === payload.uaProfileId);
         if (!resident) { alert('请选择一个常驻 UA'); return; }
         payload.uaExpectedProfileRevision = resident.revision;
       }
+      this._savingServer = true;
       try {
-        const res = await this.api('/admin/api/upstream' + (target===null||target===undefined?'':'/'+target), { method:m, body:JSON.stringify(payload) });
+        const res = await this.api('/admin/api/upstream' + (isEdit ? '/' + target : ''), { method: isEdit ? 'PUT' : 'POST', body: JSON.stringify(payload) });
         if (res.warning) { alert('提示：' + res.warning); }
         this.showModal = false;
         await this.refreshServers();

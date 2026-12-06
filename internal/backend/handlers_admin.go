@@ -42,14 +42,10 @@ type adminUpstreamInput struct {
 	// operator explicitly asks to forget a saved secret (review AT-11).
 	ClearPassword *bool `json:"clearPassword"`
 
-	// Read-only fields an older panel echoes back with the full edit form. They are
-	// accepted so the strict unknown-field contract does not break the supported
-	// panel interaction, but they are never applied here: aggregation has its own
-	// endpoint and identity/online state are derived (review AT-10).
-	AggregationEnabled *bool   `json:"aggregationEnabled"`
-	ID                 *string `json:"id"`
-	Index              *int    `json:"index"`
-	Online             *bool   `json:"online"`
+	// Read-only list-row state the panel echoes back with the full edit form. It
+	// is accepted so the strict unknown-field contract does not break the
+	// supported panel interaction, but never applied (review AT-10).
+	adminUpstreamPanelEcho
 }
 
 // adminIdentityBinding is the binding a panel saw when it opened an edit form. A
@@ -67,6 +63,11 @@ type adminSettingsInput struct {
 	AdminPassword   *string                    `json:"adminPassword"`
 	CurrentPassword *string                    `json:"currentPassword"`
 	Timeouts        map[string]json.RawMessage `json:"timeouts"`
+	// Port is the read-only listening port the settings view reports. The port is
+	// bound at startup and cannot be changed from this page, so a cached panel that
+	// echoes the whole GET response back is accepted and the value is ignored
+	// (COMPLETION-REVIEW §3).
+	Port *int `json:"port"`
 }
 
 type adminProxyInput struct {
@@ -225,8 +226,8 @@ func (a *App) handleAdminUpstreamCreate(w http.ResponseWriter, r *http.Request) 
 	}
 	// A double-clicked save used to create two entries for one server: each one
 	// logs in, runs health checks and consumes a concurrency unit (review AT-1/A-5).
-	if duplicateUpstreamURL(cfg.Upstream, -1, draft.URL) {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "该服务器地址已存在", "conflict": true})
+	if duplicateUpstream(cfg.Upstream, -1, draft) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "该服务器地址与凭据已存在", "conflict": true})
 		return
 	}
 	if err := validateUpstreamDraft(r.Context(), draft); err != nil {
@@ -337,8 +338,8 @@ func (a *App) handleAdminUpstreamUpdate(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	if duplicateUpstreamURL(cfg.Upstream, index, draft.URL) {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "该服务器地址已存在", "conflict": true})
+	if duplicateUpstream(cfg.Upstream, index, draft) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "该服务器地址与凭据已存在", "conflict": true})
 		return
 	}
 	if err := validateUpstreamDraft(r.Context(), draft); err != nil {
@@ -936,19 +937,35 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
 	}
+	// The stored record supplies the current name, which decides whether the echoed
+	// username is a real rename (see below).
+	existing := a.UserStore.Get(id)
+	if existing == nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "用户不存在"})
+		return
+	}
 	// Validate every field before the first write: a rejected value must not leave
 	// a half-applied edit behind (review AT-2).
+	//
+	// The panel always echoes the user's current name with the edit form. Only a
+	// real rename is judged by the contract for new accounts: an unchanged legacy
+	// name must not block a password/disable/grant edit, and it is not written back
+	// either (COMPLETION-REVIEW §3).
 	if input.Username != nil {
-		if err := validateAccountUsername(*input.Username); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-			return
-		}
 		trimmed := strings.TrimSpace(*input.Username)
-		input.Username = &trimmed
-		cfg := a.ConfigStore.Snapshot()
-		if strings.EqualFold(trimmed, cfg.Admin.Username) {
-			writeJSON(w, http.StatusConflict, map[string]any{"error": "用户名与管理员冲突"})
-			return
+		if trimmed == strings.TrimSpace(existing.Username) {
+			input.Username = nil
+		} else {
+			if err := validateAccountUsername(trimmed); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			input.Username = &trimmed
+			cfg := a.ConfigStore.Snapshot()
+			if strings.EqualFold(trimmed, cfg.Admin.Username) {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "用户名与管理员冲突"})
+				return
+			}
 		}
 	}
 	if input.Password != nil && *input.Password != "" {
@@ -1016,6 +1033,24 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	// Disabling cuts the user's access; so does changing their password. A token
+	// never expires on its own, so a leaked token would otherwise keep working even
+	// after the credential it came from is gone. Run the revocation right after the
+	// committed transaction and before publishing any further snapshot: the
+	// credential change is already durable (and the credential version invalidates
+	// old tokens independently), so a later snapshot-publish error must not skip
+	// cleaning the token file (review 6 remainder).
+	if (input.Enabled != nil && !*input.Enabled) || (input.Password != nil && *input.Password != "") {
+		if err := a.Auth.RevokeTokensByUserID(id); err != nil {
+			if a.Logger != nil {
+				a.Logger.Errorf("user %s updated but token revocation was not persisted: %v", id, err)
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error": "用户设置已保存，但现有会话的撤销未能持久化；请重试或重启服务",
+			})
+			return
+		}
+	}
 	hiddenChanged := hiddenPatch != nil
 	if a.HiddenLibraries != nil {
 		// Prune only under an explicit non-empty server list: an empty
@@ -1048,21 +1083,6 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 				})
 				return
 			}
-		}
-	}
-	// Disabling cuts the user's access; so does changing their password. A token
-	// never expires on its own, so a leaked token would otherwise keep working even
-	// after the credential it came from is gone. The administrator's own password
-	// change already revokes every token (see handleAdminSettingsUpdate).
-	if (input.Enabled != nil && !*input.Enabled) || (input.Password != nil && *input.Password != "") {
-		if err := a.Auth.RevokeTokensByUserID(id); err != nil {
-			if a.Logger != nil {
-				a.Logger.Errorf("user %s updated but token revocation was not persisted: %v", id, err)
-			}
-			writeJSON(w, http.StatusInternalServerError, map[string]any{
-				"error": "用户设置已保存，但现有会话的撤销未能持久化；请重试或重启服务",
-			})
-			return
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
@@ -1166,10 +1186,15 @@ func (a *App) withAdminMutation(handler http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// duplicateUpstreamURL reports whether the normalised URL already belongs to
-// another configured upstream (excluding skipIndex on edit).
-func duplicateUpstreamURL(upstreams []UpstreamConfig, skipIndex int, candidate string) bool {
-	key := normaliseUpstreamURLForCompare(candidate)
+// duplicateUpstream reports whether an equivalent upstream is already configured
+// (excluding skipIndex on edit). "Equivalent" means the same normalised URL AND
+// the same credential identity: one Emby server may legitimately be configured
+// several times for different managed accounts, so the URL alone is not a
+// duplicate (COMPLETION-REVIEW §3). A double-clicked save still collapses because
+// it repeats URL and identity exactly, and the same account is refused regardless
+// of the typed password: a changed password is not a second instance.
+func duplicateUpstream(upstreams []UpstreamConfig, skipIndex int, candidate UpstreamConfig) bool {
+	key := upstreamInstanceKey(candidate)
 	if key == "" {
 		return false
 	}
@@ -1177,11 +1202,32 @@ func duplicateUpstreamURL(upstreams []UpstreamConfig, skipIndex int, candidate s
 		if index == skipIndex {
 			continue
 		}
-		if normaliseUpstreamURLForCompare(upstream.URL) == key {
+		if upstreamInstanceKey(upstream) == key {
 			return true
 		}
 	}
 	return false
+}
+
+// upstreamInstanceKey identifies one configured login on one server: the
+// normalised URL plus the credential that names the account. The password is
+// deliberately not part of the key, so a second entry for the same account stays
+// refused even when the operator typed a different password. An upstream with no
+// credential identity returns "" and is left to validateUpstreamDraft, which
+// reports the real problem instead of a duplicate.
+func upstreamInstanceKey(upstream UpstreamConfig) string {
+	urlKey := normaliseUpstreamURLForCompare(upstream.URL)
+	if urlKey == "" {
+		return ""
+	}
+	if apiKey := strings.TrimSpace(upstream.APIKey); apiKey != "" {
+		return urlKey + "\x00apiKey\x00" + apiKey
+	}
+	username := strings.ToLower(strings.TrimSpace(upstream.Username))
+	if username == "" {
+		return ""
+	}
+	return urlKey + "\x00password\x00" + username
 }
 
 // duplicateProxyURL reports whether the normalised proxy URL is already configured.
