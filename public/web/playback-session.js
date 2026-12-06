@@ -34,6 +34,26 @@
       DETAIL_FIELDS, STARTUP_SEEK_TIMEOUT_MS,
     } = deps;
 
+    // Browsers may refuse site storage (privacy mode, blocked cookies). A raw
+    // localStorage access throws, which used to turn the whole player entry into
+    // a SecurityError before the existing error card could run. This session only
+    // reads the login token and user id (app.js remains the only writer), so an
+    // unavailable storage degrades to "no credential" exactly like app.js's
+    // guarded fallback instead of crashing the page. Callers may inject their own
+    // accessor (e.g. the page's memory-backed one).
+    const storageGet = typeof deps.storageGet === 'function'
+      ? deps.storageGet
+      : function (key) {
+        try {
+          const storage = typeof window !== 'undefined' && window.localStorage
+            ? window.localStorage
+            : (typeof localStorage !== 'undefined' ? localStorage : null);
+          return storage ? storage.getItem(key) : null;
+        } catch (error) {
+          return null;
+        }
+      };
+
     // Watch party seam module (I1 waitable route startup + I2 local-control
     // lock). It lives in public/web/playback-room-seam.js (loaded before this
     // script) so this file stays inside the repository size limit; it owns only
@@ -45,6 +65,17 @@
       throw new Error('播放房间接缝模块不可用，已拒绝启动播放器');
     }
     const roomSeam = roomSeamFactory.create({ ref, computed, toasts });
+
+    // Seek queue module (serialized engine seeks + seek watchdog + scrub
+    // debounce). It lives in public/web/playback-seek-queue.js (loaded before
+    // this script) so this file stays inside the repository size limit; it owns
+    // only seek serialization/settlement and never touches page state.
+    const seekQueueFactory = (typeof window !== 'undefined' && window.EIOPlaybackSeek)
+      || (typeof globalThis !== 'undefined' && globalThis.EIOPlaybackSeek)
+      || null;
+    if (!seekQueueFactory || typeof seekQueueFactory.create !== 'function') {
+      throw new Error('播放跳转队列模块不可用，已拒绝启动播放器');
+    }
 
     /* ---- player ---- */
     const playerContainer = ref(null);
@@ -108,6 +139,19 @@
 
     let player = null;
     let playSessionId = null;
+    // The serialized engine seek queue. It reads the live generation through
+    // these closures, so a superseded or torn-down generation can never be
+    // reached by a late seek callback (see playback-seek-queue.js).
+    const seekQueue = seekQueueFactory.create({
+      getPlayer: () => player,
+      isBlocked: () => roomSeam.roomTransportBlocked(),
+      onApplied: (instance) => {
+        if (!playbackStarted) return;
+        reportPlaybackEvent(instance, 'Progress', { EventName: 'TimeUpdate' })
+          .catch(error => reportEventFailure(instance, error));
+      },
+      onError: (error) => { toasts.push({ message: '跳转失败：' + safeError(error), kind: 'error' }); },
+    });
     // Consumed synchronously by startPlayerFromRoute so a failed or
     // superseded request never leaks its source/options into a later play.
     const pendingSelection = createPendingSelection();
@@ -143,10 +187,6 @@
     }
     let playbackRequest = null;
     let playerReturnRoute = '#/home';
-    let seekCommitTimer = null;
-    let seekTarget = null;
-    let seekInFlight = null;      // pending engine-seek target: stale time events must not move the thumb
-    let seekInFlightTimer = null;
     let subtitleAttempt = null;
     let subtitleSwitchSerial = 0;
     let startupSubtitleError = null;
@@ -351,7 +391,7 @@
     }
 
     async function resolveSeriesEpisode(seriesId) {
-      const uid = localStorage.getItem('eio_user_id');
+      const uid = storageGet('eio_user_id');
       try {
         const next = await api(`/Shows/NextUp?SeriesId=${seriesId}&UserId=${uid}&Limit=1`);
         if (next.Items?.length) return { episode: next.Items[0], partial: false };
@@ -404,7 +444,7 @@
 
     // startPlayerFromRoute is the single entry point that begins playback.
     async function startPlayerFromRoute(id, force) {
-      if (!id || !localStorage.getItem('eio_token')) {
+      if (!id || !storageGet('eio_token')) {
         // The player page is already the current page (the router set
         // navPage='player'), so an early return would leave an empty stage
         // with no loading and no error overlay: #/play (empty id) and a
@@ -450,7 +490,7 @@
       let item = playingItem.value && playingItem.value.Id === id ? playingItem.value : null;
       try {
         if (!item?.MediaSources?.length) {
-          item = await api(`/Users/${localStorage.getItem('eio_user_id')}/Items/${id}?Fields=${DETAIL_FIELDS}`, { signal });
+          item = await api(`/Users/${storageGet('eio_user_id')}/Items/${id}?Fields=${DETAIL_FIELDS}`, { signal });
           if (generation !== playbackGeneration) return;
           playingItem.value = item;
         }
@@ -495,7 +535,7 @@
     // block or fail the video.
     const episodeQueueLoader = createEpisodeQueue({
       load: (item, signal) => allItems(api, `/Shows/${item.SeriesId}/Episodes`, {
-        UserId: localStorage.getItem('eio_user_id'), Fields: 'SeriesId,RunTimeTicks,UserData' }, { signal }),
+        UserId: storageGet('eio_user_id'), Fields: 'SeriesId,RunTimeTicks,UserData' }, { signal }),
       succeed: (episodes, meta) => {
         episodeQueue.value = episodes.slice().sort(episodeOrder);
         episodeQueuePartial.value = !meta.complete;
@@ -537,7 +577,7 @@
       return api(protocol().negotiationPath(item.Id), {
         method: 'POST', signal,
         body: JSON.stringify({
-          UserId: localStorage.getItem('eio_user_id'),
+          UserId: storageGet('eio_user_id'),
           MediaSourceId: mediaSourceId || item.MediaSources?.[0]?.Id,
           DeviceProfile: EIOData.deviceProfile(), AutoOpenLiveStream: true,
           MaxStreamingBitrate: 120000000,
@@ -587,7 +627,8 @@
         wasmPlaying.value = state.playing;
         // While an engine seek is pending, stale time events would snap the
         // progress thumb back to the pre-seek position; hold the target instead.
-        if (seekInFlight == null || Math.abs(state.time - seekInFlight) < 1) wasmTime.value = state.time;
+        const pendingSeek = seekQueue.pendingTarget();
+        if (pendingSeek == null || Math.abs(state.time - pendingSeek) < 1) wasmTime.value = state.time;
         wasmDuration.value = state.duration;
         if (state.message) playerMessage.value = state.message;
         // Package B resolves the default subtitle without blocking load and
@@ -804,16 +845,11 @@
       episodeQueueLoader.invalidate();
       episodeQueueLoading.value = false;
       playbackRequest?.abort(); playbackRequest = null;
-      if (seekCommitTimer != null) { clearTimeout(seekCommitTimer); seekCommitTimer = null; }
-      if (seekInFlightTimer != null) { clearTimeout(seekInFlightTimer); seekInFlightTimer = null; }
-      seekTarget = null; seekInFlight = null; seekPreview.value = null;
-      // A queued seek belongs to this generation. Its external caller (watch party
-      // scheduled transition/drift correction) awaits a Promise that would
-      // otherwise never settle once the queue is dropped.
-      if (engineSeekQueued && typeof engineSeekQueued.settle === 'function') {
-        engineSeekQueued.settle({ ok: false, error: new Error('stale-generation') });
-      }
-      engineSeekSerial++; engineSeekBusy = false; engineSeekQueued = null;
+      // A seek belongs to this generation: drop its debounce timer, watchdog
+      // and queue, and settle every external waiter (watch party scheduled
+      // transition/drift correction) instead of leaving its Promise pending.
+      seekQueue.cancel('stale-generation');
+      seekPreview.value = null;
       playerMessage.value = '';
       playerAlive.value = false;
       playerUI.closeMenu();
@@ -1045,90 +1081,19 @@
       commitSeek(seconds);
     }
 
+    // commitSeek is the debounced scrub commit; the queue owns the timer so a
+    // teardown clears it together with the rest of this generation's seeks
+    // (playback-seek-queue.js).
     function commitSeek(seconds) {
-      if (roomSeam.roomTransportBlocked()) return;
-      seekTarget = seconds;
-      if (seekCommitTimer != null) return;
-      seekCommitTimer = setTimeout(() => {
-        seekCommitTimer = null;
-        const target = seekTarget; seekTarget = null;
-        if (player && !roomSeam.roomTransportBlocked()) runEngineSeek(target);
-      }, 0);
+      seekQueue.commit(seconds);
     }
-
-    // Seeks are serialized against the engine: while core.seek() runs, the
-    // engine rejects further seeks ("player is seeking now"), so a newer
-    // target is queued and applied when the in-flight seek settles. This
-    // keeps a quick second drag from being silently dropped.
-    let engineSeekBusy = false;
-    let engineSeekQueued = null;
-    let engineSeekSerial = 0;
 
     // runEngineSeek is the one real serialized engine seek. The optional settle
     // callback is the watch party seam: only the actual engine completion (or
     // failure) may confirm an external Seek command. Queuing a newer target is
     // never reported as completion of the old one.
-    async function runEngineSeek(target, settle) {
-      let settleFn = typeof settle === 'function' ? settle : null;
-      const finish = (result) => {
-        if (!settleFn) return;
-        const fn = settleFn;
-        settleFn = null;
-        try { fn(result); } catch (e) { /* caller errors must not break teardown */ }
-      };
-      if (!player) { finish({ ok: false, error: new Error('no-active-playback') }); return; }
-      if (engineSeekBusy) {
-        if (engineSeekQueued && typeof engineSeekQueued.settle === 'function' && engineSeekQueued.target !== target) {
-          engineSeekQueued.settle({ ok: false, error: new Error('superseded') });
-        }
-        engineSeekQueued = { target, settle: settleFn };
-        seekInFlight = target;
-        return;
-      }
-      const instance = player;
-      const serial = ++engineSeekSerial;
-      const current = () => player === instance && engineSeekSerial === serial;
-      engineSeekBusy = true;
-      seekInFlight = target;
-      if (seekInFlightTimer != null) clearTimeout(seekInFlightTimer);
-      const seekWatchdogMs = Number(window.EIO_SEEK_WATCHDOG_MS) || 8000;
-      seekInFlightTimer = setTimeout(() => {
-        if (!current()) return;
-        // The engine seek never settled. Release the queue so later seeks
-        // are attempted instead of being queued forever; if the engine is
-        // still stuck it will reject the next seek with its own error,
-        // which the catch above surfaces. Stay silent — the seek may land.
-        seekInFlight = null;
-        seekInFlightTimer = null;
-        engineSeekBusy = false;
-        engineSeekQueued = null;
-        finish({ ok: false, error: new Error('seek-timeout') });
-      }, seekWatchdogMs);
-      try {
-        await instance.seek(target);
-        if (current() && playbackStarted) reportPlaybackEvent(instance, 'Progress', { EventName: 'TimeUpdate' })
-          .catch(error => reportEventFailure(instance, error));
-        if (current()) finish({ ok: true, positionTicks: Number(instance.positionTicks) || 0 });
-        else finish({ ok: false, error: new Error('stale-generation') });
-      } catch (e) {
-        if (current() && e?.name !== 'AbortError') toasts.push({ message: '跳转失败：' + safeError(e), kind: 'error' });
-        finish({ ok: false, error: e });
-      } finally {
-        if (!current()) return;
-        const queued = engineSeekQueued; engineSeekQueued = null;
-        engineSeekBusy = false;
-        if (queued == null) {
-          if (seekInFlightTimer != null) { clearTimeout(seekInFlightTimer); seekInFlightTimer = null; }
-          seekInFlight = null;
-        } else {
-          if (queued.target !== target) runEngineSeek(queued.target, queued.settle);
-          else {
-            if (seekInFlightTimer != null) clearTimeout(seekInFlightTimer);
-            seekInFlightTimer = null; seekInFlight = null;
-            if (typeof queued.settle === 'function') queued.settle({ ok: true, positionTicks: Number(instance.positionTicks) || 0 });
-          }
-        }
-      }
+    function runEngineSeek(target, settle) {
+      seekQueue.request(target, settle);
     }
 
     /* ---- watch party startup result (I1) ---- */
