@@ -135,11 +135,20 @@
       }
       throw error;
     }
-    if (res.status === 204) return null;
+    // Partial-result markers travel both ways: object responses carry the body
+    // field, array responses (Items/Latest) can only carry the header. Read the
+    // header before consuming the body so a truncated latest rail is not shown
+    // as a complete list (review 06/F-01).
+    const headerIncomplete = res.headers.get('X-EIO-Results-Incomplete') === 'true';
+    if (res.status === 204) {
+      if (headerIncomplete && typeof notifyPartialResults === 'function') notifyPartialResults();
+      return null;
+    }
     const data = await res.json();
+    const bodyIncomplete = !!(data && typeof data === 'object' && data.EioIncompleteResults);
     // A partial merged candidate set is still usable; surface it lightly rather
     // than rendering the failure as an empty library (plan §8.9).
-    if (data && data.EioIncompleteResults && typeof notifyPartialResults === 'function') {
+    if ((bodyIncomplete || headerIncomplete) && typeof notifyPartialResults === 'function') {
       notifyPartialResults();
     }
     return data;
