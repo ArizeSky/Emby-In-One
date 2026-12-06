@@ -433,6 +433,7 @@ The strict path now propagates MSE startup/replay failures to the playback call;
 **Notes**:
 
 - Setting it in the config file is enough (`dataDir: "/opt/emby-in-one/data"`); the admin panel does not expose it, and a **service restart** is required;
+- **Legacy identity migration**: see the Chinese README "旧库身份迁移" note; startup refuses an unprovable legacy migration and writes `<dataDir>/mappings.db.legacy-server-id-mapping.json` for explicit confirmation.
 - Prefer an **absolute path** in production — a relative path follows the startup working directory and can look like data loss when it is really just a different directory being read and written;
 - The directory must be readable and writable by the process user.
 
