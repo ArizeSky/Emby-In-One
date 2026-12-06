@@ -87,11 +87,20 @@ func (a *App) loggingMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if isAdminAPIPath(r.URL.Path) {
+		// The /emby compatibility prefix is stripped by prefixCompatMiddleware,
+		// which runs after this logger; normalize it here so /emby/admin/api/* gets
+		// the same audit line as /admin/api/* instead of bypassing it (review AT-3).
+		auditPath := r.URL.Path
+		if auditPath == "/emby" {
+			auditPath = "/"
+		} else if strings.HasPrefix(auditPath, "/emby/") {
+			auditPath = strings.TrimPrefix(auditPath, "/emby")
+		}
+		if isAdminAPIPath(auditPath) {
 			a.serveAdminAPIWithAudit(next, w, r)
 			return
 		}
-		if isAdminPath(r.URL.Path) {
+		if isAdminPath(auditPath) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -120,16 +129,20 @@ func (a *App) loggingMiddleware(next http.Handler) http.Handler {
 func (a *App) serveAdminAPIWithAudit(next http.Handler, w http.ResponseWriter, r *http.Request) {
 	sc := &statusCapture{ResponseWriter: w, status: http.StatusOK}
 	start := time.Now()
-	next.ServeHTTP(sc, r)
-	if r.Method == http.MethodGet && sc.status < http.StatusBadRequest {
-		return
-	}
+	// Resolve the acting account before the handler: logout, password change and
+	// user deletion revoke the presented token while the request runs, and reading
+	// it afterwards used to record an anonymous "unknown token" for exactly the
+	// security-relevant operations (review AT-6).
 	actor := "unknown token"
 	if info := a.Auth.ValidateToken(extractToken(r)); info != nil {
 		actor = info.Username
 		if info.Role != "admin" {
 			actor += " (role:" + info.Role + ")"
 		}
+	}
+	next.ServeHTTP(sc, r)
+	if r.Method == http.MethodGet && sc.status < http.StatusBadRequest {
+		return
 	}
 	trace := "none"
 	if requestTrace, _ := r.Context().Value(outboundTraceKey{}).(*outboundTrace); requestTrace != nil {
