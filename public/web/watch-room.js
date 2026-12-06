@@ -101,13 +101,12 @@
       var STREAM_IDLE_TIMEOUT_MS = 35000;
       var STREAM_IDLE_POLL_MS = 5000;
       var COMMAND_TIMEOUT_MS = 15000;
-      var streamLastChunkAt = 0;
       // { generation, handle }: one live watchdog per connection generation. A
       // late callback of a replaced connection must never cancel the new one.
       var idleWatchdog = null;
       var listeners = new Set();
       var sessionGeneration = 0;
-      var streamAbort = null;
+      var streamConnection = null;
       var streamAttempts = 0;
       var reconnectTimer = null;
       var transitionTimer = null;
@@ -821,34 +820,28 @@
       /* ---------------- SSE ---------------- */
 
       function armIdleWatchdog(connection) {
-        // A new connection replaces the previous generation's watchdog instead
-        // of sharing the single idleWatchdog slot.
         disarmIdleWatchdog();
         (function poll() {
           var handle = timers.setTimeout(function () {
             if (idleWatchdog == null || idleWatchdog.handle !== handle) return;
             idleWatchdog = null;
-            if (connection.generation !== sessionGeneration || state.streamState !== 'open') return;
-            if (now() - streamLastChunkAt > STREAM_IDLE_TIMEOUT_MS) {
-              // Half-open stream: abort so the catch above schedules a reconnect
-              // instead of leaving the room subscribed to nothing. The timeout is
-              // recorded before the abort so the catch can tell this connection
-              // failure apart from a deliberate stop.
-              connection.idleTimedOut = true;
+            if (streamConnection !== connection) return;
+            if (now() - connection.lastChunkAt > STREAM_IDLE_TIMEOUT_MS) {
+              // Retire first so a late response cannot affect the replacement.
+              streamConnection = null;
               try { connection.controller.abort(); } catch (error) {}
+              scheduleReconnect(connection.generation);
               return;
             }
             poll();
           }, STREAM_IDLE_POLL_MS);
-          idleWatchdog = { generation: connection.generation, handle: handle };
+          idleWatchdog = { connection: connection, handle: handle };
         })();
       }
 
-      function disarmIdleWatchdog(generation) {
+      function disarmIdleWatchdog(connection) {
         if (idleWatchdog == null) return;
-        // A callback of a superseded generation may finish after the current
-        // generation armed its watchdog: only its own timer may be cancelled.
-        if (generation !== undefined && idleWatchdog.generation !== generation) return;
+        if (connection && idleWatchdog.connection !== connection) return;
         timers.clearTimeout(idleWatchdog.handle);
         idleWatchdog = null;
       }
@@ -858,48 +851,37 @@
         stopStream();
         var generation = sessionGeneration;
         var controller = new AbortController();
-        // Per-connection facts: a deliberate abort (stopStream/teardown) must be
-        // distinguishable from the idle watchdog's connection failure.
-        var connection = { generation: generation, controller: controller, idleTimedOut: false };
-        streamAbort = controller;
+        var connection = { generation: generation, controller: controller, lastChunkAt: now() };
+        streamConnection = connection;
         var headers = { Accept: 'text/event-stream' };
         var token = getToken();
         if (token) headers['X-Emby-Token'] = token;
         if (state.eventSeq > 0) headers['Last-Event-ID'] = String(state.eventSeq);
         state.streamState = 'connecting';
+        armIdleWatchdog(connection);
         emit();
         var url = API_PREFIX + '/Rooms/' + encodeURIComponent(state.roomId) + '/Events'
           + (state.eventSeq > 0 ? '?lastEventId=' + encodeURIComponent(String(state.eventSeq)) : '');
         fetchImpl(url, { headers: headers, signal: controller.signal, cache: 'no-store' }).then(function (response) {
-          if (generation !== sessionGeneration) return null;
+          if (streamConnection !== connection) return null;
           if (!response || !response.ok) {
             throw new Error('stream-status-' + (response ? response.status : 0));
           }
           state.streamState = 'open';
-          streamLastChunkAt = now();
+          connection.lastChunkAt = now();
           streamAttempts = 0;
           emit();
-          armIdleWatchdog(connection);
-          return readStream(response, generation);
-        }).then(function (ended) {
-          disarmIdleWatchdog(generation);
-          if (generation !== sessionGeneration) return;
-          if (ended === null) return; // superseded
-          state.streamState = 'closed';
+          return readStream(response, connection);
+        }).then(ended, ended);
+        function ended() {
+          if (streamConnection !== connection) return;
+          streamConnection = null;
+          disarmIdleWatchdog(connection);
           scheduleReconnect(generation);
-        }).catch(function () {
-          disarmIdleWatchdog(generation);
-          if (generation !== sessionGeneration) return;
-          // A deliberate abort is not a connection failure; the idle watchdog's
-          // abort is. Treating both as "stopped by the caller" left the room
-          // marked open over a dead stream forever.
-          if (controller.signal && controller.signal.aborted && !connection.idleTimedOut) return;
-          state.streamState = 'closed';
-          scheduleReconnect(generation);
-        });
+        }
       }
 
-      function readStream(response, generation) {
+      function readStream(response, connection) {
         if (!response.body || typeof response.body.getReader !== 'function') {
           return Promise.resolve(false);
         }
@@ -908,13 +890,13 @@
         var buffer = '';
         function pump() {
           return reader.read().then(function (chunk) {
-            if (generation !== sessionGeneration) {
+            if (streamConnection !== connection) {
               try { reader.cancel(); } catch (error) {}
               return null;
             }
             if (chunk.done) return true;
             if (chunk.value) {
-              streamLastChunkAt = now();
+              connection.lastChunkAt = now();
               buffer += decoder ? decoder.decode(chunk.value, { stream: true }) : String(chunk.value);
             }
             var index;
@@ -967,7 +949,7 @@
       }
 
       function scheduleReconnect(generation) {
-        if (generation !== sessionGeneration || !isActive()) return;
+        if (generation !== sessionGeneration || streamConnection || !isActive()) return;
         if (reconnectTimer != null) return;
         streamAttempts += 1;
         var delay = Math.min(RECONNECT_BASE_MS * Math.pow(2, streamAttempts - 1), RECONNECT_MAX_MS);
@@ -980,9 +962,10 @@
           // Reconnect order: calibrate the clock, take the latest authoritative
           // snapshot, only then allow actions again.
           calibrateClock().catch(function () { return null; }).then(function () {
+            if (generation !== sessionGeneration || streamConnection) return null;
             return refreshSnapshotQuiet();
           }).then(function () {
-            if (generation !== sessionGeneration) return;
+            if (generation !== sessionGeneration || streamConnection) return;
             state.synced = true;
             emit();
             connectStream();
@@ -995,9 +978,10 @@
 
       function stopStream() {
         disarmIdleWatchdog();
-        if (streamAbort) {
-          try { streamAbort.abort(); } catch (error) {}
-          streamAbort = null;
+        if (streamConnection) {
+          var connection = streamConnection;
+          streamConnection = null;
+          try { connection.controller.abort(); } catch (error) {}
         }
         if (reconnectTimer != null) {
           timers.clearTimeout(reconnectTimer);
