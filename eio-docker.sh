@@ -5,6 +5,10 @@ umask 077
 SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 PROJECT_DIR=${EIO_PROJECT_DIR:-/opt/emby-in-one}
 ACTION='' REQUEST_MODE='' REQUEST_IMAGE='' SOURCE_DIR='' REQUEST_VERSION=dev
+# Provenance of the source tree being built. Only a checksum-verified Release
+# archive or a clean Git worktree whose HEAD is exactly tagged may be recorded
+# as a formal release version; anything else is an explicit dev/test build.
+SOURCE_PROVENANCE='unknown' VERIFIED_RELEASE_DIR='' UPDATE_TMP=''
 PORT=8096 BIND=127.0.0.1 PROJECT='' COMPOSE='' MODE='' IMAGE='' IMAGE_ID='' VERSION='' INPUT='' RECOVERY='' MANAGED=true
 SERVICE=emby-in-one
 usage() {
@@ -145,23 +149,72 @@ prepare_image(){
   TARGET_VERSION=$(docker run --rm --entrypoint /app/emby-in-one "$TARGET_IMAGE" --version) || fail 'target cannot execute on this architecture'
   [[ -n "$TARGET_VERSION" && "$TARGET_VERSION" != *$'\n'* ]] || fail 'invalid target version'
 }
+# Classify where the source tree came from. This is process-internal state set
+# only after the corresponding verification succeeded; it is never accepted from
+# the command line, so a caller cannot claim a Release identity for arbitrary
+# files:
+#   verified-release  extracted from the checksum-verified Release source archive
+#   git-tag           Git worktree whose HEAD carries an exact tag
+#   unknown           anything else (no .git, untagged/dirty tree, user path)
+source_provenance(){
+  local dir="${SOURCE_DIR:-}"
+  SOURCE_PROVENANCE='unknown'
+  [[ -n "$dir" ]] || return 0
+  if [[ -n "$VERIFIED_RELEASE_DIR" ]]; then
+    if [[ "$(readlink -m -- "$dir" 2>/dev/null)" == "$(readlink -m -- "$VERIFIED_RELEASE_DIR" 2>/dev/null)" ]]; then
+      SOURCE_PROVENANCE='verified-release'
+      return 0
+    fi
+  fi
+  if git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    if git -C "$dir" describe --tags --exact-match HEAD >/dev/null 2>&1; then
+      SOURCE_PROVENANCE='git-tag'
+    fi
+  fi
+  return 0
+}
+
 prepare_source(){
   [[ -n "$SOURCE_DIR" && -f "$SOURCE_DIR/Dockerfile" && -f "$SOURCE_DIR/go.mod" ]] || fail 'source mode requires a trusted complete source directory'
   local revision=unknown actual
-  if git -C "$SOURCE_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    revision=$(git -C "$SOURCE_DIR" rev-parse HEAD)
-    if [[ "$REQUEST_VERSION" == v* || "$REQUEST_VERSION" == V* ]]; then
-      actual=$(git -C "$SOURCE_DIR" describe --tags --exact-match HEAD) || fail 'release version requires exact Git tag'
-      [[ "${actual#[Vv]}" == "${REQUEST_VERSION#[Vv]}" ]] || fail 'source version/tag mismatch'
-      [[ -z "$(git -C "$SOURCE_DIR" status --porcelain --untracked-files=no)" ]] || fail 'release source must be clean'
-    fi
-  elif [[ "$REQUEST_VERSION" != dev && "$REQUEST_VERSION" != test-* ]]; then fail 'unverified source must use dev/test identity'; fi
+  source_provenance
+  case "$SOURCE_PROVENANCE" in
+    verified-release)
+      # The archive was checksum-verified against the Release asset; its formal
+      # version is the tag it was downloaded for. Recording it here is what makes
+      # the next stable update see a known current version.
+      [[ "$REQUEST_VERSION" =~ ^[vV][0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]] || fail 'verified Release archive requires its formal release version'
+      revision=${REQUEST_VERSION}
+      ;;
+    git-tag)
+      revision=$(git -C "$SOURCE_DIR" rev-parse HEAD) || fail 'cannot read verified source revision'
+      if [[ "$REQUEST_VERSION" == v* || "$REQUEST_VERSION" == V* ]]; then
+        actual=$(git -C "$SOURCE_DIR" describe --tags --exact-match HEAD) || fail 'release version requires exact Git tag'
+        [[ "${actual#[Vv]}" == "${REQUEST_VERSION#[Vv]}" ]] || fail 'source version/tag mismatch'
+        [[ -z "$(git -C "$SOURCE_DIR" status --porcelain --untracked-files=no)" ]] || fail 'release source must be clean'
+      fi
+      ;;
+    *)
+      # Untrusted source: it may still be a development build with an explicit
+      # dev/test identity, but a formal release version would be a claim this
+      # tree cannot back up.
+      if git -C "$SOURCE_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        revision=$(git -C "$SOURCE_DIR" rev-parse HEAD) || revision=unknown
+        if [[ "$REQUEST_VERSION" == v* || "$REQUEST_VERSION" == V* ]]; then
+          fail 'source identity unverified: release version requires an exact Git tag or the checksum-verified Release archive'
+        fi
+      elif [[ "$REQUEST_VERSION" != dev && "$REQUEST_VERSION" != test-* ]]; then
+        fail 'unverified source must use dev/test identity'
+      fi
+      ;;
+  esac
   [[ "$REQUEST_VERSION" =~ ^(dev|test-[a-zA-Z0-9.-]+|[vV][0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?)$ ]] || fail 'invalid version'
   TARGET_VERSION=${REQUEST_VERSION/#V/v}
   TARGET_IMAGE="eio-source:${PROJECT}-$(date +%s)-$$"
   docker build --build-arg "VERSION=$TARGET_VERSION" --build-arg "REVISION=$revision" -t "$TARGET_IMAGE" "$SOURCE_DIR" || fail 'source build failed; old deployment untouched'
-  TARGET_ID=$(docker image inspect -f '{{.Id}}' "$TARGET_IMAGE")
+  TARGET_ID=$(docker image inspect -f '{{.Id}}' "$TARGET_IMAGE") || fail 'source image identity unavailable'
 }
+
 write_compose(){
   local tpl="$SELF_DIR/docker-compose.image.yml"
   [[ -f "$tpl" ]] || fail 'trusted image Compose template missing'
@@ -211,6 +264,7 @@ restore(){
 on_exit(){
   local code=$?; trap - EXIT INT TERM
   if [[ "$SWITCHING" == true ]]; then restore || { printf 'ROLLBACK FAILED; preserve evidence at %s\n' "$BACKUP" >&2; code=1; }; fi
+  if [[ -n "$UPDATE_TMP" ]]; then rm -rf "$UPDATE_TMP" 2>/dev/null || true; fi
   exit "$code"
 }
 trap on_exit EXIT
@@ -308,33 +362,157 @@ reset_password(){
   ((rc==0)) || fail 'password reset failed'
   printf 'Password reset completed; prior running state preserved.\n'
 }
-update_stable(){
-  local tag tmp ref
-  tag=$(curl -fsS --max-time 20 https://api.github.com/repos/ArizeSky/Emby-In-One/releases/latest | python3 -c 'import sys,json,re; r=json.load(sys.stdin); t=r["tag_name"]; assert not r["draft"] and not r["prerelease"] and re.fullmatch(r"[Vv][0-9]+\.[0-9]+\.[0-9]+",t); print(t)') || fail 'cannot verify latest stable Release'
-  python3 - "$VERSION" "$tag" <<'PY'
+# change-username is a function, not inline case text: the previous version used
+# `local` after stop_checked in the top-level case body, where bash rejects
+# `local` and exits immediately - the service was already stopped and every
+# recovery branch below was unreachable.
+#
+# Contract: the previous config.yaml is backed up before the service is touched;
+# a failed write restores it; a failed restart/health after a successful write
+# restores the previous username and the prior running state. When recovery
+# itself fails the evidence is preserved and the error says where it is.
+change_username(){
+  local username="$PASSWORD_INPUT" cfg tmp config_backup rc=0 running=false id
+  unset PASSWORD_INPUT
+  [[ "$username" =~ ^[A-Za-z0-9_-]+$ ]] || fail 'invalid username'
+  require_state
+  cfg="$PROJECT_DIR/config/config.yaml"
+  id=$(cid)
+  if is_running "$id"; then running=true; fi
+  check_writers "$id"
+  # Back up before stopping: a backup failure must leave the running state alone.
+  config_backup="$PROJECT_DIR/.eio-username-backup.$$"
+  if ! cp -a "$cfg" "$config_backup"; then
+    rm -f "$config_backup" 2>/dev/null || true
+    fail 'cannot back up config.yaml; username unchanged and service untouched'
+  fi
+  if ! stop_checked; then
+    if [[ "$running" == true ]] && ! is_running "$(cid)"; then
+      dc start "$SERVICE" >/dev/null 2>&1 || true
+      health || printf 'eio-docker: stop failed and the service does not report healthy\n' >&2
+    fi
+    rm -f "$config_backup" 2>/dev/null || true
+    fail 'stop failed; username unchanged and prior running state preserved where possible'
+  fi
+  tmp="$cfg.tmp.$$"
+  awk -v val="$username" '/^  username:/{print "  username: " val; next}1' "$cfg" > "$tmp" || rc=1
+  if ((rc == 0)); then chmod 600 "$tmp" || rc=1; fi
+  if ((rc == 0)); then chown 1000:1000 "$tmp" || rc=1; fi
+  if ((rc == 0)); then mv -f "$tmp" "$cfg" || rc=1; fi
+  if ((rc != 0)); then
+    rm -f "$tmp" 2>/dev/null || true
+    # The original file may still be intact (failure before mv) or partially
+    # replaced; restoring the backup is correct in both cases.
+    if ! cp -a "$config_backup" "$cfg"; then
+      chown 1000:1000 "$cfg" 2>/dev/null || true
+      fail "username write failed and restoring config.yaml failed; evidence preserved at $config_backup; service remains stopped"
+    fi
+    chown 1000:1000 "$cfg" 2>/dev/null || true
+    if [[ "$running" == true ]]; then
+      if ! dc start "$SERVICE" >/dev/null 2>&1 || ! health; then
+        fail "username write failed; original config restored but service recovery failed; evidence preserved at $config_backup"
+      fi
+    fi
+    rm -f "$config_backup" 2>/dev/null || true
+    fail 'username update failed; original config kept and prior running state preserved'
+  fi
+  if [[ "$running" == true ]]; then
+    if ! dc start "$SERVICE" >/dev/null 2>&1 || ! health; then
+      # The new username is valid config but the instance does not become
+      # healthy: restore the previous username and the original running state.
+      if ! cp -a "$config_backup" "$cfg"; then
+        chown 1000:1000 "$cfg" 2>/dev/null || true
+        fail "username change did not start and restoring config.yaml failed; evidence preserved at $config_backup; service remains stopped"
+      fi
+      chown 1000:1000 "$cfg" 2>/dev/null || true
+      if ! dc start "$SERVICE" >/dev/null 2>&1 || ! health; then
+        fail "previous username restored but the service is still unhealthy; evidence preserved at $config_backup"
+      fi
+      rm -f "$config_backup" 2>/dev/null || true
+      fail 'username change did not start; previous username and running state restored'
+    fi
+  fi
+  # Originally stopped deployments stay stopped: no start was attempted above.
+  rm -f "$config_backup" 2>/dev/null || true
+  printf 'Username updated; file permissions and prior running state preserved.\n'
+}
+
+# Stable updates only run from a deployment whose recorded version is a formal
+# release. A source build that was recorded as dev has no comparable current
+# version: the operator must name the target explicitly with `update`, so this
+# guard is the preserved "dev needs an explicit upgrade" restriction.
+# Downgrades to an older stable release are refused as well.
+check_stable_target(){
+  local target="$1"
+  python3 - "$VERSION" "$target" <<'PY'
 import re,sys
-if not re.fullmatch(r'[vV]?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?',sys.argv[1]): raise SystemExit('unknown current version: specify an explicit target')
-a,b=[tuple(map(int,re.match(r'[vV]?(\d+)\.(\d+)\.(\d+)',v).groups())) for v in sys.argv[1:]]
-if b<a: raise SystemExit('stable update would downgrade current version')
+current,target=sys.argv[1],sys.argv[2]
+pat=r'[vV]?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?'
+if not re.fullmatch(pat,current or ''):
+    raise SystemExit('current version %r is not a formal release; the dev/test identity requires an explicit update target' % (current or 'unknown'))
+if not re.fullmatch(pat,target):
+    raise SystemExit('latest stable Release version is invalid: %s' % target)
+a,b=[tuple(map(int,re.match(r'[vV]?(\d+)\.(\d+)\.(\d+)',v).groups())) for v in (current,target)]
+if b<a:
+    raise SystemExit('stable update would downgrade %s to %s' % (current,target))
 PY
+}
+
+# Verify a downloaded Release source package against its same-name .sha256 and
+# unpack it after rejecting links/absolute/.. members. Prints the extracted
+# source root on success; any failure returns non-zero and leaves no usable
+# identity. Only the caller of this function may set VERIFIED_RELEASE_DIR.
+install_verified_release_source(){
+  local dir="$1" asset="$2" root
+  [[ -n "$dir" && -n "$asset" ]] || return 1
+  python3 - "$dir" "$asset" <<'PY' || return 1
+import hashlib,sys,pathlib,tarfile
+p=pathlib.Path(sys.argv[1]); asset=sys.argv[2]
+sumfile=p/'source.sha256'; src=p/'source.tar.gz'
+rows=[line.split() for line in sumfile.read_text().splitlines()]
+matches=[r[0] for r in rows if len(r)==2 and r[1].lstrip('*')==asset]
+if len(matches)!=1: raise SystemExit('source checksum file lacks exactly one entry for %s' % asset)
+if matches[0].lower()!=hashlib.sha256(src.read_bytes()).hexdigest(): raise SystemExit('source checksum mismatch')
+extract=p/'source'
+with tarfile.open(src) as t:
+    for m in t.getmembers():
+        if m.issym() or m.islnk() or m.name.startswith('/') or '..' in pathlib.PurePosixPath(m.name).parts:
+            raise SystemExit('unsafe source archive member: %s' % m.name)
+    t.extractall(extract,filter='data')
+PY
+  [[ -d "$dir/source" ]] || return 1
+  root=$(find "$dir/source" -name go.mod -print -quit 2>/dev/null) || return 1
+  root=${root%/go.mod}
+  [[ -n "$root" && -f "$root/go.mod" && -f "$root/Dockerfile" ]] || return 1
+  printf '%s\n' "$root"
+}
+
+update_stable(){
+  local tag tmp ref root
+  tag=$(curl -fsS --max-time 20 https://api.github.com/repos/ArizeSky/Emby-In-One/releases/latest | python3 -c 'import sys,json,re; r=json.load(sys.stdin); t=r["tag_name"]; assert not r["draft"] and not r["prerelease"] and re.fullmatch(r"[Vv][0-9]+\.[0-9]+\.[0-9]+",t); print(t)') || fail 'cannot verify latest stable Release'
+  if ! root=$(check_stable_target "$tag" 2>&1); then fail "$root"; fi
   if [[ "$MODE" == image ]]; then REQUEST_IMAGE="ghcr.io/arizesky/emby-in-one:v${tag#[Vv]}"; apply
   else
-    tmp=$(mktemp -d); ref="https://github.com/ArizeSky/Emby-In-One/releases/download/$tag/Emby-In-One-docker-v${tag#[Vv]}.tar.gz"
-    curl -fsS --max-time 120 "$ref" -o "$tmp/source.tar.gz" && curl -fsS --max-time 30 "$ref.sha256" -o "$tmp/source.sha256" || { rm -rf "$tmp"; fail 'verified source package unavailable'; }
-    python3 - "$tmp" "${ref##*/}" <<'PY'
-import hashlib,sys,pathlib,tarfile
-p=pathlib.Path(sys.argv[1]); rows=[l.split() for l in (p/'source.sha256').read_text().splitlines()]; matches=[r[0] for r in rows if len(r)==2 and r[1].lstrip('*')==sys.argv[2]]
-assert len(matches)==1 and matches[0].lower()==hashlib.sha256((p/'source.tar.gz').read_bytes()).hexdigest(),'source checksum mismatch'
-with tarfile.open(p/'source.tar.gz') as t:
- for m in t.getmembers():
-  assert not m.issym() and not m.islnk() and not m.name.startswith('/') and '..' not in pathlib.PurePosixPath(m.name).parts,'unsafe source archive'
- t.extractall(p/'source',filter='data')
-PY
-    SOURCE_DIR=$(find "$tmp/source" -name go.mod -print -quit); SOURCE_DIR=${SOURCE_DIR%/go.mod}
-    # The archive was checksum-verified against the Release asset, so the verified
-    # Release identity is what this deployment contains. Recording "dev" kept the
-    # state version unknown and made the next stable update refuse to run.
-    REQUEST_VERSION="v${tag#[Vv]}"; apply; rm -rf "$tmp"
+    tmp=$(mktemp -d) || fail 'cannot create temporary directory for the stable update'
+    UPDATE_TMP=$tmp
+    ref="https://github.com/ArizeSky/Emby-In-One/releases/download/$tag/Emby-In-One-docker-v${tag#[Vv]}.tar.gz"
+    if ! curl -fsS --max-time 120 "$ref" -o "$tmp/source.tar.gz" || ! curl -fsS --max-time 30 "$ref.sha256" -o "$tmp/source.sha256"; then
+      rm -rf "$tmp"; UPDATE_TMP=''
+      fail 'verified source package unavailable; old deployment untouched'
+    fi
+    if ! root=$(install_verified_release_source "$tmp" "${ref##*/}"); then
+      rm -rf "$tmp"; UPDATE_TMP=''
+      fail 'source package failed checksum/archive verification; old deployment untouched'
+    fi
+    # Both facts below are produced by our own verified extraction: the archive
+    # checksum matched the Release asset and the unpacked tree is exactly the one
+    # that was extracted. Only then is the formal Release identity recorded.
+    SOURCE_DIR=$root
+    VERIFIED_RELEASE_DIR=$root
+    SOURCE_PROVENANCE='verified-release'
+    REQUEST_VERSION="v${tag#[Vv]}"
+    apply
+    rm -rf "$tmp"; UPDATE_TMP=''
   fi
 }
 case "$ACTION" in
@@ -363,44 +541,7 @@ case "$ACTION" in
   stop) require_state; stop_checked || fail 'service did not stop';;
   logs) require_state; dc logs --tail 100 "$SERVICE";;
   reset-password) require_state; reset_password;;
-  change-username)
-    require_state; username=$PASSWORD_INPUT; unset PASSWORD_INPUT; [[ "$username" =~ ^[A-Za-z0-9_-]+$ ]] || fail 'invalid username'
-    id=$(cid); running=false; if is_running "$id"; then running=true; fi
-    check_writers "$id"; stop_checked || fail 'stop failed; username unchanged'
-    local cfg="$PROJECT_DIR/config/config.yaml"
-    local tmp="$cfg.tmp.$$" backup="$PROJECT_DIR/.eio-username-backup.$$"
-    if ! cp -a "$cfg" "$backup"; then
-      if [[ "$running" == true ]]; then dc start "$SERVICE" >/dev/null 2>&1 || true; health || true; fi
-      fail 'cannot back up config.yaml; username unchanged'
-    fi
-    local rc=0
-    awk -v val="$username" '/^  username:/{print "  username: " val; next}1' "$cfg" > "$tmp" || rc=1
-    if ((rc == 0)); then chmod 600 "$tmp" || rc=1; fi
-    if ((rc == 0)); then chown 1000:1000 "$tmp" || rc=1; fi
-    if ((rc == 0)); then mv -f "$tmp" "$cfg" || rc=1; fi
-    if ((rc != 0)); then
-      rm -f "$tmp"
-      if [[ "$running" == true ]]; then
-        dc start "$SERVICE" >/dev/null 2>&1 || true
-        health || printf 'eio-docker: service recovery after failed username write was not healthy\n' >&2
-      fi
-      rm -f "$backup"
-      fail 'username update failed; original config kept and service recovery attempted'
-    fi
-    if [[ "$running" == true ]]; then
-      if ! dc start "$SERVICE" >/dev/null || ! health; then
-        # The new username is valid config but the instance does not become
-        # healthy: restore the previous username and the original running state.
-        cp -a "$backup" "$cfg"
-        chown 1000:1000 "$cfg" 2>/dev/null || true
-        dc start "$SERVICE" >/dev/null 2>&1 || true
-        health || printf 'eio-docker: previous username restored but service is still unhealthy\n' >&2
-        rm -f "$backup"
-        fail 'username change did not start; previous username restored'
-      fi
-    fi
-    rm -f "$backup"
-    printf 'Username updated; file permissions and prior running state preserved.\n';;
+  change-username) change_username;;
   update-stable) require_state; update_stable;;
   uninstall) require_state; dc down; printf 'Service removed; config/data retained at %s; the two newest recovery snapshots/rollback images are retained (see status/output), older ones are pruned automatically.\n' "$PROJECT_DIR";;
   menu)

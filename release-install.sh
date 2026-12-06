@@ -223,12 +223,21 @@ _BINARY_INSTALLED=false
 _UNIT_INSTALLED=false
 _UNIT_BACKED_UP=false
 _SERVICE_WAS_RUNNING=false
-_SERVICE_STARTED=false
+# 两个事实必须分开记录：_SERVICE_START_ATTEMPTED=本轮已经执行过启动（无论之后
+# 是否健康），_SERVICE_HEALTHY=启动观察已通过。只记录"启动过"也用来在回滚前
+# 停掉候选；只记录"健康"才允许在失败后按原状态重启旧服务。
+_SERVICE_START_ATTEMPTED=false
+_SERVICE_HEALTHY=false
+_SERVICE_PID=""
 _MIGRATED_FROM_ROOT=false
 _USER_CREATED=false
 _GROUP_CREATED=false
 _FRESH_DIR_CREATED=false
 TMP_FILE=""
+# 本轮数据快照覆盖的真实路径（相对 PROJECT_DIR）；由 detect_snapshot_paths 计算。
+_SNAPSHOT_PATHS=()
+_DATA_DIR_RAW=""
+_DATA_DIR_REAL=""
 
 cleanup_staging() {
   if [[ -n "${STAGING_DIR:-}" && -d "${STAGING_DIR}" ]]; then
@@ -260,31 +269,153 @@ install_atomic() {
   return 0
 }
 
-# 按清单恢复本次改动的路径：有备份的拷回，原本不存在的删除。
-restore_round() {
-  local kind path backup
-  [[ -f "${CHANGED_MANIFEST}" ]] || return 0
-  while IFS='|' read -r kind path backup; do
-    [[ -n "${path}" ]] || continue
-    case "${kind}" in
-      project|system)
-        if [[ -e "${backup}" ]]; then
-          mkdir -p "$(dirname "${path}")"
-          cp -a "${backup}" "${path}" 2>/dev/null || true
-        else
-          rm -f "${path}" 2>/dev/null || true
-        fi
-        ;;
-    esac
-  done < "${CHANGED_MANIFEST}"
-  if [[ -f "${BACKUP_DIR}/config-data.tar" ]]; then
-    # Only a readable archive is a usable snapshot: never delete the live data
-    # directory when the archive was truncated.
-    if tar -tf "${BACKUP_DIR}/config-data.tar" >/dev/null 2>&1; then
-      rm -rf "${PROJECT_DIR}/config" "${PROJECT_DIR}/data"
-      tar -xpf "${BACKUP_DIR}/config-data.tar" -C "${PROJECT_DIR}" 2>/dev/null || true
-    fi
+# ── 数据快照路径解析 ──
+# config.yaml 的顶层 dataDir 决定服务真实写入目录（相对路径按 systemd
+# WorkingDirectory，也就是 PROJECT_DIR 解析）。本轮事务只能回滚项目目录内的
+# 路径，所以目录外的自定义数据目录必须在停服/写入之前显式拒绝，而不是照常
+# 备份项目内的 data/ 却漏掉真正的数据。
+#
+# 成功时写入 _DATA_DIR_RAW/_DATA_DIR_REAL/_SNAPSHOT_PATHS（相对 PROJECT_DIR），
+# 返回非零表示真实数据目录不是 PROJECT_DIR 的子目录，无法安全纳入快照。
+detect_snapshot_paths() {
+  local cfg="${PROJECT_DIR}/config/config.yaml" raw rel path
+  _SNAPSHOT_PATHS=()
+  _DATA_DIR_RAW=""
+  _DATA_DIR_REAL=""
+  if [[ -f "${cfg}" ]]; then
+    raw=$(sed -n 's/^dataDir:[[:space:]]*//p' "${cfg}" 2>/dev/null | head -1 || true)
+    # 去掉行尾注释与首尾空白，再剥一层引号；解析失败按默认目录处理。
+    raw="${raw%%[[:space:]]#*}"
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
+    raw="${raw%\"}"; raw="${raw#\"}"
+    raw="${raw%\'}"; raw="${raw#\'}"
+    _DATA_DIR_RAW="${raw}"
   fi
+  if [[ -z "${_DATA_DIR_RAW}" ]]; then
+    _DATA_DIR_REAL=$(readlink -m -- "${PROJECT_DIR}/data" 2>/dev/null || printf '%s' "${PROJECT_DIR}/data")
+  elif [[ "${_DATA_DIR_RAW}" == /* ]]; then
+    _DATA_DIR_REAL=$(readlink -m -- "${_DATA_DIR_RAW}" 2>/dev/null || printf '%s' "${_DATA_DIR_RAW}")
+  else
+    _DATA_DIR_REAL=$(readlink -m -- "${PROJECT_DIR}/${_DATA_DIR_RAW}" 2>/dev/null || printf '%s/%s' "${PROJECT_DIR}" "${_DATA_DIR_RAW}")
+  fi
+  [[ -n "${PROJECT_REAL:-}" ]] || PROJECT_REAL="${PROJECT_DIR}"
+  if [[ "${_DATA_DIR_REAL}" == "${PROJECT_REAL}" || "${_DATA_DIR_REAL}" != "${PROJECT_REAL}/"* ]]; then
+    return 1
+  fi
+  for path in config data; do
+    if [[ -e "${PROJECT_DIR}/${path}" ]]; then _SNAPSHOT_PATHS+=("${path}"); fi
+  done
+  rel="${_DATA_DIR_REAL#"${PROJECT_REAL}/"}"
+  rel="${rel%/}"
+  if [[ "${rel}" != "data" && "${rel}" != "config" && "${rel}" != data/* && "${rel}" != config/* ]]; then
+    if [[ -e "${PROJECT_DIR}/${rel}" ]]; then _SNAPSHOT_PATHS+=("${rel}"); fi
+  fi
+  return 0
+}
+
+# 验证数据快照归档：必须可读，且本轮记录的每个快照路径都在归档里。
+# 只看 tar 退出码不够：归档可能是空/截断的，恢复时会把"没恢复数据"当成功。
+snapshot_archive_valid() {
+  local archive="$1" listing path
+  [[ -f "${archive}" ]] || return 1
+  listing=$(tar -tf "${archive}" 2>/dev/null) || return 1
+  [[ -n "${listing}" ]] || return 1
+  for path in "${_SNAPSHOT_PATHS[@]}"; do
+    printf '%s\n' "${listing}" | sed 's:/$::' | grep -qxF -- "${path}" || return 1
+  done
+  return 0
+}
+
+# 从本轮 config/data 快照恢复。先解包到项目内暂存目录并逐项核对，确认解包结果
+# 完整后才把当前现场搬进备份目录、把快照换入。任何一步失败都保留备份现场并返回
+# 非零，绝不在解包失败后把实时目录当成已恢复。
+restore_data_snapshot() {
+  local archive="${BACKUP_DIR}/config-data.tar" stage failed path moved_name ok=true
+  [[ -f "${archive}" ]] || return 0
+  if (( ${#_SNAPSHOT_PATHS[@]} == 0 )); then
+    echo -e "${RED}[错误]${NC} 备份没有记录 config/data 路径，无法恢复" >&2
+    return 1
+  fi
+  if ! snapshot_archive_valid "${archive}"; then
+    echo -e "${RED}[错误]${NC} 备份归档不可读或不完整，未覆盖当前 config/data" >&2
+    return 1
+  fi
+  stage=$(mktemp -d "${PROJECT_DIR}/.eio-restore.XXXXXX" 2>/dev/null) || {
+    echo -e "${RED}[错误]${NC} 无法创建恢复暂存目录，未覆盖当前 config/data" >&2
+    return 1
+  }
+  if ! tar -xpf "${archive}" -C "${stage}" 2>/dev/null; then
+    rm -rf "${stage}" 2>/dev/null || true
+    echo -e "${RED}[错误]${NC} 备份归档解包失败，未覆盖当前 config/data" >&2
+    return 1
+  fi
+  for path in "${_SNAPSHOT_PATHS[@]}"; do
+    if [[ ! -e "${stage}/${path}" ]]; then
+      rm -rf "${stage}" 2>/dev/null || true
+      echo -e "${RED}[错误]${NC} 解包结果缺少 ${path}，未覆盖当前 config/data" >&2
+      return 1
+    fi
+  done
+  failed="${BACKUP_DIR}/failed"
+  mkdir -p "${failed}" 2>/dev/null || {
+    rm -rf "${stage}" 2>/dev/null || true
+    echo -e "${RED}[错误]${NC} 无法创建失败现场目录，未覆盖当前 config/data" >&2
+    return 1
+  }
+  for path in "${_SNAPSHOT_PATHS[@]}"; do
+    moved_name=$(printf '%s' "${path}" | tr '/' '_')
+    if [[ -e "${PROJECT_DIR}/${path}" ]]; then
+      mv "${PROJECT_DIR}/${path}" "${failed}/${moved_name}" 2>/dev/null || { ok=false; break; }
+    fi
+  done
+  if [[ "${ok}" == true ]]; then
+    for path in "${_SNAPSHOT_PATHS[@]}"; do
+      mkdir -p "$(dirname "${PROJECT_DIR}/${path}")" 2>/dev/null || { ok=false; break; }
+      mv "${stage}/${path}" "${PROJECT_DIR}/${path}" 2>/dev/null || { ok=false; break; }
+    done
+  fi
+  if [[ "${ok}" != true ]]; then
+    # 尽力把已移走的现场放回；剩下的失败现场保留在备份目录里供人工排查。
+    for path in "${_SNAPSHOT_PATHS[@]}"; do
+      moved_name=$(printf '%s' "${path}" | tr '/' '_')
+      if [[ -e "${failed}/${moved_name}" && ! -e "${PROJECT_DIR}/${path}" ]]; then
+        mv "${failed}/${moved_name}" "${PROJECT_DIR}/${path}" 2>/dev/null || true
+      fi
+    done
+    rm -rf "${stage}" 2>/dev/null || true
+    echo -e "${RED}[错误]${NC} 恢复 config/data 失败，失败现场保留在 ${failed}" >&2
+    return 1
+  fi
+  rm -rf "${stage}" 2>/dev/null || true
+  return 0
+}
+
+# 按清单恢复本次改动的路径：有备份的拷回，原本不存在的删除。
+# 任何一项恢复失败都返回非零；调用方据此保留失败现场，不得打印"已恢复"。
+restore_round() {
+  local kind path backup failed=0
+  if [[ -f "${CHANGED_MANIFEST}" ]]; then
+    while IFS='|' read -r kind path backup; do
+      [[ -n "${path}" ]] || continue
+      case "${kind}" in
+        project|system)
+          if [[ -e "${backup}" ]]; then
+            mkdir -p "$(dirname "${path}")" 2>/dev/null \
+              && cp -a "${backup}" "${path}" 2>/dev/null \
+              || { echo -e "${RED}[错误]${NC} 恢复 ${path} 失败" >&2; failed=1; }
+          else
+            rm -f "${path}" 2>/dev/null \
+              || { echo -e "${RED}[错误]${NC} 移除 ${path} 失败" >&2; failed=1; }
+          fi
+          ;;
+      esac
+    done < "${CHANGED_MANIFEST}"
+  fi
+  if [[ -f "${BACKUP_DIR}/config-data.tar" ]]; then
+    restore_data_snapshot || failed=1
+  fi
+  (( failed == 0 ))
 }
 
 # service_stays_active UNIT [WARM_SECONDS] [STABLE_SECONDS]
@@ -317,6 +448,79 @@ service_stays_active() {
   return 0
 }
 
+# stop_started_instance [STOP_SECONDS]
+#
+# 停止本轮启动的候选实例，并确认它（包括 systemd 自动重启、仍在
+# activating/deactivating 的服务）确实已经停下。候选是通过 systemctl start 拉起
+# 的，健康检查失败后 unit 很可能处在 Restart=on-failure 的自动重启循环里，
+# 仅凭 `_SERVICE_HEALTHY=false` 就跳过停止会让候选继续写 config/data。
+# 只有确认停止（或强杀后确认停止）才返回 0；否则返回 1，由调用方保留失败现场。
+stop_started_instance() {
+  local limit="${1:-15}" waited=0 state pid=""
+  if command -v systemctl &>/dev/null; then
+    systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
+    while (( waited < limit )); do
+      state=$(systemctl show -p ActiveState --value "${SERVICE_NAME}" 2>/dev/null || true)
+      case "${state}" in
+        inactive|failed) break ;;
+        '') if ! systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then break; fi ;;
+      esac
+      sleep 1
+      waited=$((waited + 1))
+    done
+    if (( waited >= limit )); then
+      warn "候选服务在 ${limit}s 内没有停止（ActiveState=${state:-unknown}），尝试强制结束进程"
+      systemctl kill -s KILL "${SERVICE_NAME}" 2>/dev/null || true
+      systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
+      waited=0
+      while (( waited < 5 )); do
+        state=$(systemctl show -p ActiveState --value "${SERVICE_NAME}" 2>/dev/null || true)
+        case "${state}" in
+          inactive|failed) break ;;
+          '') if ! systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then break; fi ;;
+        esac
+        sleep 1
+        waited=$((waited + 1))
+      done
+      case "${state}" in
+        inactive|failed) ;;
+        *) return 1 ;;
+      esac
+    fi
+    # 兜底：主进程虽已退出但子进程仍持有数据目录的写入者同样必须拦住。
+    if command -v pgrep &>/dev/null; then
+      if pgrep -f "^${PROJECT_DIR}/emby-in-one( |\$)" >/dev/null 2>&1; then
+        warn "检测到仍有进程在运行 ${PROJECT_DIR}/emby-in-one"
+        return 1
+      fi
+    fi
+    return 0
+  fi
+  # 非 systemd 环境：本轮用 nohup 启动的后台进程记录在 _SERVICE_PID。
+  pid="${_SERVICE_PID:-}"
+  if [[ -z "${pid}" ]]; then
+    return 0
+  fi
+  if ! kill -0 "${pid}" 2>/dev/null; then
+    return 0
+  fi
+  kill -TERM "${pid}" 2>/dev/null || true
+  while (( waited < limit )); do
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      return 0
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  warn "候选进程 ${pid} 在 ${limit}s 内没有退出，发送 SIGKILL"
+  kill -KILL "${pid}" 2>/dev/null || true
+  sleep 1
+  if kill -0 "${pid}" 2>/dev/null; then
+    return 1
+  fi
+  return 0
+}
+
 cleanup() {
   local exit_code=$?
   if [[ "$_ROLLBACK_NEEDED" != true || $exit_code -eq 0 ]]; then
@@ -334,39 +538,78 @@ cleanup() {
     rm -f "${TMP_FILE}" "${TMP_FILE}".download.* 2>/dev/null || true
   fi
   cleanup_staging
+  local rollback_ok=true stop_ok=true
   if [[ "$_INSTALL_STARTED" == true ]]; then
-    # 新版本已经被启动过：先停掉它，再恢复本次改动的文件与配置/数据快照。
-    if [[ "$_SERVICE_STARTED" == true ]] && command -v systemctl &>/dev/null; then
-      systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
-    fi
-    restore_round
-    if [[ "$IS_UPGRADE" == true && -f "${BACKUP_DIR}/config-data.tar" ]]; then
-      info "已恢复本次安装前的 config/data 快照"
-    fi
-    if [[ "$_FRESH_DIR_CREATED" == true && "$IS_UPGRADE" != true ]]; then
-      rm -rf "${PROJECT_DIR}"
-      info "已清理本次安装创建的目录"
-    fi
-    # 还原/清理 systemd unit。必须放在"重新启动服务"之前:
-    # 旧部署的 unit 是 User=root，先恢复它再启动才不会再撞上非 root 的目录属主。
-    if [[ "$_UNIT_BACKED_UP" == true && -f "${BACKUP_DIR}/unit.service" ]]; then
-      cp -a "${BACKUP_DIR}/unit.service" "/etc/systemd/system/${SERVICE_NAME}.service"
-      if command -v systemctl &>/dev/null; then
-        systemctl daemon-reload 2>/dev/null || true
+    # 只要本轮尝试过启动，就必须在恢复文件与数据之前确认候选确实停下。
+    # _SERVICE_HEALTHY 只说明启动观察是否通过，不能用来决定要不要停。
+    if [[ "$_SERVICE_START_ATTEMPTED" == true ]]; then
+      info "正在确认候选服务已停止..."
+      if ! stop_started_instance; then
+        stop_ok=false
+        rollback_ok=false
       fi
-      info "已还原原有 systemd 服务文件"
-    elif [[ "$_UNIT_INSTALLED" == true ]]; then
-      rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
-      if command -v systemctl &>/dev/null; then
-        systemctl daemon-reload 2>/dev/null || true
-      fi
-      info "已移除本次生成的 systemd 服务文件"
     fi
-    if [[ "$IS_UPGRADE" == true ]]; then
-      warn "原有 config/ data/ log/ 目录已保留；失败现场保留在 ${BACKUP_DIR}"
+    if [[ "$stop_ok" == true ]]; then
+      if restore_round; then
+        if [[ -f "${BACKUP_DIR}/config-data.tar" ]]; then
+          info "已恢复本次安装前的文件与 config/data 快照"
+        else
+          info "已恢复本次安装前的文件"
+        fi
+      else
+        rollback_ok=false
+      fi
+    fi
+    if [[ "$rollback_ok" == true ]]; then
+      # 清理本次安装创建的目录只在本轮现场已完整恢复后执行。
+      if [[ "$_FRESH_DIR_CREATED" == true && "$IS_UPGRADE" != true ]]; then
+        rm -rf "${PROJECT_DIR}" 2>/dev/null || rollback_ok=false
+        if [[ "$rollback_ok" == true ]]; then
+          info "已清理本次安装创建的目录"
+        fi
+      fi
+    fi
+    if [[ "$rollback_ok" == true ]]; then
+      # 还原/清理 systemd unit。必须放在"重新启动服务"之前:
+      # 旧部署的 unit 是 User=root，先恢复它再启动才不会再撞上非 root 的目录属主。
+      if [[ "$_UNIT_BACKED_UP" == true && -f "${BACKUP_DIR}/unit.service" ]]; then
+        if cp -a "${BACKUP_DIR}/unit.service" "/etc/systemd/system/${SERVICE_NAME}.service" 2>/dev/null; then
+          if command -v systemctl &>/dev/null; then
+            systemctl daemon-reload 2>/dev/null || true
+          fi
+          info "已还原原有 systemd 服务文件"
+        else
+          rollback_ok=false
+        fi
+      elif [[ "$_UNIT_INSTALLED" == true ]]; then
+        if rm -f "/etc/systemd/system/${SERVICE_NAME}.service" 2>/dev/null; then
+          if command -v systemctl &>/dev/null; then
+            systemctl daemon-reload 2>/dev/null || true
+          fi
+          info "已移除本次生成的 systemd 服务文件"
+        else
+          rollback_ok=false
+        fi
+      fi
     fi
   fi
-  if [[ "$IS_UPGRADE" == true && "$_SERVICE_WAS_RUNNING" == true && "$_SERVICE_STARTED" != true ]] && command -v systemctl &>/dev/null; then
+  if [[ "$rollback_ok" != true ]]; then
+    # 回滚不完整时保留失败现场：不删备份、不删用户/组、不重启旧服务、也不
+    # 打印"已恢复/已回滚"，避免用户以为当前状态与安装前一致。
+    if [[ "$stop_ok" != true ]]; then
+      echo -e "${RED}[错误]${NC} 无法确认候选服务已停止；为避免覆盖正在写入的 config/data，未执行自动恢复。" >&2
+    else
+      echo -e "${RED}[错误]${NC} 恢复安装前文件/config-data 快照失败；已停止继续覆盖，失败现场保留。" >&2
+    fi
+    echo -e "  失败现场保留在: ${BACKUP_DIR}" >&2
+    echo -e "  请先确认服务已停止: systemctl stop ${SERVICE_NAME}" >&2
+    echo -e "  再从上述目录人工恢复；不要直接启动服务，以免与残留写入者并发。" >&2
+    exit 1
+  fi
+  if [[ "$IS_UPGRADE" == true ]]; then
+    warn "原有 config/ data/ log/ 目录已保留；失败现场保留在 ${BACKUP_DIR}"
+  fi
+  if [[ "$IS_UPGRADE" == true && "$_SERVICE_WAS_RUNNING" == true && "$_SERVICE_HEALTHY" != true ]] && command -v systemctl &>/dev/null; then
     # 升级过程中服务已被停止，回滚后必须重新拉起，否则用户侧一直停机。
     # 这也覆盖“停在备份阶段、尚未替换文件”的失败路径。
     if systemctl start "${SERVICE_NAME}" 2>/dev/null; then
@@ -393,6 +636,15 @@ echo -e "${BOLD}${CYAN}╔══════════════════
 echo -e "${BOLD}${CYAN}║        Emby In One (Release) 安装程序  ${VERSION_TAG}    ║${NC}"
 echo -e "${BOLD}${CYAN}╚════════════════════════════════════════════════════╝${NC}"
 echo ""
+
+# ── 自定义数据目录安全检查（任何停服/备份/写入之前） ──
+# 快照只能覆盖 PROJECT_DIR 内的路径。真实 dataDir 落在项目目录之外时，升级失败
+# 无法把它恢复，所以必须在改动之前显式拒绝并说明，而不是照常"备份成功"。
+if [[ "$IS_UPGRADE" == true ]]; then
+  if ! detect_snapshot_paths; then
+    error "检测到自定义 dataDir 指向安装目录之外（或不是项目目录的子目录）: ${_DATA_DIR_REAL}\n  本轮升级只对 ${PROJECT_DIR} 内的 config/ 与数据目录做快照；目录外的数据无法随升级失败一起恢复，已在改动前中止（未停服、未写入）。\n  请把 config/config.yaml 的 dataDir 改到 ${PROJECT_DIR}/data（或项目目录内的子目录）后重试；确需外部数据目录时请先手动备份该目录。"
+  fi
+fi
 
 # ── 准备阶段：只写临时目录，不触碰现有安装 ──
 # mktemp 生成不可预测的名字：/tmp 是共享可写目录，固定的 ...-$$ 可以被本地其它
@@ -437,9 +689,12 @@ _ROLLBACK_NEEDED=true
 
 if [[ "$IS_UPGRADE" == true ]]; then
   if command -v systemctl &>/dev/null && systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
-    info "正在停止服务..."
-    systemctl stop "${SERVICE_NAME}"
+    # 先记录"安装前在运行"，再尝试停止：stop 失败时 cleanup 仍知道要按原状态恢复。
     _SERVICE_WAS_RUNNING=true
+    info "正在停止服务..."
+    if ! systemctl stop "${SERVICE_NAME}"; then
+      error "无法停止服务 ${SERVICE_NAME}，已中止安装（未改动任何文件）。\n  请手动检查: systemctl status ${SERVICE_NAME}"
+    fi
   elif ! command -v systemctl &>/dev/null; then
     # 非 systemd 环境按进程名判断（只读检查，不强行结束未知进程）
     if pgrep -x emby-in-one &>/dev/null; then
@@ -453,17 +708,40 @@ chmod 700 "${BACKUP_DIR}"
 : > "${CHANGED_MANIFEST}" || error "无法写入备份清单"
 
 if [[ "$IS_UPGRADE" == true ]]; then
-  # 备份空间预检：config + data 快照需要与现有体积同量级（含 20% 余量）。
-  _SNAPSHOT_BYTES=$(du -sb "${PROJECT_DIR}/config" "${PROJECT_DIR}/data" 2>/dev/null | awk '{s+=$1} END {print s+0}' || true)
-  _SNAPSHOT_BYTES=${_SNAPSHOT_BYTES:-0}
+  # 停服后再解析一次真实数据路径并打包，保证 SQLite 主库与 WAL/SHM 处于同一时刻。
+  # 自定义 dataDir 只允许落在项目目录内；项目目录外的布局在进入本阶段之前已拒绝。
+  if ! detect_snapshot_paths; then
+    error "自定义 dataDir 无法纳入安全快照: ${_DATA_DIR_REAL}，已中止安装（未替换任何文件）。"
+  fi
+  if (( ${#_SNAPSHOT_PATHS[@]} == 0 )); then
+    error "没有找到可快照的 config/ 数据目录，已中止安装（未替换任何文件）。"
+  fi
+  # 备份空间预检：本轮快照路径需要与现有体积同量级（含 20% 余量）。
+  _SNAPSHOT_BYTES=0
+  for _SNAP_PATH in "${_SNAPSHOT_PATHS[@]}"; do
+    _PATH_BYTES=$(du -sb "${PROJECT_DIR}/${_SNAP_PATH}" 2>/dev/null | awk '{print $1}' || true)
+    _SNAPSHOT_BYTES=$(( _SNAPSHOT_BYTES + ${_PATH_BYTES:-0} ))
+  done
+  unset _SNAP_PATH _PATH_BYTES
   _AVAIL_BYTES=$(df -B1 --output=avail "${PROJECT_DIR}" 2>/dev/null | tail -1 | tr -d ' ' || true)
   if [[ -n "${_AVAIL_BYTES}" ]] && (( _SNAPSHOT_BYTES > 0 )) && (( _AVAIL_BYTES < _SNAPSHOT_BYTES + _SNAPSHOT_BYTES / 5 + 64 * 1024 * 1024 )); then
     error "可用磁盘空间不足，无法安全备份 config/data（需要约 $((_SNAPSHOT_BYTES / 1024 / 1024)) MiB 余量），已中止安装。"
   fi
-  # 停服后再打包，保证 SQLite 主库与 WAL/SHM 处于同一时刻。
-  tar -cpf "${BACKUP_DIR}/config-data.tar" -C "${PROJECT_DIR}" config data 2>/dev/null \
-    || error "备份 ${PROJECT_DIR}/config 与 data 失败，已中止安装（未替换任何文件）。"
-  info "已备份本次安装前的 config/data 快照"
+  tar -cpf "${BACKUP_DIR}/config-data.tar" -C "${PROJECT_DIR}" "${_SNAPSHOT_PATHS[@]}" 2>/dev/null \
+    || error "备份 ${PROJECT_DIR} 的 ${_SNAPSHOT_PATHS[*]} 失败，已中止安装（未替换任何文件）。"
+  # 分阶段验证：归档必须可读，而且本轮记录的每个真实数据路径都确实在归档里。
+  _SNAPSHOT_LISTING=$(tar -tf "${BACKUP_DIR}/config-data.tar" 2>/dev/null) \
+    || error "备份归档不可读，已中止安装（未替换任何文件）。"
+  if [[ -z "${_SNAPSHOT_LISTING}" ]]; then
+    error "备份归档为空，已中止安装（未替换任何文件）。"
+  fi
+  for _SNAP_PATH in "${_SNAPSHOT_PATHS[@]}"; do
+    if ! printf '%s\n' "${_SNAPSHOT_LISTING}" | sed 's:/$::' | grep -qxF -- "${_SNAP_PATH}"; then
+      error "备份归档缺少 ${_SNAP_PATH}，已中止安装（未替换任何文件）。"
+    fi
+  done
+  unset _SNAPSHOT_LISTING _SNAP_PATH
+  info "已备份本次安装前的 config/data 快照（路径: ${_SNAPSHOT_PATHS[*]}）"
 fi
 
 # 记录并备份本轮要替换的路径；备份不完整就不进入替换阶段。
@@ -473,10 +751,11 @@ backup_path project "${PROJECT_DIR}/public/admin.js" || error "备份旧面板 a
 backup_path project "${PROJECT_DIR}/emby-in-one-cli.sh" || error "备份旧 CLI 脚本失败，已中止安装"
 backup_path project "${PROJECT_DIR}/release-install.sh" || error "备份旧安装脚本失败，已中止安装"
 if [[ -f "/etc/systemd/system/${SERVICE_NAME}.service" ]]; then
-  cp -a "/etc/systemd/system/${SERVICE_NAME}.service" "${BACKUP_DIR}/unit.service"
+  cp -a "/etc/systemd/system/${SERVICE_NAME}.service" "${BACKUP_DIR}/unit.service" \
+    || error "备份现有 systemd 服务文件失败，已中止安装（未替换任何文件）。"
   _UNIT_BACKED_UP=true
 fi
-backup_path system "/usr/local/bin/emby-in-one" || true
+backup_path system "/usr/local/bin/emby-in-one" || error "备份旧 /usr/local/bin/emby-in-one 失败，已中止安装"
 
 # ── 安装阶段 ──
 _INSTALL_STARTED=true
@@ -485,7 +764,7 @@ if [[ "$IS_UPGRADE" != true ]]; then
   _FRESH_DIR_CREATED=true
 fi
 
-install_atomic "${TMP_FILE}" "${PROJECT_DIR}/emby-in-one" 0755 || error "替换二进制失败，已回滚"
+install_atomic "${TMP_FILE}" "${PROJECT_DIR}/emby-in-one" 0755 || error "替换二进制失败，将回滚"
 _BINARY_INSTALLED=true
 rm -f "${TMP_FILE}"; TMP_FILE=""
 info "二进制文件已成功安装到 ${PROJECT_DIR}/emby-in-one"
@@ -495,14 +774,14 @@ _ACTUAL_VERSION=$("${PROJECT_DIR}/emby-in-one" --version 2>/dev/null | head -1 |
 _EXPECTED_VERSION="${FILE_VERSION#[Vv]}"
 _ACTUAL_VERSION_STRIPPED="${_ACTUAL_VERSION#[Vv]}"
 if [[ -n "${_ACTUAL_VERSION}" && "${_ACTUAL_VERSION}" != "dev" && "${_ACTUAL_VERSION_STRIPPED}" != "${_EXPECTED_VERSION}" ]]; then
-  error "安装后的二进制自报版本 ${_ACTUAL_VERSION} 与目标 ${_EXPECTED_VERSION} 不一致，已回滚"
+  error "安装后的二进制自报版本 ${_ACTUAL_VERSION} 与目标 ${_EXPECTED_VERSION} 不一致，将回滚"
 fi
 
 # ── 生成默认配置（仅首次安装） ──
 if [[ ! -f "${PROJECT_DIR}/config/config.yaml" ]]; then
   ADMIN_PASS=$(head -c 24 /dev/urandom | base64 | tr -d '/+=' | head -c 16)
   if [[ ${#ADMIN_PASS} -lt 12 ]]; then
-    error "生成初始管理员密码失败，已回滚"
+    error "生成初始管理员密码失败，将回滚"
   fi
   cat > "${PROJECT_DIR}/config/config.yaml" << EOF
 server:
@@ -533,12 +812,12 @@ fi
 
 # ── 安装面板资产（暂存成功才替换；缺失则回退内嵌/保留旧副本） ──
 if [[ "$STAGED_ADMIN_HTML" == true ]]; then
-  install_atomic "${STAGING_DIR}/admin.html" "${PROJECT_DIR}/public/admin.html" 0644 || error "安装 admin.html 失败，已回滚"
+  install_atomic "${STAGING_DIR}/admin.html" "${PROJECT_DIR}/public/admin.html" 0644 || error "安装 admin.html 失败，将回滚"
 else
   rm -f "${PROJECT_DIR}/public/admin.html"
 fi
 if [[ "$STAGED_ADMIN_JS" == true ]]; then
-  install_atomic "${STAGING_DIR}/admin.js" "${PROJECT_DIR}/public/admin.js" 0644 || error "安装 admin.js 失败，已回滚"
+  install_atomic "${STAGING_DIR}/admin.js" "${PROJECT_DIR}/public/admin.js" 0644 || error "安装 admin.js 失败，将回滚"
 else
   rm -f "${PROJECT_DIR}/public/admin.js"
 fi
@@ -550,8 +829,8 @@ install_cli_script() {
 }
 if [[ "$STAGED_CLI" == true ]]; then
   install_atomic "${STAGING_DIR}/emby-in-one-cli.sh" "${PROJECT_DIR}/emby-in-one-cli.sh" 0755 \
-    || error "安装 emby-in-one-cli.sh 失败，已回滚"
-  install_cli_script || error "安装 /usr/local/bin/emby-in-one 失败，已回滚"
+    || error "安装 emby-in-one-cli.sh 失败，将回滚"
+  install_cli_script || error "安装 /usr/local/bin/emby-in-one 失败，将回滚"
   info "SSH 管理菜单已安装 (使用 'emby-in-one' 命令即可呼出)"
 else
   # download_verified 失败不会破坏磁盘上已有的副本；升级场景下保留旧版并继续安装，
@@ -656,16 +935,19 @@ fi
 
 if command -v systemctl &>/dev/null; then
   if [[ "$_SHOULD_START" == true ]]; then
+    # 先记录"本轮已尝试启动"，再执行 start：健康检查失败的候选可能仍在
+    # 运行/自动重启，cleanup 必须据此先停掉它。
+    _SERVICE_START_ATTEMPTED=true
     # start 自身失败不在这里退出：交给下面的有界轮询统一判定并打印诊断
     systemctl start "${SERVICE_NAME}" || true
     if service_stays_active "${SERVICE_NAME}"; then
-      _SERVICE_STARTED=true
+      _SERVICE_HEALTHY=true
     fi
-    if [[ "$_SERVICE_STARTED" != true ]]; then
+    if [[ "$_SERVICE_HEALTHY" != true ]]; then
       # 只打印 unit 状态与最近日志行；不读 config.yaml，避免把管理员口令带进日志
       warn "服务未能启动，最近状态:"
       systemctl status "${SERVICE_NAME}" --no-pager -l 2>&1 | tail -n 20 || true
-      error "服务启动失败，已回滚到安装前的状态。\n  请手动检查: systemctl status ${SERVICE_NAME}"
+      error "服务启动失败，将回滚到安装前的状态。\n  请手动检查: systemctl status ${SERVICE_NAME}"
     fi
     info "服务已成功启动！"
   else
@@ -677,6 +959,7 @@ else
     _SERVICE_PID=""
     _SERVICE_OWNER="root"
     # 非 systemd 环境同样尽量降权运行
+    _SERVICE_START_ATTEMPTED=true
     if command -v runuser &>/dev/null; then
       nohup runuser -u "${SERVICE_USER}" -- ./emby-in-one > "${PROJECT_DIR}/log/stdout.log" 2>&1 &
       _SERVICE_PID=$!
@@ -691,8 +974,9 @@ else
     if ! kill -0 "${_SERVICE_PID}" 2>/dev/null; then
       warn "服务进程启动后已退出，最近日志:"
       tail -n 20 "${PROJECT_DIR}/log/stdout.log" 2>/dev/null || true
-      error "服务启动失败，已回滚到安装前的状态 (PID: ${_SERVICE_PID})"
+      error "服务启动失败，将回滚到安装前的状态 (PID: ${_SERVICE_PID})"
     fi
+    _SERVICE_HEALTHY=true
     info "服务已在后台以 ${_SERVICE_OWNER} 身份启动 (PID: ${_SERVICE_PID})"
   else
     info "安装前服务处于停止状态，本次保持停止"
