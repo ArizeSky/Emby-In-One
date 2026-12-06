@@ -198,7 +198,13 @@ func LoadConfigStore() (*ConfigStore, error) {
 	}
 	store := &ConfigStore{config: cfg}
 	if dirty {
-		_ = store.Save()
+		// The normalized config minted IDs (server.id / upstream ids) the
+		// persistent data is keyed by. Running with them while the file still
+		// holds the old bytes would drift again on the next restart, orphaning
+		// mappings and watch history, so a failed write is a startup error.
+		if err := store.Save(); err != nil {
+			return nil, fmt.Errorf("config: persist generated ids: %w", err)
+		}
 	}
 	return store, nil
 }

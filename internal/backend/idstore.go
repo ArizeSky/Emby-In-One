@@ -102,7 +102,10 @@ func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore
 	if dataDir == "" {
 		dataDir = defaultDataDir()
 	}
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+	// The data directory carries password hashes and per-user watch history; a
+	// world-traversable directory would let a local user read whatever the files
+	// expose. Only the service user (and root) may enter it.
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, err
 	}
 
@@ -117,6 +120,11 @@ func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore
 	}
 
 	dbPath := filepath.Join(dataDir, "mappings.db")
+	// Pre-create the database (and its journal siblings) with owner-only mode so a
+	// permissive umask cannot leave a readable window before openSQLite runs.
+	if err := ensurePrivateDatabaseFile(dbPath); err != nil {
+		return nil, err
+	}
 	db, err := openSQLite(dbPath)
 	if err != nil {
 		if logger != nil {
@@ -176,9 +184,14 @@ func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore
 	}
 	store.db = db
 	store.persistent = true
-	// The database holds user password hashes and per-user watch history, and sqlite
-	// creates its files with the process umask. WAL mode adds -wal/-shm siblings.
-	chmodPrivate(dbPath, dbPath+"-wal", dbPath+"-shm")
+	// The database holds user password hashes and per-user watch history. SQLite
+	// may create files with the process umask, and rollback-journal mode (used
+	// during the migration above) adds a -journal sibling. Tighten every current
+	// and potential sibling; a failure here is a startup error, not a warning.
+	if err := chmodPrivateStrict(dbPath, dbPath+"-wal", dbPath+"-shm", dbPath+"-journal"); err != nil {
+		_ = closeSQLite(db)
+		return nil, fmt.Errorf("sqlite file permissions: %w", err)
+	}
 	if err := store.load(); err != nil {
 		_ = closeSQLite(db)
 		return nil, err
