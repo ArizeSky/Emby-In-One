@@ -23,6 +23,9 @@ func tableExists(db *sqliteDB, tableName string) (bool, error) {
 }
 
 func tableHasColumn(db *sqliteDB, tableName, columnName string) (bool, error) {
+	if !safeSQLIdentifier(tableName) || !safeSQLIdentifier(columnName) {
+		return false, fmt.Errorf("unsafe SQL identifier %q.%q", tableName, columnName)
+	}
 	exists, err := tableExists(db, tableName)
 	if err != nil || !exists {
 		return false, err
@@ -364,4 +367,21 @@ func backupLegacyDatabase(dbPath string, logger *Logger) error {
 		logger.Warnf("legacy database backup written before server_id migration: %s", backupPath)
 	}
 	return nil
+}
+
+// safeSQLIdentifier accepts the identifier shape this package uses for its own
+// table/column names. PRAGMA statements cannot bind identifiers, so the name is
+// interpolated; every caller passes a literal today, and this check keeps a
+// future caller from turning a constant into injected SQL.
+func safeSQLIdentifier(name string) bool {
+	if name == "" || len(name) > 64 {
+		return false
+	}
+	for _, r := range name {
+		allowed := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_'
+		if !allowed {
+			return false
+		}
+	}
+	return true
 }
