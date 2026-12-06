@@ -253,22 +253,41 @@ func (s *UserStore) CreateWithPolicy(username, password string, allowedServers [
 	return user, nil
 }
 
+// Authenticate verifies a username/password pair against the in-memory users.
+//
+// The password hash runs OUTSIDE the store read lock: scrypt takes tens of
+// milliseconds, and holding RLock across it delayed every admin write (and, with
+// Go's writer-preference, new readers) behind a burst of logins (review F-14).
+// The account snapshot is re-checked against the store after the hash, so a
+// password change, disable or deletion that races the verification cannot log
+// the old credential in.
 func (s *UserStore) Authenticate(username, password string) *User {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	user, ok := s.byName[strings.ToLower(username)]
-	if !ok || !user.Enabled {
+	var snapshot *User
+	if ok {
+		snapshot = s.copyUser(user)
+	}
+	s.mu.RUnlock()
+
+	if !ok || snapshot == nil || !snapshot.Enabled {
 		// Same reason as AuthManager.Authenticate: an unknown or disabled account must not
 		// answer faster than a wrong password.
 		spendVerifyTime(password)
 		return nil
 	}
-	if !VerifyPassword(password, user.Password) {
+	if !VerifyPassword(password, snapshot.Password) {
 		return nil
 	}
-	// Return a copy
-	return s.copyUser(user)
+	// Re-validate after the hash: the store may have changed while scrypt ran.
+	s.mu.RLock()
+	current, stillThere := s.users[snapshot.ID]
+	valid := stillThere && current.Enabled && current.Password == snapshot.Password
+	s.mu.RUnlock()
+	if !valid {
+		return nil
+	}
+	return snapshot
 }
 
 // ContainsUserID reports whether value is a locally registered proxy user ID.
@@ -358,6 +377,26 @@ func (s *UserStore) Update(id string, username *string, password *string, enable
 // non-nil pointer sets it. The in-memory copy is updated only after commit, so a
 // failed write cannot leave memory ahead of the database.
 func (s *UserStore) UpdateWithPolicy(id string, username *string, password *string, enabled *bool, allowedServers *[]string, maxRating *int, blockUnrated *bool) error {
+	return s.UpdateWithPolicyAndHidden(id, username, password, enabled, allowedServers, maxRating, blockUnrated, nil)
+}
+
+// UpdateWithPolicyAndHidden applies the user fields, grants, parental policy and
+// a hidden-library patch in ONE SQLite transaction.
+//
+// A hidden-library failure used to return after the user fields had already been
+// committed, so the administrator saw "save failed" while the password/enable
+// change was applied and the token revocation that follows it was skipped
+// (review AT-2). Both stores share the same connection, so the write is one
+// transaction here: either every field and every hidden-library row commits, or
+// none does. The caller publishes the HiddenLibraryStore's snapshot after this
+// returns (ReloadUser), because the in-memory cache must never move before the
+// commit and this store does not own that cache.
+//
+// hiddenLibraries maps serverID -> library IDs; a nil map leaves stored values
+// untouched, an empty slice clears that server. Duplicate IDs are de-duplicated
+// by the caller. The caller must hold no DB lock and must have validated that
+// the hidden-library store is available.
+func (s *UserStore) UpdateWithPolicyAndHidden(id string, username *string, password *string, enabled *bool, allowedServers *[]string, maxRating *int, blockUnrated *bool, hiddenLibraries map[string][]string) error {
 	if maxRating != nil && !validParentalRating(*maxRating) {
 		return fmt.Errorf("invalid max parental rating: %d", *maxRating)
 	}
@@ -411,7 +450,14 @@ func (s *UserStore) UpdateWithPolicy(id string, username *string, password *stri
 			}
 		}
 		if allowedServers != nil {
-			return s.replaceAllowedServersParams(id, *allowedServers)
+			if err := s.replaceAllowedServersParams(id, *allowedServers); err != nil {
+				return err
+			}
+		}
+		for serverID, libraryIDs := range hiddenLibraries {
+			if err := replaceHiddenLibrariesParams(s.db, id, serverID, libraryIDs); err != nil {
+				return err
+			}
 		}
 		return nil
 	}); err != nil {

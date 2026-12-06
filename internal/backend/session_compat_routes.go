@@ -119,10 +119,13 @@ func (a *App) handleSessionLogout(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "Authentication required"})
 		return
 	}
-	if !a.Auth.RevokeToken(reqCtx.ProxyToken) {
+	revoked, revokeErr := a.Auth.RevokeToken(reqCtx.ProxyToken)
+	if revokeErr != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"message": "Logout could not be persisted; the session is still active"})
 		return
 	}
+	// An already-absent token is an idempotent success: the session is gone.
+	_ = revoked
 	w.WriteHeader(http.StatusNoContent)
 }
 

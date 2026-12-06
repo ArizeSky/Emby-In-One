@@ -376,7 +376,11 @@
       }
       notifySessionExpired = handleSessionExpired;
 
-      function doLogout() {
+      async function doLogout() {
+        // Clear the local session synchronously so the UI and the storage never
+        // keep a live token while the server round-trip is pending; the explicit
+        // revocation below carries the token it captured before clearing.
+        const token = localStorage.getItem('eio_token');
         if (watchRoom) watchRoom.onSessionEnded();
         home.cancel(); search.cancel();
         if (handoff) handoff.close();
@@ -387,6 +391,26 @@
         if (appearance) appearance.leaveSession();
         localStorage.removeItem('eio_token'); localStorage.removeItem('eio_user_id');
         window.location.hash = '#/';
+        // Revoke the server-side session too. A logout that only cleared
+        // localStorage left the bearer token valid until it was explicitly
+        // revoked (review 安全-2). A failure/timeout is reported; the local
+        // session is already gone either way.
+        let logoutWarning = '';
+        if (token) {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 5000);
+          try {
+            await api('/Sessions/Logout', {
+              method: 'POST', signal: controller.signal,
+              headers: { 'X-Emby-Token': token },
+            });
+          } catch (e) {
+            logoutWarning = '本地已退出，但服务器会话注销未确认；如为共享设备，请稍后重启服务或从管理面板撤销。';
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+        if (logoutWarning) alert(logoutWarning);
         location.reload();
       }
 
@@ -721,7 +745,7 @@
       const searchResults = ref([]);
       const searchLoading = ref(false);
       const search = reactive(EIOPages.createSearch({
-        api, query,
+        api, query, formatError: safeError,
         getUserId: () => localStorage.getItem('eio_user_id'),
         isActive: () => navPage.value === 'search' && page.value === 'app' && searchQuery.value.trim().length > 0,
         searchQuery, searchResults, searchLoading,

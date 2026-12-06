@@ -398,7 +398,12 @@ func (a *App) handleUserPolicy(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
 	token := extractToken(r)
 	if token != "" {
-		a.Auth.RevokeToken(token)
+		if _, err := a.Auth.RevokeToken(token); err != nil {
+			// The token was restored in memory because the removal could not be
+			// persisted; reporting success would be undone by the next restart.
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"message": "Logout could not be persisted; the session is still active"})
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }

@@ -263,9 +263,13 @@ func (m *AuthManager) ValidateToken(token string) *tokenInfo {
 	return &infoCopy
 }
 
-func (m *AuthManager) RevokeToken(token string) bool {
+// RevokeToken removes one token and reports whether it existed and whether the
+// removal was persisted. A caller must not report a successful logout when the
+// removal could not be written: the token is put back so memory matches the file
+// a restart would read.
+func (m *AuthManager) RevokeToken(token string) (bool, error) {
 	if token == "" {
-		return false
+		return false, nil
 	}
 	m.mu.Lock()
 	info, ok := m.tokens[token]
@@ -274,7 +278,7 @@ func (m *AuthManager) RevokeToken(token string) bool {
 	}
 	m.mu.Unlock()
 	if !ok {
-		return false
+		return false, nil
 	}
 	if m.identity != nil {
 		m.identity.DeleteCaptured(token)
@@ -288,14 +292,16 @@ func (m *AuthManager) RevokeToken(token string) bool {
 		m.mu.Lock()
 		m.tokens[token] = info
 		m.mu.Unlock()
-		return false
+		return false, err
 	}
-	return true
+	return true, nil
 }
 
 // RevokeAllTokens removes all proxy tokens and their associated captured identity data.
-// Used when admin password is changed or reset via CLI.
-func (m *AuthManager) RevokeAllTokens() {
+// Used when admin password is changed or reset via CLI. It returns the persistence
+// error for the same reason RevokeToken does: the caller must not claim the
+// sessions are gone when a restart would restore them.
+func (m *AuthManager) RevokeAllTokens() error {
 	m.mu.Lock()
 	old := m.tokens
 	m.tokens = make(map[string]tokenInfo)
@@ -316,7 +322,9 @@ func (m *AuthManager) RevokeAllTokens() {
 			m.tokens[token] = info
 		}
 		m.mu.Unlock()
+		return err
 	}
+	return nil
 }
 
 // AuthenticateUser generates a token for an already-verified user from UserStore.
@@ -402,8 +410,11 @@ func (m *AuthManager) BuildUserObjectForUser(user *User) map[string]any {
 	}
 }
 
-// RevokeTokensByUserID removes all tokens belonging to a specific user.
-func (m *AuthManager) RevokeTokensByUserID(userID string) {
+// RevokeTokensByUserID removes all tokens belonging to a specific user. It
+// returns the persistence error (and restores the tokens) when the removal could
+// not be written, so the caller cannot report a session invalidation that a
+// restart would undo.
+func (m *AuthManager) RevokeTokensByUserID(userID string) error {
 	m.mu.Lock()
 	removed := make(map[string]tokenInfo)
 	for token, info := range m.tokens {
@@ -417,7 +428,7 @@ func (m *AuthManager) RevokeTokensByUserID(userID string) {
 	}
 	m.mu.Unlock()
 	if len(removed) == 0 {
-		return
+		return nil
 	}
 	if err := m.save(); err != nil {
 		if m.logger != nil {
@@ -430,7 +441,9 @@ func (m *AuthManager) RevokeTokensByUserID(userID string) {
 			m.tokens[token] = info
 		}
 		m.mu.Unlock()
+		return err
 	}
+	return nil
 }
 
 func (m *AuthManager) ProxyUserID() string {

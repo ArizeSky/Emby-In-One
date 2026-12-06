@@ -748,7 +748,15 @@ func (a *App) handleAdminSettingsUpdate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if passwordChanged {
-		a.Auth.RevokeAllTokens()
+		if err := a.Auth.RevokeAllTokens(); err != nil {
+			if a.Logger != nil {
+				a.Logger.Errorf("admin password changed but the token revocation was not persisted: %v", err)
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error": "管理员密码已保存，但现有会话的撤销未能持久化；请重试保存或重启服务后再验证",
+			})
+			return
+		}
 		if a.Logger != nil {
 			a.Logger.Infof("Admin password changed — all proxy tokens revoked")
 		}
@@ -882,6 +890,8 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
 	}
+	// Validate every field before the first write: a rejected value must not leave
+	// a half-applied edit behind (review AT-2).
 	if input.Username != nil {
 		cfg := a.ConfigStore.Snapshot()
 		if strings.EqualFold(*input.Username, cfg.Admin.Username) {
@@ -899,24 +909,69 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "非法的分级限制值"})
 		return
 	}
-	if err := a.UserStore.UpdateWithPolicy(id, input.Username, input.Password, input.Enabled, input.AllowedServers, input.MaxParentalRating, input.BlockUnratedItems); err != nil {
-		if strings.Contains(err.Error(), "not found") {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "用户不存在"})
-			return
-		}
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-		return
-	}
-	if a.HiddenLibraries != nil {
-		if input.HiddenLibraries != nil {
-			if err := a.applyHiddenLibrariesPatch(id, input.HiddenLibraries); err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	// Hidden-library patch: a nil map means "untouched", a nil per-server value
+	// means "untouched", an empty list clears that server. Duplicate library IDs
+	// inside one server are de-duplicated here — the store's primary key would
+	// otherwise reject the second row and abort the whole user update.
+	var hiddenPatch map[string][]string
+	if input.HiddenLibraries != nil {
+		hiddenPatch = make(map[string][]string, len(input.HiddenLibraries))
+		for serverID, rawIDs := range input.HiddenLibraries {
+			serversID := strings.TrimSpace(serverID)
+			if serversID == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "首页库隐藏配置缺少服务器 ID"})
 				return
 			}
+			if rawIDs == nil {
+				continue
+			}
+			ids := make([]string, 0, len(*rawIDs))
+			seen := make(map[string]struct{}, len(*rawIDs))
+			for _, rawID := range *rawIDs {
+				libraryID := strings.TrimSpace(rawID)
+				if libraryID == "" {
+					continue
+				}
+				if _, duplicate := seen[libraryID]; duplicate {
+					continue
+				}
+				seen[libraryID] = struct{}{}
+				ids = append(ids, libraryID)
+			}
+			hiddenPatch[serversID] = ids
 		}
+		if a.HiddenLibraries == nil && len(hiddenPatch) > 0 {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "数据库不可用，首页库隐藏未启用"})
+			return
+		}
+	}
+	// One transaction for the user row, its grants, the parental policy and the
+	// hidden-library rows. A failure here changes nothing, and the token
+	// revocation below therefore only runs for a change that actually committed.
+	if err := a.UserStore.UpdateWithPolicyAndHidden(id, input.Username, input.Password, input.Enabled, input.AllowedServers, input.MaxParentalRating, input.BlockUnratedItems, hiddenPatch); err != nil {
+		switch {
+		case strings.Contains(err.Error(), "not found"):
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "用户不存在"})
+		case strings.Contains(err.Error(), "already exists"):
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "用户名已被占用"})
+		case strings.Contains(err.Error(), "invalid max parental rating"):
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "非法的分级限制值"})
+		default:
+			if a.Logger != nil {
+				a.Logger.Errorf("update user %s: %v", id, err)
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "保存用户失败"})
+		}
+		return
+	}
+	hiddenChanged := hiddenPatch != nil
+	if a.HiddenLibraries != nil {
 		// Prune only under an explicit non-empty server list: an empty
 		// AllowedServers means "all servers" in this project's permission
-		// model, and pruning under it would wipe the user's whole config.
+		// model, and pruning under it would wipe the user's whole config. Pruning
+		// is needed even when only the grants changed (narrowing the server list
+		// must drop hidden-library rows for the removed servers).
+		pruned := false
 		if input.AllowedServers != nil && len(*input.AllowedServers) > 0 {
 			allowed := make(map[string]bool, len(*input.AllowedServers))
 			for _, serverID := range *input.AllowedServers {
@@ -924,18 +979,39 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 			}
 			if err := a.HiddenLibraries.PruneUserServers(id, func(serverID string) bool { return allowed[serverID] }); err != nil && a.Logger != nil {
 				a.Logger.Errorf("prune hidden libraries for user %s: %v", id, err)
+			} else {
+				pruned = true
 			}
 		}
-	} else if len(input.HiddenLibraries) > 0 {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "数据库不可用，首页库隐藏未启用"})
-		return
+		// Publish the snapshot only after the combined transaction committed.
+		// A read failure here means the stored change is not visible yet, not that
+		// the save failed: report it honestly instead of claiming success.
+		if hiddenChanged || pruned {
+			if err := a.HiddenLibraries.ReloadUser(id); err != nil {
+				if a.Logger != nil {
+					a.Logger.Errorf("reload hidden libraries for user %s: %v", id, err)
+				}
+				writeJSON(w, http.StatusInternalServerError, map[string]any{
+					"error": "用户设置已保存，但首页库隐藏配置未能生效；请重试或重启服务",
+				})
+				return
+			}
+		}
 	}
 	// Disabling cuts the user's access; so does changing their password. A token
 	// never expires on its own, so a leaked token would otherwise keep working even
 	// after the credential it came from is gone. The administrator's own password
 	// change already revokes every token (see handleAdminSettingsUpdate).
 	if (input.Enabled != nil && !*input.Enabled) || (input.Password != nil && *input.Password != "") {
-		a.Auth.RevokeTokensByUserID(id)
+		if err := a.Auth.RevokeTokensByUserID(id); err != nil {
+			if a.Logger != nil {
+				a.Logger.Errorf("user %s updated but token revocation was not persisted: %v", id, err)
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error": "用户设置已保存，但现有会话的撤销未能持久化；请重试或重启服务",
+			})
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
@@ -960,7 +1036,17 @@ func (a *App) handleAdminUsersDelete(w http.ResponseWriter, r *http.Request) {
 			a.Logger.Warnf("delete user %s: remove theme preferences: %v", id, err)
 		}
 	}
-	a.Auth.RevokeTokensByUserID(id)
+	if err := a.Auth.RevokeTokensByUserID(id); err != nil {
+		// The account is deleted, but its live tokens could be restored by the old
+		// tokens.json on restart: report the partial result instead of success.
+		if a.Logger != nil {
+			a.Logger.Errorf("user %s deleted but token revocation was not persisted: %v", id, err)
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"error": "用户已删除，但令牌撤销未能持久化；请重试删除或重启服务",
+		})
+		return
+	}
 	if a.WatchStore != nil {
 		if err := a.WatchStore.DeleteUser(id); err != nil && a.Logger != nil {
 			a.Logger.Warnf("failed to delete watch data for user %s: %s", id, redactURLInError(err))

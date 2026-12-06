@@ -173,6 +173,82 @@ func (s *HiddenLibraryStore) SetServerHidden(userID, serverID string, libraryIDs
 	return nil
 }
 
+// replaceHiddenLibrariesParams replaces one (user, server) hidden-library set
+// using the caller's transaction. It is the SQL half of the combined
+// user+hidden update: the caller already holds the connection write lock (inside
+// withWriteTx), so this must not start its own transaction or take a store lock.
+func replaceHiddenLibrariesParams(db *sqliteDB, userID, serverID string, libraryIDs []string) error {
+	if userID == "" || serverID == "" {
+		return fmt.Errorf("hidden library store: user and server are required")
+	}
+	if err := db.execParams(`DELETE FROM user_hidden_libraries WHERE user_id = ? AND server_id = ?`, userID, serverID); err != nil {
+		return err
+	}
+	seen := make(map[string]struct{}, len(libraryIDs))
+	for _, libraryID := range libraryIDs {
+		if libraryID == "" {
+			continue
+		}
+		if _, duplicate := seen[libraryID]; duplicate {
+			continue
+		}
+		seen[libraryID] = struct{}{}
+		if err := db.execParams(`INSERT INTO user_hidden_libraries (user_id, server_id, library_id) VALUES (?, ?, ?)`, userID, serverID, libraryID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ReloadUser re-reads one user's hidden-library rows and publishes a fresh
+// copy-on-write snapshot for that user. It is the post-commit publish step for
+// the combined user+hidden transaction (UserStore.UpdateWithPolicyAndHidden):
+// the SQL has already committed, so a read failure leaves the previous snapshot
+// in place and is returned so the caller can report that the change is stored but
+// not yet visible (it will be picked up at the next reload/restart).
+func (s *HiddenLibraryStore) ReloadUser(userID string) error {
+	if userID == "" {
+		return fmt.Errorf("hidden library store: user is required")
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	servers := map[string]map[string]struct{}{}
+	err := s.db.withReadLock(func() error {
+		stmt, err := s.db.prepare(`SELECT server_id, library_id FROM user_hidden_libraries WHERE user_id = ?`)
+		if err != nil {
+			return err
+		}
+		defer stmt.finalize()
+		if err := stmt.bindAll(userID); err != nil {
+			return err
+		}
+		for {
+			hasRow, err := stmt.step()
+			if err != nil {
+				return err
+			}
+			if !hasRow {
+				return nil
+			}
+			serverID := stmt.columnText(0)
+			libraryID := stmt.columnText(1)
+			if serverID == "" || libraryID == "" {
+				continue
+			}
+			if servers[serverID] == nil {
+				servers[serverID] = map[string]struct{}{}
+			}
+			servers[serverID][libraryID] = struct{}{}
+		}
+	})
+	if err != nil {
+		return err
+	}
+	s.replaceUserServers(userID, servers)
+	return nil
+}
+
 // RemoveServer drops every hidden-library record of a deleted upstream server.
 func (s *HiddenLibraryStore) RemoveServer(serverID string) error {
 	if serverID == "" {
