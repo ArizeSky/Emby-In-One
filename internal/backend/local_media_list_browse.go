@@ -225,6 +225,32 @@ func (a *App) serveLocalMediaContainerItems(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	// Local containers follow the same new-round contract as catalog listings:
+	// equivalent concurrent first pages merge into one build, builds are capped
+	// and a bounded wait answers the retryable busy refusal instead of an
+	// unbounded queue (review C-03 local-list remainder).
+	buildKey := catalogBrowseBuildKey(request)
+	flight, release, leader, refused := a.catalogBrowse.beginBuild(r.Context(), buildKey)
+	if refused {
+		writeCatalogBrowseBusy(w)
+		return
+	}
+	if !leader {
+		position, built := a.catalogBrowse.awaitBuild(r.Context(), flight)
+		if !built {
+			writeCatalogBrowseBusy(w)
+			return
+		}
+		view, status := a.catalogBrowse.Lookup(position, request, start, limit)
+		if status != catalogBrowseOK {
+			writeCatalogBrowseError(w, status)
+			return
+		}
+		a.writeLocalContainerPage(w, r, snapshot.List, view)
+		return
+	}
+	defer release()
+
 	members, incomplete := a.visibleLocalContainerMembers(r, snapshot, snapshot.List.Kind == localMediaListKindCollection)
 	stubs := make([]map[string]any, 0, len(members))
 	for _, member := range members {
@@ -232,6 +258,10 @@ func (a *App) serveLocalMediaContainerItems(w http.ResponseWriter, r *http.Reque
 	}
 	round, err := a.catalogBrowse.Put(request, stubs, incomplete, "")
 	if err != nil {
+		a.catalogBrowse.finishBuild(buildKey, flight, "", false)
+		if a.Logger != nil && a.noticeThrottle.allow("local-list-browse-capacity") {
+			a.Logger.Warnf("local-list-browse-capacity: no frozen round could be stored; clients will retry (stats: %+v)", a.catalogBrowse.Stats())
+		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"kind":            "local-media-list-browse-capacity",
 			"message":         "当前列表无法建立固定浏览轮次，请稍后重试",
@@ -240,6 +270,7 @@ func (a *App) serveLocalMediaContainerItems(w http.ResponseWriter, r *http.Reque
 		})
 		return
 	}
+	a.catalogBrowse.finishBuild(buildKey, flight, round.id, true)
 	view, status := a.catalogBrowse.Lookup(round.id, request, start, limit)
 	if status != catalogBrowseOK {
 		writeCatalogBrowseError(w, status)
