@@ -124,7 +124,7 @@ func (a *App) handleAdminUAResidentSave(w http.ResponseWriter, r *http.Request) 
 		RecentID string `json:"recentId"`
 		Name     string `json:"name"`
 	}
-	if err := decodeJSONBody(r, &body); err != nil {
+	if err := decodeStrictAdminJSON(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
 	}
@@ -154,7 +154,7 @@ func (a *App) handleAdminUAResidentRename(w http.ResponseWriter, r *http.Request
 		Name             string `json:"name"`
 		ExpectedRevision uint64 `json:"expectedRevision"`
 	}
-	if err := decodeJSONBody(r, &body); err != nil {
+	if err := decodeStrictAdminJSON(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
 	}
@@ -182,7 +182,7 @@ func (a *App) handleAdminUAResidentReplace(w http.ResponseWriter, r *http.Reques
 		RecentID         string `json:"recentId"`
 		ExpectedRevision uint64 `json:"expectedRevision"`
 	}
-	if err := decodeJSONBody(r, &body); err != nil {
+	if err := decodeStrictAdminJSON(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
 	}
@@ -233,7 +233,7 @@ func (a *App) handleAdminUAResidentDelete(w http.ResponseWriter, r *http.Request
 	var body struct {
 		ExpectedRevision uint64 `json:"expectedRevision"`
 	}
-	if err := decodeJSONBody(r, &body); err != nil {
+	if err := decodeStrictAdminJSON(r, &body); err != nil {
 		// An empty DELETE body is not a malformed request: treat it as "no
 		// revision supplied". Revision 0 never matches a stored record, so the
 		// request still fails as a conflict instead of a 400 before the
@@ -265,7 +265,7 @@ func (a *App) handleAdminUAResidentAssignments(w http.ResponseWriter, r *http.Re
 	}
 	id := r.PathValue("id")
 	var input uaAssignmentsInput
-	if err := decodeJSONBody(r, &input); err != nil {
+	if err := decodeStrictAdminJSON(r, &input); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
 	}

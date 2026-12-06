@@ -1,9 +1,12 @@
 package backend
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"strings"
 )
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -16,6 +19,117 @@ func decodeJSONBody(r *http.Request, out any) error {
 	defer r.Body.Close()
 	decoder := json.NewDecoder(r.Body)
 	return decoder.Decode(out)
+}
+
+// maxStrictAdminJSONBytes bounds one admin write body before it is buffered for
+// strict validation. The global body limit is 2 MiB; admin writes are tiny.
+const maxStrictAdminJSONBytes = 1 << 20
+
+// decodeStrictAdminJSON is the admin-write contract (review AT-10): exactly one
+// bounded JSON object, no trailing tokens, no duplicate keys and no unknown
+// fields. Keys are compared case-sensitively for "unknown field" and
+// case-insensitively only while detecting duplicates and aliasing, so a client
+// cannot smuggle the same field twice under different casing. Explicit null and
+// omitted pointers keep their existing PATCH semantics: they are a valid body,
+// interpreted by the handler.
+func decodeStrictAdminJSON(r *http.Request, out any) error {
+	defer r.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxStrictAdminJSONBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxStrictAdminJSONBytes {
+		return fmt.Errorf("request body exceeds %d bytes", maxStrictAdminJSONBytes)
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return io.ErrUnexpectedEOF
+	}
+	if trimmed[0] != '{' {
+		return fmt.Errorf("request body must be a single JSON object")
+	}
+	if err := rejectDuplicateJSONKeys(trimmed); err != nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(out); err != nil {
+		return err
+	}
+	// Decode reads exactly one value; a successful Token() (anything other than
+	// io.EOF) means bytes followed it, i.e. the body carried trailing content.
+	if _, err := decoder.Token(); err != io.EOF {
+		return fmt.Errorf("request body has trailing content")
+	}
+	return nil
+}
+
+// rejectDuplicateJSONKeys walks the raw JSON and rejects a repeated key in the
+// same object. The top level additionally rejects case aliases ("Username" and
+// "username"), because encoding/json maps keys case-insensitively and would
+// otherwise let the last one silently win.
+func rejectDuplicateJSONKeys(raw []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var scanValue func(decoder *json.Decoder, topLevel bool) error
+	scanObject := func(decoder *json.Decoder, topLevel bool) error {
+		seenExact := map[string]bool{}
+		seenFolded := map[string]bool{}
+		for decoder.More() {
+			token, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := token.(string)
+			if !ok {
+				return fmt.Errorf("invalid JSON object key")
+			}
+			if seenExact[key] {
+				return fmt.Errorf("duplicate JSON key %q", key)
+			}
+			seenExact[key] = true
+			folded := strings.ToLower(key)
+			if seenFolded[folded] {
+				return fmt.Errorf("duplicate JSON key alias %q", key)
+			}
+			seenFolded[folded] = true
+			if err := scanValue(decoder, false); err != nil {
+				return err
+			}
+		}
+		_, err := decoder.Token() // closing brace
+		return err
+	}
+	scanValue = func(decoder *json.Decoder, topLevel bool) error {
+		token, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		delim, ok := token.(json.Delim)
+		if !ok {
+			return nil
+		}
+		switch delim {
+		case '{':
+			return scanObject(decoder, topLevel)
+		case '[':
+			for decoder.More() {
+				if err := scanValue(decoder, false); err != nil {
+					return err
+				}
+			}
+			_, err := decoder.Token()
+			return err
+		}
+		return nil
+	}
+	if err := scanValue(decoder, true); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return fmt.Errorf("request body has trailing content")
+	}
+	return nil
 }
 
 func (a *App) handleSystemInfoPublic(w http.ResponseWriter, r *http.Request) {

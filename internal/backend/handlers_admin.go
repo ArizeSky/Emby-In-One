@@ -41,6 +41,15 @@ type adminUpstreamInput struct {
 	// username (a blank Emby password is valid). The panel sends it only when the
 	// operator explicitly asks to forget a saved secret (review AT-11).
 	ClearPassword *bool `json:"clearPassword"`
+
+	// Read-only fields an older panel echoes back with the full edit form. They are
+	// accepted so the strict unknown-field contract does not break the supported
+	// panel interaction, but they are never applied here: aggregation has its own
+	// endpoint and identity/online state are derived (review AT-10).
+	AggregationEnabled *bool   `json:"aggregationEnabled"`
+	ID                 *string `json:"id"`
+	Index              *int    `json:"index"`
+	Online             *bool   `json:"online"`
 }
 
 // adminIdentityBinding is the binding a panel saw when it opened an edit form. A
@@ -201,7 +210,7 @@ func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleAdminUpstreamCreate(w http.ResponseWriter, r *http.Request) {
 	var body adminUpstreamInput
-	if err := decodeJSONBody(r, &body); err != nil {
+	if err := decodeStrictAdminJSON(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
 	}
@@ -315,7 +324,7 @@ func (a *App) handleAdminUpstreamUpdate(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var body adminUpstreamInput
-	if err := decodeJSONBody(r, &body); err != nil {
+	if err := decodeStrictAdminJSON(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
 	}
@@ -424,7 +433,7 @@ func (a *App) handleAdminUpstreamReorder(w http.ResponseWriter, r *http.Request)
 		FromIndex int `json:"fromIndex"`
 		ToIndex   int `json:"toIndex"`
 	}
-	if err := decodeJSONBody(r, &body); err != nil {
+	if err := decodeStrictAdminJSON(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
 	}
@@ -541,7 +550,7 @@ func (a *App) handleAdminProxiesList(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleAdminProxiesCreate(w http.ResponseWriter, r *http.Request) {
 	var body adminProxyInput
-	if err := decodeJSONBody(r, &body); err != nil {
+	if err := decodeStrictAdminJSON(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
 	}
@@ -596,7 +605,7 @@ func (a *App) handleAdminProxyTest(w http.ResponseWriter, r *http.Request) {
 		ProxyID   string `json:"proxyId"`
 		TargetURL string `json:"targetUrl"`
 	}
-	if err := decodeJSONBody(r, &body); err != nil {
+	if err := decodeStrictAdminJSON(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
 	}
@@ -681,7 +690,7 @@ func (a *App) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleAdminSettingsUpdate(w http.ResponseWriter, r *http.Request) {
 	var body adminSettingsInput
-	if err := decodeJSONBody(r, &body); err != nil {
+	if err := decodeStrictAdminJSON(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
 	}
@@ -870,7 +879,7 @@ func (a *App) handleAdminUsersCreate(w http.ResponseWriter, r *http.Request) {
 		MaxParentalRating int      `json:"maxParentalRating"`
 		BlockUnratedItems bool     `json:"blockUnratedItems"`
 	}
-	if err := decodeJSONBody(r, &input); err != nil {
+	if err := decodeStrictAdminJSON(r, &input); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
 	}
@@ -923,7 +932,7 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 		MaxParentalRating *int                 `json:"maxParentalRating"`
 		BlockUnratedItems *bool                `json:"blockUnratedItems"`
 	}
-	if err := decodeJSONBody(r, &input); err != nil {
+	if err := decodeStrictAdminJSON(r, &input); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
 	}

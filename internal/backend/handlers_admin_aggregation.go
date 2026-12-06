@@ -16,7 +16,7 @@ type adminAggregationInput struct {
 // index fallback that parsePathUpstream accepts is deliberately not used here.
 func (a *App) handleAdminUpstreamAggregation(w http.ResponseWriter, r *http.Request) {
 	var body adminAggregationInput
-	if err := decodeJSONBody(r, &body); err != nil || body.AggregationEnabled == nil {
+	if err := decodeStrictAdminJSON(r, &body); err != nil || body.AggregationEnabled == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
 			"error": "aggregationEnabled must be a boolean",
 		})

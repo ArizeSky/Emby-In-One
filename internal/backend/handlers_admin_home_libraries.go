@@ -169,7 +169,7 @@ func (a *App) handleAdminHomeLibrariesPut(w http.ResponseWriter, r *http.Request
 	var body struct {
 		Hidden map[string]*[]string `json:"hidden"`
 	}
-	if err := decodeJSONBody(r, &body); err != nil {
+	if err := decodeStrictAdminJSON(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
 	}
