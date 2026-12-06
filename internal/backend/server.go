@@ -487,6 +487,14 @@ func (a *App) Run() error {
 					a.PlaybackLimiter.Cleanup()
 				}
 				a.reclaimPlaybackHandoffs()
+				// Image-owner hints are an optimisation table; keep it bounded so a
+				// long-lived deployment with many ephemeral virtual ids does not grow
+				// it without limit (review 08/P3-03).
+				if pruned, err := a.IDStore.PruneImageSources(time.Now(), imageSourceTTL, imageSourceMaxEntries); err != nil {
+					a.Logger.Warnf("ID store: image source hint pruning failed: %v", err)
+				} else if pruned > 0 {
+					a.Logger.Debugf("ID store: pruned %d expired image source hint(s)", pruned)
+				}
 			}
 		}
 	}()

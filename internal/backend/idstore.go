@@ -66,6 +66,9 @@ type activeStreamEntry struct {
 type imageSourceEntry struct {
 	ServerID   string
 	OriginalID string
+	// UpdatedAt is the freshness used by PruneImageSources. Zero values (a hint
+	// restored from a pre-TTL table) are pruned on the first tick.
+	UpdatedAt time.Time
 }
 
 // activeStreamTTL bounds how long a recorded playback server stays valid.
@@ -392,9 +395,10 @@ func (b *idWriteBatch) SetImageSource(virtualID, imageType, tag, serverID, origi
 	if store.imageSources == nil {
 		store.imageSources = map[string]imageSourceEntry{}
 	}
-	store.imageSources[imageSourceKey(virtualID, imageType, tag)] = imageSourceEntry{ServerID: serverID, OriginalID: originalID}
+	now := time.Now()
+	store.imageSources[imageSourceKey(virtualID, imageType, tag)] = imageSourceEntry{ServerID: serverID, OriginalID: originalID, UpdatedAt: now}
 	store.mu.Unlock()
-	row := imageSourceRow{virtualID: virtualID, imageType: imageType, tag: tag, serverID: serverID, originalID: originalID}
+	row := imageSourceRowNow(virtualID, imageType, tag, serverID, originalID, now)
 	b.mu.Lock()
 	if !b.closed {
 		b.images = append(b.images, row)
@@ -569,7 +573,7 @@ func (s *IDStore) writeBatchRows(rows []idBatchRow, relations []resourceParentRo
 		}
 		for _, image := range images {
 			if err := s.db.execParams(sqliteInsertImageSource,
-				image.virtualID, image.imageType, image.tag, image.serverID, image.originalID); err != nil {
+				image.virtualID, image.imageType, image.tag, image.serverID, image.originalID, image.updatedAt); err != nil {
 				return err
 			}
 		}
@@ -1245,8 +1249,9 @@ func (s *IDStore) SetImageSource(virtualID, imageType, tag, serverID, originalID
 	if s.imageSources == nil {
 		s.imageSources = map[string]imageSourceEntry{}
 	}
-	s.imageSources[imageSourceKey(virtualID, imageType, tag)] = imageSourceEntry{ServerID: serverID, OriginalID: originalID}
-	if err := s.persistImageSource(imageSourceRow{virtualID: virtualID, imageType: imageType, tag: tag, serverID: serverID, originalID: originalID}); err != nil && s.logger != nil {
+	now := time.Now()
+	s.imageSources[imageSourceKey(virtualID, imageType, tag)] = imageSourceEntry{ServerID: serverID, OriginalID: originalID, UpdatedAt: now}
+	if err := s.persistImageSource(imageSourceRowNow(virtualID, imageType, tag, serverID, originalID, now)); err != nil && s.logger != nil {
 		s.logger.Warnf("image source hint not persisted: %v", err)
 	}
 }

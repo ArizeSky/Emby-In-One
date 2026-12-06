@@ -69,6 +69,32 @@ func (s *ThemeStore) GetPreference(userID string) (ThemePreference, error) {
 		return ThemePreference{}, err
 	}
 	var preference ThemePreference
+	// Fast path: an existing row is a pure read. GetPreference used to take the
+	// global write transaction even when nothing was seeded, so every appearance
+	// read serialized behind write transactions from other stores (review 08/P3-04).
+	readErr := s.db.withReadLock(func() error {
+		existing, found, err := themeStoreReadPreference(s.db, userID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return nil
+		}
+		if !validThemeMode(existing.Mode) || existing.Revision <= 0 ||
+			existing.Revision > ThemeMaxRevision || existing.UserID != userID {
+			return fmt.Errorf("%w: stored preference row is invalid", ErrThemeCorrupt)
+		}
+		preference = existing
+		return nil
+	})
+	if readErr != nil {
+		return ThemePreference{}, fmt.Errorf("load theme preference: %w", readErr)
+	}
+	if preference.UserID != "" {
+		return cloneThemePreference(preference), nil
+	}
+	// Seed path: only a genuinely missing row takes the write transaction, and it
+	// re-reads inside it so a concurrent seed is not overwritten.
 	err := s.db.withWriteTx(func() error {
 		existing, found, err := themeStoreReadPreference(s.db, userID)
 		if err != nil {
