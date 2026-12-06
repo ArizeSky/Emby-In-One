@@ -753,6 +753,7 @@
         refreshPlaybackFeatures(),
         new Promise((resolve) => setTimeout(resolve, 800)),
       ]);
+      if (generation !== playbackGeneration) return;
       const instance = createPlaybackInstance(item, generation, attempt);
       playbackStarted = false;
       await instance.load(streamUrl, playSrc.value, item, {

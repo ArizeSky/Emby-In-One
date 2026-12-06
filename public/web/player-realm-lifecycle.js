@@ -1,19 +1,4 @@
-/* Emby-In-One player realm lifecycle helpers.
- *
- * Lives outside player-libmedia.js (project hard limit: 1300 lines) because the
- * shared-domain release state machine and the idle pipeline stop are one
- * responsibility: bounding what a player generation leaves behind in this realm
- * and in the generated pipeline/Worker realms.
- *
- * The page cannot execute code in a Worker realm. The generated pipeline Worker
- * therefore has no unregisterDomain teardown of its own (vendor bundle), so the
- * only page-side way to drop that realm's per-realm 64-slot registry and its
- * actor attachments is to terminate the shared pipeline threads. We do that only
- * after every engine of this player has really exited and no teardown is in
- * flight; the next AVPlayer recreates the pipelines lazily. Real-browser proof of
- * the 65+-play bound is still required; this module only makes the page-side
- * lifecycle correct and testable.
- */
+/* Emby-In-One shared pipeline and ownership-domain lifecycle. */
 (function (root, factory) {
   'use strict';
   if (typeof module === 'object' && module && module.exports) module.exports = factory();
@@ -113,36 +98,43 @@
     return destroyReleasedDomainDescriptor(player, domain);
   }
 
-  function stopIdlePipelines(player) {
-    if (!player || !player._destroyed) return Promise.resolve(false);
-    if (player.core || player._engineWedged) return Promise.resolve(false);
-    if (player._teardownsInFlight > 0 || player._pendingEngineExits.size > 0) return Promise.resolve(false);
-    if (player._pipelinesStopped) return Promise.resolve(false);
-    // The stop is asynchronous and the latch may only be set on real success.
-    // A second idle callback arriving while the first stop is pending shares its
-    // outcome instead of issuing a duplicate stop (or seeing a transient latch).
-    if (player._pipelinesStopInFlight) return player._pipelinesStopInFlight;
-    var scope = typeof globalThis !== 'undefined' ? globalThis : null;
-    var Player = scope ? scope.AVPlayer : null;
-    if (!Player || typeof Player.stopPipelines !== 'function') return Promise.resolve(false);
-    var stopped;
-    try { stopped = Player.stopPipelines(); }
-    catch (error) {
-      console.warn('[eio] stopping idle player pipelines failed', error && (error.message || error));
-      return Promise.resolve(false);
+  // The page uses one AVPlayer at a time. Hold the shared pipelines through
+  // retries and teardown. Vendor Workers have independent release registries,
+  // so the next player may start only after the last generation's Workers exit.
+  var pipelineOwner = null;
+  var pipelineStop = null;
+
+  async function acquirePipelines(player, generation) {
+    if (pipelineStop) await pipelineStop;
+    player._checkAlive();
+    if (player._engineGeneration !== generation) return;
+    if (pipelineOwner && pipelineOwner !== player) {
+      var error = new Error('Previous player still owns the shared pipelines');
+      error.code = 'EIO_PIPELINES_BUSY';
+      throw error;
     }
-    player._pipelinesStopInFlight = Promise.resolve(stopped).then(function () {
-      player._pipelinesStopped = true;
-      player._pipelinesStopInFlight = null;
-      return true;
+    pipelineOwner = player;
+  }
+
+  function stopIdlePipelines(player) {
+    if (pipelineOwner !== player || !player._destroyed || player.core || player._engineWedged ||
+        player._teardownsInFlight > 0 || player._pendingEngineExits.size > 0) return Promise.resolve();
+    if (!player._eioOwnershipDomain) {
+      pipelineOwner = null;
+      return Promise.resolve();
+    }
+    if (pipelineStop) return pipelineStop;
+    pipelineStop = Promise.resolve().then(function () {
+      return globalThis.AVPlayer.stopPipelines();
+    }).then(function () {
+      pipelineOwner = null;
+      pipelineStop = null;
     }, function (error) {
-      // Pipelines stay stoppable; a failed stop must be retryable by the next
-      // idle transition instead of leaving a latched "stopped" claim.
-      player._pipelinesStopInFlight = null;
-      console.warn('[eio] stopping idle player pipelines failed', error && (error.message || error));
-      return false;
+      // Keep ownership on failure. Only the old player may retry stopping.
+      pipelineStop = null;
+      throw error;
     });
-    return player._pipelinesStopInFlight;
+    return pipelineStop;
   }
 
   return {
@@ -151,6 +143,7 @@
     releaseOwnershipDomain: releaseOwnershipDomain,
     retainDomainRelease: retainDomainRelease,
     destroyReleasedDomainDescriptor: destroyReleasedDomainDescriptor,
+    acquirePipelines: acquirePipelines,
     stopIdlePipelines: stopIdlePipelines,
   };
 });

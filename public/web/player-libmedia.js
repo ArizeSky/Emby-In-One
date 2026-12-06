@@ -163,7 +163,6 @@
       this._teardownsInFlight = 0;
       this._pendingEngineExits = new Map();
       this._domainRelease = { status: 'idle', attempts: 0, lastCode: null };
-      this._pipelinesStopped = false;
       this._domainReleaseDeferred = false;
       this._domainReleaseRetryTimer = null;
       this.audioError = null;
@@ -297,8 +296,7 @@
       if (!this._eioOwnershipDomain) this._eioOwnershipDomain = domain;
     }
 
-    async _releaseCore(core, generation) {
-      this._captureSharedMediaDomain(core);
+    async _releaseCore(core, generation, startup) {
       const timeout = Number(this.options?.destroyTimeout ?? this.options?.engineTeardownTimeout) || 4000;
       const token = { generation: generation };
       this._teardownToken = token;
@@ -306,7 +304,10 @@
       // destroy, so keep a handler on it: a late rejection never surfaces
       // unhandled and the latch clears only when the orphaned exit really
       // finishes. The ownership domain is never released while it is pending.
-      const exit = Promise.resolve().then(() => core.destroy());
+      const exit = Promise.resolve(startup).catch(() => {}).then(() => {
+        this._captureSharedMediaDomain(core);
+        return core.destroy();
+      });
       exit.catch(() => {});
       this._pendingEngineExits.set(generation, exit);
       exit.then(() => {
@@ -315,8 +316,9 @@
         if (this._engineWedged?.token === token) this._engineWedged = null;
         // The cleanup deadline may already have rejected while this real exit
         // was pending: release the deferred domain only now, never on timeout.
-        if (this._domainReleaseDeferred && !this._engineWedged) this._releaseSharedOwnershipDomain();
-        if (this._destroyed) this._stopIdlePipelines();
+        if (this._domainReleaseDeferred && !this._engineWedged) {
+          this._finishEngineCleanup().catch(error => console.warn('Player cleanup failed', error));
+        }
       }, () => {
         this._pendingEngineExits.delete(generation);
         if (this._teardownToken === token) this._teardownToken = null;
@@ -711,7 +713,10 @@
     async _libmedia(url) {
       const generation = this._bumpEngineGeneration();
       this.mode = 'libmedia';
-      this._pipelinesStopped = false;
+      const lifecycle = this._realmLifecycle();
+      if (lifecycle) await lifecycle.acquirePipelines(this, generation);
+      this._checkAlive();
+      if (generation !== this._engineGeneration) return;
       const core = this.core = new AVPlayer({
         ...(this._strictDualCacheRequested() ? {
           eioDualCache: { ...this.options.eioDualCache },
@@ -755,11 +760,13 @@
       });
       this._resize.observe(this.host);
       const ext = /\.m3u8(?:\?|$)/i.test(url) ? 'm3u8' : (this.mediaSource.Container || 'mkv');
-      await Promise.race([core.load(url, { ext, maxProbeDuration: 2 }), startupFailure]);
+      this._coreStartup = core.load(url, { ext, maxProbeDuration: 2 });
+      await Promise.race([this._coreStartup, startupFailure]);
       if (!current()) return;
       const duration = Number(core.getDuration()) / 1000;
       if (duration > 0) this.duration = duration;
-      await Promise.race([core.play({ audio: true, video: true, subtitle: true }), startupFailure]);
+      this._coreStartup = core.play({ audio: true, video: true, subtitle: true });
+      await Promise.race([this._coreStartup, startupFailure]);
       if (!current()) return;
       if (this.playbackRate !== 1) {
         await this.setPlaybackRate(this.playbackRate);
@@ -1171,6 +1178,10 @@
       this._resize = null;
       const core = this.core;
       const video = this.video;
+      // An in-flight strict startup can still attach the shared domain. Let it
+      // settle before disposing that generation, even if navigation times out.
+      const startup = core?.options?.eioDualCache?.enabled ? this._coreStartup : null;
+      this._coreStartup = null;
       this.core = this.video = null;
       this._bumpEngineGeneration();
       this._playbackTrace = emptyPlaybackTrace(this._engineGeneration);
@@ -1182,7 +1193,7 @@
       }
       let teardownError = null;
       if (core) {
-        try { await this._releaseCore(core, generation); }
+        try { await this._releaseCore(core, generation, startup); }
         catch (error) { teardownError = error; this._wedgeEngine(error); }
       }
       // Join an earlier teardown that is still waiting for its own decoder.
@@ -1219,20 +1230,22 @@
       return lifecycle.destroyReleasedDomainDescriptor(this, domain);
     }
 
-    // Page cannot run code in the generated pipeline Worker realms; stopping the
-    // idle pipelines terminates them once this player generation is really gone,
-    // so the next AVPlayer starts from empty per-realm registries (review 4).
-    _stopIdlePipelines() {
-      const lifecycle = this._realmLifecycle();
-      if (!lifecycle || typeof lifecycle.stopIdlePipelines !== 'function') return Promise.resolve(false);
-      return lifecycle.stopIdlePipelines(this);
+    async _finishEngineCleanup() {
+      try {
+        await this._realmLifecycle()?.stopIdlePipelines(this);
+        this._retryPipelineStop = false;
+      } catch (error) {
+        this._retryPipelineStop = true;
+        throw error;
+      }
+      this._releaseSharedOwnershipDomain();
     }
 
     destroy() {
       if (this._destroyed) {
-        if (this._domainReleaseDeferred && !this._engineWedged) this._releaseSharedOwnershipDomain();
-        // Retry a failed idle pipeline stop; a latched success makes this a no-op.
-        this._stopIdlePipelines();
+        if (this._retryPipelineStop || (this._domainReleaseDeferred && !this._engineWedged)) {
+          return this._finishEngineCleanup();
+        }
         return this._cleanup || Promise.reject(this._engineWedged?.error || abortError());
       }
       this._destroyed = true;
@@ -1244,10 +1257,9 @@
       this.host.remove();
       // Joins every generation that was already tearing down, so a second
       // teardown cannot resolve (and release the domain) ahead of the first.
-      this._cleanup = this._resetEngine();
-      this._cleanup.then(
-        () => { this._releaseSharedOwnershipDomain(); this._stopIdlePipelines(); },
-        () => { this._domainReleaseDeferred = true; /* keep domain until a real exit */ },
+      this._cleanup = this._resetEngine().then(
+        () => this._finishEngineCleanup(),
+        error => { this._domainReleaseDeferred = true; throw error; },
       );
       this._cleanup.catch(error => console.warn('Player cleanup failed', error));
       return this._cleanup;
