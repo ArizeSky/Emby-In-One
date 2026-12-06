@@ -92,6 +92,15 @@ func (a *App) beginStrictPlaybackCleanup(w http.ResponseWriter, r *http.Request,
 		} else if err == ErrPlaybackIdentityStopping {
 			writeStrictPlaybackError(w, errStrictStopPending)
 		} else if err == ErrPlaybackIdentityAliasConflict {
+			// The store made the conflict decision under the cleanup lock. Use
+			// the verified stop body to settle local progress before answering.
+			if event != nil {
+				outcome := a.recordSessionWatchProgress(r, binding.VirtualItemID, event.Local, binding.ServerID, playbackEventStopped, event.Identity, binding.AttemptID, false)
+				if outcome.writeFailed() {
+					writeProgressUncommitted(w, outcome)
+					return nil, false
+				}
+			}
 			a.rejectStrictSupersededBinding(w, r, binding, true)
 		} else {
 			writeStrictPlaybackError(w, strictPlaybackErrorFor(err))

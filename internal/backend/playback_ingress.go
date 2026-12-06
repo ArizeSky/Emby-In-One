@@ -532,15 +532,18 @@ func (a *App) withStrictPlayback(next http.HandlerFunc) http.HandlerFunc {
 				return
 			}
 			// Cleanup never activates a candidate or acquires a playback slot.
-			if !a.claimStrictPlaybackSlotForRequest(w, r, reqCtx, binding) {
+			if !a.authorizeStrictPlaybackSlot(w, r, reqCtx, binding) {
 				return
 			}
-			activated, activateErr := a.PlaybackIdentities.activate(attemptID, owner, "")
+			activated, activateErr := a.PlaybackIdentities.activateWithClaim(attemptID, owner, "", func(candidate playbackIdentityBinding) error {
+				return a.claimStrictPlaybackSlot(reqCtx, candidate)
+			})
 			if activateErr != nil {
-				// A concurrent cleanup can prevent activation after the slot claim.
-				// Release only this candidate's unit, never another attempt's slot.
-				a.finishStrictPlaybackAttemptLocally(r.WithContext(context.WithValue(r.Context(), requestContextKey{}, reqCtx)), binding)
-				writeStrictPlaybackError(w, strictPlaybackErrorFor(activateErr))
+				var response *strictPlaybackError
+				if !errors.As(activateErr, &response) {
+					response = strictPlaybackErrorFor(activateErr)
+				}
+				writeStrictPlaybackError(w, response)
 				return
 			}
 			binding = activated
@@ -561,13 +564,9 @@ func (a *App) strictPlaybackServerAllowed(reqCtx *RequestContext, serverID strin
 	return a.isServerAllowed(reqCtx, serverID) && a.canUseAggregatedServer(reqCtx, serverID)
 }
 
-// claimStrictPlaybackSlotForRequest applies a pending candidate's frozen
-// reservation to the concurrency limiter. The strict request context is installed
-// first because the limiter path performs role/authorization checks on it; the
-// serving instance and the item's original ID are resolved and its parental policy
-// is enforced before the slot is claimed. It writes its own response (including the
-// limiter's 429) and returns false when the request must not continue.
-func (a *App) claimStrictPlaybackSlotForRequest(w http.ResponseWriter, r *http.Request, reqCtx *RequestContext, binding playbackIdentityBinding) bool {
+// authorizeStrictPlaybackSlot resolves the serving copy and checks parental
+// access before the identity store commits a pending candidate and its slot.
+func (a *App) authorizeStrictPlaybackSlot(w http.ResponseWriter, r *http.Request, reqCtx *RequestContext, binding playbackIdentityBinding) bool {
 	strictRequest := r.WithContext(context.WithValue(r.Context(), requestContextKey{}, reqCtx))
 	client := a.Upstream.ClientByID(binding.ServerID)
 	if client == nil || !client.IsOnline() {
@@ -588,7 +587,7 @@ func (a *App) claimStrictPlaybackSlotForRequest(w http.ResponseWriter, r *http.R
 		writeStrictPlaybackError(w, errStrictRatingForbidden)
 		return false
 	}
-	return a.claimStrictPlaybackSlot(w, strictRequest, binding)
+	return true
 }
 
 // validateStrictParentSession re-reads the ordinary local session behind a

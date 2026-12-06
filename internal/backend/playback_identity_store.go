@@ -355,6 +355,12 @@ func (s *playbackIdentityStore) reserve(req playbackAttemptRequest) (playbackIde
 // activate commits a pending binding after PlaybackInfo returned. The upstream
 // PlaySessionId is bound atomically; repeated activation is idempotent.
 func (s *playbackIdentityStore) activate(attemptID string, owner playbackIdentityOwner, upstreamPlaySessionID string) (playbackIdentityBinding, error) {
+	return s.activateWithClaim(attemptID, owner, upstreamPlaySessionID, nil)
+}
+
+// activateWithClaim serializes pending activation and cleanup. The local claim
+// runs only after identity admission is irrevocable under the store lock.
+func (s *playbackIdentityStore) activateWithClaim(attemptID string, owner playbackIdentityOwner, upstreamPlaySessionID string, claim func(playbackIdentityBinding) error) (playbackIdentityBinding, error) {
 	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -373,6 +379,11 @@ func (s *playbackIdentityStore) activate(attemptID string, owner playbackIdentit
 		return playbackIdentityBinding{}, ErrPlaybackIdentityStopping
 	}
 	if entry.state == playbackIdentityPending {
+		if claim != nil {
+			if err := claim(entry.snapshot()); err != nil {
+				return playbackIdentityBinding{}, err
+			}
+		}
 		s.activationSequence++
 		entry.activationSequence = s.activationSequence
 		entry.state = playbackIdentityActive

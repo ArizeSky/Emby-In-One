@@ -2,7 +2,6 @@ package backend
 
 import (
 	"fmt"
-	"net/http"
 )
 
 func (a *App) originalItemForBinding(binding playbackIdentityBinding) (string, bool) {
@@ -34,20 +33,16 @@ func (s *playbackIdentityStore) setPendingSource(attempt string, owner playbackI
 	return nil
 }
 
-func (a *App) claimStrictPlaybackSlot(w http.ResponseWriter, r *http.Request, binding playbackIdentityBinding) bool {
+func (a *App) claimStrictPlaybackSlot(reqCtx *RequestContext, binding playbackIdentityBinding) error {
 	if a.PlaybackLimiter == nil {
-		return true
+		return nil
 	}
-	if binding.State == playbackIdentityPending {
-		a.PlaybackLimiter.BindReservationPlaySession(binding.SlotReservation, binding.AttemptID)
+	a.PlaybackLimiter.BindReservationPlaySession(binding.SlotReservation, binding.AttemptID)
+	identity := playbackSessionIdentityFromPlaySessionID(binding.AttemptID)
+	if !a.ensurePlaybackSlot(reqCtx, binding.ServerID, binding.SlotReservation.serverID, binding.VirtualItemID, identity) {
+		return &strictPlaybackError{Status: 429, Kind: "playback-concurrency-limit", Message: "已达到最大同时播放数限制"}
 	}
-	clone := r.Clone(r.Context())
-	copiedURL := *r.URL
-	clone.URL = &copiedURL
-	query := clone.URL.Query()
-	setQueryValue(query, "PlaySessionId", binding.AttemptID)
-	clone.URL.RawQuery = query.Encode()
-	return a.switchPlaybackSlot(w, clone, binding.ServerID, binding.SlotReservation.serverID, binding.VirtualItemID)
+	return nil
 }
 
 func (s *playbackIdentityStore) setPendingReservation(attempt string, owner playbackIdentityOwner, reservation playbackSlotReservation) error {

@@ -1008,6 +1008,15 @@ func (l *PlaybackLimiter) ReleaseSwitchedSource(userID, serverID, itemID string,
 	return true
 }
 
+// playbackTrackingCap lets an unlimited server record ownership through the
+// same lifetime rules without limiting its number of concurrent users.
+func playbackTrackingCap(limit int) int {
+	if limit <= 0 {
+		return int(^uint(0) >> 1)
+	}
+	return limit
+}
+
 // HasActiveUnit reports whether the user currently holds a counted playback unit
 // on this server. It is used by compatibility cleanup endpoints that must not act
 // on another account's (or an already finished) session.

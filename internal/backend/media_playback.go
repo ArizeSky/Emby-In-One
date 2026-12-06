@@ -52,7 +52,7 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		var allowed bool
-		reservation, allowed = a.PlaybackLimiter.TryReserve(limiterUserID, resolved.ServerID, r.PathValue("itemId"), maxConcurrent)
+		reservation, allowed = a.PlaybackLimiter.TryReserve(limiterUserID, resolved.ServerID, r.PathValue("itemId"), playbackTrackingCap(maxConcurrent))
 		if !allowed {
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{"message": "已达到最大同时播放数限制"})
 			return

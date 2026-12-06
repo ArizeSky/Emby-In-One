@@ -311,30 +311,20 @@ func (a *App) handleStrictSessionEvent(w http.ResponseWriter, r *http.Request, b
 		writeJSON(w, http.StatusForbidden, map[string]any{"message": "Access denied"})
 		return
 	}
-	if kind == playbackEventStopped && a.PlaybackIdentities.newerActiveAlias(binding, playbackCleanupOperation(r)) {
-		// The upstream cleanup must stay refused while a newer attempt shares the
-		// cleanup scope, but the stopped event still proves this attempt's own final
-		// position. Commit it through the B-1 ownership fence before answering, so a
-		// shared upstream account cannot make the viewer lose the last position
-		// (review 04/P2-1). The 409 and the upstream refusal are unchanged.
-		if outcome := a.recordSessionWatchProgress(r, binding.VirtualItemID, event.Local, binding.ServerID, playbackEventStopped, event.Identity, binding.AttemptID, false); outcome.writeFailed() && a.Logger != nil {
-			a.Logger.Warnf("strict playback stop: local final position was not stored before the upstream cleanup refusal")
-		}
-		a.rejectStrictSupersededWrite(w, r, binding, true)
-		return
-	}
-	if a.rejectStrictSupersededWrite(w, r, binding, kind == playbackEventStopped) {
-		return
-	}
 	if kind == playbackEventStopped {
 		release, ok := a.beginStrictPlaybackCleanup(w, r, binding, event)
 		if !ok {
 			return
 		}
 		defer release()
-	} else if _, err := a.PlaybackIdentities.resolve(binding.AttemptID, binding.Owner); err != nil {
-		writeStrictPlaybackError(w, strictPlaybackErrorFor(err))
-		return
+	} else {
+		if a.rejectStrictSupersededWrite(w, r, binding, false) {
+			return
+		}
+		if _, err := a.PlaybackIdentities.resolve(binding.AttemptID, binding.Owner); err != nil {
+			writeStrictPlaybackError(w, strictPlaybackErrorFor(err))
+			return
+		}
 	}
 	client := a.Upstream.ClientByID(binding.ServerID)
 	if client == nil || !client.IsOnline() {

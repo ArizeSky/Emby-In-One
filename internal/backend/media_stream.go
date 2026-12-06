@@ -577,6 +577,15 @@ func (a *App) resolveStreamTarget(w http.ResponseWriter, r *http.Request, resolv
 // delete a newer session's unit on the server it switched away from.
 func (a *App) switchPlaybackSlot(w http.ResponseWriter, r *http.Request, targetID, previousID string, virtualItemID string) bool {
 	reqCtx := requestContextFrom(r.Context())
+	identity := playbackSessionIdentityFromPlaySessionID(queryValue(r.URL.Query(), "PlaySessionId"))
+	if !a.ensurePlaybackSlot(reqCtx, targetID, previousID, virtualItemID, identity) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"message": "已达到最大同时播放数限制"})
+		return false
+	}
+	return true
+}
+
+func (a *App) ensurePlaybackSlot(reqCtx *RequestContext, targetID, previousID, virtualItemID string, identity playbackSessionIdentity) bool {
 	if a.PlaybackLimiter == nil || reqCtx == nil || reqCtx.ProxyUser == nil || reqCtx.ProxyUser.Role == "admin" {
 		return true
 	}
@@ -593,20 +602,14 @@ func (a *App) switchPlaybackSlot(w http.ResponseWriter, r *http.Request, targetI
 	if !found {
 		return true
 	}
-	identity := playbackSessionIdentityFromPlaySessionID(queryValue(r.URL.Query(), "PlaySessionId"))
 	// A server with no configured limit still needs a recorded unit: the
 	// compatibility cleanup endpoint proves ownership from the limiter, and
 	// without a unit a legitimate unlimited session had no ownership path at all
 	// (review F-11 remainder). A very large cap records/touches the unit without
 	// enforcing a limit this server does not have; enforcement elsewhere reads the
 	// configured value, not this call.
-	trackingCap := maxConcurrent
-	if trackingCap <= 0 {
-		trackingCap = int(^uint(0) >> 1)
-	}
-	previousVersion, ok := a.PlaybackLimiter.EnsureStreamSlot(reqCtx.ProxyUser.UserID, targetID, virtualItemID, trackingCap, identity)
+	previousVersion, ok := a.PlaybackLimiter.EnsureStreamSlot(reqCtx.ProxyUser.UserID, targetID, virtualItemID, playbackTrackingCap(maxConcurrent), identity)
 	if !ok {
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{"message": "已达到最大同时播放数限制"})
 		return false
 	}
 	if targetID != previousID {
