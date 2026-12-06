@@ -266,7 +266,27 @@ apply(){
   fi
   if [[ "$exists" == true && "$OLD_RUNNING" == false ]]; then stop_checked || fail 'could not preserve prior stopped state'; fi
   SWITCHING=false
+  prune_recovery_artifacts
   printf 'Verified deployment mode=%s version=%s image=%s\n' "$MODE" "$VERSION" "$IMAGE"
+}
+
+# Keep managed recovery artifacts bounded: the two newest snapshots (and their
+# rollback tags) are enough to undo the current and previous deployment; older
+# ones are deleted here rather than growing without limit. Only objects this
+# project named are touched.
+prune_recovery_artifacts(){
+  local keep=2 dir index=0
+  while IFS= read -r dir; do
+    [[ -n "$dir" ]] || continue
+    index=$((index + 1))
+    if (( index > keep )); then rm -rf "$dir" 2>/dev/null || true; fi
+  done < <(ls -1dt "$PROJECT_DIR"/.eio-recovery-* 2>/dev/null || true)
+  local image
+  while IFS= read -r image; do
+    [[ -n "$image" ]] || continue
+    docker rmi "$image" >/dev/null 2>&1 || true
+  done < <(docker images --format '{{.CreatedAt}} {{.Repository}}:{{.Tag}}' 2>/dev/null \
+    | grep " eio-rollback:${PROJECT}-" | sort -r | tail -n +$((keep + 1)) | awk '{print $2}')
 }
 reset_password(){
   local pw old=false id rc=0
@@ -311,8 +331,10 @@ with tarfile.open(p/'source.tar.gz') as t:
  t.extractall(p/'source',filter='data')
 PY
     SOURCE_DIR=$(find "$tmp/source" -name go.mod -print -quit); SOURCE_DIR=${SOURCE_DIR%/go.mod}
-    # Archive bytes were verified, but no trusted Git identity is imported: label dev.
-    REQUEST_VERSION=dev; apply; rm -rf "$tmp"
+    # The archive was checksum-verified against the Release asset, so the verified
+    # Release identity is what this deployment contains. Recording "dev" kept the
+    # state version unknown and made the next stable update refuse to run.
+    REQUEST_VERSION="v${tag#[Vv]}"; apply; rm -rf "$tmp"
   fi
 }
 case "$ACTION" in
@@ -345,11 +367,42 @@ case "$ACTION" in
     require_state; username=$PASSWORD_INPUT; unset PASSWORD_INPUT; [[ "$username" =~ ^[A-Za-z0-9_-]+$ ]] || fail 'invalid username'
     id=$(cid); running=false; if is_running "$id"; then running=true; fi
     check_writers "$id"; stop_checked || fail 'stop failed; username unchanged'
-    awk -v val="$username" '/^  username:/{print "  username: " val; next}1' "$PROJECT_DIR/config/config.yaml" > "$PROJECT_DIR/config/config.yaml.tmp"
-    chmod 600 "$PROJECT_DIR/config/config.yaml.tmp"; chown 1000:1000 "$PROJECT_DIR/config/config.yaml.tmp"; mv "$PROJECT_DIR/config/config.yaml.tmp" "$PROJECT_DIR/config/config.yaml"
-    if [[ "$running" == true ]]; then dc start "$SERVICE" >/dev/null; health || fail 'restart failed'; fi;;
+    local cfg="$PROJECT_DIR/config/config.yaml"
+    local tmp="$cfg.tmp.$$" backup="$PROJECT_DIR/.eio-username-backup.$$"
+    if ! cp -a "$cfg" "$backup"; then
+      if [[ "$running" == true ]]; then dc start "$SERVICE" >/dev/null 2>&1 || true; health || true; fi
+      fail 'cannot back up config.yaml; username unchanged'
+    fi
+    local rc=0
+    awk -v val="$username" '/^  username:/{print "  username: " val; next}1' "$cfg" > "$tmp" || rc=1
+    if ((rc == 0)); then chmod 600 "$tmp" || rc=1; fi
+    if ((rc == 0)); then chown 1000:1000 "$tmp" || rc=1; fi
+    if ((rc == 0)); then mv -f "$tmp" "$cfg" || rc=1; fi
+    if ((rc != 0)); then
+      rm -f "$tmp"
+      if [[ "$running" == true ]]; then
+        dc start "$SERVICE" >/dev/null 2>&1 || true
+        health || printf 'eio-docker: service recovery after failed username write was not healthy\n' >&2
+      fi
+      rm -f "$backup"
+      fail 'username update failed; original config kept and service recovery attempted'
+    fi
+    if [[ "$running" == true ]]; then
+      if ! dc start "$SERVICE" >/dev/null || ! health; then
+        # The new username is valid config but the instance does not become
+        # healthy: restore the previous username and the original running state.
+        cp -a "$backup" "$cfg"
+        chown 1000:1000 "$cfg" 2>/dev/null || true
+        dc start "$SERVICE" >/dev/null 2>&1 || true
+        health || printf 'eio-docker: previous username restored but service is still unhealthy\n' >&2
+        rm -f "$backup"
+        fail 'username change did not start; previous username restored'
+      fi
+    fi
+    rm -f "$backup"
+    printf 'Username updated; file permissions and prior running state preserved.\n';;
   update-stable) require_state; update_stable;;
-  uninstall) require_state; dc down; printf 'Service removed; config/data/backups/images retained at %s\n' "$PROJECT_DIR";;
+  uninstall) require_state; dc down; printf 'Service removed; config/data retained at %s; the two newest recovery snapshots/rollback images are retained (see status/output), older ones are pruned automatically.\n' "$PROJECT_DIR";;
   menu)
     require_state
     # Release the operation lock between menu actions; children take their own lock.
