@@ -139,20 +139,36 @@ type catalogBrowseStats struct {
 	Bytes      int64
 	Implicit   int
 	OldestTime time.Time
+	// Counters give the freeze/unfreeze path an observable behaviour instead of
+	// only a current size: how many rounds were published, evicted by pressure,
+	// timed out, refused for capacity, and how lookups resolved (review C-03).
+	Created          uint64 `json:"created"`
+	Evicted          uint64 `json:"evicted"`
+	Expired          uint64 `json:"expired"`
+	CapacityRejected uint64 `json:"capacityRejected"`
+	LookupHits       uint64 `json:"lookupHits"`
+	LookupMisses     uint64 `json:"lookupMisses"`
 }
 
 // catalogBrowseStore is the zero-value-usable app-local round store.
 type catalogBrowseStore struct {
-	mu         sync.Mutex
-	entries    map[string]*catalogBrowseSnapshot
-	implicit   map[string]string
-	bytes      int64
-	seq        uint64
-	now        func() time.Time
-	maxEntries int
-	maxBytes   int64
-	maxItems   int
-	ttl        time.Duration
+	mu       sync.Mutex
+	entries  map[string]*catalogBrowseSnapshot
+	implicit map[string]string
+	bytes    int64
+	seq      uint64
+	// Behaviour counters, guarded by mu (see catalogBrowseStats).
+	created          uint64
+	evicted          uint64
+	expired          uint64
+	capacityRejected uint64
+	lookupHits       uint64
+	lookupMisses     uint64
+	now              func() time.Time
+	maxEntries       int
+	maxBytes         int64
+	maxItems         int
+	ttl              time.Duration
 }
 
 func (s *catalogBrowseStore) nowTime() time.Time {
@@ -212,6 +228,7 @@ func (s *catalogBrowseStore) evictLocked(now time.Time, needBytes int64, needEnt
 	for id, snap := range s.entries {
 		if !now.Before(snap.expiresAt) {
 			s.dropLocked(id)
+			s.expired++
 		}
 	}
 	if len(s.entries)+needEntries <= s.maxEntries && s.bytes+needBytes <= s.maxBytes {
@@ -227,6 +244,7 @@ func (s *catalogBrowseStore) evictLocked(now time.Time, needBytes int64, needEnt
 			return true
 		}
 		s.dropLocked(snap.id)
+		s.evicted++
 	}
 	return len(s.entries)+needEntries <= s.maxEntries && s.bytes+needBytes <= s.maxBytes
 }
@@ -280,6 +298,7 @@ func (s *catalogBrowseStore) browseLimits() (maxItems int, maxBytes int64) {
 // insertion hold it, so other readers never queue behind the encoding.
 func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]any, incomplete bool, reason string) (*catalogBrowseSnapshot, error) {
 	if req.Owner == "" || req.Query == "" {
+		s.noteCapacityRejected()
 		return nil, errCatalogBrowseCapacity
 	}
 	limitItems, limitBytes := s.browseLimits()
@@ -304,6 +323,7 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 	// that matches nothing). It is published as an empty round; only a set that
 	// exists but does not fit the byte budget is a capacity problem.
 	if truncated && len(kept) == 0 {
+		s.noteCapacityRejected()
 		return nil, errCatalogBrowseCapacity
 	}
 	if truncated {
@@ -333,6 +353,7 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 	s.ensureLocked()
 	now := s.nowTime()
 	if !s.evictLocked(now, bytes, 1) {
+		s.capacityRejected++
 		return nil, errCatalogBrowseCapacity
 	}
 
@@ -356,6 +377,7 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 	}
 	s.entries[snap.id] = snap
 	s.bytes += bytes
+	s.created++
 	s.setImplicitLocked(req, snap.id)
 	return snap, nil
 }
@@ -451,6 +473,7 @@ func decodedPage(view catalogBrowseView, members []catalogBrowseMember) (catalog
 // Lookup resolves an explicit round id and returns the requested page.
 func (s *catalogBrowseStore) Lookup(id string, req catalogBrowseRequest, start, limit int) (catalogBrowseView, catalogBrowseStatus) {
 	view, members, status := s.lookupWindow(id, req, start, limit)
+	s.noteLookup(status == catalogBrowseOK)
 	if status != catalogBrowseOK {
 		return catalogBrowseView{}, status
 	}
@@ -522,6 +545,7 @@ func (s *catalogBrowseStore) resolveWindow(req catalogBrowseRequest, start, limi
 // page with StartIndex only.
 func (s *catalogBrowseStore) LookupImplicit(req catalogBrowseRequest, start, limit int) (catalogBrowseView, catalogBrowseStatus) {
 	view, members, status := s.lookupImplicitWindow(req, start, limit)
+	s.noteLookup(status == catalogBrowseOK)
 	if status != catalogBrowseOK {
 		return catalogBrowseView{}, status
 	}
@@ -545,6 +569,28 @@ func (s *catalogBrowseStore) lookupImplicitWindow(req catalogBrowseRequest, star
 }
 
 // Drop forgets one round, e.g. when a client explicitly refreshes.
+// noteCapacityRejected counts a refused publish outside the main lock section
+// (the early refusals happen before the store lock is taken).
+func (s *catalogBrowseStore) noteCapacityRejected() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLocked()
+	s.capacityRejected++
+}
+
+// noteLookup records one resolved lookup. It runs after the response data was
+// selected, so it cannot affect the outcome.
+func (s *catalogBrowseStore) noteLookup(ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLocked()
+	if ok {
+		s.lookupHits++
+	} else {
+		s.lookupMisses++
+	}
+}
+
 func (s *catalogBrowseStore) Drop(id string) {
 	if id == "" {
 		return
@@ -559,7 +605,17 @@ func (s *catalogBrowseStore) Stats() catalogBrowseStats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureLocked()
-	stats := catalogBrowseStats{Entries: len(s.entries), Bytes: s.bytes, Implicit: len(s.implicit)}
+	stats := catalogBrowseStats{
+		Entries:          len(s.entries),
+		Bytes:            s.bytes,
+		Implicit:         len(s.implicit),
+		Created:          s.created,
+		Evicted:          s.evicted,
+		Expired:          s.expired,
+		CapacityRejected: s.capacityRejected,
+		LookupHits:       s.lookupHits,
+		LookupMisses:     s.lookupMisses,
+	}
 	for _, snap := range s.entries {
 		if stats.OldestTime.IsZero() || snap.createdAt.Before(stats.OldestTime) {
 			stats.OldestTime = snap.createdAt

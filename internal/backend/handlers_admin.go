@@ -101,6 +101,7 @@ func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 		"port":           cfg.Server.Port,
 		"playbackMode":   cfg.Playback.Mode,
 		"idMappings":     a.IDStore.Stats(),
+		"catalogBrowse":  a.catalogBrowse.Stats(),
 		"upstreamCount":  len(clients),
 		"upstreamOnline": online,
 		"upstream":       upstream,

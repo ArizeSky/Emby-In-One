@@ -109,6 +109,9 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	stripPersonal := a.responsePrivacyMode(r) != privacyPassThrough
 	snapshot, err := a.catalogBrowse.Put(request, freezeBrowseItems(items, stripPersonal), incomplete, "")
 	if err != nil {
+		if a.Logger != nil && a.noticeThrottle.allow("catalog-browse-capacity") {
+			a.Logger.Warnf("catalog-browse-capacity: no frozen round could be stored; clients will retry (stats: %+v)", a.catalogBrowse.Stats())
+		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"kind":            "catalog-browse-capacity",
 			"message":         "当前列表无法建立固定浏览轮次，请稍后重试",
