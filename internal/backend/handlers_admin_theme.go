@@ -396,18 +396,6 @@ func themeAPIPublicBuiltinTheme() themeAPIPublicThemeDTO {
 	}
 }
 
-// themeAPIAdminBuiltinTheme is the synthetic read-only builtin catalog entry.
-func themeAPIAdminBuiltinTheme() themeAPIAdminThemeDTO {
-	return themeAPIAdminThemeDTO{
-		ID:        ThemeIDBuiltin,
-		Name:      "内置主题",
-		Variants:  []string{ThemeVariantLight, ThemeVariantDark},
-		Builtin:   true,
-		Enabled:   true,
-		Available: true,
-	}
-}
-
 // themeAPIWritePreferenceStoreFailure maps a preference store error.
 func themeAPIWritePreferenceStoreFailure(w http.ResponseWriter, err error) {
 	switch {

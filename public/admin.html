@@ -303,9 +303,9 @@
             <div class="text-xs text-slate-400">自定义主题数量</div>
           </div>
           <div class="card p-4">
-            <div class="text-xs font-bold text-slate-400 uppercase tracking-widest">存储占用</div>
+            <div class="text-xs font-bold text-slate-400 uppercase tracking-widest">磁盘占用（含待回收）</div>
             <div class="mt-2 text-lg font-bold">{{ themeFormatBytes(themeAdmin.quota.usedBytes) }} / {{ themeFormatBytes(themeAdmin.quota.maxBytes) }}</div>
-            <div class="text-xs text-slate-400">包含当前版本、上一版本与暂存资源</div>
+            <div class="text-xs text-slate-400">当前版本、上一版本、暂存与孤儿资源都计入磁盘上限</div>
           </div>
           <div class="card p-4">
             <div class="text-xs font-bold text-slate-400 uppercase tracking-widest">存储健康</div>
