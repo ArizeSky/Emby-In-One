@@ -49,6 +49,7 @@ const (
 )
 
 var errCatalogBrowseCapacity = errors.New("catalog browse round cannot be stored")
+var errCatalogBrowseBuildChanged = errors.New("catalog browse aliases changed during candidate collection")
 
 // catalogBrowseAliasUnverifiable is a digest sentinel that can never equal a
 // recorded digest. A round whose related-identity list had to be truncated does
@@ -83,6 +84,8 @@ type catalogBrowseRequest struct {
 	Owner  string
 	Query  string
 	Policy string
+	// A session digest scopes implicit rounds when there is no device ID.
+	ImplicitSession string
 	// View is the content-view digest: which upstream account (clientUserID)
 	// answered for each server the round was frozen from. Temporary online state
 	// is excluded on purpose, but replacing the upstream account changes it, so
@@ -98,6 +101,15 @@ type catalogBrowseRequest struct {
 	// than the digest saw; while it is unchanged the digest cannot have moved
 	// and recomputing it is skipped. Without it every page recomputes.
 	AliasGeneration func() uint64
+	// Captured before collecting the candidates for a new round.
+	BuildAliasGeneration *uint64
+}
+
+func (req *catalogBrowseRequest) recordBuildAliasGeneration() {
+	if req.AliasGeneration != nil {
+		generation := req.AliasGeneration()
+		req.BuildAliasGeneration = &generation
+	}
 }
 
 // catalogBrowseMember is one frozen member: its id and its encoded JSON. The
@@ -260,6 +272,9 @@ func (s *catalogBrowseStore) dropLocked(id string) {
 // round fits. It returns false when nothing can be evicted, so the caller
 // refuses to publish instead of exceeding the byte budget.
 func (s *catalogBrowseStore) evictLocked(now time.Time, needBytes int64, needEntries int) bool {
+	if needBytes > s.maxBytes || needEntries > s.maxEntries {
+		return false
+	}
 	for id, snap := range s.entries {
 		if !now.Before(snap.expiresAt) {
 			s.dropLocked(id)
@@ -353,7 +368,6 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 	// byte/item budget dropped: the digest is recomputed over the same frozen
 	// member set, so both sides must be the same.
 	var related []string
-	var relatedBytes int64
 	relatedPartial := false
 	relatedSeen := map[string]bool{}
 	for _, item := range items {
@@ -362,18 +376,19 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 			break
 		}
 		member, size := encodeBrowseMember(item)
+		seriesID, _ := item["SeriesId"].(string)
+		seriesID = strings.TrimSpace(seriesID)
+		newRelated := req.Alias != nil && seriesID != "" && !relatedSeen[seriesID]
+		if newRelated && len(related) < catalogBrowseMaxAliasRelated {
+			size += int64(len(seriesID)) + 16
+		}
 		if bytes+size > limitBytes {
 			truncated = true
 			break
 		}
 		kept = append(kept, member)
 		bytes += size
-		if req.Alias == nil {
-			continue
-		}
-		seriesID, _ := item["SeriesId"].(string)
-		seriesID = strings.TrimSpace(seriesID)
-		if seriesID == "" || relatedSeen[seriesID] {
+		if !newRelated {
 			continue
 		}
 		if len(related) >= catalogBrowseMaxAliasRelated {
@@ -382,7 +397,6 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 		}
 		relatedSeen[seriesID] = true
 		related = append(related, seriesID)
-		relatedBytes += int64(len(seriesID)) + 16
 	}
 	// An empty member set is a legitimate listing (an empty library, a filter
 	// that matches nothing). It is published as an empty round; only a set that
@@ -416,13 +430,15 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 		}
 		alias = req.Alias(digestIDs)
 	}
-	totalBytes := bytes + relatedBytes
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureLocked()
 	now := s.nowTime()
-	if !s.evictLocked(now, totalBytes, 1) {
+	if req.BuildAliasGeneration != nil &&
+		(*req.BuildAliasGeneration != aliasGen || req.AliasGeneration() != aliasGen) {
+		return nil, errCatalogBrowseBuildChanged
+	}
+	if !s.evictLocked(now, bytes, 1) {
 		s.capacityRejected++
 		return nil, errCatalogBrowseCapacity
 	}
@@ -440,7 +456,7 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 		aliasGen:      aliasGen,
 		hasAliasGen:   hasAliasGen,
 		members:       kept,
-		bytes:         totalBytes,
+		bytes:         bytes,
 		incomplete:    incomplete,
 		partialReason: reason,
 		createdAt:     now,
@@ -448,7 +464,7 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 		seq:           s.seq,
 	}
 	s.entries[snap.id] = snap
-	s.bytes += totalBytes
+	s.bytes += bytes
 	s.created++
 	s.setImplicitLocked(req, snap.id)
 	return snap, nil
@@ -458,7 +474,7 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 // catalogBrowseImplicitCap so a client that never reuses a round cannot grow
 // the map.
 func (s *catalogBrowseStore) setImplicitLocked(req catalogBrowseRequest, id string) {
-	key := req.Owner + "\x00" + req.Query
+	key := catalogBrowseImplicitKey(req)
 	if _, exists := s.implicit[key]; !exists && len(s.implicit) >= catalogBrowseImplicitCap {
 		var oldestKey string
 		var oldestSeq uint64
@@ -633,7 +649,7 @@ func (s *catalogBrowseStore) LookupImplicit(req catalogBrowseRequest, start, lim
 }
 
 func (s *catalogBrowseStore) lookupImplicitWindow(req catalogBrowseRequest, start, limit int) (catalogBrowseView, []catalogBrowseMember, catalogBrowseStatus) {
-	key := req.Owner + "\x00" + req.Query
+	key := catalogBrowseImplicitKey(req)
 	return s.resolveWindow(req, start, limit, func() (*catalogBrowseSnapshot, catalogBrowseStatus) {
 		id, ok := s.implicit[key]
 		if !ok {
@@ -715,7 +731,11 @@ func (s *catalogBrowseStore) Stats() catalogBrowseStats {
 // recomputed from the ID store on every page and is not a property the request
 // chooses.
 func catalogBrowseBuildKey(req catalogBrowseRequest) string {
-	return req.Owner + "\x00" + req.Query + "\x00" + req.Policy + "\x00" + req.View
+	return catalogBrowseImplicitKey(req) + "\x00" + req.Policy + "\x00" + req.View
+}
+
+func catalogBrowseImplicitKey(req catalogBrowseRequest) string {
+	return req.Owner + "\x00" + req.ImplicitSession + "\x00" + req.Query
 }
 
 // ---------------------------------------------------------------------------
@@ -803,16 +823,14 @@ func catalogBrowseBuildContext(ctx context.Context) context.Context {
 // beginBuild registers the caller as the builder of one new round, joins an
 // equivalent in-flight build, or refuses after a bounded wait for a slot.
 //
-// A rolled-in follower gets no release function and must call awaitBuild. A
-// leader owns the single build slot until it calls finishBuild (even when the
-// build fails), so the caller must always finish what it begins. A refusal means
-// the flight was already aborted and removed; the caller must not call
-// finishBuild.
+// A follower calls awaitBuild. A leader completes its flight with the published
+// round ID before writing a page. It defers completion with an empty ID to
+// release the slot even if collection fails or panics.
 //
 // Equivalent means the full round identity (owner+query+policy+view). It is not
 // a cache: only an already-running build is joined. A later first page with the
 // same query still starts a new round, which is what an explicit refresh is.
-func (s *catalogBrowseStore) beginBuild(ctx context.Context, key string) (flight *catalogBrowseBuildFlight, release func(), leader bool, refused bool) {
+func (s *catalogBrowseStore) beginBuild(ctx context.Context, key string) (flight *catalogBrowseBuildFlight, complete func(string), leader bool, refused bool) {
 	c := &s.builds
 	c.mu.Lock()
 	c.defaultsLocked()
@@ -851,7 +869,15 @@ func (s *catalogBrowseStore) beginBuild(ctx context.Context, key string) (flight
 	c.mu.Lock()
 	c.builds++
 	c.mu.Unlock()
-	return flight, func() { <-slots }, true, false
+	completed := false
+	return flight, func(id string) {
+		if completed {
+			return
+		}
+		completed = true
+		s.finishBuild(key, flight, id, id != "")
+		<-slots
+	}, true, false
 }
 
 // abortBuild drops a flight whose leader could not obtain a build slot and wakes
@@ -895,7 +921,7 @@ func (s *catalogBrowseStore) awaitBuild(ctx context.Context, flight *catalogBrow
 	}
 }
 
-// finishBuild publishes the result of a leader's build and releases its slot.
+// finishBuild publishes the result of a leader's build.
 // id is empty when the build failed; followers are then refused instead of being
 // answered from a page whose response the leader already wrote to its own
 // writer.

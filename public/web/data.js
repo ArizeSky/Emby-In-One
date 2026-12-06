@@ -30,6 +30,7 @@
   const BROWSE_PREFIX = 'catalog-browse-';
 
   function browseKind(error) {
+    if (error?.status !== 409 || error.payload?.restartRequired === false) return '';
     const kind = error && error.payload && error.payload.kind;
     return typeof kind === 'string' && kind.startsWith(BROWSE_PREFIX) ? kind : '';
   }

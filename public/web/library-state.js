@@ -37,6 +37,7 @@
   const BROWSE_STALE_NOTICE = '列表已更新，请刷新后继续';
 
   function browseKind(e) {
+    if (e?.status !== 409 || e.payload?.restartRequired === false) return '';
     const kind = e && e.payload && e.payload.kind;
     return typeof kind === 'string' && kind.startsWith(BROWSE_PREFIX) ? kind : '';
   }

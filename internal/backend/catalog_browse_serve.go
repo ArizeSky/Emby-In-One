@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
 )
@@ -106,7 +107,7 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	// round; build concurrency itself is capped and a bounded wait that expires is
 	// a retryable refusal rather than an unbounded queue (review C-03).
 	buildKey := catalogBrowseBuildKey(request)
-	flight, release, leader, refused := a.catalogBrowse.beginBuild(r.Context(), buildKey)
+	flight, complete, leader, refused := a.catalogBrowse.beginBuild(r.Context(), buildKey)
 	if refused {
 		writeCatalogBrowseBusy(w)
 		return true
@@ -125,19 +126,33 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 		a.writeCatalogBrowseView(w, r, view)
 		return true
 	}
-	defer release()
-	items, incomplete, ok := listing.Build()
-	if !ok {
-		a.catalogBrowse.finishBuild(buildKey, flight, "", false)
-		return true
-	}
+	defer complete("")
 	// A round is read only by its owner, but a restricted user's page must not
 	// carry the shared account's personal values: the block is emptied here and
 	// rebuilt from this user's local record on every served page.
 	stripPersonal := a.responsePrivacyMode(r) != privacyPassThrough
-	snapshot, err := a.catalogBrowse.Put(request, freezeBrowseItems(items, stripPersonal), incomplete, "")
+	var snapshot *catalogBrowseSnapshot
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		request.recordBuildAliasGeneration()
+		items, incomplete, ok := listing.Build()
+		if !ok {
+			return true
+		}
+		snapshot, err = a.catalogBrowse.Put(request, freezeBrowseItems(items, stripPersonal), incomplete, "")
+		if err != errCatalogBrowseBuildChanged || r.Context().Err() != nil {
+			break
+		}
+		// A scan can discover a new alias itself. Retry once against the new
+		// generation so normal discovery does not refuse the first page.
+		w.Header().Del("X-EIO-Results-Incomplete")
+	}
 	if err != nil {
-		a.catalogBrowse.finishBuild(buildKey, flight, "", false)
+		complete("")
+		if errors.Is(err, errCatalogBrowseBuildChanged) {
+			writeCatalogBrowseBusy(w)
+			return true
+		}
 		if a.Logger != nil && a.noticeThrottle.allow("catalog-browse-capacity") {
 			a.Logger.Warnf("catalog-browse-capacity: no frozen round could be stored; clients will retry (stats: %+v)", a.catalogBrowse.Stats())
 		}
@@ -149,7 +164,7 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 		})
 		return true
 	}
-	a.catalogBrowse.finishBuild(buildKey, flight, snapshot.id, true)
+	complete(snapshot.id)
 	view, status := a.catalogBrowse.Lookup(snapshot.id, request, start, limit)
 	if status != catalogBrowseOK {
 		writeCatalogBrowseError(w, status)

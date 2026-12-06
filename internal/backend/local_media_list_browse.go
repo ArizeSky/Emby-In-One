@@ -230,7 +230,7 @@ func (a *App) serveLocalMediaContainerItems(w http.ResponseWriter, r *http.Reque
 	// and a bounded wait answers the retryable busy refusal instead of an
 	// unbounded queue (review C-03 local-list remainder).
 	buildKey := catalogBrowseBuildKey(request)
-	flight, release, leader, refused := a.catalogBrowse.beginBuild(r.Context(), buildKey)
+	flight, complete, leader, refused := a.catalogBrowse.beginBuild(r.Context(), buildKey)
 	if refused {
 		writeCatalogBrowseBusy(w)
 		return
@@ -249,16 +249,26 @@ func (a *App) serveLocalMediaContainerItems(w http.ResponseWriter, r *http.Reque
 		a.writeLocalContainerPage(w, r, snapshot.List, view)
 		return
 	}
-	defer release()
-
-	members, incomplete := a.visibleLocalContainerMembers(r, snapshot, snapshot.List.Kind == localMediaListKindCollection)
-	stubs := make([]map[string]any, 0, len(members))
-	for _, member := range members {
-		stubs = append(stubs, localContainerStub(member, snapshot.List.Kind))
+	defer complete("")
+	var round *catalogBrowseSnapshot
+	for attempt := 0; attempt < 2; attempt++ {
+		request.recordBuildAliasGeneration()
+		members, incomplete := a.visibleLocalContainerMembers(r, snapshot, snapshot.List.Kind == localMediaListKindCollection)
+		stubs := make([]map[string]any, 0, len(members))
+		for _, member := range members {
+			stubs = append(stubs, localContainerStub(member, snapshot.List.Kind))
+		}
+		round, err = a.catalogBrowse.Put(request, stubs, incomplete, "")
+		if err != errCatalogBrowseBuildChanged || r.Context().Err() != nil {
+			break
+		}
 	}
-	round, err := a.catalogBrowse.Put(request, stubs, incomplete, "")
 	if err != nil {
-		a.catalogBrowse.finishBuild(buildKey, flight, "", false)
+		complete("")
+		if err == errCatalogBrowseBuildChanged {
+			writeCatalogBrowseBusy(w)
+			return
+		}
 		if a.Logger != nil && a.noticeThrottle.allow("local-list-browse-capacity") {
 			a.Logger.Warnf("local-list-browse-capacity: no frozen round could be stored; clients will retry (stats: %+v)", a.catalogBrowse.Stats())
 		}
@@ -270,7 +280,7 @@ func (a *App) serveLocalMediaContainerItems(w http.ResponseWriter, r *http.Reque
 		})
 		return
 	}
-	a.catalogBrowse.finishBuild(buildKey, flight, round.id, true)
+	complete(round.id)
 	view, status := a.catalogBrowse.Lookup(round.id, request, start, limit)
 	if status != catalogBrowseOK {
 		writeCatalogBrowseError(w, status)
@@ -287,6 +297,7 @@ func (a *App) writeLocalContainerPage(w http.ResponseWriter, r *http.Request, li
 		a.writeLocalWatchReadError(w, err)
 		return
 	}
+	a.sanitizeRestrictedItemMedia(r, items)
 	view.Items = items
 	payload := writeCatalogBrowsePage(w, view)
 	if hydrateIncomplete && !view.Incomplete {

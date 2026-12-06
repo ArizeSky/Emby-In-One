@@ -43,7 +43,7 @@ func takeCatalogBrowseID(query url.Values) string {
 // Limit and the round id are paging state, not query identity, so they are
 // excluded; everything else (including a random sort seed) is part of it.
 func browseQueryDigest(path string, query url.Values) string {
-	keys := make([]string, 0, len(query))
+	canonical := make(url.Values, len(query))
 	for key := range query {
 		switch {
 		case strings.EqualFold(key, catalogBrowseParam),
@@ -51,22 +51,11 @@ func browseQueryDigest(path string, query url.Values) string {
 			strings.EqualFold(key, "Limit"):
 			continue
 		}
-		keys = append(keys, key)
+		// Preserve value order and key spelling: the first scalar value wins,
+		// and upstreams can distinguish keys even when a local handler folds case.
+		canonical[key] = query[key]
 	}
-	sort.Strings(keys)
-	var sb strings.Builder
-	sb.WriteString(path)
-	for _, key := range keys {
-		values := append([]string(nil), query[key]...)
-		sort.Strings(values)
-		for _, value := range values {
-			sb.WriteByte('\n')
-			sb.WriteString(strings.ToLower(key))
-			sb.WriteByte('=')
-			sb.WriteString(value)
-		}
-	}
-	sum := sha256.Sum256([]byte(sb.String()))
+	sum := sha256.Sum256([]byte(path + "\x00" + canonical.Encode()))
 	return hex.EncodeToString(sum[:16])
 }
 
@@ -84,12 +73,17 @@ func browseOwnerDigest(reqCtx *RequestContext) string {
 			device = strings.TrimSpace(reqCtx.Headers.Get("X-Emby-Client"))
 		}
 	}
-	// The token is deliberately excluded: it is re-issued on login, refresh or a
-	// rebuilt tokens.json, which used to invalidate every paging round the same
-	// user had open. Authorization is still re-checked per request by the auth
-	// middleware; this digest only prevents sharing a round across users/devices
-	// (review C-05).
 	sum := sha256.Sum256([]byte(reqCtx.ProxyUser.UserID + "\x00" + device))
+	return hex.EncodeToString(sum[:16])
+}
+
+// Without a device ID the session disambiguates implicit pagination and new
+// builds. Explicit round IDs still work across a token rotation for the owner.
+func browseImplicitSession(reqCtx *RequestContext) string {
+	if reqCtx == nil || reqCtx.ProxyToken == "" || strings.TrimSpace(reqCtx.Headers.Get("X-Emby-Device-Id")) != "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(reqCtx.ProxyToken))
 	return hex.EncodeToString(sum[:16])
 }
 
@@ -165,11 +159,12 @@ func (a *App) catalogBrowseRequest(reqCtx *RequestContext, path string, query ur
 		servers = a.browsePolicyServers(reqCtx)
 	}
 	return catalogBrowseRequest{
-		Owner:  browseOwnerDigest(reqCtx),
-		Query:  browseQueryDigest(path, query),
-		Policy: a.browsePolicyDigest(reqCtx),
-		View:   a.browseContentViewDigest(servers),
-		Alias:  a.browseAliasFamilyDigest,
+		Owner:           browseOwnerDigest(reqCtx),
+		ImplicitSession: browseImplicitSession(reqCtx),
+		Query:           browseQueryDigest(path, query),
+		Policy:          a.browsePolicyDigest(reqCtx),
+		View:            a.browseContentViewDigest(servers),
+		Alias:           a.browseAliasFamilyDigest,
 		// A method value on a nil store is valid; AliasGeneration reports 0.
 		AliasGeneration: a.IDStore.AliasGeneration,
 	}
