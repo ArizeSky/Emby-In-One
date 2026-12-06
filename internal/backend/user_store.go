@@ -21,6 +21,14 @@ type User struct {
 	// BlockUnratedItems hides items that carry no recognisable parental rating
 	// when true (plan §8.2). Defaults false, matching Emby.
 	BlockUnratedItems bool
+	// CredentialVersion is the persisted generation of this account's
+	// credentials. It starts at 0 and is incremented inside the same SQLite
+	// transaction that changes the password or the enabled flag, so a proxy
+	// token issued against an older generation can be proven stale even when the
+	// tokens.json revocation write failed and even after a restart (COMPLETION-
+	// REVIEW §6). Tokens never expire on their own; this is the durable half of
+	// their invalidation contract.
+	CredentialVersion int64
 }
 
 type UserStore struct {
@@ -44,7 +52,8 @@ func NewUserStore(db *sqliteDB, logger *Logger) (*UserStore, error) {
 			enabled INTEGER NOT NULL DEFAULT 1,
 			created_at INTEGER NOT NULL,
 			max_parental_rating INTEGER NOT NULL DEFAULT 0,
-			block_unrated_items INTEGER NOT NULL DEFAULT 0
+			block_unrated_items INTEGER NOT NULL DEFAULT 0,
+			credential_version INTEGER NOT NULL DEFAULT 0
 		);
 		CREATE TABLE IF NOT EXISTS user_servers (
 			user_id TEXT NOT NULL,
@@ -83,6 +92,7 @@ func migrateUsersTable(db *sqliteDB) error {
 	defer stmt.finalize()
 	hasParental := false
 	hasBlockUnrated := false
+	hasCredentialVersion := false
 	for {
 		hasRow, err := stmt.step()
 		if err != nil {
@@ -96,6 +106,8 @@ func migrateUsersTable(db *sqliteDB) error {
 			hasParental = true
 		case "block_unrated_items":
 			hasBlockUnrated = true
+		case "credential_version":
+			hasCredentialVersion = true
 		}
 	}
 	if !hasParental {
@@ -105,6 +117,15 @@ func migrateUsersTable(db *sqliteDB) error {
 	}
 	if !hasBlockUnrated {
 		if err := db.exec(`ALTER TABLE users ADD COLUMN block_unrated_items INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if !hasCredentialVersion {
+		// Existing rows start at generation 0. Tokens issued before this column
+		// existed carry no generation either and are migrated once (see
+		// AuthManager.UserTokenCredentialCurrent), so an upgrade does not log out
+		// every live session.
+		if err := db.exec(`ALTER TABLE users ADD COLUMN credential_version INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return err
 		}
 	}
@@ -149,7 +170,7 @@ func (s *UserStore) loadAll() error {
 	s.users = make(map[string]*User)
 	s.byName = make(map[string]*User)
 
-	stmt, err := s.db.prepare(`SELECT id, username, password, enabled, created_at, max_parental_rating, block_unrated_items FROM users`)
+	stmt, err := s.db.prepare(`SELECT id, username, password, enabled, created_at, max_parental_rating, block_unrated_items, credential_version FROM users`)
 	if err != nil {
 		return err
 	}
@@ -170,6 +191,7 @@ func (s *UserStore) loadAll() error {
 			CreatedAt:         stmt.columnInt64(4),
 			MaxParentalRating: stmt.columnInt(5),
 			BlockUnratedItems: stmt.columnInt(6) != 0,
+			CredentialVersion: stmt.columnInt64(7),
 		}
 		s.users[user.ID] = user
 		s.byName[strings.ToLower(user.Username)] = user
@@ -348,6 +370,24 @@ func (s *UserStore) IsUserEnabled(id string) bool {
 	return ok && user.Enabled
 }
 
+// CredentialVersionOf returns the user's current persisted credential
+// generation. It exists for the per-request token check: a token carries the
+// generation it was issued at, and a mismatch means the password or enabled
+// state changed after issuance. Reading the store (not the token file) is what
+// makes the invalidation provable across a restart.
+func (s *UserStore) CredentialVersionOf(id string) (int64, bool) {
+	if id == "" {
+		return 0, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	user, ok := s.users[id]
+	if !ok {
+		return 0, false
+	}
+	return user.CredentialVersion, true
+}
+
 // LiveGrants reports whether the user exists and is enabled, and returns a copy
 // of its current AllowedServers. The per-request auth path uses it to refresh
 // the permission snapshot baked into a token, so narrowing or widening a user's
@@ -422,6 +462,12 @@ func (s *UserStore) UpdateWithPolicyAndHidden(id string, username *string, passw
 		}
 		hashed = value
 	}
+	// A real password change or an enable/disable transition is a credential
+	// change: both endpoints already revoke the user's tokens, and this durable
+	// generation bump makes the invalidation survive a failed tokens.json write
+	// and a restart (COMPLETION-REVIEW §6). An unchanged enabled value is not a
+	// change: re-saving the panel's enabled checkbox must not log the user out.
+	credentialChanged := hashed != "" || (enabled != nil && *enabled != user.Enabled)
 
 	if err := s.db.withWriteTx(func() error {
 		if username != nil {
@@ -436,6 +482,11 @@ func (s *UserStore) UpdateWithPolicyAndHidden(id string, username *string, passw
 		}
 		if enabled != nil {
 			if err := s.db.execParams(`UPDATE users SET enabled = ? WHERE id = ?`, boolToInt(*enabled), id); err != nil {
+				return err
+			}
+		}
+		if credentialChanged {
+			if err := s.db.execParams(`UPDATE users SET credential_version = credential_version + 1 WHERE id = ?`, id); err != nil {
 				return err
 			}
 		}
@@ -485,6 +536,11 @@ func (s *UserStore) UpdateWithPolicyAndHidden(id string, username *string, passw
 	}
 	if blockUnrated != nil {
 		user.BlockUnratedItems = *blockUnrated
+	}
+	if credentialChanged {
+		// The database bump committed; publish the same generation to readers so
+		// in-memory token checks agree with the persisted credential.
+		user.CredentialVersion++
 	}
 
 	return nil
@@ -568,5 +624,6 @@ func (s *UserStore) copyUser(user *User) *User {
 		CreatedAt:         user.CreatedAt,
 		MaxParentalRating: user.MaxParentalRating,
 		BlockUnratedItems: user.BlockUnratedItems,
+		CredentialVersion: user.CredentialVersion,
 	}
 }

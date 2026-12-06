@@ -3,6 +3,8 @@ package backend
 // Tokens never expire — removed by explicit logout, admin password reset, or manual revocation.
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -17,15 +19,30 @@ type tokenInfo struct {
 	Role           string   `json:"role"`
 	AllowedServers []string `json:"allowedServers,omitempty"`
 	CreatedAt      int64    `json:"createdAt"`
+	// CredentialVersion is the local user's persisted credential generation at
+	// the moment this token was issued (User.CredentialVersion). A token that
+	// carries an older generation than the account's current one is stale even
+	// if it survived in tokens.json: the generation lives in the users table, so
+	// the invalidation also holds after a restart. nil means the field is absent:
+	// the token predates the binding and is migrated once at first use (see
+	// UserTokenCredentialCurrent). Administrator tokens use AdminCredentialHash.
+	CredentialVersion *int64 `json:"credentialVersion,omitempty"`
+	// AdminCredentialHash binds an administrator token to the credential it was
+	// issued against. A committed admin password change therefore rejects the old
+	// token on the next request even when the tokens.json revocation could not be
+	// written, and after a restart.
+	AdminCredentialHash string `json:"adminCredentialHash,omitempty"`
 }
 
 func (t *tokenInfo) UnmarshalJSON(data []byte) error {
 	type rawTokenInfo struct {
-		UserID         string          `json:"userId"`
-		Username       string          `json:"username"`
-		Role           string          `json:"role"`
-		AllowedServers json.RawMessage `json:"allowedServers,omitempty"`
-		CreatedAt      int64           `json:"createdAt"`
+		UserID              string          `json:"userId"`
+		Username            string          `json:"username"`
+		Role                string          `json:"role"`
+		AllowedServers      json.RawMessage `json:"allowedServers,omitempty"`
+		CreatedAt           int64           `json:"createdAt"`
+		CredentialVersion   *int64          `json:"credentialVersion,omitempty"`
+		AdminCredentialHash string          `json:"adminCredentialHash,omitempty"`
 	}
 	var raw rawTokenInfo
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -35,6 +52,8 @@ func (t *tokenInfo) UnmarshalJSON(data []byte) error {
 	t.Username = raw.Username
 	t.Role = raw.Role
 	t.CreatedAt = raw.CreatedAt
+	t.CredentialVersion = raw.CredentialVersion
+	t.AdminCredentialHash = raw.AdminCredentialHash
 
 	if len(raw.AllowedServers) > 0 && string(raw.AllowedServers) != "null" {
 		var strServers []string
@@ -61,6 +80,24 @@ type AuthManager struct {
 	tokenFile   string
 	proxyUserID string
 	tokens      map[string]tokenInfo
+	// legacyTokenMu serializes the one-time migration of tokens that predate
+	// credential-version binding, so two concurrent requests carrying the same
+	// old token cannot both rewrite tokens.json or observe a half-done migration.
+	legacyTokenMu sync.Mutex
+	// legacyMigrationNotices records tokens whose migration outcome was already
+	// reported, so a stale token on a hot path does not flood the log on every
+	// request. Guarded by legacyTokenMu. Values are empty markers; no token or
+	// credential value is ever stored in an error message.
+	legacyMigrationNotices map[string]struct{}
+}
+
+// adminCredentialFingerprint derives the non-reversible binding stored in an
+// administrator token. It hashes the stored password hash, so the token file
+// never carries a directly usable credential while the fingerprint still changes
+// whenever the password does.
+func adminCredentialFingerprint(hashedPassword string) string {
+	sum := sha256.Sum256([]byte("eio-admin-credential-v1\x00" + hashedPassword))
+	return hex.EncodeToString(sum[:])
 }
 
 func NewAuthManager(configStore *ConfigStore, identity *ClientIdentityService, logger *Logger) (*AuthManager, error) {
@@ -134,11 +171,24 @@ func (m *AuthManager) load() error {
 		delete(payload, "_proxyUserId")
 	}
 	cfg := m.configStore.Snapshot()
+	// Legacy administrator tokens (tokens.json written before the credential
+	// binding existed) are migrated once, at load: the fingerprint of the
+	// credential the running server was configured with is bound to them and
+	// NewAuthManager's save() below persists it. This keeps upgrades from logging
+	// the administrator out, while any later password change invalidates them.
+	// If that persistence write fails, NewAuthManager returns the error and the
+	// server does not start with an unpersisted binding (fail closed, not open).
+	adminFingerprint := adminCredentialFingerprint(cfg.Admin.Password)
+	legacyAdminTokens := 0
 	for token, rawToken := range payload {
 		var info tokenInfo
 		if err := json.Unmarshal(rawToken, &info); err == nil {
 			if info.Role == "" && info.UserID == m.proxyUserID {
 				info.Role = "admin"
+			}
+			if info.Role == "admin" && info.AdminCredentialHash == "" {
+				info.AdminCredentialHash = adminFingerprint
+				legacyAdminTokens++
 			}
 			for i, s := range info.AllowedServers {
 				var oldIdx int
@@ -153,6 +203,9 @@ func (m *AuthManager) load() error {
 	}
 	if m.logger != nil {
 		m.logger.Infof("Loaded %d proxy token(s) from %s", len(m.tokens), m.tokenFile)
+		if legacyAdminTokens > 0 {
+			m.logger.Infof("Bound %d legacy administrator token(s) to the current admin credential; the migration is persisted before the server starts serving", legacyAdminTokens)
+		}
 	}
 	return nil
 }
@@ -188,7 +241,7 @@ func (m *AuthManager) Authenticate(username, password string) (map[string]any, b
 	}
 	token := randomHex(16)
 	m.mu.Lock()
-	m.tokens[token] = tokenInfo{UserID: m.proxyUserID, Username: username, Role: "admin", CreatedAt: time.Now().UnixMilli()}
+	m.tokens[token] = tokenInfo{UserID: m.proxyUserID, Username: username, Role: "admin", CreatedAt: time.Now().UnixMilli(), AdminCredentialHash: adminCredentialFingerprint(cfg.Admin.Password)}
 	m.mu.Unlock()
 	if err := m.save(); err != nil {
 		return nil, false, err
@@ -212,6 +265,105 @@ func (m *AuthManager) Authenticate(username, password string) (map[string]any, b
 		},
 	}
 	return response, true, nil
+}
+
+// UserTokenCredentialCurrent reports whether a local-user token is still bound
+// to the user's persisted credential generation. The generation is stored in the
+// users table and bumped in the same SQLite transaction as a password change or
+// an enable/disable flip, so a stale token is refused on the very next request
+// and stays refused after a restart, even when the tokens.json revocation could
+// not be written.
+//
+// Tokens from before the binding existed carry no generation. They are migrated
+// once, here, and only while the account is still at generation 0 (no credential
+// change since the upgrade): a legacy token cannot prove it postdates a change,
+// so it must not be laundered into the current generation. The migrated binding
+// is persisted to tokens.json before the token is trusted; if that write fails
+// the token is refused (fail closed) and a later request retries the migration.
+func (m *AuthManager) UserTokenCredentialCurrent(token string, info *tokenInfo, users *UserStore) bool {
+	if info == nil || users == nil || info.Role != "user" {
+		return false
+	}
+	current, ok := users.CredentialVersionOf(info.UserID)
+	if !ok {
+		return false
+	}
+	if info.CredentialVersion != nil {
+		return current == *info.CredentialVersion
+	}
+	return m.bindLegacyTokenCredentialVersion(token, info.UserID, users, current)
+}
+
+// bindLegacyTokenCredentialVersion performs the one-time migration described on
+// UserTokenCredentialCurrent. current is the account's generation read by the
+// caller.
+func (m *AuthManager) bindLegacyTokenCredentialVersion(token, userID string, users *UserStore, current int64) bool {
+	m.legacyTokenMu.Lock()
+	defer m.legacyTokenMu.Unlock()
+
+	m.mu.RLock()
+	stored, present := m.tokens[token]
+	m.mu.RUnlock()
+	if !present {
+		return false
+	}
+	if stored.CredentialVersion != nil {
+		// A concurrent request finished the migration first.
+		return current == *stored.CredentialVersion
+	}
+	if current != 0 {
+		m.noteLegacyMigrationLocked(token, "warn", fmt.Sprintf("Refusing a pre-credential-generation token of user %s: the account already has credential generation %d, so the token cannot be proven current", userID, current))
+		return false
+	}
+	binding := current
+	stored.CredentialVersion = &binding
+	m.mu.Lock()
+	m.tokens[token] = stored
+	m.mu.Unlock()
+	if err := m.save(); err != nil {
+		// Fail closed: undo the in-memory binding so every request keeps refusing
+		// the token until the file write succeeds, and do not report success when
+		// a restart would read the unbound form again.
+		m.mu.Lock()
+		if rolledBack, present := m.tokens[token]; present && rolledBack.CredentialVersion != nil && *rolledBack.CredentialVersion == binding {
+			rolledBack.CredentialVersion = nil
+			m.tokens[token] = rolledBack
+		}
+		m.mu.Unlock()
+		m.noteLegacyMigrationLocked(token, "error", fmt.Sprintf("Legacy proxy token migration for user %s could not be persisted; refusing the token (fail closed): %s", userID, err))
+		return false
+	}
+	// The account may have changed while the migration was being written; the
+	// binding is only trusted if it still names the live generation.
+	if latest, ok := users.CredentialVersionOf(userID); !ok || latest != binding {
+		return false
+	}
+	m.noteLegacyMigrationLocked(token, "info", fmt.Sprintf("Bound a legacy proxy token of user %s to persisted credential generation %d", userID, binding))
+	return true
+}
+
+// noteLegacyMigrationLocked logs a migration outcome once per token. The caller
+// holds legacyTokenMu and passes a logger level name. The token value itself is
+// never logged.
+func (m *AuthManager) noteLegacyMigrationLocked(token, level, message string) {
+	if m.legacyMigrationNotices == nil {
+		m.legacyMigrationNotices = make(map[string]struct{})
+	}
+	if _, seen := m.legacyMigrationNotices[token]; seen {
+		return
+	}
+	m.legacyMigrationNotices[token] = struct{}{}
+	if m.logger == nil {
+		return
+	}
+	switch level {
+	case "error":
+		m.logger.Errorf("%s", message)
+	case "warn":
+		m.logger.Warnf("%s", message)
+	default:
+		m.logger.Infof("%s", message)
+	}
 }
 
 // HasIssuedToken reports whether token is a proxy token this manager issued.
@@ -242,6 +394,11 @@ func (m *AuthManager) UserIDForToken(value string) (string, bool) {
 	return info.UserID, true
 }
 
+// ValidateToken returns the proxy token's owner, or nil when the token is
+// unknown or no longer matches the credential it was issued against. The
+// generation of a local user account is checked by UserTokenCredentialCurrent
+// (it needs the UserStore); the administrator's own credential binding is
+// checked here because it lives in the ConfigStore.
 func (m *AuthManager) ValidateToken(token string) *tokenInfo {
 	if token == "" {
 		return nil
@@ -260,6 +417,21 @@ func (m *AuthManager) ValidateToken(token string) *tokenInfo {
 		return nil
 	}
 	infoCopy := info
+	// An administrator password change is committed to config.yaml before the
+	// token revocation runs. When that revocation could not be persisted the old
+	// token is still in tokens.json, so bind each admin token to the credential
+	// it was issued against and reject it here: the check is derived from the
+	// live config and therefore also holds after a restart. An empty fingerprint
+	// never matches (fail closed for a token we could not bind).
+	if infoCopy.Role == "admin" {
+		cfg := m.configStore.Snapshot()
+		if infoCopy.AdminCredentialHash == "" || adminCredentialFingerprint(cfg.Admin.Password) != infoCopy.AdminCredentialHash {
+			if m.logger != nil {
+				m.logger.Debugf("Token rejected (admin credential changed)")
+			}
+			return nil
+		}
+	}
 	return &infoCopy
 }
 
@@ -330,13 +502,15 @@ func (m *AuthManager) RevokeAllTokens() error {
 // AuthenticateUser generates a token for an already-verified user from UserStore.
 func (m *AuthManager) AuthenticateUser(user *User) (map[string]any, string, error) {
 	token := randomHex(16)
+	credentialVersion := user.CredentialVersion
 	m.mu.Lock()
 	m.tokens[token] = tokenInfo{
-		UserID:         user.ID,
-		Username:       user.Username,
-		Role:           "user",
-		AllowedServers: append([]string(nil), user.AllowedServers...),
-		CreatedAt:      time.Now().UnixMilli(),
+		UserID:            user.ID,
+		Username:          user.Username,
+		Role:              "user",
+		AllowedServers:    append([]string(nil), user.AllowedServers...),
+		CreatedAt:         time.Now().UnixMilli(),
+		CredentialVersion: &credentialVersion,
 	}
 	m.mu.Unlock()
 	if err := m.save(); err != nil {

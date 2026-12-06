@@ -204,6 +204,12 @@ func (a *App) watchRoomAccessRevoked(r *http.Request, reqCtx *RequestContext, id
 		if !ok {
 			return true
 		}
+		// A token whose credential generation was superseded (password change,
+		// disable) must not keep a long-lived room stream alive even when the token
+		// file still lists it because a revocation write failed (review 6 remainder).
+		if !a.Auth.UserTokenCredentialCurrent(reqCtx.ProxyToken, current, a.UserStore) {
+			return true
+		}
 		// nil grants means every server in this permission model.
 		if grants != nil && !watchRoomGrantAllowsServer(grants, source.ServerID) {
 			return true

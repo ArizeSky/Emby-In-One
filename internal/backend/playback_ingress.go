@@ -613,6 +613,13 @@ func (a *App) validateStrictParentSession(parentToken string) *tokenInfo {
 	if !ok {
 		return nil
 	}
+	// The parent session must also match the account's persisted credential
+	// generation: a token left in tokens.json because a revocation write failed
+	// cannot keep a strict playback capability/handoff link alive (review 6
+	// remainder).
+	if !a.Auth.UserTokenCredentialCurrent(parentToken, info, a.UserStore) {
+		return nil
+	}
 	info.AllowedServers = live
 	return info
 }

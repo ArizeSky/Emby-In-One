@@ -160,7 +160,16 @@ func (a *App) withContext(next http.HandlerFunc) http.HandlerFunc {
 				if a.UserStore == nil {
 					proxyUser = nil
 				} else if live, ok := a.UserStore.LiveGrants(proxyUser.UserID); ok {
-					proxyUser.AllowedServers = live
+					// The token is also bound to the account's persisted
+					// credential generation (password / enable changes bump it in
+					// the same SQLite transaction), so a token that survived a
+					// failed tokens.json revocation is still refused here and
+					// after a restart. See auth_manager.go.
+					if a.Auth.UserTokenCredentialCurrent(token, proxyUser, a.UserStore) {
+						proxyUser.AllowedServers = live
+					} else {
+						proxyUser = nil
+					}
 				} else {
 					proxyUser = nil
 				}

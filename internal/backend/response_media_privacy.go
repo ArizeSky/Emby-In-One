@@ -93,11 +93,17 @@ func sanitizeRestrictedMediaMap(node map[string]any) {
 			delete(stream, "DeliveryUrl")
 		}
 	}
-	// Recurse into the wrappers that can contain further item DTOs.
-	for _, key := range []string{"Items", "MediaSources", "Parts", "MediaSource", "MediaStreams"} {
-		if child, present := node[key]; present {
-			sanitizeRestrictedMediaNode(child)
-		}
+	// Recurse into every nested object/array value. Media DTOs travel in many
+	// wrapper shapes: Items, MediaSources, Parts, MediaSource and MediaStreams,
+	// but also the ThemeMedia envelope the same upstream source nests under
+	// ThemeVideosResult / ThemeSongsResult / SoundtrackSongsResult (see
+	// filterServerPayloadItems in parental_read.go). Enumerating wrappers is
+	// exactly how the theme envelope stayed unscrubbed (COMPLETION-REVIEW §6),
+	// so the rule is applied at every reachable node instead. The decoded body is
+	// a JSON tree, so this walk terminates; UserData and other per-user blocks
+	// carry no Path/MediaSources and are left to the per-user rebuild.
+	for _, child := range node {
+		sanitizeRestrictedMediaNode(child)
 	}
 }
 
