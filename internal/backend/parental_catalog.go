@@ -206,6 +206,13 @@ func (a *App) registerShowIdentities(rows []map[string]any, serverID string, epi
 // Register identity facts before filtering, then build the visible metadata
 // view only from allowed concrete copies. Never merge a denied DTO's fields
 // and subsequently decide the permissions of the entire identity group.
+//
+// The first pass is identity-only on purpose: it associates the copies of one
+// logical item (so the visible merge and later pages keep a stable virtual id),
+// but it must not publish the denied copy as the global display/image route for
+// that id. Otherwise a group with no visible copy at all would leave a source
+// pointing at an invisible instance behind (review C-14). The visible merge that
+// follows writes the display/image sources for what this user is actually served.
 func (a *App) parentalVisibleResults(r *http.Request, results []upstreamItemsResult) []upstreamItemsResult {
 	if !a.parentalSessionFor(r).restricted() {
 		return results
@@ -218,7 +225,7 @@ func (a *App) parentalVisibleResults(r *http.Request, results []upstreamItemsRes
 			facts[i].Items[j] = deepCloneMap(item)
 		}
 	}
-	a.mergeRoundRobinItems(facts, a.clientFacingUserIDFor(r))
+	a.mergeRoundRobinIdentityFacts(facts, a.clientFacingUserIDFor(r))
 	visible := make([]upstreamItemsResult, len(results))
 	for i, result := range results {
 		visible[i] = result

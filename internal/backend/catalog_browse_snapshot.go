@@ -1,9 +1,11 @@
 package backend
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -29,6 +31,14 @@ const (
 	// keyed by owner+query, so one browser tab per query is the documented
 	// limit; the cap only bounds memory, it does not promise window isolation.
 	catalogBrowseImplicitCap = 64
+	// catalogBrowseMaxAliasRelated bounds the related identity ids a round keeps
+	// for its digest (currently the series of its episode/season members). The
+	// full family of those series is what changes when two series copies merge,
+	// so they must be part of the recorded digest; a cap keeps a pathological
+	// round (one series per member) bounded at roughly 450 KiB. A round above the
+	// cap cannot prove its full digest and is conservatively invalidated when the
+	// alias generation moves.
+	catalogBrowseMaxAliasRelated = 8192
 )
 
 // Partial reasons are diagnostic. They never turn a truncated round into a
@@ -39,6 +49,13 @@ const (
 )
 
 var errCatalogBrowseCapacity = errors.New("catalog browse round cannot be stored")
+
+// catalogBrowseAliasUnverifiable is a digest sentinel that can never equal a
+// recorded digest. A round whose related-identity list had to be truncated does
+// not cover every family its members depend on, so a moved generation cannot be
+// confirmed as unrelated: it is refused instead of served with a possibly stale
+// order.
+const catalogBrowseAliasUnverifiable = "alias-unverifiable"
 
 // catalogBrowseStatus is the outcome of resolving a round id.
 type catalogBrowseStatus int
@@ -71,9 +88,9 @@ type catalogBrowseRequest struct {
 	// is excluded on purpose, but replacing the upstream account changes it, so
 	// every round built under the previous account is invalidated immediately.
 	View string
-	// Alias recomputes the alias-family digest of the frozen members, so two
-	// entries that became one logical entry after the round was frozen cannot
-	// both appear inside the same round.
+	// Alias recomputes the alias-family digest of the frozen members and their
+	// related identity ids, so two entries that became one logical entry after
+	// the round was frozen cannot both appear inside the same round.
 	Alias catalogBrowseAliasDigest
 	// AliasGeneration, when set, reports a counter that changes whenever any
 	// alias family the digest reads may have changed. It is read before the
@@ -121,6 +138,13 @@ type catalogBrowseSnapshot struct {
 	policy string
 	view   string
 	alias  string
+	// aliasRelated are the related identity ids (the series of episode/season
+	// members) the digest was computed from. They are not members: they are
+	// frozen separately so a continuation page can recompute the same digest.
+	aliasRelated []string
+	// aliasPartial reports that aliasRelated had to be truncated, so the digest
+	// is not known to cover every family the members depend on.
+	aliasPartial bool
 	// aliasGen is the generation the alias digest is known to hold at. It only
 	// moves forward, and only after a recomputation confirmed the digest.
 	aliasGen      uint64
@@ -148,6 +172,14 @@ type catalogBrowseStats struct {
 	CapacityRejected uint64 `json:"capacityRejected"`
 	LookupHits       uint64 `json:"lookupHits"`
 	LookupMisses     uint64 `json:"lookupMisses"`
+	// Build counters expose the first-page build pipeline (review C-03): how
+	// many builds actually ran, how many equivalent creations were merged into
+	// one of them, how many requests waited for a build slot or a merged build,
+	// and how many bounded waits were refused with a retryable error.
+	Builds        uint64 `json:"builds"`
+	BuildMerged   uint64 `json:"buildMerged"`
+	BuildWaits    uint64 `json:"buildWaits"`
+	BuildRejected uint64 `json:"buildRejected"`
 }
 
 // catalogBrowseStore is the zero-value-usable app-local round store.
@@ -169,6 +201,9 @@ type catalogBrowseStore struct {
 	maxBytes         int64
 	maxItems         int
 	ttl              time.Duration
+	// builds coordinates new-round creation: equivalent concurrent creations
+	// share one build and build concurrency has a hard ceiling (review C-03).
+	builds catalogBrowseBuildCoordinator
 }
 
 func (s *catalogBrowseStore) nowTime() time.Time {
@@ -306,6 +341,21 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 	kept := make([]catalogBrowseMember, 0, min(len(items), limitItems))
 	var bytes int64
 	truncated := false
+	// A member's own alias family is not the only identity it depends on: an
+	// episode is deduplicated through its parent series family, and two series
+	// copies can merge while the frozen episode bytes stay identical. The round
+	// digest has to cover those related families too, or a round frozen before
+	// the series merge keeps serving both episodes while a fresh listing already
+	// serves one (review C-02: root rounds carry no container RelatedIDs, so the
+	// member alias digest alone cannot see a series-level identity merge).
+	//
+	// Related ids are collected from the kept members only, never from items the
+	// byte/item budget dropped: the digest is recomputed over the same frozen
+	// member set, so both sides must be the same.
+	var related []string
+	var relatedBytes int64
+	relatedPartial := false
+	relatedSeen := map[string]bool{}
 	for _, item := range items {
 		if len(kept) >= limitItems {
 			truncated = true
@@ -318,6 +368,21 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 		}
 		kept = append(kept, member)
 		bytes += size
+		if req.Alias == nil {
+			continue
+		}
+		seriesID, _ := item["SeriesId"].(string)
+		seriesID = strings.TrimSpace(seriesID)
+		if seriesID == "" || relatedSeen[seriesID] {
+			continue
+		}
+		if len(related) >= catalogBrowseMaxAliasRelated {
+			relatedPartial = true
+			continue
+		}
+		relatedSeen[seriesID] = true
+		related = append(related, seriesID)
+		relatedBytes += int64(len(seriesID)) + 16
 	}
 	// An empty member set is a legitimate listing (an empty library, a filter
 	// that matches nothing). It is published as an empty round; only a set that
@@ -345,14 +410,19 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 		if req.AliasGeneration != nil {
 			aliasGen, hasAliasGen = req.AliasGeneration(), true
 		}
-		alias = req.Alias(browseMemberIDs(kept))
+		digestIDs := browseMemberIDs(kept)
+		if len(related) > 0 {
+			digestIDs = append(digestIDs, related...)
+		}
+		alias = req.Alias(digestIDs)
 	}
+	totalBytes := bytes + relatedBytes
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureLocked()
 	now := s.nowTime()
-	if !s.evictLocked(now, bytes, 1) {
+	if !s.evictLocked(now, totalBytes, 1) {
 		s.capacityRejected++
 		return nil, errCatalogBrowseCapacity
 	}
@@ -365,10 +435,12 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 		policy:        req.Policy,
 		view:          req.View,
 		alias:         alias,
+		aliasRelated:  related,
+		aliasPartial:  relatedPartial,
 		aliasGen:      aliasGen,
 		hasAliasGen:   hasAliasGen,
 		members:       kept,
-		bytes:         bytes,
+		bytes:         totalBytes,
 		incomplete:    incomplete,
 		partialReason: reason,
 		createdAt:     now,
@@ -376,7 +448,7 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 		seq:           s.seq,
 	}
 	s.entries[snap.id] = snap
-	s.bytes += bytes
+	s.bytes += totalBytes
 	s.created++
 	s.setImplicitLocked(req, snap.id)
 	return snap, nil
@@ -513,6 +585,7 @@ func (s *catalogBrowseStore) resolveWindow(req catalogBrowseRequest, start, limi
 		return view, members, catalogBrowseOK
 	}
 	frozen, recorded := snap.members, snap.alias
+	related, partial := snap.aliasRelated, snap.aliasPartial
 	s.mu.Unlock()
 
 	var gen uint64
@@ -520,7 +593,14 @@ func (s *catalogBrowseStore) resolveWindow(req catalogBrowseRequest, start, limi
 	if hasGen {
 		gen = req.AliasGeneration()
 	}
-	digest := req.Alias(browseMemberIDs(frozen))
+	digest := req.Alias(append(browseMemberIDs(frozen), related...))
+	if partial && hasGen {
+		// The recorded digest does not cover every related family this round
+		// depends on (the related list hit its per-round cap). A moved generation
+		// may have changed a family that was not recorded, so the round cannot be
+		// proven stable: refuse it instead of serving a possibly stale order.
+		digest = catalogBrowseAliasUnverifiable
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -605,6 +685,7 @@ func (s *catalogBrowseStore) Stats() catalogBrowseStats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureLocked()
+	builds := s.builds.stats()
 	stats := catalogBrowseStats{
 		Entries:          len(s.entries),
 		Bytes:            s.bytes,
@@ -615,6 +696,10 @@ func (s *catalogBrowseStore) Stats() catalogBrowseStats {
 		CapacityRejected: s.capacityRejected,
 		LookupHits:       s.lookupHits,
 		LookupMisses:     s.lookupMisses,
+		Builds:           builds.builds,
+		BuildMerged:      builds.merged,
+		BuildWaits:       builds.waits,
+		BuildRejected:    builds.rejected,
 	}
 	for _, snap := range s.entries {
 		if stats.OldestTime.IsZero() || snap.createdAt.Before(stats.OldestTime) {
@@ -622,4 +707,205 @@ func (s *catalogBrowseStore) Stats() catalogBrowseStats {
 		}
 	}
 	return stats
+}
+
+// catalogBrowseBuildKeys is the identity two concurrent first-page requests must
+// share to reuse one build. It is the same identity a continuation must present:
+// owner+query+policy+view. The alias digest is deliberately absent: it is
+// recomputed from the ID store on every page and is not a property the request
+// chooses.
+func catalogBrowseBuildKey(req catalogBrowseRequest) string {
+	return req.Owner + "\x00" + req.Query + "\x00" + req.Policy + "\x00" + req.View
+}
+
+// ---------------------------------------------------------------------------
+// Concurrent new-round creation
+// ---------------------------------------------------------------------------
+
+const (
+	// catalogBrowseMaxConcurrentBuilds is the design ceiling (design 4.7): at
+	// most two listings are collected at a time. The rest wait for a slot with a
+	// bounded timeout and otherwise receive a retryable refusal, so a burst of
+	// first pages cannot multiply the upstream cost or drive the round store to
+	// evict every other reader's round.
+	catalogBrowseMaxConcurrentBuilds = 2
+	// catalogBrowseBuildWait bounds both waits one first page may spend: waiting
+	// for a build slot, and waiting for an equivalent in-flight build it merged
+	// into. A request never blocks on another user's build indefinitely.
+	catalogBrowseBuildWait = 10 * time.Second
+)
+
+// catalogBrowseBuildFlight is one in-flight new-round build that equivalent
+// concurrent creations can share. id/ok are written once before done is closed.
+type catalogBrowseBuildFlight struct {
+	done chan struct{}
+	id   string
+	ok   bool
+}
+
+type catalogBrowseBuildStats struct {
+	builds   uint64
+	merged   uint64
+	waits    uint64
+	rejected uint64
+}
+
+// catalogBrowseBuildCoordinator is the app-local coordination state for new
+// round creation. The zero value is usable: maps, the slot channel and the
+// timeout default are created on first use, and the coordinator owns no
+// goroutine.
+type catalogBrowseBuildCoordinator struct {
+	mu      sync.Mutex
+	flights map[string]*catalogBrowseBuildFlight
+	slots   chan struct{}
+	// maxBuilds and wait are test overrides (and future configuration hooks).
+	maxBuilds int
+	wait      time.Duration
+	builds    uint64
+	merged    uint64
+	waits     uint64
+	rejected  uint64
+}
+
+func (c *catalogBrowseBuildCoordinator) defaultsLocked() {
+	if c.flights == nil {
+		c.flights = make(map[string]*catalogBrowseBuildFlight)
+	}
+	if c.slots == nil {
+		limit := c.maxBuilds
+		if limit <= 0 {
+			limit = catalogBrowseMaxConcurrentBuilds
+		}
+		c.slots = make(chan struct{}, limit)
+	}
+}
+
+func (c *catalogBrowseBuildCoordinator) waitTimeoutLocked() time.Duration {
+	if c.wait > 0 {
+		return c.wait
+	}
+	return catalogBrowseBuildWait
+}
+
+func (c *catalogBrowseBuildCoordinator) stats() catalogBrowseBuildStats {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return catalogBrowseBuildStats{builds: c.builds, merged: c.merged, waits: c.waits, rejected: c.rejected}
+}
+
+func catalogBrowseBuildContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+// beginBuild registers the caller as the builder of one new round, joins an
+// equivalent in-flight build, or refuses after a bounded wait for a slot.
+//
+// A rolled-in follower gets no release function and must call awaitBuild. A
+// leader owns the single build slot until it calls finishBuild (even when the
+// build fails), so the caller must always finish what it begins. A refusal means
+// the flight was already aborted and removed; the caller must not call
+// finishBuild.
+//
+// Equivalent means the full round identity (owner+query+policy+view). It is not
+// a cache: only an already-running build is joined. A later first page with the
+// same query still starts a new round, which is what an explicit refresh is.
+func (s *catalogBrowseStore) beginBuild(ctx context.Context, key string) (flight *catalogBrowseBuildFlight, release func(), leader bool, refused bool) {
+	c := &s.builds
+	c.mu.Lock()
+	c.defaultsLocked()
+	if existing, ok := c.flights[key]; ok {
+		c.merged++
+		c.waits++
+		c.mu.Unlock()
+		return existing, nil, false, false
+	}
+	flight = &catalogBrowseBuildFlight{done: make(chan struct{})}
+	c.flights[key] = flight
+	slots := c.slots
+	wait := c.waitTimeoutLocked()
+	c.mu.Unlock()
+
+	select {
+	case slots <- struct{}{}:
+	default:
+		c.mu.Lock()
+		c.waits++
+		c.mu.Unlock()
+		timer := time.NewTimer(wait)
+		select {
+		case slots <- struct{}{}:
+			timer.Stop()
+		case <-timer.C:
+			s.abortBuild(key, flight)
+			return nil, nil, false, true
+		case <-catalogBrowseBuildContext(ctx).Done():
+			timer.Stop()
+			s.abortBuild(key, flight)
+			return nil, nil, false, true
+		}
+	}
+
+	c.mu.Lock()
+	c.builds++
+	c.mu.Unlock()
+	return flight, func() { <-slots }, true, false
+}
+
+// abortBuild drops a flight whose leader could not obtain a build slot and wakes
+// its followers with a failure they translate into a retryable refusal.
+func (s *catalogBrowseStore) abortBuild(key string, flight *catalogBrowseBuildFlight) {
+	c := &s.builds
+	c.mu.Lock()
+	if c.flights[key] == flight {
+		delete(c.flights, key)
+	}
+	c.rejected++
+	flight.id, flight.ok = "", false
+	c.mu.Unlock()
+	close(flight.done)
+}
+
+// awaitBuild waits for the equivalent build this request merged into. It returns
+// the published round id, or ok=false when the build failed or the bounded wait
+// expired; the caller must then answer with a retryable error, never with a
+// freshly scanned page.
+func (s *catalogBrowseStore) awaitBuild(ctx context.Context, flight *catalogBrowseBuildFlight) (string, bool) {
+	c := &s.builds
+	c.mu.Lock()
+	wait := c.waitTimeoutLocked()
+	c.mu.Unlock()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-flight.done:
+		return flight.id, flight.ok
+	case <-timer.C:
+		c.mu.Lock()
+		c.rejected++
+		c.mu.Unlock()
+		return "", false
+	case <-catalogBrowseBuildContext(ctx).Done():
+		c.mu.Lock()
+		c.rejected++
+		c.mu.Unlock()
+		return "", false
+	}
+}
+
+// finishBuild publishes the result of a leader's build and releases its slot.
+// id is empty when the build failed; followers are then refused instead of being
+// answered from a page whose response the leader already wrote to its own
+// writer.
+func (s *catalogBrowseStore) finishBuild(key string, flight *catalogBrowseBuildFlight, id string, ok bool) {
+	c := &s.builds
+	c.mu.Lock()
+	if c.flights[key] == flight {
+		delete(c.flights, key)
+	}
+	flight.id, flight.ok = id, ok
+	c.mu.Unlock()
+	close(flight.done)
 }

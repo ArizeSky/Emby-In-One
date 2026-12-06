@@ -260,10 +260,42 @@ func (a *App) mergedItemsPayload(results []upstreamItemsResult, clientUserID str
 	}
 }
 
+// mergeOptions selects which durable facts a merge records.
+type mergeOptions struct {
+	// identityOnly keeps the identity registration a merge performs (virtual
+	// mappings and alias-family associations) and skips every display/image
+	// source write plus the merge-level relation registration. The restricted
+	// user's first pass uses it: it must learn the identities of copies the user
+	// may not see, without publishing those copies as the display/image route of
+	// the shared virtual id (review C-14).
+	//
+	// ID rewriting itself still records the physical ownership edges it needs
+	// (id_resource_parents) and the virtual mappings, because those are identity
+	// facts of the rewrite, not a display/image route; they are what the second,
+	// visible merge and the image handler resolve against.
+	identityOnly bool
+}
+
 // mergeRoundRobinItems interleaves results while deduplicating only on
 // type-scoped strong provider IDs, strict name+year fallback, or a trusted
 // episode-series identity plus season/episode coordinates.
 func (a *App) mergeRoundRobinItems(results []upstreamItemsResult, clientUserID string) []map[string]any {
+	return a.mergeRoundRobinItemsWithOptions(results, clientUserID, mergeOptions{})
+}
+
+// mergeRoundRobinIdentityFacts is the identity-only merge: it keeps the virtual
+// mappings and alias associations a normal merge establishes and writes no
+// display/image source. Callers that only need identity evidence before a
+// permission filter must use it so a denied copy never becomes the global display
+// route of a virtual id.
+func (a *App) mergeRoundRobinIdentityFacts(results []upstreamItemsResult, clientUserID string) []map[string]any {
+	return a.mergeRoundRobinItemsWithOptions(results, clientUserID, mergeOptions{identityOnly: true})
+}
+
+// mergeRoundRobinItemsWithOptions interleaves results while deduplicating only on
+// type-scoped strong provider IDs, strict name+year fallback, or a trusted
+// episode-series identity plus season/episode coordinates.
+func (a *App) mergeRoundRobinItemsWithOptions(results []upstreamItemsResult, clientUserID string, opts mergeOptions) []map[string]any {
 	cfg := a.ConfigStore.Snapshot()
 	// Every item of a merged list mints its own mappings, and the loop rewrites
 	// them one item at a time. Collect them in one batch so a page costs one
@@ -365,7 +397,9 @@ func (a *App) mergeRoundRobinItems(results []upstreamItemsResult, clientUserID s
 			}
 
 			if entry != nil {
-				registerResponseRelations(item, result.ServerID, a.IDStore, batch)
+				if !opts.identityOnly {
+					registerResponseRelations(item, result.ServerID, a.IDStore, batch)
+				}
 				// Duplicate: associate as an additional instance of the same item.
 				batch.AssociateAdditionalInstance(entry.virtualID, originalID, result.ServerID)
 				base := merged[entry.mergedIndex]
@@ -380,13 +414,13 @@ func (a *App) mergeRoundRobinItems(results []upstreamItemsResult, clientUserID s
 					merged[entry.mergedIndex] = item
 					entry.serverID = result.ServerID
 					entry.originalID = originalID
-					if !candidateHasImage && baseHasImage {
+					if !candidateHasImage && baseHasImage && !opts.identityOnly {
 						if tag, ok := primaryImageTag(base); ok {
 							copyPrimaryImageFields(item, base)
 							batch.SetImageSource(entry.virtualID, "Primary", tag, oldServerID, oldOriginalID)
 						}
 					}
-				} else if !baseHasImage && candidateHasImage {
+				} else if !baseHasImage && candidateHasImage && !opts.identityOnly {
 					if tag, ok := primaryImageTag(item); ok {
 						copyPrimaryImageFields(base, item)
 						a.IDStore.SetImageSource(entry.virtualID, "Primary", tag, result.ServerID, originalID)
@@ -400,7 +434,9 @@ func (a *App) mergeRoundRobinItems(results []upstreamItemsResult, clientUserID s
 			}
 
 			// First occurrence: keep the virtual ID, rewrite everything else.
-			registerResponseRelations(item, result.ServerID, a.IDStore, batch)
+			if !opts.identityOnly {
+				registerResponseRelations(item, result.ServerID, a.IDStore, batch)
+			}
 			virtualID := batch.GetOrCreateVirtualID(originalID, result.ServerID)
 			entry = &dedupSeenEntry{virtualID: virtualID, mergedIndex: len(merged), serverID: result.ServerID, originalID: originalID, facts: facts}
 			entries = append(entries, entry)
@@ -413,11 +449,17 @@ func (a *App) mergeRoundRobinItems(results []upstreamItemsResult, clientUserID s
 	}
 
 	// Record each group's display-winning instance so image routing only uses the
-	// upstream that actually owns the advertised image tags.
-	for _, entry := range entries {
-		a.IDStore.SetDisplaySource(entry.virtualID, entry.serverID, entry.originalID)
-		if entry.mergedIndex >= 0 && entry.mergedIndex < len(merged) {
-			recordImageSourceTags(a.IDStore, batch, entry.virtualID, entry.serverID, entry.originalID, merged[entry.mergedIndex])
+	// upstream that actually owns the advertised image tags. An identity-only
+	// merge deliberately leaves this global routing state alone: the copies it
+	// registered may be invisible to the requesting user, and the visible merge
+	// that follows a permission filter writes the sources for what is actually
+	// served (review C-14).
+	if !opts.identityOnly {
+		for _, entry := range entries {
+			a.IDStore.SetDisplaySource(entry.virtualID, entry.serverID, entry.originalID)
+			if entry.mergedIndex >= 0 && entry.mergedIndex < len(merged) {
+				recordImageSourceTags(a.IDStore, batch, entry.virtualID, entry.serverID, entry.originalID, merged[entry.mergedIndex])
+			}
 		}
 	}
 

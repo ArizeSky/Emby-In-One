@@ -260,6 +260,21 @@ func incompleteResultsMarked(w http.ResponseWriter) bool {
 	return w.Header().Get("X-EIO-Results-Incomplete") == "true"
 }
 
+// writeCatalogBrowseBusy refuses a first page whose build could not be started
+// or joined within the bounded wait. Unlike the round-protocol 409s this is a
+// temporary capacity condition: the client should retry the same first-page
+// request, and the retry may well merge into the build that was still running
+// (review C-03).
+func writeCatalogBrowseBusy(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+		"kind":            "catalog-browse-busy",
+		"message":         "列表正在建立中，请稍后重试",
+		"retryable":       true,
+		"restartRequired": false,
+	})
+}
+
 // writeCatalogBrowseError reports a round that can no longer be served. The
 // client must refresh; it must not silently continue with a freshly scanned
 // page, which would move entries under the reader mid-list.

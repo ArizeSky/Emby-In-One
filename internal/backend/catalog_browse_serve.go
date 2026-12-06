@@ -99,8 +99,36 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	if listing.Build == nil {
 		return false
 	}
+	// A first page (no round id, offset 0) is a new round: every request starts
+	// one, which is exactly how an explicit refresh is expressed. Two concurrent
+	// creations of the *same* identity must not collect the listing twice, so the
+	// store merges them into one in-flight build and lets the others wait for its
+	// round; build concurrency itself is capped and a bounded wait that expires is
+	// a retryable refusal rather than an unbounded queue (review C-03).
+	buildKey := catalogBrowseBuildKey(request)
+	flight, release, leader, refused := a.catalogBrowse.beginBuild(r.Context(), buildKey)
+	if refused {
+		writeCatalogBrowseBusy(w)
+		return true
+	}
+	if !leader {
+		roundID, built := a.catalogBrowse.awaitBuild(r.Context(), flight)
+		if !built {
+			writeCatalogBrowseBusy(w)
+			return true
+		}
+		view, status := a.catalogBrowse.Lookup(roundID, request, start, limit)
+		if status != catalogBrowseOK {
+			writeCatalogBrowseError(w, status)
+			return true
+		}
+		a.writeCatalogBrowseView(w, r, view)
+		return true
+	}
+	defer release()
 	items, incomplete, ok := listing.Build()
 	if !ok {
+		a.catalogBrowse.finishBuild(buildKey, flight, "", false)
 		return true
 	}
 	// A round is read only by its owner, but a restricted user's page must not
@@ -109,6 +137,7 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	stripPersonal := a.responsePrivacyMode(r) != privacyPassThrough
 	snapshot, err := a.catalogBrowse.Put(request, freezeBrowseItems(items, stripPersonal), incomplete, "")
 	if err != nil {
+		a.catalogBrowse.finishBuild(buildKey, flight, "", false)
 		if a.Logger != nil && a.noticeThrottle.allow("catalog-browse-capacity") {
 			a.Logger.Warnf("catalog-browse-capacity: no frozen round could be stored; clients will retry (stats: %+v)", a.catalogBrowse.Stats())
 		}
@@ -120,6 +149,7 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 		})
 		return true
 	}
+	a.catalogBrowse.finishBuild(buildKey, flight, snapshot.id, true)
 	view, status := a.catalogBrowse.Lookup(snapshot.id, request, start, limit)
 	if status != catalogBrowseOK {
 		writeCatalogBrowseError(w, status)
