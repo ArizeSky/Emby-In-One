@@ -433,7 +433,8 @@ The strict path now propagates MSE startup/replay failures to the playback call;
 **Notes**:
 
 - Setting it in the config file is enough (`dataDir: "/opt/emby-in-one/data"`); the admin panel does not expose it, and a **service restart** is required;
-- **Legacy identity migration**: see the Chinese README "旧库身份迁移" note; startup refuses an unprovable legacy migration and writes `<dataDir>/mappings.db.legacy-server-id-mapping.json` for explicit confirmation.
+- **Automatic binary upgrades** stop if the installer cannot confirm the effective configuration, data directory, or shutdown. Data directories outside the installation require a manual backup and upgrade.
+- **Legacy identity migration** rewrites populated tables only when old records carry both the index and `server_id`, or an operator confirms the historical mapping. Image source hints are used for routing. If the mapping cannot be proven, startup preserves the database and writes `<dataDir>/mappings.db.legacy-server-id-mapping.json`. Verify the entries against the old deployment, set `confirmed` to `true`, and restart. Incorrect mappings can send historical grants and watch records to another upstream.
 - Prefer an **absolute path** in production — a relative path follows the startup working directory and can look like data loss when it is really just a different directory being read and written;
 - The directory must be readable and writable by the process user.
 

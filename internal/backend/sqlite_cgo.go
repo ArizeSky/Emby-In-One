@@ -63,7 +63,6 @@ type sqliteDB struct {
 	// state is unknown, so neither reads nor writes may continue on this handle.
 	// It is latched for the lifetime of the process: only a restart can prove the
 	// connection is usable again.
-	poisoned     atomic.Bool
 	poisonReason atomic.Pointer[string]
 }
 
@@ -75,17 +74,10 @@ var errDatabaseStateUnknown = errors.New("database connection state is unknown a
 // dbStateError returns the latched unknown-state error, or nil while the
 // connection is still trustworthy.
 func (db *sqliteDB) dbStateError() error {
-	if db == nil || !db.poisoned.Load() {
-		return nil
+	if reason := db.poisonReason.Load(); reason != nil {
+		return fmt.Errorf("%w: %s", errDatabaseStateUnknown, *reason)
 	}
-	reason := ""
-	if msg := db.poisonReason.Load(); msg != nil {
-		reason = *msg
-	}
-	if reason == "" {
-		return errDatabaseStateUnknown
-	}
-	return fmt.Errorf("%w: %s", errDatabaseStateUnknown, reason)
+	return nil
 }
 
 // setRollbackFault installs a synthetic rollback failure for tests.
@@ -136,14 +128,11 @@ func openSQLite(path string) (*sqliteDB, error) {
 // late readers/writers fail cleanly instead of dereferencing the closed handle.
 var errSQLiteClosed = errors.New("sqlite: connection is closed")
 
-func (db *sqliteDB) ensureOpen() error {
-	if db == nil {
-		return errors.New("sqlite: nil database handle")
-	}
+func (db *sqliteDB) checkStateLocked() error {
 	if db.ptr == nil {
 		return errSQLiteClosed
 	}
-	return nil
+	return db.dbStateError()
 }
 
 // withReadLock runs fn while holding the connection's read lock. Use it for
@@ -151,18 +140,13 @@ func (db *sqliteDB) ensureOpen() error {
 // interleave with another store's open transaction on this shared connection,
 // or it can observe that transaction's uncommitted rows.
 func (db *sqliteDB) withReadLock(fn func() error) error {
-	if err := db.ensureOpen(); err != nil {
-		return err
-	}
-	if err := db.dbStateError(); err != nil {
-		return err
+	if db == nil {
+		return errors.New("sqlite: nil database handle")
 	}
 	db.mu.RLock()
 	defer db.mu.RUnlock()
-	if db.ptr == nil {
-		// The close below takes the exclusive lock, so a read that entered
-		// before it still owns the handle; one that starts after sees closed.
-		return errSQLiteClosed
+	if err := db.checkStateLocked(); err != nil {
+		return err
 	}
 	return fn()
 }
@@ -171,13 +155,13 @@ func (db *sqliteDB) withReadLock(fn func() error) error {
 // Use it for single write statements so they cannot interleave with another
 // store's open transaction or with a read in progress.
 func (db *sqliteDB) withWriteLock(fn func() error) error {
-	if err := db.ensureOpen(); err != nil {
-		return err
+	if db == nil {
+		return errors.New("sqlite: nil database handle")
 	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	if db.ptr == nil {
-		return errSQLiteClosed
+	if err := db.checkStateLocked(); err != nil {
+		return err
 	}
 	return fn()
 }
@@ -198,16 +182,14 @@ func (db *sqliteDB) withWriteLock(fn func() error) error {
 // shared connection inside an open transaction, and every later
 // BEGIN IMMEDIATE would fail until the process restarted.
 func (db *sqliteDB) withWriteTx(fn func() error) error {
-	if err := db.dbStateError(); err != nil {
-		return err
-	}
 	return db.withWriteLock(func() (retErr error) {
 		if err := db.exec(`BEGIN IMMEDIATE`); err != nil {
 			return err
 		}
 		committed := false
 		defer func() {
-			if committed {
+			// SQLite can roll back some errors itself, including ON CONFLICT ROLLBACK.
+			if committed || C.sqlite3_get_autocommit(db.ptr) != 0 {
 				return
 			}
 			// fn failed or panicked after BEGIN. The panic is not recovered
@@ -222,12 +204,9 @@ func (db *sqliteDB) withWriteTx(fn func() error) error {
 				msg := rbErr.Error()
 				db.rollbackFailures.Add(1)
 				db.lastRollbackError.Store(&msg)
-				// A failed rollback leaves the shared connection inside an open
-				// transaction. Stop using it and make the failure visible to the
-				// caller instead of silently returning the constraint error while
-				// later statements run under an unknown transaction state
-				// (review 持久化-1 remainder).
-				db.poisoned.Store(true)
+				if C.sqlite3_get_autocommit(db.ptr) != 0 {
+					return
+				}
 				db.poisonReason.Store(&msg)
 				stateErr := fmt.Errorf("%w: %v", errDatabaseStateUnknown, rbErr)
 				if retErr == nil {
@@ -318,7 +297,7 @@ func (db *sqliteDB) writeStatements(fn func() error) error {
 }
 
 func closeSQLite(db *sqliteDB) error {
-	if db == nil || db.ptr == nil {
+	if db == nil {
 		return nil
 	}
 	// Close runs under the connection's exclusive lock (sqlite_cgo contract):
@@ -361,25 +340,27 @@ func (db *sqliteDB) exec(query string) error {
 func (db *sqliteDB) queryText(query string) (string, error) {
 	var value string
 	err := db.withReadLock(func() error {
-		stmt, err := db.prepare(query)
-		if err != nil {
-			return err
-		}
-		defer stmt.finalize()
-		hasRow, err := stmt.step()
-		if err != nil {
-			return err
-		}
-		if !hasRow {
-			return errors.New("sqlite: query returned no row")
-		}
-		value = stmt.columnText(0)
-		return nil
+		var err error
+		value, err = db.queryTextLocked(query)
+		return err
 	})
+	return value, err
+}
+
+func (db *sqliteDB) queryTextLocked(query string) (string, error) {
+	stmt, err := db.prepare(query)
 	if err != nil {
 		return "", err
 	}
-	return value, nil
+	defer stmt.finalize()
+	hasRow, err := stmt.step()
+	if err != nil {
+		return "", err
+	}
+	if !hasRow {
+		return "", errors.New("sqlite: query returned no row")
+	}
+	return stmt.columnText(0), nil
 }
 
 // execParams runs a write query with parameterized arguments to prevent SQL injection.

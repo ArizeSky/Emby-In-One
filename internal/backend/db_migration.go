@@ -311,12 +311,18 @@ func migrateDatabaseToServerID(db *sqliteDB, dbPath string, upstreamIDs []string
 	if !needsMigration {
 		return nil
 	}
+	const stampSQL = `SELECT data_version || ':' || schema_version || ':' || total_changes()
+		FROM pragma_data_version(), pragma_schema_version()`
+	stamp, err := db.queryText(stampSQL)
+	if err != nil {
+		return err
+	}
 
 	inventory, err := analyzeLegacyServerIndexData(db)
 	if err != nil {
 		return err
 	}
-	proof, refusal, err := resolveLegacyIndexProof(db, dbPath, inventory, upstreamIDs, logger)
+	proof, refusal, err := proveLegacyIndexMapping(dbPath, inventory, upstreamIDs, logger)
 	if err != nil {
 		return err
 	}
@@ -334,6 +340,13 @@ func migrateDatabaseToServerID(db *sqliteDB, dbPath string, upstreamIDs []string
 	}
 
 	return db.withWriteTx(func() error {
+		currentStamp, err := db.queryTextLocked(stampSQL)
+		if err != nil {
+			return err
+		}
+		if currentStamp != stamp {
+			return fmt.Errorf("legacy migration aborted before any schema change: database writes occurred during validation or the snapshot; the legacy schema was kept (pre-migration snapshot: %s)", backupPath)
+		}
 		recheck, err := collectLegacyServerIndexData(db)
 		if err != nil {
 			return err
@@ -341,7 +354,7 @@ func migrateDatabaseToServerID(db *sqliteDB, dbPath string, upstreamIDs []string
 		if !inventory.equal(recheck) {
 			return fmt.Errorf("legacy migration aborted before any schema change: the database changed while it was being validated; the legacy schema was kept (pre-migration snapshot: %s)", backupPath)
 		}
-		reproof, rerefusal, err := proveLegacyIndexMapping(db, dbPath, recheck, upstreamIDs, logger)
+		reproof, rerefusal, err := proveLegacyIndexMapping(dbPath, recheck, upstreamIDs, logger)
 		if err != nil {
 			return err
 		}
@@ -449,19 +462,6 @@ func analyzeLegacyServerIndexData(db *sqliteDB) (legacyInventory, error) {
 		return inner
 	})
 	return inventory, err
-}
-
-// resolveLegacyIndexProof runs the proof under the connection read lock. The proof
-// itself only reads the database and the verification file.
-func resolveLegacyIndexProof(db *sqliteDB, dbPath string, inventory legacyInventory, upstreamIDs []string, logger *Logger) (*legacyIndexProof, *legacyMigrationRefusal, error) {
-	var proof *legacyIndexProof
-	var refusal *legacyMigrationRefusal
-	err := db.withReadLock(func() error {
-		var inner error
-		proof, refusal, inner = proveLegacyIndexMapping(db, dbPath, inventory, upstreamIDs, logger)
-		return inner
-	})
-	return proof, refusal, err
 }
 
 // listSchemaTables returns the user tables of the main schema. Callers hold the
@@ -635,7 +635,7 @@ func collectLegacyTableUsage(db *sqliteDB, table string) (legacyTableUsage, erro
 				return fmt.Errorf("legacy schema check: %s.server_index holds non-integer value %q", table, raw)
 			}
 			if serverID == "" {
-				return fmt.Errorf("legacy identity evidence in %s is incomplete: index %d has an empty server_id", table, index)
+				continue
 			}
 			if previous, ok := usage.serverIDByIndex[index]; ok && previous != serverID {
 				return fmt.Errorf("legacy identity evidence in %s contradicts itself for index %d: %q vs %q", table, index, previous, serverID)
@@ -652,7 +652,7 @@ func collectLegacyTableUsage(db *sqliteDB, table string) (legacyTableUsage, erro
 // proveLegacyIndexMapping derives the identity mapping the rewrite may use. The
 // caller holds the connection lock. A nil proof+nil refusal cannot happen; a
 // non-nil refusal means the caller must keep the legacy schema.
-func proveLegacyIndexMapping(db *sqliteDB, dbPath string, inventory legacyInventory, upstreamIDs []string, logger *Logger) (*legacyIndexProof, *legacyMigrationRefusal, error) {
+func proveLegacyIndexMapping(dbPath string, inventory legacyInventory, upstreamIDs []string, logger *Logger) (*legacyIndexProof, *legacyMigrationRefusal, error) {
 	evidencePath := legacyMigrationEvidencePath(dbPath)
 	configured := make(map[string]bool, len(upstreamIDs))
 	for i, id := range upstreamIDs {
@@ -689,10 +689,7 @@ func proveLegacyIndexMapping(db *sqliteDB, dbPath string, inventory legacyInvent
 
 	// Durable evidence already persisted in the database is the strongest proof:
 	// it does not depend on the current list order at all.
-	anchors, err := collectPersistedLegacyIdentityAnchors(db, inventory)
-	if err != nil {
-		return nil, nil, err
-	}
+	anchors := collectPersistedLegacyIdentityAnchors(inventory)
 	proven := map[int]string{}
 	var unproven []int
 	for _, index := range inventory.usedIndexes {
@@ -785,95 +782,19 @@ func firstProvenIdentityConflict(proven map[int]string) string {
 	return ""
 }
 
-// collectPersistedLegacyIdentityAnchors gathers durable index -> server_id pins
-// that already exist in the database:
-//
-//   - legacy tables that carry both server_index and server_id (partially migrated
-//     schema), and
-//   - image_sources rows joined to a legacy mapping on (virtual_id, original_id).
-//
-// A join through virtual_id+original_id is unambiguous: both values name the same
-// physical item on that server. Callers hold the connection lock.
-func collectPersistedLegacyIdentityAnchors(db *sqliteDB, inventory legacyInventory) (map[int]map[string]bool, error) {
+// Legacy rows containing both identifiers directly pin an index. Image routing
+// hints can name another physical copy of the same item and establish no identity.
+func collectPersistedLegacyIdentityAnchors(inventory legacyInventory) map[int]map[string]bool {
 	anchors := map[int]map[string]bool{}
-	addAnchor := func(index int, serverID string) {
-		if serverID == "" {
-			return
-		}
-		if anchors[index] == nil {
-			anchors[index] = map[string]bool{}
-		}
-		anchors[index][serverID] = true
-	}
 	for _, usage := range inventory.tables {
 		for index, serverID := range usage.serverIDByIndex {
-			addAnchor(index, serverID)
-		}
-	}
-
-	hasImageSources, err := tableExists(db, "image_sources")
-	if err != nil {
-		return nil, err
-	}
-	if !hasImageSources {
-		return anchors, nil
-	}
-	columns := []string{"server_id", "virtual_id", "original_id"}
-	for _, column := range columns {
-		hasColumn, err := tableHasColumn(db, "image_sources", column)
-		if err != nil {
-			return nil, err
-		}
-		if !hasColumn {
-			return anchors, nil
-		}
-	}
-	joins := []struct {
-		table string
-		alias string
-	}{
-		{"id_mappings", "m"},
-		{"id_additional_instances", "a"},
-	}
-	for _, join := range joins {
-		// Only tables present in the legacy inventory carry server_index; skip the
-		// rest (they are either already migrated or absent).
-		exists, err := tableHasColumn(db, join.table, "server_index")
-		if err != nil {
-			return nil, err
-		}
-		if !exists {
-			continue
-		}
-		query := fmt.Sprintf(
-			"SELECT %[1]s.server_index, s.server_id FROM %[2]s %[1]s JOIN image_sources s ON s.virtual_id = %[1]s.virtual_id AND s.original_id = %[1]s.original_id WHERE %[1]s.server_index IS NOT NULL",
-			join.alias, join.table)
-		stmt, err := db.prepare(query)
-		if err != nil {
-			return nil, fmt.Errorf("legacy identity evidence: join image_sources with %s: %w", join.table, err)
-		}
-		collectErr := func() error {
-			defer stmt.finalize()
-			for {
-				hasRow, err := stmt.step()
-				if err != nil {
-					return err
-				}
-				if !hasRow {
-					return nil
-				}
-				index, convErr := strconv.Atoi(stmt.columnText(0))
-				if convErr != nil {
-					return fmt.Errorf("legacy identity evidence: %s.server_index holds non-integer value %q", join.table, stmt.columnText(0))
-				}
-				addAnchor(index, stmt.columnText(1))
+			if anchors[index] == nil {
+				anchors[index] = map[string]bool{}
 			}
-		}()
-		if collectErr != nil {
-			return nil, fmt.Errorf("legacy identity evidence: join image_sources with %s: %w", join.table, collectErr)
+			anchors[index][serverID] = true
 		}
 	}
-	return anchors, nil
+	return anchors
 }
 
 // validateLegacyMappingEvidence validates the operator-confirmed mapping. It must
@@ -1093,17 +1014,27 @@ func rewriteLegacyServerIndexTables(db *sqliteDB, inventory legacyInventory, pro
 	}
 
 	if usage, exists := inventory.table("id_mappings"); exists {
-		if err := replaceLegacyTableRows(db, usage, `
+		kind, err := optionalLegacyColumn(db, "id_mappings", "kind", "'resource'")
+		if err != nil {
+			return err
+		}
+		lastSeen, err := optionalLegacyColumn(db, "id_mappings", "last_seen", "0")
+		if err != nil {
+			return err
+		}
+		if err := replaceLegacyTableRows(db, usage, fmt.Sprintf(`
 			CREATE TABLE id_mappings_new (
 				virtual_id TEXT PRIMARY KEY,
 				original_id TEXT NOT NULL,
-				server_id TEXT NOT NULL
+				server_id TEXT NOT NULL,
+				kind TEXT NOT NULL DEFAULT 'resource',
+				last_seen INTEGER NOT NULL DEFAULT 0
 			);
-			INSERT INTO id_mappings_new (virtual_id, original_id, server_id)
-			SELECT m.virtual_id, m.original_id, t.server_id
+			INSERT INTO id_mappings_new (virtual_id, original_id, server_id, kind, last_seen)
+			SELECT m.virtual_id, m.original_id, t.server_id, %s, %s
 			FROM id_mappings m
 			JOIN temp_server_index_map t ON m.server_index = t.server_index;
-		`, `
+		`, kind, lastSeen), `
 			DROP TABLE id_mappings;
 			ALTER TABLE id_mappings_new RENAME TO id_mappings;
 			CREATE INDEX IF NOT EXISTS idx_original ON id_mappings(original_id, server_id);
@@ -1157,6 +1088,10 @@ func rewriteLegacyServerIndexTables(db *sqliteDB, inventory legacyInventory, pro
 		if err != nil {
 			return err
 		}
+		revision, err := optionalLegacyColumn(db, "user_watch_progress", "played_revision", "0")
+		if err != nil {
+			return err
+		}
 		createSQL := fmt.Sprintf(`
 			CREATE TABLE user_watch_progress_new (
 				proxy_user_id TEXT NOT NULL,
@@ -1177,6 +1112,7 @@ func rewriteLegacyServerIndexTables(db *sqliteDB, inventory legacyInventory, pro
 				played INTEGER NOT NULL DEFAULT 0,
 				is_favorite INTEGER NOT NULL DEFAULT 0,
 				last_played INTEGER NOT NULL DEFAULT 0,
+				played_revision INTEGER NOT NULL DEFAULT 0,
 				PRIMARY KEY (proxy_user_id, virtual_item_id)
 			);
 			INSERT INTO user_watch_progress_new (
@@ -1185,7 +1121,7 @@ func rewriteLegacyServerIndexTables(db *sqliteDB, inventory legacyInventory, pro
 				series_original_id, series_name, parent_index_number,
 				index_number, name, production_year,
 				provider_tmdb, position_ticks, runtime_ticks,
-				played, is_favorite, last_played
+				played, is_favorite, last_played, played_revision
 			)
 			SELECT %[1]s, w.virtual_item_id, t.server_id,
 				   COALESCE(w.original_item_id, ''),
@@ -1202,10 +1138,10 @@ func rewriteLegacyServerIndexTables(db *sqliteDB, inventory legacyInventory, pro
 				   COALESCE(w.runtime_ticks, 0),
 				   COALESCE(w.played, 0),
 				   COALESCE(w.is_favorite, 0),
-				   COALESCE(%[3]s, 0)
+				   COALESCE(%[3]s, 0), %[4]s
 			FROM user_watch_progress w
 			JOIN temp_server_index_map t ON w.server_index = t.server_index;
-		`, userCol, nameCol, lastPlayedCol)
+		`, userCol, nameCol, lastPlayedCol, revision)
 		if err := replaceLegacyTableRows(db, usage, createSQL, `
 			DROP TABLE user_watch_progress;
 			ALTER TABLE user_watch_progress_new RENAME TO user_watch_progress;
@@ -1220,6 +1156,14 @@ func rewriteLegacyServerIndexTables(db *sqliteDB, inventory legacyInventory, pro
 		logger.Warnf("db migration: drop temp_server_index_map: %v", err)
 	}
 	return nil
+}
+
+func optionalLegacyColumn(db *sqliteDB, table, column, fallback string) (string, error) {
+	exists, err := tableHasColumn(db, table, column)
+	if err != nil || !exists {
+		return fallback, err
+	}
+	return "COALESCE(" + column + ", " + fallback + ")", nil
 }
 
 // legacyWatchProgressColumns probes the optional legacy column spellings. A probe
