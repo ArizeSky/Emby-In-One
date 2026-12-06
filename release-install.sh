@@ -1090,9 +1090,9 @@ if [[ -f "${_CONFIG_PATH:-${PROJECT_DIR}/config/config.yaml}" ]]; then
 fi
 
 # 取本机出口地址（不查询第三方 ip.sb，避免把服务器 IP 泄露给外部服务）
-PUBLIC_IP=$(ip route get 1.1.1.1 2>/dev/null | grep -oE 'src [0-9.]+' | awk '{print $2}' | head -1)
+PUBLIC_IP=$(ip route get 1.1.1.1 2>/dev/null | grep -oE 'src [0-9.]+' | awk '{print $2}' | head -1 || true)
 if [[ -z "$PUBLIC_IP" ]]; then
-  PUBLIC_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+  PUBLIC_IP=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
 fi
 PUBLIC_IP=${PUBLIC_IP:-your-server-ip}
 

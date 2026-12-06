@@ -294,12 +294,18 @@ if [[ "$MODE" == source && ! -f "$SCRIPT_DIR/go.mod" ]]; then
   elif [[ "${ALLOW_UNVERIFIED_SOURCE:-false}" == true ]]; then warn 'Explicit unverified-source override enabled'
   else error 'SOURCE_SHA256 required for remote source'; fi
   python3 - "$TEMP_SOURCE" <<'PYCODE'
-import sys,tarfile,pathlib
+import os,pathlib,sys,tarfile
 p=pathlib.Path(sys.argv[1])
 with tarfile.open(p/'source.tar.gz') as t:
- for m in t.getmembers():
-  assert not m.issym() and not m.islnk() and not m.name.startswith('/') and '..' not in pathlib.PurePosixPath(m.name).parts,'unsafe source archive'
- t.extractall(p/'source',filter='data')
+    members=t.getmembers()
+    # Older distro Python builds lack tarfile's filter parameter. Only plain
+    # files/directories may enter this fresh staging tree, with local metadata.
+    for m in members:
+        if not (m.isfile() or m.isdir()) or m.name.startswith('/') or '..' in pathlib.PurePosixPath(m.name).parts:
+            raise SystemExit('unsafe source archive member: %s' % m.name)
+        m.uid,m.gid=os.getuid(),os.getgid()
+        m.mode=0o755 if m.isdir() or m.mode & 0o100 else 0o644
+    t.extractall(p/'source',members=members,numeric_owner=True)
 PYCODE
   SCRIPT_DIR=$(find "$TEMP_SOURCE/source" -name go.mod -print -quit); SCRIPT_DIR=${SCRIPT_DIR%/go.mod}
 fi

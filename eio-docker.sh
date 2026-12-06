@@ -478,7 +478,7 @@ install_verified_release_source(){
   local dir="$1" asset="$2" root
   [[ -n "$dir" && -n "$asset" ]] || return 1
   python3 - "$dir" "$asset" <<'PY' || return 1
-import hashlib,sys,pathlib,tarfile
+import hashlib,os,pathlib,sys,tarfile
 p=pathlib.Path(sys.argv[1]); asset=sys.argv[2]
 sumfile=p/'source.sha256'; src=p/'source.tar.gz'
 rows=[line.split() for line in sumfile.read_text().splitlines()]
@@ -487,10 +487,14 @@ if len(matches)!=1: raise SystemExit('source checksum file lacks exactly one ent
 if matches[0].lower()!=hashlib.sha256(src.read_bytes()).hexdigest(): raise SystemExit('source checksum mismatch')
 extract=p/'source'
 with tarfile.open(src) as t:
-    for m in t.getmembers():
-        if m.issym() or m.islnk() or m.name.startswith('/') or '..' in pathlib.PurePosixPath(m.name).parts:
+    members=t.getmembers()
+    # Keep extraction compatible with distro Python builds without filter=.
+    for m in members:
+        if not (m.isfile() or m.isdir()) or m.name.startswith('/') or '..' in pathlib.PurePosixPath(m.name).parts:
             raise SystemExit('unsafe source archive member: %s' % m.name)
-    t.extractall(extract,filter='data')
+        m.uid,m.gid=os.getuid(),os.getgid()
+        m.mode=0o755 if m.isdir() or m.mode & 0o100 else 0o644
+    t.extractall(extract,members=members,numeric_owner=True)
 PY
   [[ -d "$dir/source" ]] || return 1
   root=$(find "$dir/source" -name go.mod -print -quit 2>/dev/null) || return 1
