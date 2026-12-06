@@ -240,6 +240,17 @@ eioDomainFacade.commitDataFree=commitReleaseDataFree;
 eioDomainFacade.dataFreeFailed=failReleaseDataFree;
 eioDomainFacade.getReleaseRegistrySnapshot=releaseRegistrySnapshot;
 module.exports=Object.freeze(eioDomainFacade);
+/* EIO-PATCH(domain-facade-global): the page-level player lifecycle owns the
+ * final teardown of an ownership domain. It cannot reach this webpack module's
+ * exports, so expose the same frozen facade on the global object; webpack
+ * consumers keep using the module export unchanged. The player only calls
+ * unregisterDomain()/destroyDomainDescriptor() after every actor stopped, so a
+ * failed release stays observable instead of being silently skipped. */
+try{
+  if(typeof globalThis!=="undefined"&&globalThis){
+    globalThis.__eioSharedMediaDomainFacade=eioDomainFacade;
+  }
+}catch(eioFacadeGlobalError){}
 /*__EIO_SHARED_MEDIA_DOMAIN_FACTORY_END__*/
 }
 }]);

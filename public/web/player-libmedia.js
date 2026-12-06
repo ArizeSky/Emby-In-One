@@ -1154,6 +1154,41 @@
       if (teardownError) throw teardownError;
     }
 
+    // Release the ownership domain this player created. It may only run after
+    // every engine actor stopped: libmedia creates one domain per player task,
+    // and without this final release every playback leaves a ~2 MiB ownership
+    // SAB registered until the realm dies. After 64 registered domains the
+    // vendor registry refuses the next attach (EIO_DOMAIN_REGISTRY_FULL), which
+    // the strict path turns into a failed playback (review 07/F1).
+    // A wedged engine may still hold real charges, so the domain is kept (and
+    // stays visible in the registry snapshot) instead of pretending the release
+    // succeeded.
+    _releaseSharedOwnershipDomain() {
+      const domain = this._eioOwnershipDomain;
+      if (!domain || this._engineWedged) return;
+      const api = typeof globalThis !== 'undefined' ? globalThis.__eioSharedMediaDomainFacade : null;
+      if (!api || typeof api.unregisterDomain !== 'function') return;
+      this._eioOwnershipDomain = null;
+      try {
+        const unregistered = api.unregisterDomain(domain.domainId);
+        if (unregistered && unregistered.ok === false) {
+          console.warn('[eio] shared domain was not registered at release', unregistered.code);
+          return;
+        }
+      } catch (error) {
+        console.warn('[eio] shared domain unregister failed', error && (error.code || error.message));
+        return;
+      }
+      if (typeof api.destroyDomainDescriptor !== 'function') return;
+      try {
+        api.destroyDomainDescriptor(domain);
+      } catch (error) {
+        // The registry entry is gone, so no new player can attach this table; the
+        // control block release failed and is reported rather than retried.
+        console.warn('[eio] shared domain descriptor release failed', error && (error.code || error.message));
+      }
+    }
+
     destroy() {
       if (this._destroyed) return this._cleanup || Promise.reject(this._engineWedged?.error || abortError());
       this._destroyed = true;
@@ -1167,6 +1202,10 @@
       // outlives its deadline. The extra handler only logs; it does not replace
       // the promise the cleanup gate waits on.
       this._cleanup = this._resetEngine();
+      this._cleanup.then(
+        () => this._releaseSharedOwnershipDomain(),
+        () => { /* wedged teardown: keep the domain registered until a real release */ },
+      );
       this._cleanup.catch(error => console.warn('Player cleanup failed', error));
       return this._cleanup;
     }
