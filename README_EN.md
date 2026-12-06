@@ -234,6 +234,10 @@ server {
     ssl_ciphers         HIGH:!aNULL:!MD5;
     ssl_session_cache   shared:SSL:10m;
 
+    # Enable HSTS only once the site is reliably HTTPS; start with a short max-age
+    # while validating, then extend it. Browsers hard-fail while it is set.
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
     # Request body: the backend itself limits API requests to 2 MiB; leave headroom so Nginx does not return 413 first
     client_max_body_size 16m;
     # Emby token / UA headers are long

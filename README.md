@@ -186,6 +186,13 @@ ssh -L 18096:127.0.0.1:8096 用户名@服务器IP
 
 ---
 
+### URL 中的凭据策略
+
+- **API 请求**优先使用 `X-Emby-Token` 请求头；`api_key` 查询参数仅为 Emby 客户端兼容保留，服务端日志、错误响应与重定向不会回显它。
+- **图片、字幕等由浏览器元素直接加载的地址**使用 `api_key` 查询参数（元素请求无法自定义请求头），这是兼容契约的一部分；它们只授予当前账号可见范围内的资源。
+- **外部播放器票据**是一次性短时 URL 凭据，首次读取后激活、按空闲窗口续期，可随时撤销；**严格播放能力**位于路径与请求头组合中，不只依赖 URL。
+- 反向代理、CDN 与访问日志属于该策略之外的一环：请按上一节「访问日志里的凭据」处理查询参数。
+
 ## 反向代理 (Nginx)
 
 本项目自身监听 `8096`（HTTP）。生产环境建议放在 Nginx 之后，由 Nginx 终止 TLS 并转发。下面是一份可直接使用的完整配置。
@@ -233,6 +240,10 @@ server {
     ssl_protocols       TLSv1.2 TLSv1.3;
     ssl_ciphers         HIGH:!aNULL:!MD5;
     ssl_session_cache   shared:SSL:10m;
+
+    # HSTS 只在确认整站 HTTPS 长期可用后启用；建议先 max-age=300 验证，再逐步加长。
+    # 启用后浏览器会强制该域名走 HTTPS，撤销期间会以 hard-fail 拦截访问。
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 
     # 请求体：后端对 API 请求自身限制 2 MiB，这里给余量避免 Nginx 先返回 413
     client_max_body_size 16m;
@@ -292,6 +303,8 @@ sudo nginx -t && sudo systemctl reload nginx
 - **`trustProxy` 与限速**：开启后登录限速按真实客户端 IP 计算；未开启则所有经 Nginx 的请求共享同一个 IP 额度。
 - **WebSocket**：后端目前不实现 WebSocket，Emby 客户端经本代理时实时推送 / 遥控类特性会退化；Nginx 侧无需额外 Upgrade 配置。
 - **仅 HTTP（无 TLS）**：若确实不做 TLS，可删掉 80→443 跳转，把 `listen 443 ssl...` 的 server 块改成 `listen 80;` 并去掉 `ssl_*` 指令；但会失去 WASM 多线程（见上）。
+- **HSTS**：示例在 443 server 块中启用了 `Strict-Transport-Security`。确认域名与证书长期有效后再启用；首次可先用较短的 `max-age`（如 300），验证无误后再延长。HSTS 只能通过 HTTPS 响应下发，纯 HTTP 部署不会生效。
+- **访问日志里的凭据**：普通 API 令牌走请求头；图片/字幕/播放元素沿用 Emby 兼容的 `api_key` 查询参数；外部播放票据与严格播放能力是短时 URL 凭据。反代若记录完整 query，请对 `api_key`、`X-Emby-Token`、播放票据参数做脱敏（例如 Nginx `log_format` 中不记录 `$request` 的 query，或使用去除参数的自定义变量）。
 
 ---
 
