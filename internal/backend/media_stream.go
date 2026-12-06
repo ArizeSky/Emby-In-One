@@ -687,21 +687,56 @@ func copyStreamResponseHeaders(w http.ResponseWriter, resp *http.Response) {
 }
 
 func (a *App) handleDeleteActiveEncodings(w http.ResponseWriter, r *http.Request) {
+	reqCtx := requestContextFrom(r.Context())
 	query := cloneValues(r.URL.Query())
+	// The legacy cleanup endpoint has no session proof of its own: the upstream
+	// shared account performs whatever the client names. Scope it to this account's
+	// own counted playback units; an administrator keeps the historical broadcast
+	// compatibility (review 04/F-11).
+	admin := reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role == "admin"
+	userID := ""
+	if reqCtx != nil && reqCtx.ProxyUser != nil {
+		userID = reqCtx.ProxyUser.UserID
+	}
+	playSessionID := ""
+	for _, key := range []string{"PlaySessionId", "playSessionId", "PlaySessionID"} {
+		if value := strings.TrimSpace(query.Get(key)); value != "" {
+			playSessionID = value
+			break
+		}
+	}
+	ownsSession := func(serverID string) bool {
+		if admin {
+			return true
+		}
+		if a.PlaybackLimiter == nil {
+			return false
+		}
+		if playSessionID != "" {
+			return a.PlaybackLimiter.OwnsPlaySession(userID, serverID, playSessionID)
+		}
+		return a.PlaybackLimiter.HasActiveUnit(userID, serverID)
+	}
 	serverID, found := a.resolvePlaySessionID(query)
 	if !found {
-		// Cleanup broadcast: a paused server must still be able to release an
-		// active encoding, so iterate every online client and keep the pure
-		// account-grant check instead of the aggregation-filtered list.
+		// Cleanup without a resolvable session id: only the servers where this
+		// account currently holds a counted unit may be cleaned. A paused server
+		// must still be able to release its encoding, so the grant check stays
+		// alongside the ownership check.
 		for _, client := range a.Upstream.OnlineClients() {
-			if a.isServerAllowed(requestContextFrom(r.Context()), client.ID) {
+			if a.isServerAllowed(reqCtx, client.ID) && ownsSession(client.ID) {
 				_ = a.forwardNoContent(r, client, http.MethodDelete, "/Videos/ActiveEncodings", query, nil)
 			}
 		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if !a.isServerAllowed(requestContextFrom(r.Context()), serverID) {
+	if !a.isServerAllowed(reqCtx, serverID) || !ownsSession(serverID) {
+		// Unknown, already-finished or another account's session: a stable no-op,
+		// never a forwarded cleanup.
+		if a.Logger != nil && !admin {
+			a.Logger.Debugf("ActiveEncodings cleanup ignored: no active playback unit for the caller")
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}

@@ -372,6 +372,13 @@ func (a *App) validateWatchRoomGuestSource(r *http.Request, reqCtx *RequestConte
 func (a *App) handleWatchRoomGet(w http.ResponseWriter, r *http.Request) {
 	reqCtx := requestContextFrom(r.Context())
 	identity := a.watchRoomIdentityFor(reqCtx)
+	if a.watchRoomAccessRevoked(r, reqCtx, identity) {
+		// The long-lived stream already re-checks grants/visibility on a timer; the
+		// one-shot read must apply the same rule instead of serving a snapshot of a
+		// source this account may no longer see (review 06b / 04 P3-3).
+		writeWatchRoomError(w, http.StatusNotFound, "watch-room-not-found", "房间不存在或无权访问")
+		return
+	}
 	snapshot, err := a.WatchRooms.Snapshot(r.PathValue("roomID"), identity)
 	if err != nil {
 		a.writeWatchRoomStoreError(w, err)
@@ -461,6 +468,12 @@ func (a *App) handleWatchRoomCommands(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	roomID := r.PathValue("roomID")
+	if a.watchRoomAccessRevoked(r, reqCtx, identity) {
+		// A command applies room state for everyone; a member whose access to the
+		// frozen source was revoked must not keep controlling it (P3-3).
+		writeWatchRoomError(w, http.StatusNotFound, "watch-room-not-found", "房间不存在或无权访问")
+		return
+	}
 	snapshot, err := a.WatchRooms.Command(roomID, identity, body.ExpectedRevision, body.CommandID, body.Action, body.PositionTicks)
 	if err != nil {
 		a.writeWatchRoomStoreErrorWithSnapshot(w, r, identity, err)

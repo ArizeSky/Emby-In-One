@@ -936,6 +936,37 @@ func (l *PlaybackLimiter) ReleaseSwitchedSource(userID, serverID, itemID string,
 	return true
 }
 
+// HasActiveUnit reports whether the user currently holds a counted playback unit
+// on this server. It is used by compatibility cleanup endpoints that must not act
+// on another account's (or an already finished) session.
+func (l *PlaybackLimiter) HasActiveUnit(userID, serverID string) bool {
+	if l == nil || userID == "" || serverID == "" {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.dropExpiredLocked(streamKey{UserID: userID, ServerID: serverID}, time.Now()) != nil
+}
+
+// OwnsPlaySession reports whether playSessionID names the current attempt of the
+// user's counted unit on this server (the reservation's PlaySessionId or the
+// accepted claim). A cleanup carrying another session must not be forwarded.
+func (l *PlaybackLimiter) OwnsPlaySession(userID, serverID, playSessionID string) bool {
+	if l == nil || userID == "" || serverID == "" || playSessionID == "" {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry := l.dropExpiredLocked(streamKey{UserID: userID, ServerID: serverID}, time.Now())
+	if entry == nil {
+		return false
+	}
+	if entry.ReservedPlaySessionID != "" && entry.ReservedPlaySessionID == playSessionID {
+		return true
+	}
+	return entry.Claim.PlaySessionID != "" && entry.Claim.PlaySessionID == playSessionID
+}
+
 // Heartbeat refreshes a unit without any session identity (legacy helper). Like
 // an anonymous progress event it only refreshes a unit without a live claim;
 // session handlers use TouchProgress instead.

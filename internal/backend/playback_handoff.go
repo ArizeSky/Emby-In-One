@@ -724,6 +724,12 @@ func (a *App) serveHandoffRead(w http.ResponseWriter, r *http.Request, reqCtx *R
 		return
 	}
 	if _, err := a.PlaybackIdentities.activate(entry.attemptID, owner, ""); err != nil {
+		// The ticket was just activated but the attempt could not be: without this
+		// compensation the activated ticket would sit on a failed attempt and keep
+		// serving bytes (review 04/P3-7). Revoke it for this attempt and finalize
+		// the derived state before answering.
+		a.PlaybackHandoffs.revokeByAttempt(entry.attemptID)
+		a.finalizeHandoffAttempt(playbackHandoffReclaimed{AttemptID: entry.attemptID, Owner: owner})
 		writeHandoffError(w, handoffBindingError(err))
 		return
 	}
