@@ -397,6 +397,49 @@ func validateRequiredLength(field, value string, minLen, maxLen int) error {
 	return nil
 }
 
+// validateAccountUsername is the server-side contract for a locally managed
+// account name: trimmed, 3-32 characters, ASCII letters/digits/_/-. The panel
+// validated this only in the browser, so an API call could store an empty or
+// control-character name that the panel could never render or log safely
+// (review AT-5 / A-8).
+func validateAccountUsername(name string) error {
+	trimmed := strings.TrimSpace(name)
+	if len(trimmed) < 3 || len(trimmed) > 32 {
+		return &httpError{message: "用户名长度必须为 3–32 个字符"}
+	}
+	for _, r := range trimmed {
+		allowed := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') || r == '_' || r == '-'
+		if !allowed {
+			return &httpError{message: "用户名只能包含字母、数字、下划线和短横线"}
+		}
+	}
+	return nil
+}
+
+// validateDisplayName validates an operator-facing display name (proxy/upstream):
+// trimmed, non-empty, length-bounded and free of control characters so it cannot
+// corrupt logs or panel rendering.
+func validateDisplayName(label, value string, maxLen int) error {
+	trimmed := strings.TrimSpace(value)
+	if len(trimmed) == 0 || len(trimmed) > maxLen {
+		return &httpError{message: label + " 长度必须为 1–" + intToString(maxLen) + " 个字符"}
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return &httpError{message: label + " 不能包含控制字符"}
+		}
+	}
+	return nil
+}
+
+// normaliseUpstreamURLForCompare produces the duplicate-check key: trimmed,
+// lower-case, without a trailing slash. Path case inside an Emby base URL is not
+// meaningful for "same server" detection.
+func normaliseUpstreamURLForCompare(raw string) string {
+	return strings.ToLower(strings.TrimRight(strings.TrimSpace(raw), "/"))
+}
+
 func validatePlaybackMode(mode string) error {
 	switch strings.TrimSpace(mode) {
 	case "proxy", "redirect":
@@ -532,6 +575,9 @@ func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCre
 	}
 	if body.Password != nil && *body.Password != "" {
 		dst.Password = *body.Password
+	}
+	if body.ClearPassword != nil && *body.ClearPassword {
+		dst.Password = ""
 	}
 	if body.APIKey != nil && *body.APIKey != "" {
 		dst.APIKey = *body.APIKey

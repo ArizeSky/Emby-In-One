@@ -492,7 +492,7 @@
         </div>
         <div v-if="serverForm.authType === 'password'" class="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div><label class="text-sm font-medium">用户名 <span class="text-red-500">*</span></label><input type="text" v-model="serverForm.username" class="w-full px-4 py-2 border rounded-lg outline-none"><p class="mt-1 text-xs text-slate-400">必填：上游 Emby 账号。</p></div>
-          <div><label class="text-sm font-medium">密码</label><input type="password" v-model="serverForm.password" placeholder="可留空" class="w-full px-4 py-2 border rounded-lg outline-none"><p class="mt-1 text-xs text-slate-400">选填：上游账号未设置密码时留空。</p></div>
+          <div><label class="text-sm font-medium">密码</label><input type="password" v-model="serverForm.password" placeholder="可留空" class="w-full px-4 py-2 border rounded-lg outline-none"><p class="mt-1 text-xs text-slate-400">选填：上游账号未设置密码时留空。</p><label v-if="editID" class="mt-2 flex items-center space-x-2 text-xs text-slate-500"><input type="checkbox" v-model="serverForm.clearPassword" class="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"><span>清除已保存的密码</span></label></div>
         </div>
         <div v-else><label class="text-sm font-medium">API Key</label><input type="text" v-model="serverForm.apiKey" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
       </div>

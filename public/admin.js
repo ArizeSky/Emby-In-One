@@ -375,14 +375,23 @@ createApp({
     },
     async clearLogs() { if(!confirm('确认清空所有日志？')) return; try { await this.api('/admin/api/logs', { method:'DELETE' }); this.logs = []; } catch(e) { alert('清空失败：' + (e.message || '未知错误')); } },
     getProxyName(id) { const p = this.proxyList.find(x => x.id === id); return p ? p.name : '不使用'; },
-    openAddServer() { this.editID = null; this.editIndex = null; this.serverForm = { name:'', url:'', streamingUrlsText:'', authType:'password', spoofClient:'passthrough', uaProfileId:'', expectedIdentityBinding:null, followRedirects:true, proxyId:null, priorityMetadata:false, directRedirect:false, pagedScan:false, maxConcurrent:0, customUserAgent:'', customClient:'', customClientVersion:'', customDeviceName:'', customDeviceId:'' }; this.showModal = true; this.refreshServerUAOptions(); },
-    editServer(s) { this.editID = s.id || s.index; this.editIndex = s.index; this.serverForm = { ...s, password:'', apiKey:'', maxConcurrent: s.maxConcurrent || 0, uaProfileId: s.uaProfileId || '', expectedIdentityBinding: { spoofClient: s.spoofClient, uaProfileId: s.uaProfileId || '' }, streamingUrlsText: (s.streamingUrls && s.streamingUrls.length ? s.streamingUrls : (s.streamingUrl ? [s.streamingUrl] : [])).join('\n'), customUserAgent: s.customUserAgent || '', customClient: s.customClient || '', customClientVersion: s.customClientVersion || '', customDeviceName: s.customDeviceName || '', customDeviceId: s.customDeviceId || '' }; this.showModal = true; this.refreshServerUAOptions(); },
+    openAddServer() { this.editID = null; this.editIndex = null; this.serverForm = { name:'', url:'', streamingUrlsText:'', authType:'password', spoofClient:'passthrough', uaProfileId:'', expectedIdentityBinding:null, followRedirects:true, proxyId:null, priorityMetadata:false, directRedirect:false, pagedScan:false, maxConcurrent:0, clearPassword:false, customUserAgent:'', customClient:'', customClientVersion:'', customDeviceName:'', customDeviceId:'' }; this.showModal = true; this.refreshServerUAOptions(); },
+    editServer(s) { this.editID = s.id || s.index; this.editIndex = s.index; this.serverForm = { ...s, password:'', apiKey:'', clearPassword:false, maxConcurrent: s.maxConcurrent || 0, uaProfileId: s.uaProfileId || '', expectedIdentityBinding: { spoofClient: s.spoofClient, uaProfileId: s.uaProfileId || '' }, streamingUrlsText: (s.streamingUrls && s.streamingUrls.length ? s.streamingUrls : (s.streamingUrl ? [s.streamingUrl] : [])).join('\n'), customUserAgent: s.customUserAgent || '', customClient: s.customClient || '', customClientVersion: s.customClientVersion || '', customDeviceName: s.customDeviceName || '', customDeviceId: s.customDeviceId || '' }; this.showModal = true; this.refreshServerUAOptions(); },
     async saveServer() {
+      // Double-click protection: a second submit while the first is in flight
+      // would create a duplicate entry (review A-5); the server-side duplicate
+      // checks are the second line of defence.
+      if (this._savingServer) return;
+      this._savingServer = true;
       const target = this.editID !== null && this.editID !== undefined ? this.editID : this.editIndex;
       const m = target === null || target === undefined ? 'POST' : 'PUT';
       const payload = { ...this.serverForm, streamingUrls: (this.serverForm.streamingUrlsText || '').split(/[\n,]/).map(x => x.trim()).filter(x => x !== '') };
       delete payload.streamingUrlsText;
       delete payload.aggregationEnabled;
+      // Only an edit can clear a stored secret; otherwise the flag would remove
+      // the credential on every ordinary save.
+      if (target === null || target === undefined) delete payload.clearPassword;
+      else payload.clearPassword = this.serverForm.clearPassword === true;
       payload.uaProfileId = this.serverForm.uaProfileId || '';
       if (payload.spoofClient === 'resident') {
         const resident = (this.uaResident || []).find(r => r.id === payload.uaProfileId);
@@ -398,6 +407,8 @@ createApp({
       } catch (e) {
         if (e.status === 409) { alert('保存冲突：' + (e.message || '数据已变化，请刷新后重试')); }
         else { alert('保存失败：' + (e.message || '未知错误')); }
+      } finally {
+        this._savingServer = false;
       }
     },
     async deleteServer(id) { if(!confirm('删除服务器？')) return; try { await this.api('/admin/api/upstream/'+id, { method:'DELETE' }); await this.refreshServers(); } catch(e) { alert('删除失败：' + (e.message || '未知错误')); } },
@@ -538,7 +549,7 @@ createApp({
       p.testing = false;
       alert(msg);
     },
-    async saveProxy() { try { await this.api('/admin/api/proxies', { method:'POST', body:JSON.stringify(this.proxyForm) }); this.showProxyModal = false; await this.refreshProxies(); } catch(e) { alert('添加失败：' + (e.message || '未知错误')); } },
+    async saveProxy() { if (this._savingProxy) return; this._savingProxy = true; try { await this.api('/admin/api/proxies', { method:'POST', body:JSON.stringify(this.proxyForm) }); this.showProxyModal = false; await this.refreshProxies(); } catch(e) { alert('添加失败：' + (e.message || '未知错误')); } finally { this._savingProxy = false; } },
     async deleteProxy(id) { if(!confirm('删除代理？')) return; try { await this.api('/admin/api/proxies/'+id, { method:'DELETE' }); await this.refreshProxies(); } catch(e) { alert('删除失败：' + (e.message || '未知错误')); } },
     async refreshUsers(signal) {
       const epoch = this.sessionEpoch;
@@ -567,6 +578,8 @@ createApp({
       this.$nextTick(()=>lucide.createIcons());
     },
     async saveUser() {
+      if (this._savingUser) return;
+      this._savingUser = true;
       try {
         if (this.editUserId) {
           // 清空用户名时后端收不到该键会保持原名，界面却弹“保存成功”：先中止并提示。
@@ -590,7 +603,7 @@ createApp({
           await this.api('/admin/api/users', { method:'POST', body:JSON.stringify(body) });
         }
         this.showUserModal = false; await this.refreshUsers();
-      } catch(e) { alert('保存失败：' + (e.message || '未知错误')); }
+      } catch(e) { alert('保存失败：' + (e.message || '未知错误')); } finally { this._savingUser = false; }
     },
     // 折叠列表骨架：只含服务器元信息与已存隐藏项，库列表等展开时再按需拉取。
     buildLibraryGroupSkeletons(servers, hidden) {

@@ -37,6 +37,10 @@ type adminUpstreamInput struct {
 	UAProfileID               *string               `json:"uaProfileId"`
 	UAExpectedProfileRevision *uint64               `json:"uaExpectedProfileRevision"`
 	ExpectedIdentityBinding   *adminIdentityBinding `json:"expectedIdentityBinding"`
+	// ClearPassword removes the stored upstream password while keeping the
+	// username (a blank Emby password is valid). The panel sends it only when the
+	// operator explicitly asks to forget a saved secret (review AT-11).
+	ClearPassword *bool `json:"clearPassword"`
 }
 
 // adminIdentityBinding is the binding a panel saw when it opened an edit form. A
@@ -205,6 +209,16 @@ func (a *App) handleAdminUpstreamCreate(w http.ResponseWriter, r *http.Request) 
 	draft := UpstreamConfig{FollowRedirects: true}
 	applyAdminUpstreamInput(&draft, body, true)
 	normalizeUpstream(&draft, len(cfg.Upstream), &cfg)
+	if err := validateDisplayName("服务器名称", draft.Name, 100); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	// A double-clicked save used to create two entries for one server: each one
+	// logs in, runs health checks and consumes a concurrency unit (review AT-1/A-5).
+	if duplicateUpstreamURL(cfg.Upstream, -1, draft.URL) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "该服务器地址已存在", "conflict": true})
+		return
+	}
 	if err := validateUpstreamDraft(r.Context(), draft); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
@@ -309,6 +323,14 @@ func (a *App) handleAdminUpstreamUpdate(w http.ResponseWriter, r *http.Request) 
 	applyAdminUpstreamInput(&draft, body, false)
 	draft.ID = existing.ID // Keep existing persistent ID
 	normalizeUpstream(&draft, index, &cfg)
+	if err := validateDisplayName("服务器名称", draft.Name, 100); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if duplicateUpstreamURL(cfg.Upstream, index, draft.URL) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "该服务器地址已存在", "conflict": true})
+		return
+	}
 	if err := validateUpstreamDraft(r.Context(), draft); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
@@ -526,11 +548,20 @@ func (a *App) handleAdminProxiesCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	proxy := ProxyConfig{ID: randomHex(16), Name: body.Name, URL: strings.TrimRight(body.URL, "/")}
-	if proxy.Name == "" {
-		proxy.Name = "Proxy"
+	proxyName := strings.TrimSpace(body.Name)
+	if proxyName == "" {
+		proxyName = "Proxy"
 	}
+	if err := validateDisplayName("代理名称", proxyName, 64); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	proxy := ProxyConfig{ID: randomHex(16), Name: proxyName, URL: strings.TrimRight(body.URL, "/")}
 	cfg := a.ConfigStore.Snapshot()
+	if duplicateProxyURL(cfg.Proxies, proxy.URL) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "该代理地址已存在", "conflict": true})
+		return
+	}
 	nextCfg := cfg
 	nextCfg.Proxies = append(append([]ProxyConfig(nil), cfg.Proxies...), proxy)
 	if err := a.commitConfig(nextCfg); err != nil {
@@ -842,8 +873,13 @@ func (a *App) handleAdminUsersCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
 	}
-	if input.Username == "" || input.Password == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "用户名和密码不能为空"})
+	if err := validateAccountUsername(input.Username); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	username := strings.TrimSpace(input.Username)
+	if input.Password == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "密码不能为空"})
 		return
 	}
 	if err := validatePassword("password", input.Password); err != nil {
@@ -851,7 +887,7 @@ func (a *App) handleAdminUsersCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := a.ConfigStore.Snapshot()
-	if strings.EqualFold(input.Username, cfg.Admin.Username) {
+	if strings.EqualFold(username, cfg.Admin.Username) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "用户名与管理员冲突"})
 		return
 	}
@@ -859,7 +895,7 @@ func (a *App) handleAdminUsersCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "非法的分级限制值"})
 		return
 	}
-	user, err := a.UserStore.CreateWithPolicy(input.Username, input.Password, input.AllowedServers, input.MaxParentalRating, input.BlockUnratedItems)
+	user, err := a.UserStore.CreateWithPolicy(username, input.Password, input.AllowedServers, input.MaxParentalRating, input.BlockUnratedItems)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") || strings.Contains(err.Error(), "already exists") {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "用户名已存在"})
@@ -893,8 +929,14 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 	// Validate every field before the first write: a rejected value must not leave
 	// a half-applied edit behind (review AT-2).
 	if input.Username != nil {
+		if err := validateAccountUsername(*input.Username); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		trimmed := strings.TrimSpace(*input.Username)
+		input.Username = &trimmed
 		cfg := a.ConfigStore.Snapshot()
-		if strings.EqualFold(*input.Username, cfg.Admin.Username) {
+		if strings.EqualFold(trimmed, cfg.Admin.Username) {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "用户名与管理员冲突"})
 			return
 		}
@@ -1112,4 +1154,36 @@ func (a *App) withAdminMutation(handler http.HandlerFunc) http.HandlerFunc {
 		defer a.adminMutationMu.Unlock()
 		handler(w, r)
 	}
+}
+
+// duplicateUpstreamURL reports whether the normalised URL already belongs to
+// another configured upstream (excluding skipIndex on edit).
+func duplicateUpstreamURL(upstreams []UpstreamConfig, skipIndex int, candidate string) bool {
+	key := normaliseUpstreamURLForCompare(candidate)
+	if key == "" {
+		return false
+	}
+	for index, upstream := range upstreams {
+		if index == skipIndex {
+			continue
+		}
+		if normaliseUpstreamURLForCompare(upstream.URL) == key {
+			return true
+		}
+	}
+	return false
+}
+
+// duplicateProxyURL reports whether the normalised proxy URL is already configured.
+func duplicateProxyURL(proxies []ProxyConfig, candidate string) bool {
+	key := normaliseUpstreamURLForCompare(candidate)
+	if key == "" {
+		return false
+	}
+	for _, proxy := range proxies {
+		if normaliseUpstreamURLForCompare(proxy.URL) == key {
+			return true
+		}
+	}
+	return false
 }
