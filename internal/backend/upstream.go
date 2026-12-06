@@ -291,13 +291,13 @@ func buildProxyTransport(proxyURL string, logger *Logger, serverName string) (ht
 		if logger != nil {
 			// Both the URL and the parse error can carry the credentials (the
 			// error embeds the raw URL); only redacted forms are logged.
-			logger.Errorf("[%s] Invalid proxy URL %q: %s, falling back to direct", serverName, redactProxyURLForLog(proxyURL), redactURLInError(err))
+			logger.Errorf("[%s] Invalid proxy URL %q: %s; falling back to a direct connection through fallbackDirectTransport (Proxy=nil, environment proxy variables are not used)", serverName, redactProxyURLForLog(proxyURL), redactURLInError(err))
 		}
 		return fallbackDirectTransport, false
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		if logger != nil {
-			logger.Errorf("[%s] Proxy URL must be http or https, got %q, falling back to direct", serverName, parsed.Scheme)
+			logger.Errorf("[%s] Proxy URL must be http or https, got %q; falling back to a direct connection through fallbackDirectTransport (Proxy=nil, environment proxy variables are not used)", serverName, parsed.Scheme)
 		}
 		return fallbackDirectTransport, false
 	}
