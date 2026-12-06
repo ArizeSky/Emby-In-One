@@ -93,6 +93,13 @@
       var playback = deps.playback || null;
       var locationRef = deps.location || (typeof location !== 'undefined' ? location : null);
 
+      // The server writes an SSE comment every 10s. Three missed heartbeats mean
+      // the connection is half-open and read() may stay pending forever, so the
+      // stream is aborted and the normal reconnect (with Last-Event-ID) runs.
+      var STREAM_IDLE_TIMEOUT_MS = 35000;
+      var COMMAND_TIMEOUT_MS = 15000;
+      var streamLastChunkAt = 0;
+      var idleWatchdog = null;
       var listeners = new Set();
       var sessionGeneration = 0;
       var streamAbort = null;
@@ -756,11 +763,16 @@
 
       function sendCommand(commandObject) {
         var generation = sessionGeneration;
+        var controller = new AbortController();
+        var deadline = timers.setTimeout(function () {
+          try { controller.abort(); } catch (error) {}
+        }, COMMAND_TIMEOUT_MS);
         state.commandInFlight = true;
         clearMessages();
         emit();
         return api(API_PREFIX + '/Rooms/' + encodeURIComponent(state.roomId) + '/Commands', {
           method: 'POST',
+          signal: controller.signal,
           body: JSON.stringify({
             expectedRevision: state.revision,
             commandId: commandObject.id,
@@ -768,6 +780,7 @@
             positionTicks: commandObject.positionTicks
           })
         }).then(function (payload) {
+          timers.clearTimeout(deadline);
           if (generation !== sessionGeneration) return null;
           state.commandInFlight = false;
           state.lastCommand = null;
@@ -775,6 +788,7 @@
           emit();
           return payload;
         }).catch(function (error) {
+          timers.clearTimeout(deadline);
           if (generation !== sessionGeneration) return null;
           state.commandInFlight = false;
           var payload = (error && error.payload) || {};
@@ -801,6 +815,30 @@
 
       /* ---------------- SSE ---------------- */
 
+      function armIdleWatchdog(generation, controller) {
+        disarmIdleWatchdog();
+        (function poll() {
+          idleWatchdog = timers.setTimeout(function () {
+            idleWatchdog = null;
+            if (generation !== sessionGeneration || state.streamState !== 'open') return;
+            if (Date.now() - streamLastChunkAt > STREAM_IDLE_TIMEOUT_MS) {
+              // Half-open stream: abort so the catch above schedules a reconnect
+              // instead of leaving the room subscribed to nothing.
+              try { controller.abort(); } catch (error) {}
+              return;
+            }
+            poll();
+          }, 5000);
+        })();
+      }
+
+      function disarmIdleWatchdog() {
+        if (idleWatchdog != null) {
+          timers.clearTimeout(idleWatchdog);
+          idleWatchdog = null;
+        }
+      }
+
       function connectStream() {
         if (!isActive()) return;
         stopStream();
@@ -821,15 +859,19 @@
             throw new Error('stream-status-' + (response ? response.status : 0));
           }
           state.streamState = 'open';
+          streamLastChunkAt = Date.now();
           streamAttempts = 0;
           emit();
+          armIdleWatchdog(generation, controller);
           return readStream(response, generation);
         }).then(function (ended) {
+          disarmIdleWatchdog();
           if (generation !== sessionGeneration) return;
           if (ended === null) return; // superseded
           state.streamState = 'closed';
           scheduleReconnect(generation);
         }).catch(function () {
+          disarmIdleWatchdog();
           if (generation !== sessionGeneration) return;
           if (controller.signal && controller.signal.aborted) return;
           state.streamState = 'closed';
@@ -852,6 +894,7 @@
             }
             if (chunk.done) return true;
             if (chunk.value) {
+              streamLastChunkAt = Date.now();
               buffer += decoder ? decoder.decode(chunk.value, { stream: true }) : String(chunk.value);
             }
             var index;
@@ -931,6 +974,7 @@
       }
 
       function stopStream() {
+        disarmIdleWatchdog();
         if (streamAbort) {
           try { streamAbort.abort(); } catch (error) {}
           streamAbort = null;

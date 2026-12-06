@@ -807,6 +807,12 @@
       if (seekCommitTimer != null) { clearTimeout(seekCommitTimer); seekCommitTimer = null; }
       if (seekInFlightTimer != null) { clearTimeout(seekInFlightTimer); seekInFlightTimer = null; }
       seekTarget = null; seekInFlight = null; seekPreview.value = null;
+      // A queued seek belongs to this generation. Its external caller (watch party
+      // scheduled transition/drift correction) awaits a Promise that would
+      // otherwise never settle once the queue is dropped.
+      if (engineSeekQueued && typeof engineSeekQueued.settle === 'function') {
+        engineSeekQueued.settle({ ok: false, error: new Error('stale-generation') });
+      }
       engineSeekSerial++; engineSeekBusy = false; engineSeekQueued = null;
       playerMessage.value = '';
       playerAlive.value = false;
@@ -848,6 +854,10 @@
     }
 
     function retryPlayback(compatible = false) {
+      // A room member must restart through the room command channel: a local
+      // retry would pick a non-frozen source and desync the room's attempt/Ready
+      // state (review 06b/W-04).
+      if (roomSeam.roomTransportBlocked()) { roomSeam.notifyRoomLocked(); return; }
       const context = playerError()?.retryContext;
       const item = context?.item || playingItem.value;
       if (!item) return;
