@@ -537,6 +537,15 @@ func (a *App) serveSessionProgressEvent(w http.ResponseWriter, r *http.Request, 
 	}
 	client := a.Upstream.ClientByID(event.ServerID)
 	if client == nil || !client.IsOnline() {
+		// Progress is the client's local fact and storing it does not depend on the
+		// upstream being reachable. Run the same slot/ownership bookkeeping and local
+		// write as the online path, but record no upstream activity (the upstream
+		// never saw the event). Without this an offline window silently dropped the
+		// position until the next online report (review 04/P2-3).
+		verdict := a.applySessionEvent(r, event.ServerID, event.VirtualItemID, event.Identity, playbackEventProgress)
+		if a.recordSessionToWatchStore(r, event.VirtualItemID, event.Body, event.ServerID, playbackEventProgress, event.Identity, "") {
+			verdict.LocalProgress = true
+		}
 		w.WriteHeader(successStatus)
 		return
 	}

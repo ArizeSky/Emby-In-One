@@ -233,8 +233,10 @@ func (a *App) admitSessionStart(r *http.Request, virtualItemID string, identity 
 		return progressAdmission{}
 	}
 	admission := a.sessionEvents.AdmitStart(userID, virtualItemID, identity, strictAttemptID)
-	if admission.refused && a.Logger != nil {
-		a.Logger.Debugf("progress-owner-capacity: no free progress-owner slot for item %s; the start keeps its slot and upstream behaviour but owns no local progress", virtualItemID)
+	if admission.refused && a.Logger != nil && a.noticeThrottle.allow("progress-owner-capacity") {
+		// Capacity exhaustion is a silent progress-loss mode: keep it visible at
+		// WARN, throttled so a high-churn deployment cannot flood the log.
+		a.Logger.Warnf("progress-owner-capacity: no free progress-owner slot; the start keeps its slot and upstream behaviour but owns no local progress")
 	}
 	return admission
 }
@@ -289,8 +291,8 @@ func (a *App) commitSessionProgressOutcome(userID, itemID string, ev progressOwn
 	abandoned := a.sessionEvents.finalWriteAbandons()
 	outcome := a.sessionEvents.withCommitAliases(userID, itemID, ev, write)
 	if a.Logger != nil {
-		if a.sessionEvents.capacityRefusals() != refused {
-			a.Logger.Debugf("progress-owner-capacity: no free progress-owner slot for item %s", itemID)
+		if a.sessionEvents.capacityRefusals() != refused && a.noticeThrottle.allow("progress-owner-capacity") {
+			a.Logger.Warnf("progress-owner-capacity: no free progress-owner slot; the event keeps its upstream behaviour but owns no local progress")
 		}
 		if a.sessionEvents.finalWriteAbandons() != abandoned {
 			a.Logger.Warnf("progress-final-abandoned: the final position of item %s was not stored after %d attempts", itemID, maxFinalWriteAttempts)
