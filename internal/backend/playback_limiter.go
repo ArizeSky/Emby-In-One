@@ -7,6 +7,13 @@ import (
 
 const playbackHeartbeatTimeout = 3 * time.Minute
 
+// playbackPendingReservationTimeout bounds how long a PlaybackInfo takeover
+// keeps its unit counted when the new attempt never starts. It matches the
+// heartbeat window: a reservation that produced no playback attempt is bounded
+// by the same clock the unit's own liveness already uses, instead of an
+// unrelated short window.
+const playbackPendingReservationTimeout = playbackHeartbeatTimeout
+
 // streamKey is the capacity unit of the concurrent playback limit: one user on
 // one upstream. This is the existing product semantics and is deliberately not
 // per HTTP stream or per item.
@@ -68,6 +75,63 @@ type streamEntry struct {
 	// keep the pointer they were given, so a later takeover or a successful start
 	// cannot rewrite a release that is already in flight.
 	anchor *playbackSlotSnapshot
+
+	// pendingUntil bounds a takeover reservation that has not claimed the unit
+	// yet: while it is in the future the unit stays counted even if the frozen
+	// claim's heartbeat no longer refreshes. Without it a successful negotiation
+	// that the client abandons would silently drop the still-running playback
+	// from the capacity count once the heartbeat window elapses (P1-1).
+	pendingUntil time.Time
+	// carryHeartbeat/carryItemID/carryIdentity keep the liveness proof of the
+	// attempt a takeover froze. They are refreshed only by that attempt's own
+	// verified Progress events: the claim itself stays frozen (ownership and
+	// release rules are unchanged), but "this user is still playing on this
+	// server" remains true, so the unit must stay counted until the old playback
+	// really ends or the pending reservation expires (P1-1).
+	carryHeartbeat time.Time
+	carryItemID    string
+	carryIdentity  playbackSessionIdentity
+}
+
+// liveUntil returns the latest time the unit has any liveness proof: a live
+// claim heartbeat, the carried heartbeat of the frozen attempt a pending
+// takeover replaced, or the pending reservation's own deadline.
+func (e *streamEntry) liveUntil() time.Time {
+	latest := e.LastHeartbeat
+	if e.carryHeartbeat.After(latest) {
+		latest = e.carryHeartbeat
+	}
+	if e.pendingUntil.After(latest) {
+		latest = e.pendingUntil
+	}
+	return latest
+}
+
+// expired reports whether the unit has no liveness proof fresh enough to count.
+func (e *streamEntry) expired(now time.Time) bool {
+	return now.Sub(e.liveUntil()) >= playbackHeartbeatTimeout
+}
+
+// recordCarry keeps the liveness of the claim a takeover is about to freeze.
+// Consecutive takeovers keep the oldest still-carrying attempt: the transient
+// frozen state of an earlier takeover is not a playing attempt again.
+func (e *streamEntry) recordCarry(now time.Time) {
+	if e.liveClaim() {
+		e.carryHeartbeat = e.LastHeartbeat
+		e.carryItemID = e.ItemID
+		e.carryIdentity = e.Claim
+		return
+	}
+	_ = now
+}
+
+// clearCarry drops the carried liveness once the unit has a new owner or the old
+// playback ended.
+func (e *streamEntry) clearCarry() {
+	e.carryHeartbeat = time.Time{}
+	e.carryItemID = ""
+	e.carryIdentity = playbackSessionIdentity{}
+	e.pendingUntil = time.Time{}
 }
 
 func (e *streamEntry) liveClaim() bool {
@@ -265,7 +329,7 @@ func (l *PlaybackLimiter) bumpVersionLocked() uint64 {
 func (l *PlaybackLimiter) activeCountLocked(serverID string, now time.Time) int {
 	count := 0
 	for key, entry := range l.streams {
-		if key.ServerID == serverID && now.Sub(entry.LastHeartbeat) < playbackHeartbeatTimeout {
+		if key.ServerID == serverID && !entry.expired(now) {
 			count++
 		}
 	}
@@ -274,7 +338,7 @@ func (l *PlaybackLimiter) activeCountLocked(serverID string, now time.Time) int 
 			continue
 		}
 		// The same key may also carry a live stream unit; count it once.
-		if entry, ok := l.streams[key]; ok && now.Sub(entry.LastHeartbeat) < playbackHeartbeatTimeout {
+		if entry, ok := l.streams[key]; ok && !entry.expired(now) {
 			continue
 		}
 		count++
@@ -290,7 +354,7 @@ func (l *PlaybackLimiter) dropExpiredLocked(key streamKey, now time.Time) *strea
 	if !ok {
 		return nil
 	}
-	if now.Sub(entry.LastHeartbeat) >= playbackHeartbeatTimeout {
+	if entry.expired(now) {
 		delete(l.streams, key)
 		return nil
 	}
@@ -334,6 +398,10 @@ func (l *PlaybackLimiter) TryReserve(userID, serverID, itemID string, maxConcurr
 		if entry.liveClaim() || entry.anchor == nil {
 			entry.rememberAnchor()
 		}
+		// Keep the still-playing attempt's liveness while this takeover waits for
+		// its own start: the claim is frozen below, but the user is demonstrably
+		// still consuming this server's capacity (P1-1).
+		entry.recordCarry(now)
 		version := l.bumpVersionLocked()
 		entry.Version = version
 		entry.ItemID = itemID
@@ -342,6 +410,7 @@ func (l *PlaybackLimiter) TryReserve(userID, serverID, itemID string, maxConcurr
 		// The new reservation has not returned a PlaySessionId yet; the previous
 		// attempt's binding must not survive into it.
 		entry.ReservedPlaySessionID = ""
+		entry.pendingUntil = now.Add(playbackPendingReservationTimeout)
 		return playbackSlotReservation{userID: userID, serverID: serverID, version: version, restore: entry.anchor}, true
 	}
 
@@ -351,7 +420,7 @@ func (l *PlaybackLimiter) TryReserve(userID, serverID, itemID string, maxConcurr
 		return playbackSlotReservation{}, false
 	}
 	version := l.bumpVersionLocked()
-	entry := &streamEntry{ItemID: itemID, LastHeartbeat: now, Version: version, Reserved: true}
+	entry := &streamEntry{ItemID: itemID, LastHeartbeat: now, Version: version, Reserved: true, pendingUntil: now.Add(playbackPendingReservationTimeout)}
 	// This reservation created the unit, so its own failure release deletes it.
 	// The anchor still describes the pending reservation: if a later takeover
 	// fails before this one ever starts, the unit goes back to this reservation
@@ -436,6 +505,7 @@ func (l *PlaybackLimiter) EnsureStreamSlot(userID string, serverID string, itemI
 				entry.ClaimVersion = version
 			}
 			entry.Reserved = false
+			entry.clearCarry()
 			// The claim is live at the unit's version again (possibly after the
 			// same play session moved to another item): this is the state a later
 			// failed takeover must restore.
@@ -459,6 +529,7 @@ func (l *PlaybackLimiter) EnsureStreamSlot(userID string, serverID string, itemI
 				entry.ClaimVersion = entry.Version
 				entry.LastHeartbeat = now
 				entry.Reserved = false
+				entry.clearCarry()
 				entry.rememberAnchor()
 			}
 			return previousVersion, true
@@ -481,6 +552,7 @@ func (l *PlaybackLimiter) EnsureStreamSlot(userID string, serverID string, itemI
 			entry.Claim = identity
 			entry.ClaimVersion = entry.Version
 			entry.Reserved = false
+			entry.clearCarry()
 		}
 		if !sameItem {
 			// A stream-only attempt (no PlaybackInfo reservation) started on
@@ -579,6 +651,7 @@ func (l *PlaybackLimiter) ReleaseReservation(reservation playbackSlotReservation
 	}
 	if anchor := reservation.restore; anchor != nil {
 		anchor.restoreTo(entry)
+		entry.clearCarry()
 		return true
 	}
 	delete(l.streams, key)
@@ -615,6 +688,41 @@ func (l *PlaybackLimiter) StoppedRelease(userID, serverID, itemID string, identi
 	return l.trackSessionEvent(userID, serverID, itemID, identity, playbackEventStopped)
 }
 
+// carryEventLocked applies the liveness rule of a frozen attempt while a
+// takeover reservation is pending (P1-1). The claim itself stays frozen: this
+// only keeps the capacity count honest while the old playback demonstrably
+// continues. Progress refreshes the carried heartbeat; Stopped ends it. An event
+// that does not provably belong to the frozen attempt (different item, missing
+// or contradictory identity) is left to the ownership rules below.
+func (l *PlaybackLimiter) carryEventLocked(entry *streamEntry, itemID string, identity playbackSessionIdentity, kind playbackEventKind, now time.Time) (bool, playbackSessionVerdict) {
+	if entry == nil || entry.carryHeartbeat.IsZero() || kind == playbackEventStarted {
+		return false, playbackSessionVerdict{}
+	}
+	if itemID != "" && entry.carryItemID != "" && itemID != entry.carryItemID {
+		return false, playbackSessionVerdict{}
+	}
+	if !entry.carryIdentity.empty() {
+		// A verified old attempt: only its own identity proves the liveness. An
+		// anonymous event is exactly the unattributable case the ownership rules
+		// already treat conservatively.
+		if identity.empty() || !entry.carryIdentity.matches(identity) {
+			return false, playbackSessionVerdict{}
+		}
+	}
+	verdict := playbackSessionVerdict{Tracked: true}
+	if kind == playbackEventProgress {
+		entry.carryHeartbeat = now
+		return true, verdict
+	}
+	// Stopped from the frozen attempt: the old playback really ended, so its
+	// liveness stops now. The unit stays counted only while the pending
+	// reservation itself is still alive.
+	entry.carryHeartbeat = time.Time{}
+	entry.carryItemID = ""
+	entry.carryIdentity = playbackSessionIdentity{}
+	return true, verdict
+}
+
 // trackSessionEvent applies the ownership rules shared by the session events.
 func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, identity playbackSessionIdentity, kind playbackEventKind) playbackSessionVerdict {
 	if l == nil {
@@ -633,6 +741,12 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 	}
 
 	verdict := playbackSessionVerdict{Tracked: true}
+	// A frozen claim whose attempt is still playing keeps proving the unit is in
+	// use. Refresh that liveness (never ownership) before the ownership rules
+	// below, which would otherwise return without touching any heartbeat (P1-1).
+	if handled, carryVerdict := l.carryEventLocked(entry, itemID, identity, kind, now); handled {
+		return carryVerdict
+	}
 	itemMatches := entry.ItemID == "" || itemID == "" || entry.ItemID == itemID
 
 	if !itemMatches {
@@ -653,6 +767,7 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 		entry.ItemID = itemID
 		entry.ClaimVersion = version
 		entry.LastHeartbeat = now
+		entry.clearCarry()
 		entry.rememberAnchor()
 		verdict.Accepted = true
 		return verdict
@@ -688,6 +803,7 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 			entry.Claim = identity
 			entry.ClaimVersion = entry.Version
 			entry.Reserved = false
+			entry.clearCarry()
 		}
 		entry.LastHeartbeat = now
 		// A start that was accepted is the new effective owner: a later failed
@@ -701,6 +817,7 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 			if !identity.empty() && entry.Claim.matches(identity) {
 				entry.LastHeartbeat = now
 				entry.Reserved = false
+				entry.clearCarry()
 				entry.rememberAnchor()
 				verdict.Accepted = true
 				return verdict
@@ -727,6 +844,7 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 			entry.Claim = identity
 			entry.ClaimVersion = entry.Version
 			entry.Reserved = false
+			entry.clearCarry()
 		}
 		entry.rememberAnchor()
 		verdict.Accepted = true
