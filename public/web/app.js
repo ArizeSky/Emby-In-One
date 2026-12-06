@@ -16,6 +16,22 @@
     compatibleStream, createCleanupGate,
   } = EIOPlayback;
   const { resumeCardView } = window.EIOResumeCard;
+
+  // Browsers may refuse site storage (privacy mode, blocked cookies). A raw
+  // localStorage access throws, which used to turn every request into "login
+  // failed" before it was even sent. Reads/writes degrade to a per-session memory
+  // map so the app stays usable and the real problem is reported once.
+  const memoryStorage = Object.create(null);
+  function storageGet(key) {
+    try { return window.localStorage['getItem'](key); } catch (error) { return key in memoryStorage ? memoryStorage[key] : null; }
+  }
+  function storageSet(key, value) {
+    try { window.localStorage['setItem'](key, value); } catch (error) { memoryStorage[key] = String(value); }
+  }
+  function storageRemove(key) {
+    try { window.localStorage['removeItem'](key); } catch (error) { /* storage unavailable */ }
+    delete memoryStorage[key];
+  }
   // Set by setup() so a partial-results response can surface a lightweight toast
   // without api() needing the reactive toast store directly (plan §8.9).
   let notifyPartialResults = null;
@@ -58,14 +74,21 @@
     };
   }
   async function refreshPlaybackFeatures() {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4000);
     try {
-      const res = await fetch(`${API}/System/PlaybackFeatures`, { headers: { 'X-Emby-Token': localStorage.getItem('eio_token') || '' } });
-      if (!res.ok) return;
-      const data = await res.json();
+      // Same auth/trace/401 handling as every other request; the timeout keeps a
+      // slow endpoint from leaving the player on stale capability state.
+      const data = await api('/System/PlaybackFeatures', { signal: controller.signal });
+      if (!data || typeof data !== 'object') return;
       playbackFeatures.dualCache = data?.dualCache === true;
       playbackFeatures.dualCacheBudget = data?.dualCacheBudget ?? null;
       playbackFeatures.watchParty = data?.watchParty === true;
-    } catch (e) { /* keep baseline */ }
+    } catch (e) {
+      // Baseline playback is the documented fallback when capabilities cannot be read.
+    } finally {
+      clearTimeout(timer);
+    }
   }
   // A startup resume can race a cold/transcoding engine and is not an
   // interactive drag. It gets its own bounded budget; this stays an internal
@@ -85,7 +108,7 @@
   }
 
   async function api(path, opts = {}) {
-    const token = localStorage.getItem('eio_token');
+    const token = storageGet('eio_token');
     // Anonymous theme-site reads deliberately carry no token; every other
     // request authenticates with X-Emby-Token only. The web client sends no
     // client identity: on passthrough upstreams those headers would win the
@@ -129,7 +152,7 @@
       // meantime) cannot end the newer session. The error is still thrown so
       // the caller's own state stays truthful; non-401 errors are untouched.
       if (res.status === 401 && token && !anonymous && !path.startsWith(AUTHENTICATE_PATH)
-          && localStorage.getItem('eio_token') === token
+          && storageGet('eio_token') === token
           && typeof notifySessionExpired === 'function') {
         try { notifySessionExpired(); } catch (e) { /* the login view still wins */ }
       }
@@ -157,7 +180,7 @@
   // Raw URLs (images, streams, subtitles) authenticate with api_key in the
   // query string — same token, and equally free of client identity.
   function apiRaw(path) {
-    const token = localStorage.getItem('eio_token');
+    const token = storageGet('eio_token');
     const url = new URL(path, location.origin);
     url.searchParams.set('api_key', token || '');
     return url.pathname + url.search;
@@ -193,8 +216,8 @@
         && typeof window.EIOThemeTransport.create === 'function'
         ? window.EIOThemeTransport.create({
           request: (path, options) => api(path, options),
-          getToken: () => localStorage.getItem('eio_token'),
-          getUserId: () => localStorage.getItem('eio_user_id'),
+          getToken: () => storageGet('eio_token'),
+          getUserId: () => storageGet('eio_user_id'),
           document,
           window,
           onUnauthorized: handleThemeUnauthorized,
@@ -337,8 +360,8 @@
             loginError.value = '管理员账号请使用 /admin 管理面板登录。';
             loginLoading.value = false; return;
           }
-          localStorage.setItem('eio_token', res.AccessToken);
-          localStorage.setItem('eio_user_id', res.User.Id);
+          storageSet('eio_token', res.AccessToken);
+          storageSet('eio_user_id', res.User.Id);
           if (appearance) appearance.enterSession(res.User.Id);
           refreshAppearanceRemote();
           currentUser.value = res.User;
@@ -379,7 +402,11 @@
         leavePagesToLogin();
         if (appearance) appearance.leaveSession();
         currentUser.value = null;
-        localStorage.removeItem('eio_token'); localStorage.removeItem('eio_user_id');
+        storageRemove('eio_token'); storageRemove('eio_user_id');
+        // A shared device must not be able to reveal the previous account's
+        // password through the show-password control after a passive logout.
+        loginForm.value = { user: '', pass: '' };
+        passwordVisible.value = false;
         loginError.value = '登录状态已失效，请重新登录。';
         setHash('#/');
       }
@@ -389,7 +416,7 @@
         // Clear the local session synchronously so the UI and the storage never
         // keep a live token while the server round-trip is pending; the explicit
         // revocation below carries the token it captured before clearing.
-        const token = localStorage.getItem('eio_token');
+        const token = storageGet('eio_token');
         if (watchRoom) watchRoom.onSessionEnded();
         home.cancel(); search.cancel();
         if (handoff) handoff.close();
@@ -398,7 +425,7 @@
         // Drop back to the anonymous appearance before clearing the token so a
         // later logout cannot expose the previous account's cached choice.
         if (appearance) appearance.leaveSession();
-        localStorage.removeItem('eio_token'); localStorage.removeItem('eio_user_id');
+        storageRemove('eio_token'); storageRemove('eio_user_id');
         window.location.hash = '#/';
         // Revoke the server-side session too. A logout that only cleared
         // localStorage left the bearer token valid until it was explicitly
@@ -455,7 +482,7 @@
       const latestSections = ref([]);
       const home = reactive(EIOPages.createHome({
         api, query,
-        getUserId: () => localStorage.getItem('eio_user_id'),
+        getUserId: () => storageGet('eio_user_id'),
         isActive: () => navPage.value === 'home' && page.value === 'app',
         libraries, latestSections,
       }));
@@ -486,7 +513,7 @@
         const request = collectionRequest = new AbortController();
         collectionLoading.value = true; collectionError.value = ''; collectionNotice.value = '';
         collectionItems.value = [];
-        const path = `/Users/${localStorage.getItem('eio_user_id')}/Items`;
+        const path = `/Users/${storageGet('eio_user_id')}/Items`;
         try {
           const params = {
             Fields: kind === 'resume'
@@ -522,7 +549,7 @@
       const library = EIOLibrary.create({
         api, query, nextTick,
         formatError: safeError,
-        getUserId: () => localStorage.getItem('eio_user_id'),
+        getUserId: () => storageGet('eio_user_id'),
         isActive: () => navPage.value === 'library',
         libraries, view: libraryView, refreshIcons,
       });
@@ -560,7 +587,7 @@
         detailView.reset();
         navPage.value = 'item'; itemDetailLoading.value = true; itemDetail.value = null;
         try {
-          const detail = await api(`/Users/${localStorage.getItem('eio_user_id')}/Items/${id}?Fields=${DETAIL_FIELDS}`, { signal: request.signal });
+          const detail = await api(`/Users/${storageGet('eio_user_id')}/Items/${id}?Fields=${DETAIL_FIELDS}`, { signal: request.signal });
           if (itemRequest !== request || request.signal.aborted) return;
           itemDetail.value = detail;
           chooseDetailSource(detail.MediaSources?.[0]?.Id || null);
@@ -576,7 +603,7 @@
 
       async function loadSeriesSeasons(detail, request) {
         seriesLoading.value = true; seriesError.value = ''; seasonLoadBusy.value = true;
-        const uid = localStorage.getItem('eio_user_id');
+        const uid = storageGet('eio_user_id');
         try {
           let seasons;
           try {
@@ -605,7 +632,7 @@
       }
 
       async function loadSeasonEpisodes(seriesId, seasonId, request) {
-        const uid = localStorage.getItem('eio_user_id');
+        const uid = storageGet('eio_user_id');
         seasonLoading.value = { ...seasonLoading.value, [seasonId]: true };
         const cleared = { ...seasonErrors.value }; delete cleared[seasonId]; seasonErrors.value = cleared;
         try {
@@ -736,8 +763,8 @@
         favoriteBusyId.value = id;
         const previous = item.UserData?.IsFavorite;
         try {
-          if (remove) await api(`/Users/${localStorage.getItem('eio_user_id')}/FavoriteItems/${id}`, { method: 'DELETE' });
-          else await api(`/Users/${localStorage.getItem('eio_user_id')}/FavoriteItems/${id}`, { method: 'POST' });
+          if (remove) await api(`/Users/${storageGet('eio_user_id')}/FavoriteItems/${id}`, { method: 'DELETE' });
+          else await api(`/Users/${storageGet('eio_user_id')}/FavoriteItems/${id}`, { method: 'POST' });
           item.UserData = { ...(item.UserData || {}), IsFavorite: !remove };
           toasts.push(remove ? '已取消收藏' : '已加入收藏');
           if (navPage.value === 'favorites' && remove) loadCollection('favorites');
@@ -755,11 +782,11 @@
       const searchLoading = ref(false);
       const search = reactive(EIOPages.createSearch({
         api, query, formatError: safeError,
-        getUserId: () => localStorage.getItem('eio_user_id'),
+        getUserId: () => storageGet('eio_user_id'),
         isActive: () => navPage.value === 'search' && page.value === 'app' && searchQuery.value.trim().length > 0,
         searchQuery, searchResults, searchLoading,
       }));
-      const recentSearches = reactive(EIOUI.createRecentSearches({ getUserId: () => localStorage.getItem('eio_user_id') }));
+      const recentSearches = reactive(EIOUI.createRecentSearches({ getUserId: () => storageGet('eio_user_id') }));
 
       function onSearchInput() { search.schedule(); }
       function submitSearch() { if (searchQuery.value.trim()) recentSearches.add(searchQuery.value); search.schedule(); }
@@ -830,7 +857,7 @@
             // transport lock the room controller owns.
             awaitPlaybackStart, setWatchRoomControl,
           },
-          getToken: () => localStorage.getItem('eio_token'),
+          getToken: () => storageGet('eio_token'),
           features: () => playbackFeatures,
           toasts,
           location: window.location,
@@ -848,7 +875,7 @@
         && typeof window.EIOPlaybackHandoff.create === 'function')
         ? window.EIOPlaybackHandoff.create({
           api, ref, location: window.location,
-          getAccountKey: () => localStorage.getItem('eio_user_id') || '',
+          getAccountKey: () => storageGet('eio_user_id') || '',
         })
         : null;
       // playerUI is reactive() in a browser, plain ref objects in the VM harness.
@@ -1051,7 +1078,7 @@
         // Any hash-driven page switch drops a ticket URL from the panel.
         if (handoff) handoff.close();
         if (r === '' || r === 'login') { leavePagesToLogin(); return; }
-        if (!localStorage.getItem('eio_token')) { leavePagesToLogin(); return; }
+        if (!storageGet('eio_token')) { leavePagesToLogin(); return; }
         const target = routeMap[r];
         if (!target) return;
         if (target !== 'home') home.cancel();
@@ -1080,14 +1107,14 @@
         window.addEventListener('scroll', onScroll, { passive: true });
         window.addEventListener('resize', repositionDetailLayers, { passive: true });
         lucide.createIcons();
-        if (localStorage.getItem('eio_token')) {
+        if (storageGet('eio_token')) {
           try {
-            const me = await api(`/Users/${localStorage.getItem('eio_user_id')}`);
+            const me = await api(`/Users/${storageGet('eio_user_id')}`);
             // An admin token must not keep a web session alive: /admin is the
             // only supported admin entry point.
             if (me.Policy?.IsAdministrator) {
-              localStorage.removeItem('eio_token');
-              localStorage.removeItem('eio_user_id');
+              storageRemove('eio_token');
+              storageRemove('eio_user_id');
               if (appearance) appearance.leaveSession();
               loginError.value = '管理员账号请使用 /admin 管理面板登录。';
               page.value = 'login';
@@ -1098,7 +1125,7 @@
             currentUser.value = me;
             refreshPlaybackFeatures();
             if (watchRoom) watchRoom.refreshEnabled();
-            if (appearance) appearance.syncIdentity(localStorage.getItem('eio_user_id'));
+            if (appearance) appearance.syncIdentity(storageGet('eio_user_id'));
             refreshAppearanceRemote();
             recentSearches.read();
             const hadHash = !!window.location.hash;

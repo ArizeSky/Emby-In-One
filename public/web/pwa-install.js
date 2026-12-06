@@ -91,8 +91,11 @@
         }, function () { update(); });
       }
     } catch (e) {
-      // Dismissed, unsupported or already consumed: the entry stays hidden
-      // until the browser offers a fresh prompt.
+      // An engine can reject a stale or already-consumed event. Keep the capture
+      // and re-enable the entry instead of hiding it until the next page load;
+      // a browser that really cannot prompt will simply reject it again.
+      deferredPrompt = prompt;
+      update();
     }
   }
 

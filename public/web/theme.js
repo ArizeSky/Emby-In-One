@@ -24,7 +24,7 @@
   ]);
   const HEX = /^#[0-9a-f]{6}$/i;
   const THEME_ID = /^[a-z0-9](?:[a-z0-9-]{1,46})[a-z0-9]$/;
-  const CSS_HREF = /^\/web\/themes\/([a-f0-9]{8,64})\/theme\.css$/;
+  const CSS_HREF = /^\/web\/themes\/([a-f0-9]{64})\/theme\.css$/;
   const BACKGROUND_URL = /^\/web\/themes\/([a-f0-9]{64})\/assets\/[A-Za-z0-9][A-Za-z0-9._-]*\.(?:png|jpe?g)$/;
   const RESERVED_IDS = Object.freeze({ default: true, admin: true, web: true });
   const CACHE_KEYS = Object.freeze({
@@ -670,8 +670,12 @@
       let timer = null;
       const timeout = new Promise(function (_, reject) {
         timer = setTimeout(function () {
+          // A timeout is not a caller cancellation: it must reach the fallback
+          // path below instead of being ignored as an abort, otherwise the account
+          // appearance stays in 'loading' forever and stops being saved.
           const error = new Error('theme timeout');
-          error.name = 'AbortError';
+          error.name = 'TimeoutError';
+          error.isTimeout = true;
           reject(error);
         }, timeoutMs);
       });
@@ -768,10 +772,22 @@
         }
         return publicResolved();
       } catch (error) {
-        if (error && error.name === 'AbortError') return publicResolved();
+        const timedOut = !!(error && error.isTimeout);
+        if (error && error.name === 'AbortError' && !timedOut) return publicResolved();
+        if (timedOut && current() && !remoteOptions.retried) {
+          // One bounded retry for a transient timeout keeps a slow endpoint from
+          // pinning the panel in 'loading'; the retry is marked so it cannot loop,
+          // and a second failure falls through to the explicit fallback state.
+          setTimeout(function () {
+            if (current()) refreshRemote(Object.assign({}, remoteOptions, { retried: true }));
+          }, 1500);
+          return publicResolved();
+        }
         if (current()) {
           state.remoteStatus = 'fallback';
-          state.remoteError = '无法获取在线外观设置，已使用本机缓存';
+          state.remoteError = timedOut
+            ? '获取在线外观设置超时，已使用本机缓存（稍后自动重试）'
+            : '无法获取在线外观设置，已使用本机缓存';
           emit('remote-error');
         }
         return publicResolved();
