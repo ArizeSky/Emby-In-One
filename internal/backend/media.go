@@ -56,7 +56,7 @@ func (a *App) registerMediaRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /Users/{userId}/Items/root", a.withContext(a.requireAuth(a.handleCatalogRoot)))
 	mux.HandleFunc("GET /Items/root", a.withContext(a.requireAuth(a.handleCatalogRoot)))
 	mux.HandleFunc("GET /Items/Counts", a.withContext(a.requireAuth(a.handleCatalogItemsCounts)))
-	mux.HandleFunc("GET /Users/{userId}/Items/Resume", a.withContext(a.requireAuth(a.handleUserItemsResume)))
+	mux.HandleFunc("GET /Users/{userId}/Items/Resume", a.withContext(a.requireAuth(a.handleUserScopedResume)))
 	mux.HandleFunc("GET /Users/{userId}/Items/Latest", a.withContext(a.requireAuth(a.handleUserItemsLatest)))
 	mux.HandleFunc("GET /Users/{userId}/Items/{itemId}", a.withContext(a.requireAuth(a.handleUserItemByID)))
 	mux.HandleFunc("GET /Items/{itemId}", a.withContext(a.requireAuth(a.handleItemByID)))

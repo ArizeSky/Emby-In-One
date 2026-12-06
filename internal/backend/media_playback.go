@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -357,6 +358,12 @@ func readPlaybackInfoBody(r *http.Request) (map[string]any, []byte, bool) {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxPlaybackInfoBody+1))
 	if err != nil || len(raw) > maxPlaybackInfoBody {
 		return nil, nil, false
+	}
+	// An empty body is the legacy "negotiate without a DeviceProfile" request
+	// some trimmed clients send. It is not invalid input; reject only a non-empty
+	// body that is not a JSON object (or a JSON null).
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return map[string]any{}, raw, true
 	}
 	var body map[string]any
 	if err := json.Unmarshal(raw, &body); err != nil || body == nil {

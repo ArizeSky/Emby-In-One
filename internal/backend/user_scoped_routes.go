@@ -43,6 +43,17 @@ func (a *App) handleUserScopedPlaybackInfo(w http.ResponseWriter, r *http.Reques
 	a.handlePlaybackInfo(w, r)
 }
 
+// handleUserScopedResume serves /Users/{userId}/Items/Resume. The path user must
+// be the authenticated account (or its legacy alias); the identity is only a
+// restatement, never a selector, matching the top-level /Items/Resume rule.
+func (a *App) handleUserScopedResume(w http.ResponseWriter, r *http.Request) {
+	if status, message := a.checkSessionCompatUser(r, r.URL.Query(), nil); status != 0 {
+		writeJSON(w, status, map[string]any{"message": message})
+		return
+	}
+	a.handleUserItemsResume(w, r)
+}
+
 // handleTopLevelItemsResume serves /Items/Resume. A UserId, when present, must
 // name the authenticated user; it never selects another account's history.
 func (a *App) handleTopLevelItemsResume(w http.ResponseWriter, r *http.Request) {
