@@ -103,6 +103,7 @@ type catalogBrowseRequest struct {
 	AliasGeneration func() uint64
 	// Captured before collecting the candidates for a new round.
 	BuildAliasGeneration *uint64
+	BuildParentsCurrent  func() bool
 }
 
 func (req *catalogBrowseRequest) recordBuildAliasGeneration() {
@@ -430,12 +431,21 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 		}
 		alias = req.Alias(digestIDs)
 	}
+	// Explicit parent listings can discover new child copies during normal
+	// collection. Check the pre-collection parent families outside the store
+	// lock. Any subsequent mutation still invalidates the generation below.
+	if req.BuildParentsCurrent != nil && !req.BuildParentsCurrent() {
+		return nil, errCatalogBrowseBuildChanged
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureLocked()
 	now := s.nowTime()
 	if req.BuildAliasGeneration != nil &&
 		(*req.BuildAliasGeneration != aliasGen || req.AliasGeneration() != aliasGen) {
+		return nil, errCatalogBrowseBuildChanged
+	}
+	if req.BuildParentsCurrent != nil && hasAliasGen && req.AliasGeneration() != aliasGen {
 		return nil, errCatalogBrowseBuildChanged
 	}
 	if !s.evictLocked(now, bytes, 1) {

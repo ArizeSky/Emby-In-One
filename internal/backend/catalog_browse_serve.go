@@ -134,7 +134,12 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	var snapshot *catalogBrowseSnapshot
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
-		request.recordBuildAliasGeneration()
+		if len(listing.RelatedIDs) == 0 {
+			request.recordBuildAliasGeneration()
+		} else {
+			parents := a.browseAliasFamilyDigest(listing.RelatedIDs)
+			request.BuildParentsCurrent = func() bool { return a.browseAliasFamilyDigest(listing.RelatedIDs) == parents }
+		}
 		items, incomplete, ok := listing.Build()
 		if !ok {
 			return true
