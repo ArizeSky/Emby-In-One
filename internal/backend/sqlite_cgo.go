@@ -53,6 +53,51 @@ type sqliteDB struct {
 	// rollback on a shared handle is not safe).
 	rollbackFailures  atomic.Int64
 	lastRollbackError atomic.Pointer[string]
+
+	// rollbackFault is a test seam: when set, the deferred ROLLBACK is treated as
+	// failed without executing it, so tests can exercise the unrecoverable path.
+	// Production leaves it nil.
+	rollbackFault atomic.Pointer[error]
+
+	// poisoned marks a connection whose last ROLLBACK failed: the real transaction
+	// state is unknown, so neither reads nor writes may continue on this handle.
+	// It is latched for the lifetime of the process: only a restart can prove the
+	// connection is usable again.
+	poisoned     atomic.Bool
+	poisonReason atomic.Pointer[string]
+}
+
+// errDatabaseStateUnknown is returned once a failed rollback has poisoned this
+// shared connection. Continuing would execute statements under an unknown
+// transaction state (uncommitted rows, leaked locks, silent rollback on close).
+var errDatabaseStateUnknown = errors.New("database connection state is unknown after a failed rollback; restart required")
+
+// dbStateError returns the latched unknown-state error, or nil while the
+// connection is still trustworthy.
+func (db *sqliteDB) dbStateError() error {
+	if db == nil || !db.poisoned.Load() {
+		return nil
+	}
+	reason := ""
+	if msg := db.poisonReason.Load(); msg != nil {
+		reason = *msg
+	}
+	if reason == "" {
+		return errDatabaseStateUnknown
+	}
+	return fmt.Errorf("%w: %s", errDatabaseStateUnknown, reason)
+}
+
+// setRollbackFault installs a synthetic rollback failure for tests.
+func (db *sqliteDB) setRollbackFault(err error) {
+	if db == nil {
+		return
+	}
+	if err == nil {
+		db.rollbackFault.Store(nil)
+		return
+	}
+	db.rollbackFault.Store(&err)
 }
 
 // noteCommit reports one durable commit to the installed observer, if any.
@@ -109,6 +154,9 @@ func (db *sqliteDB) withReadLock(fn func() error) error {
 	if err := db.ensureOpen(); err != nil {
 		return err
 	}
+	if err := db.dbStateError(); err != nil {
+		return err
+	}
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 	if db.ptr == nil {
@@ -150,7 +198,10 @@ func (db *sqliteDB) withWriteLock(fn func() error) error {
 // shared connection inside an open transaction, and every later
 // BEGIN IMMEDIATE would fail until the process restarted.
 func (db *sqliteDB) withWriteTx(fn func() error) error {
-	return db.withWriteLock(func() error {
+	if err := db.dbStateError(); err != nil {
+		return err
+	}
+	return db.withWriteLock(func() (retErr error) {
 		if err := db.exec(`BEGIN IMMEDIATE`); err != nil {
 			return err
 		}
@@ -161,10 +212,33 @@ func (db *sqliteDB) withWriteTx(fn func() error) error {
 			}
 			// fn failed or panicked after BEGIN. The panic is not recovered
 			// here: it keeps propagating to the caller after the rollback.
-			if rbErr := db.exec(`ROLLBACK`); rbErr != nil {
+			rbErr := error(nil)
+			if fault := db.rollbackFault.Load(); fault != nil {
+				rbErr = *fault
+			} else {
+				rbErr = db.exec(`ROLLBACK`)
+			}
+			if rbErr != nil {
 				msg := rbErr.Error()
 				db.rollbackFailures.Add(1)
 				db.lastRollbackError.Store(&msg)
+				// A failed rollback leaves the shared connection inside an open
+				// transaction. Stop using it and make the failure visible to the
+				// caller instead of silently returning the constraint error while
+				// later statements run under an unknown transaction state
+				// (review 持久化-1 remainder).
+				db.poisoned.Store(true)
+				db.poisonReason.Store(&msg)
+				stateErr := fmt.Errorf("%w: %v", errDatabaseStateUnknown, rbErr)
+				if retErr == nil {
+					retErr = stateErr
+				} else {
+					// Keep both facts inspectable: callers may match their business
+					// error, while errors.Is(err, errDatabaseStateUnknown) must also
+					// work so health/diagnostic layers can recognize the poisoned
+					// connection.
+					retErr = errors.Join(retErr, stateErr)
+				}
 			}
 		}()
 		if err := fn(); err != nil {
