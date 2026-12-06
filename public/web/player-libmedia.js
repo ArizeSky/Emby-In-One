@@ -163,6 +163,7 @@
       this._teardownsInFlight = 0;
       this._pendingEngineExits = new Map();
       this._domainRelease = { status: 'idle', attempts: 0, lastCode: null };
+      this._pipelinesStopped = false;
       this._domainReleaseDeferred = false;
       this._domainReleaseRetryTimer = null;
       this.audioError = null;
@@ -315,6 +316,7 @@
         // The cleanup deadline may already have rejected while this real exit
         // was pending: release the deferred domain only now, never on timeout.
         if (this._domainReleaseDeferred && !this._engineWedged) this._releaseSharedOwnershipDomain();
+        if (this._destroyed) this._stopIdlePipelines();
       }, () => {
         this._pendingEngineExits.delete(generation);
         if (this._teardownToken === token) this._teardownToken = null;
@@ -709,6 +711,7 @@
     async _libmedia(url) {
       const generation = this._bumpEngineGeneration();
       this.mode = 'libmedia';
+      this._pipelinesStopped = false;
       const core = this.core = new AVPlayer({
         ...(this._strictDualCacheRequested() ? {
           eioDualCache: { ...this.options.eioDualCache },
@@ -1191,90 +1194,45 @@
       if (teardownError) throw teardownError;
     }
 
-    // Final ownership-domain release (review 07/F1): only after every actor of
-    // this realm stopped. Each unreleased ~2 MiB table consumes one of the
-    // vendor registry's 64 slots. A wedged engine or a retained unregister
-    // (bytes or a live, possibly zero-byte record remain) keeps both the entry
-    // and the control block intact; it is never destroyed behind live ownership.
+    // The release state machine lives in player-realm-lifecycle.js; this file is
+    // already at the project's hard line limit.
+    _realmLifecycle() {
+      return (typeof window !== 'undefined' ? window.EIOPLayerRealmLifecycle : null);
+    }
+
     _releaseSharedOwnershipDomain() {
-      if (this._domainRelease.status === 'released') return true;
-      const domain = this._eioOwnershipDomain;
-      if (!domain || !this._destroyed || this._engineWedged) return false;
-      if (this._teardownsInFlight > 0 || this._pendingEngineExits.size > 0) {
-        this._domainReleaseDeferred = true;
-        return false;
-      }
-      const api = typeof globalThis !== 'undefined' ? globalThis.__eioSharedMediaDomainFacade : null;
-      if (!api || typeof api.unregisterDomain !== 'function') return false;
-      this._domainRelease.attempts += 1;
-      let unregistered = null;
-      try { unregistered = api.unregisterDomain(domain.domainId); }
-      catch (error) {
-        this._domainRelease.status = 'faulted';
-        this._domainRelease.lastCode = error && (error.code || error.message) || 'unregister-threw';
-        console.warn('[eio] shared domain unregister failed', this._domainRelease.lastCode);
-        return false;
-      }
-      if (!unregistered || unregistered.ok !== true) {
-        const code = unregistered && unregistered.code ? unregistered.code : 'EIO_DOMAIN_UNKNOWN';
-        this._domainRelease.lastCode = code;
-        if (code === 'EIO_DOMAIN_UNKNOWN') {
-          // This realm has no entry any more (never registered here, or a retired
-          // entry removed after it emptied), so the facade's own byte, counter
-          // and all-slot-FREE check decides instead.
-          return this._destroyReleasedDomainDescriptor(domain);
-        }
-        this._domainRelease.status = 'faulted';
-        console.warn('[eio] shared domain was not registered at release', code);
-        return false;
-      }
-      if (unregistered.retained === true) {
-        this._retainDomainRelease('shared media domain retained: ownership records still live; descriptor kept');
-        return false;
-      }
-      return this._destroyReleasedDomainDescriptor(domain);
+      const lifecycle = this._realmLifecycle();
+      if (!lifecycle || typeof lifecycle.releaseOwnershipDomain !== 'function') return false;
+      return lifecycle.releaseOwnershipDomain(this);
     }
 
     _retainDomainRelease(message) {
-      this._domainRelease.status = 'retained';
-      this._domainReleaseDeferred = true;
-      console.warn('[eio] ' + message);
-      if (this._domainReleaseRetryTimer != null) return;
-      // Bounded retries only give a settling final free a chance to land.
-      if (this._domainRelease.attempts >= DOMAIN_RELEASE_RETRY_LIMIT) return;
-      this._domainReleaseRetryTimer = setTimeout(() => {
-        this._domainReleaseRetryTimer = null;
-        this._releaseSharedOwnershipDomain();
-      }, DOMAIN_RELEASE_RETRY_MS);
-      this._domainReleaseRetryTimer.unref?.();
+      const lifecycle = this._realmLifecycle();
+      if (lifecycle && typeof lifecycle.retainDomainRelease === 'function') {
+        lifecycle.retainDomainRelease(this, message);
+      }
     }
 
     _destroyReleasedDomainDescriptor(domain) {
-      const api = typeof globalThis !== 'undefined' ? globalThis.__eioSharedMediaDomainFacade : null;
-      if (!api || typeof api.destroyDomainDescriptor !== 'function') {
-        this._retainDomainRelease('shared domain destroyDomainDescriptor is missing; control block kept');
-        return false;
-      }
-      try { api.destroyDomainDescriptor(domain); }
-      catch (error) {
-        const code = error && (error.code || error.message) || 'descriptor-release-failed';
-        this._domainRelease.lastCode = code;
-        if (code === 'EIO_DOMAIN_STILL_HELD') {
-          this._retainDomainRelease('shared domain still holds ownership; descriptor kept');
-        } else {
-          this._domainRelease.status = 'faulted';
-          console.warn('[eio] shared domain descriptor release failed', code);
-        }
-        return false;
-      }
-      this._domainRelease.status = 'released';
-      this._domainReleaseDeferred = false;
-      return true;
+      const lifecycle = this._realmLifecycle();
+      if (!lifecycle || typeof lifecycle.destroyReleasedDomainDescriptor !== 'function') return false;
+      return lifecycle.destroyReleasedDomainDescriptor(this, domain);
+    }
+
+    // Page cannot run code in the generated pipeline Worker realms; stopping the
+    // idle pipelines terminates them once this player generation is really gone,
+    // so the next AVPlayer starts from empty per-realm registries (review 4).
+    _stopIdlePipelines() {
+      const lifecycle = this._realmLifecycle();
+      if (!lifecycle || typeof lifecycle.stopIdlePipelines !== 'function') return Promise.resolve(false);
+      return lifecycle.stopIdlePipelines(this);
     }
 
     destroy() {
       if (this._destroyed) {
         if (this._domainReleaseDeferred && !this._engineWedged) this._releaseSharedOwnershipDomain();
+        // Retry a failed idle pipeline stop; a latched success makes this a no-op.
+        this._stopIdlePipelines();
         return this._cleanup || Promise.reject(this._engineWedged?.error || abortError());
       }
       this._destroyed = true;
@@ -1288,7 +1246,7 @@
       // teardown cannot resolve (and release the domain) ahead of the first.
       this._cleanup = this._resetEngine();
       this._cleanup.then(
-        () => { this._releaseSharedOwnershipDomain(); },
+        () => { this._releaseSharedOwnershipDomain(); this._stopIdlePipelines(); },
         () => { this._domainReleaseDeferred = true; /* keep domain until a real exit */ },
       );
       this._cleanup.catch(error => console.warn('Player cleanup failed', error));
