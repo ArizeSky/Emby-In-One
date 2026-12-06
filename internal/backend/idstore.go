@@ -132,7 +132,7 @@ func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore
 		}
 		return store, nil
 	}
-	if err := migrateDatabaseToServerID(db, upstreamIDs, logger); err != nil {
+	if err := migrateDatabaseToServerID(db, dbPath, upstreamIDs, logger); err != nil {
 		if logger != nil {
 			logger.Errorf("SQLite database migration failed: %v", err)
 		}

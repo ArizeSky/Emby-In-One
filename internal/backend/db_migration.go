@@ -2,7 +2,11 @@ package backend
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 )
 
 func tableExists(db *sqliteDB, tableName string) (bool, error) {
@@ -46,7 +50,13 @@ func tableHasColumn(db *sqliteDB, tableName, columnName string) (bool, error) {
 
 // migrateDatabaseToServerID inspects the database for legacy server_index columns and
 // performs an atomic migration to server_id using the current upstream ID order.
-func migrateDatabaseToServerID(db *sqliteDB, upstreamIDs []string, logger *Logger) error {
+//
+// The old identity is a positional index into the upstream list, so the migration
+// is only provable when every stored index has a configured upstream at that
+// position. A missing/short list used to fall back to synthetic "server-N" IDs and
+// drop the old column, silently orphaning watch history and grants; it now refuses
+// to migrate and keeps the legacy schema for a correct retry (review 08/P2-03).
+func migrateDatabaseToServerID(db *sqliteDB, dbPath string, upstreamIDs []string, logger *Logger) error {
 	if db == nil {
 		return nil
 	}
@@ -65,6 +75,13 @@ func migrateDatabaseToServerID(db *sqliteDB, upstreamIDs []string, logger *Logge
 
 	if !needsMigration {
 		return nil
+	}
+
+	if err := validateLegacyServerIndexCoverage(db, upstreamIDs, logger); err != nil {
+		return err
+	}
+	if err := backupLegacyDatabase(dbPath, logger); err != nil {
+		return err
 	}
 
 	if logger != nil {
@@ -262,4 +279,89 @@ func migrateDatabaseToServerID(db *sqliteDB, upstreamIDs []string, logger *Logge
 		}
 		return nil
 	})
+}
+
+// legacyMigrationTables are the tables that used the positional server_index.
+var legacyMigrationTables = []string{"id_mappings", "id_additional_instances", "user_servers", "user_watch_progress"}
+
+// validateLegacyServerIndexCoverage proves that every stored server_index has a
+// configured upstream at that position before any destructive rewrite. A NULL or
+// out-of-range index cannot be mapped to an identity, and inventing one is worse
+// than refusing to migrate.
+func validateLegacyServerIndexCoverage(db *sqliteDB, upstreamIDs []string, logger *Logger) error {
+	configured := len(upstreamIDs)
+	for _, tbl := range legacyMigrationTables {
+		hasIndex, err := tableHasColumn(db, tbl, "server_index")
+		if err != nil {
+			return err
+		}
+		if !hasIndex {
+			continue
+		}
+		var minIdx, maxIdx, distinct, rows int64
+		err = db.withReadLock(func() error {
+			stmt, err := db.prepare("SELECT COUNT(*), COUNT(DISTINCT server_index), COALESCE(MIN(server_index), 0), COALESCE(MAX(server_index), -1) FROM " + tbl)
+			if err != nil {
+				return err
+			}
+			defer stmt.finalize()
+			hasRow, err := stmt.step()
+			if err != nil {
+				return err
+			}
+			if !hasRow {
+				return nil
+			}
+			rows = int64(stmt.columnInt(0))
+			distinct = int64(stmt.columnInt(1))
+			minIdx = int64(stmt.columnInt(2))
+			maxIdx = int64(stmt.columnInt(3))
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("inspect legacy server_index in %s: %w", tbl, err)
+		}
+		if logger != nil {
+			logger.Infof("legacy migration: table=%s rows=%d distinct_server_index=%d min=%d max=%d configured_upstreams=%d", tbl, rows, distinct, minIdx, maxIdx, configured)
+		}
+		if rows == 0 {
+			continue
+		}
+		if configured == 0 {
+			return fmt.Errorf("refusing to migrate %s: it holds legacy server_index rows but no upstream is configured; restore the original upstream list order and retry", tbl)
+		}
+		if maxIdx >= int64(configured) || minIdx < 0 {
+			return fmt.Errorf("refusing to migrate %s: stored server_index range [%d,%d] is not covered by the %d configured upstream(s); restore the original upstream list order and retry (legacy schema kept)", tbl, minIdx, maxIdx, configured)
+		}
+	}
+	return nil
+}
+
+// backupLegacyDatabase copies the pre-migration database next to the live file
+// before the destructive rewrite. A failed backup aborts the migration with the
+// legacy schema intact; the copy is owner-only and never overwritten.
+func backupLegacyDatabase(dbPath string, logger *Logger) error {
+	if dbPath == "" {
+		return nil
+	}
+	info, err := os.Stat(dbPath)
+	if err != nil || info.Size() == 0 {
+		return nil
+	}
+	stamp := strconv.FormatInt(time.Now().Unix(), 10)
+	backupPath := filepath.Join(filepath.Dir(dbPath), filepath.Base(dbPath)+".legacy-backup-"+stamp)
+	if _, statErr := os.Stat(backupPath); statErr == nil {
+		return nil
+	}
+	payload, err := os.ReadFile(dbPath)
+	if err != nil {
+		return fmt.Errorf("back up legacy database before migration: %w", err)
+	}
+	if err := WriteFileAtomic(backupPath, payload, PrivateFileMode()); err != nil {
+		return fmt.Errorf("back up legacy database before migration: %w", err)
+	}
+	if logger != nil {
+		logger.Warnf("legacy database backup written before server_id migration: %s", backupPath)
+	}
+	return nil
 }
