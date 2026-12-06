@@ -372,6 +372,14 @@ func (c *UpstreamClient) redirectPolicyForMedia(follow bool, mode outboundAuthMo
 		if class == outboundTargetRejected {
 			return errUnsupportedOutboundTarget
 		}
+		// A followed redirect is the second real path to an arbitrary destination.
+		// The classification above only decides which headers may be projected; when
+		// a forward proxy carries the request, Go's dialer sees only the proxy
+		// address, so the same proxy-mode address prefilter the first hop applies
+		// must run for every followed target too (review T-1).
+		if err := c.prefilterProxiedOutboundTarget(req.Context(), req.URL); err != nil {
+			return err
+		}
 		api, err := url.Parse(c.BaseURL)
 		loginTrusted := err == nil && canonicalURLOrigin(api) != "" && canonicalURLOrigin(req.URL) == canonicalURLOrigin(api)
 		if !loginTrusted && outboundRedirectCarriesSensitiveBody(mode, req) {
