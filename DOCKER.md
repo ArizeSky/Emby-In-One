@@ -213,6 +213,8 @@ dc up -d --no-build
 
 仓库的 `docker-compose.yml` 是本地构建模板。完整构建上下文需含 `go.mod`、`cmd/`、`internal/`、`third_party/`、`public/` 和 Dockerfile；不要只复制 Go 文件。编译 Go/C 发生在 builder 容器中，宿主不要求装 Go，但需要构建资源和基础镜像、Debian 软件源网络。
 
+手工构建模板同样默认只把 8096 发布到宿主回环地址（`${EIO_BIND_ADDRESS:-127.0.0.1}`）。远程直连时显式设置 `EIO_BIND_ADDRESS=0.0.0.0 EIO_HTTP_PORT=<端口>` 并配置防火墙/TLS；这与镜像模板和 README 的默认安全边界一致，模板已带 `stop_grace_period: 60s`，给应用 10 秒排空上限留出余量。
+
 在已审阅、干净的源码树（发布 tag 或记录下来的提交）中准备 config/data 后：
 
 ```bash

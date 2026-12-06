@@ -8,12 +8,16 @@ services:
     # 容器以 uid 1000 运行；挂载目录需先 chown 1000:1000（install.sh 会自动处理）：
     #   mkdir -p config data && chown -R 1000:1000 config data
     user: "1000:1000"
+    # 默认只绑定宿主机回环地址，与镜像模板/文档一致；需要外部直连时显式设置
+    #   EIO_BIND_ADDRESS=0.0.0.0 EIO_HTTP_PORT=8096 docker compose up -d
     ports:
-      - "8096:8096"
+      - "${EIO_BIND_ADDRESS:-127.0.0.1}:${EIO_HTTP_PORT:-8096}:8096"
     volumes:
       - ./config:/app/config
       - ./data:/app/data
     restart: unless-stopped
+    # 优雅关机上限 10s，给足排空时间，避免 docker stop 在排空前 SIGKILL。
+    stop_grace_period: 60s
     security_opt:
       - no-new-privileges:true
     logging:
