@@ -711,31 +711,29 @@ func (a *App) handleDeleteActiveEncodings(w http.ResponseWriter, r *http.Request
 	if reqCtx != nil && reqCtx.ProxyUser != nil {
 		userID = reqCtx.ProxyUser.UserID
 	}
-	playSessionID := ""
-	for _, key := range []string{"PlaySessionId", "playSessionId", "PlaySessionID"} {
-		if value := strings.TrimSpace(query.Get(key)); value != "" {
-			playSessionID = value
-			break
-		}
-	}
+	playSessionID := strings.TrimSpace(queryValue(query, "PlaySessionId"))
 	ownsSession := func(serverID string) bool {
 		if admin {
 			return true
 		}
-		if a.PlaybackLimiter == nil {
-			return false
+		return a.PlaybackLimiter != nil && playSessionID != "" && a.PlaybackLimiter.OwnsPlaySession(userID, serverID, playSessionID)
+	}
+	if !admin {
+		if playSessionID == "" {
+			w.WriteHeader(http.StatusNoContent)
+			return
 		}
-		if playSessionID != "" {
-			return a.PlaybackLimiter.OwnsPlaySession(userID, serverID, playSessionID)
+		setQueryValue(query, "PlaySessionId", playSessionID)
+		for key := range query {
+			if strings.EqualFold(key, "DeviceId") {
+				delete(query, key)
+			}
 		}
-		return a.PlaybackLimiter.HasActiveUnit(userID, serverID)
 	}
 	serverID, found := a.resolvePlaySessionID(query)
 	if !found {
-		// Cleanup without a resolvable session id: only the servers where this
-		// account currently holds a counted unit may be cleaned. A paused server
-		// must still be able to release its encoding, so the grant check stays
-		// alongside the ownership check.
+		// A regular account can clean an explicitly owned session by its native
+		// ID too. Cleanup with no session proof is reserved for administrators.
 		for _, client := range a.Upstream.OnlineClients() {
 			if a.isServerAllowed(reqCtx, client.ID) && ownsSession(client.ID) {
 				_ = a.forwardNoContent(r, client, http.MethodDelete, "/Videos/ActiveEncodings", query, nil)
