@@ -134,6 +134,10 @@ func (a *App) writeCatalogBrowseView(w http.ResponseWriter, r *http.Request, vie
 	if !a.strictSanitizedUserDataItems(w, r, view.Items) {
 		return
 	}
+	// A frozen page is a generic list exit too: its members are upstream DTOs, so
+	// a restricted viewer must not receive an upstream Path/DirectStreamUrl that a
+	// dedicated handler would have removed (review F-03).
+	a.sanitizeRestrictedItemMedia(r, view.Items)
 	writeJSON(w, http.StatusOK, payload)
 }
 
@@ -161,6 +165,7 @@ func (a *App) serveItemsListing(w http.ResponseWriter, r *http.Request, listing 
 	if !a.strictSanitizedUserDataItems(w, r, items) {
 		return
 	}
+	a.sanitizeRestrictedItemMedia(r, items)
 	payload := paginateItems(items, listing.Query)
 	if incomplete {
 		markIncompleteResults(w, payload)

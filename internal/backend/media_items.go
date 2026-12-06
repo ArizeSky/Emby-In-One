@@ -331,7 +331,7 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 		prepareUpstreamCatalogRandom(query)
 		payload, err := resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Users/"+resolved.Client.clientUserID()+"/Items/Latest", query, nil)
 		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]any{"message": err.Error()})
+			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream request failed", "kind": "upstream-unavailable"})
 			return
 		}
 		items := a.parentalFilterServerItems(r, resolved.Client, asItems(payload))
@@ -343,6 +343,7 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 		if !a.strictSanitizedUserDataItems(w, r, items) || !a.parentalResponseReady(w, r, nil) {
 			return
 		}
+		a.sanitizeRestrictedItemMedia(r, items)
 		writeJSON(w, http.StatusOK, pageItemsArray(items, r.URL.Query()))
 		return
 	}
@@ -375,6 +376,7 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 	if !a.strictSanitizedUserDataItems(w, r, asItems(paged)) {
 		return
 	}
+	a.sanitizeRestrictedItemMedia(r, asItems(paged))
 	if incomplete || w.Header().Get("X-EIO-Results-Incomplete") == "true" {
 		markIncompleteResultsHeader(w)
 	}
@@ -422,7 +424,7 @@ func (a *App) handleUserItemByID(w http.ResponseWriter, r *http.Request) {
 		setQueryValue(query, "UserId", resolved.Client.clientUserID())
 		payload, err := resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Users/"+resolved.Client.clientUserID()+"/Items/"+resolved.OriginalID, query, nil)
 		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]any{"message": err.Error()})
+			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream request failed", "kind": "upstream-unavailable"})
 			return
 		}
 		if item, ok := payload.(map[string]any); ok {
@@ -474,7 +476,7 @@ func (a *App) handleItemByID(w http.ResponseWriter, r *http.Request) {
 	}
 	payload, err := resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Items/"+resolved.OriginalID, cloneValues(r.URL.Query()), nil)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"message": err.Error()})
+		a.writeUpstreamReadFailure(w, r, err)
 		return
 	}
 	cfg := a.ConfigStore.Snapshot()
@@ -509,7 +511,7 @@ func (a *App) handleItemSimilar(w http.ResponseWriter, r *http.Request) {
 	setQueryValue(query, "UserId", resolved.Client.clientUserID())
 	payload, err := resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Items/"+resolved.OriginalID+"/Similar", query, nil)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"message": err.Error()})
+		a.writeUpstreamReadFailure(w, r, err)
 		return
 	}
 	cfg := a.ConfigStore.Snapshot()
@@ -525,6 +527,7 @@ func (a *App) handleItemSimilar(w http.ResponseWriter, r *http.Request) {
 	if !a.strictSanitizedUserDataItems(w, r, asItems(payload)) {
 		return
 	}
+	a.sanitizeRestrictedResponseMedia(r, payload)
 	writeJSON(w, http.StatusOK, payload)
 }
 
@@ -549,7 +552,7 @@ func (a *App) handleItemThemeMedia(w http.ResponseWriter, r *http.Request) {
 	setQueryValue(query, "UserId", resolved.Client.clientUserID())
 	payload, err := resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Items/"+resolved.OriginalID+"/ThemeMedia", query, nil)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"message": err.Error()})
+		a.writeUpstreamReadFailure(w, r, err)
 		return
 	}
 	cfg := a.ConfigStore.Snapshot()
@@ -562,6 +565,7 @@ func (a *App) handleItemThemeMedia(w http.ResponseWriter, r *http.Request) {
 	if !a.parentalResponseReady(w, r, payload) {
 		return
 	}
+	a.sanitizeRestrictedResponseMedia(r, payload)
 	writeJSON(w, http.StatusOK, payload)
 }
 

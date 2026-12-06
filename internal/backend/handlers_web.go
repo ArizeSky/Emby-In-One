@@ -25,7 +25,10 @@ func (a *App) webFileServer() http.Handler {
 	if dir := detectWebDir(); dir != "" {
 		handler = preferDiskFileServer(dir, handler)
 	}
-	return http.StripPrefix("/web/", revalidateStatic(handler))
+	// Only publishable assets are served from the shared public tree; internal
+	// documents and directory indexes in the same tree are not part of the web
+	// client's HTTP contract (review 安全-1 / 管理-3).
+	return http.StripPrefix("/web/", publicStaticAssetFilter(revalidateStatic(handler)))
 }
 
 // revalidateStatic marks a static-asset handler's responses as revalidatable

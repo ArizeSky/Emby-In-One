@@ -23,7 +23,10 @@ func (a *App) adminFileServer() http.Handler {
 	if dir := detectPublicDir(); dir != "" {
 		handler = preferDiskFileServer(dir, handler)
 	}
-	return http.StripPrefix("/admin/", revalidateStatic(handler))
+	// The panel document, its scripts/styles and the shared vendor tree are the
+	// only files the panel contract serves; everything else in public/ (internal
+	// maintenance documents, directory indexes, stray backups) answers 404.
+	return http.StripPrefix("/admin/", publicStaticAssetFilter(revalidateStatic(handler)))
 }
 
 // handleAdminPanel answers /admin/ with the panel markup instead of the directory

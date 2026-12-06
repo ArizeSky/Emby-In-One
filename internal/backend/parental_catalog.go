@@ -29,6 +29,7 @@ func (a *App) writeMergedParentalResponse(w http.ResponseWriter, r *http.Request
 	if !a.strictSanitizedUserDataItems(w, r, asItems(payload)) {
 		return
 	}
+	a.sanitizeRestrictedItemMedia(r, asItems(payload))
 	a.writeParentalItemsResponse(w, r, payload)
 }
 

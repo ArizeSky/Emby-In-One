@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 )
 
 // errPrivacyDepthExceeded reports that an outbound JSON payload was nested too
@@ -300,6 +301,12 @@ type privacySanitizer struct {
 	// response can reference the same series in several places (a list page, a
 	// detail body, a nested UserData DTO) and must not recompute it each time.
 	episodeCounts map[string]episodeUnplayedResult
+	// forceRootUserData makes a top-level map be treated as a standalone UserData
+	// DTO even when it carries a single state field. Marker-count detection is
+	// deliberately conservative for arbitrary payloads, but the legacy
+	// /Users/{userId}/Items/{itemId}/UserData response contract proves the shape,
+	// so a one-field answer there must still be rebuilt (review 04/P3-2).
+	forceRootUserData bool
 }
 
 // maxPrivacyDepth caps the recursion so a hostile body cannot blow the stack.
@@ -331,6 +338,10 @@ func (p *privacySanitizer) bump() {
 
 func (p *privacySanitizer) sanitizeMap(node map[string]any, item privacyItem) {
 	if len(node) == 0 || p.err != nil {
+		return
+	}
+	if p.depth == 0 && p.forceRootUserData && isStandaloneUserDataShaped(node) {
+		p.rebuild(node, p.resolveRecordItem(item, node))
 		return
 	}
 	if isUserDataBlock(node) {
@@ -476,8 +487,45 @@ func (a *App) sanitizeResponseUserDataScoped(r *http.Request, virtualItemID stri
 	return w.err
 }
 
+// isStandaloneUserDataShaped reports whether a top-level map can only be a
+// standalone UserData DTO: it carries at least one state key and none of the
+// content shapes an item or container has. It is only consulted on routes whose
+// response contract proves a UserData body, so the marker count can be lower
+// than isUserDataBlock's without weakening arbitrary payload detection.
+func isStandaloneUserDataShaped(node map[string]any) bool {
+	for _, key := range []string{"MediaSources", "MediaStreams", "Items", "Type", "Container", "Name", "ImageTags"} {
+		if _, present := node[key]; present {
+			return false
+		}
+	}
+	for _, key := range []string{
+		"PlaybackPositionTicks", "IsFavorite", "Played",
+		"PlayedPercentage", "UnplayedItemCount", "LastPlayedDate", "PlayCount",
+	} {
+		if _, present := node[key]; present {
+			return true
+		}
+	}
+	return false
+}
+
+// standaloneUserDataResponse reports whether the request's response contract is
+// a standalone UserData DTO. The legacy item UserData endpoint is the one route
+// that proves that shape today (its write acknowledgement is the upstream DTO).
+func standaloneUserDataResponse(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	path := strings.ToLower(strings.TrimSuffix(r.URL.Path, "/"))
+	if !strings.HasSuffix(path, "/userdata") {
+		return false
+	}
+	return r.Method == http.MethodPost || r.Method == http.MethodGet
+}
+
+// privacySanitizer returns the request's privacy walker.
 func (a *App) privacySanitizer(r *http.Request) *privacySanitizer {
-	return &privacySanitizer{app: a, req: r}
+	return &privacySanitizer{app: a, req: r, forceRootUserData: standaloneUserDataResponse(r)}
 }
 
 // strictSanitizedUserData applies the per-user privacy rebuild and answers

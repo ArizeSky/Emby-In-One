@@ -240,7 +240,7 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 			writeJSON(w, 502, map[string]any{"kind": "playback-media-unavailable", "message": "upstream media request failed"})
 			return
 		}
-		writeJSON(w, http.StatusBadGateway, map[string]any{"message": err.Error()})
+		a.writeUpstreamReadFailure(w, r, err)
 		return
 	}
 	if reqCtx != nil && resp.Request != nil {

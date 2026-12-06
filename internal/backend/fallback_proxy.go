@@ -172,6 +172,12 @@ func (a *App) handleFallbackProxy(w http.ResponseWriter, r *http.Request) {
 			a.writeLocalWatchReadError(w, err)
 			return
 		}
+		// The fallback proxy forwards the shared upstream account's DTOs. Rebuild
+		// the personal state above and then apply the same media-address rule the
+		// dedicated handlers use, so a restricted viewer cannot receive an upstream
+		// Path or a DirectStreamUrl (which can carry the shared api_key) from a
+		// compatibility route that has no dedicated handler (review F-03).
+		a.sanitizeRestrictedResponseMedia(r, payload)
 		if isUserRestricted(r) {
 			w.Header().Set("Cache-Control", "private,no-store")
 		}

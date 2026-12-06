@@ -65,6 +65,7 @@ func (a *App) handleShowsNextUp(w http.ResponseWriter, r *http.Request) {
 				if !a.strictSanitizedUserDataItems(w, r, filtered) {
 					return
 				}
+				a.sanitizeRestrictedItemMedia(r, filtered)
 				if !seriesResolution.ParentFactsComplete {
 					markIncompleteResultsHeader(w)
 				}
@@ -137,6 +138,7 @@ func (a *App) handleLocalNextUp(w http.ResponseWriter, r *http.Request, reqCtx *
 		if !a.strictSanitizedUserDataItems(w, r, []map[string]any{nextEp}) {
 			return
 		}
+		a.sanitizeRestrictedItemMedia(r, []map[string]any{nextEp})
 		a.writeLocalNextUpPage(w, r, []map[string]any{nextEp}, incomplete)
 		return
 	}

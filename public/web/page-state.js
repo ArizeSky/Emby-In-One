@@ -165,6 +165,10 @@
   /* Search: generation-guarded debounce + request, grouped results. */
   function createSearch(deps) {
     const { ref, computed } = window.Vue;
+    // Search errors are rendered in the page, so they must use the same stable
+    // formatter as the other pages (safeError strips upstream URLs and api_key
+    // values). The fallback keeps this module usable in isolation.
+    const formatError = typeof deps.formatError === 'function' ? deps.formatError : (e) => (e && e.message) || '未知错误';
     const error = ref('');
     const submittedQuery = ref('');
     const waiting = ref(false);
@@ -223,7 +227,7 @@
         submittedQuery.value = term;
       } catch (e) {
         if (e.name === 'AbortError' || gen !== generation) return;
-        error.value = '搜索失败：' + e.message;
+        error.value = '搜索失败：' + formatError(e);
         submittedQuery.value = term;
       } finally {
         if (gen === generation && !signal.aborted) {
