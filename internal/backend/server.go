@@ -484,6 +484,10 @@ func (a *App) Run() error {
 				}
 				a.loginLimiter.cleanup()
 				if a.PlaybackLimiter != nil {
+					// Cleanup uses the limiter's full liveness predicate (live
+					// claim, carried heartbeat of a pending takeover, pending
+					// reservation deadline), so a sweep cannot drop a unit that
+					// the capacity count still counts.
 					a.PlaybackLimiter.Cleanup()
 				}
 				a.reclaimPlaybackHandoffs()

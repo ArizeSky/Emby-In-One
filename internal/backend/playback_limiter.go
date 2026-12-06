@@ -14,6 +14,16 @@ const playbackHeartbeatTimeout = 3 * time.Minute
 // unrelated short window.
 const playbackPendingReservationTimeout = playbackHeartbeatTimeout
 
+// clockNow returns the limiter's notion of "now". Production leaves the injected
+// clock nil and uses time.Now; tests replace it to drive the heartbeat,
+// pending-reservation and cleanup deadlines deterministically.
+func (l *PlaybackLimiter) clockNow() time.Time {
+	if l.nowFn != nil {
+		return l.nowFn()
+	}
+	return time.Now()
+}
+
 // streamKey is the capacity unit of the concurrent playback limit: one user on
 // one upstream. This is the existing product semantics and is deliberately not
 // per HTTP stream or per item.
@@ -91,15 +101,27 @@ type streamEntry struct {
 	carryHeartbeat time.Time
 	carryItemID    string
 	carryIdentity  playbackSessionIdentity
+	// carryStopped records that the carried attempt's own Stopped event ended it
+	// while the takeover was pending. A failed takeover must then release the
+	// unit instead of restoring that anchor: reviving a claim whose playback
+	// already ended would keep a capacity slot nobody is using (and would make
+	// the anchor's claim accept the next attempt's Progress again).
+	carryStopped bool
 }
 
-// liveUntil returns the latest time the unit has any liveness proof: a live
-// claim heartbeat, the carried heartbeat of the frozen attempt a pending
-// takeover replaced, or the pending reservation's own deadline.
+// liveUntil returns the absolute time until which the unit still has a liveness
+// proof: the heartbeat window of a live claim, the carried heartbeat of the
+// frozen attempt a pending takeover replaced, or the pending reservation's own
+// deadline.
+//
+// pendingUntil is already an absolute deadline (reservation start plus one
+// heartbeat window), so it is compared as-is. Appending a second heartbeat
+// window here would let a reservation that never started hold the unit for two
+// periods (~6 minutes) even though the negotiation itself was only budgeted one.
 func (e *streamEntry) liveUntil() time.Time {
-	latest := e.LastHeartbeat
-	if e.carryHeartbeat.After(latest) {
-		latest = e.carryHeartbeat
+	latest := e.LastHeartbeat.Add(playbackHeartbeatTimeout)
+	if carried := e.carryHeartbeat.Add(playbackHeartbeatTimeout); carried.After(latest) {
+		latest = carried
 	}
 	if e.pendingUntil.After(latest) {
 		latest = e.pendingUntil
@@ -107,30 +129,45 @@ func (e *streamEntry) liveUntil() time.Time {
 	return latest
 }
 
-// expired reports whether the unit has no liveness proof fresh enough to count.
+// expired is the single liveness predicate of a capacity unit. Capacity
+// counting (activeCountLocked), request-time eviction (dropExpiredLocked) and the
+// periodic background Cleanup must all use it and never LastHeartbeat alone:
+// when they disagree, one path drops a unit that another path still counts —
+// exactly how a still-playing attempt carried through a pending takeover used to
+// disappear from the count on the next sweep.
 func (e *streamEntry) expired(now time.Time) bool {
-	return now.Sub(e.liveUntil()) >= playbackHeartbeatTimeout
+	return !now.Before(e.liveUntil())
 }
 
 // recordCarry keeps the liveness of the claim a takeover is about to freeze.
 // Consecutive takeovers keep the oldest still-carrying attempt: the transient
 // frozen state of an earlier takeover is not a playing attempt again.
-func (e *streamEntry) recordCarry(now time.Time) {
-	if e.liveClaim() {
-		e.carryHeartbeat = e.LastHeartbeat
-		e.carryItemID = e.ItemID
-		e.carryIdentity = e.Claim
+func (e *streamEntry) recordCarry() {
+	if !e.liveClaim() {
 		return
 	}
-	_ = now
+	e.carryHeartbeat = e.LastHeartbeat
+	e.carryItemID = e.ItemID
+	e.carryIdentity = e.Claim
+	e.carryStopped = false
 }
 
-// clearCarry drops the carried liveness once the unit has a new owner or the old
-// playback ended.
-func (e *streamEntry) clearCarry() {
+// clearCarriedLiveness drops the carried liveness proof. It leaves the pending
+// reservation deadline alone so a state restored from an anchor can still carry
+// the negotiation window it was given.
+func (e *streamEntry) clearCarriedLiveness() {
 	e.carryHeartbeat = time.Time{}
 	e.carryItemID = ""
 	e.carryIdentity = playbackSessionIdentity{}
+}
+
+// clearCarry drops the carried liveness once the unit has a new owner or the old
+// playback ended, and closes the pending takeover window: the new owner's own
+// liveness replaces it. A restored anchor is handled separately (see
+// ReleaseReservation), because it may legitimately restore a pending state.
+func (e *streamEntry) clearCarry() {
+	e.clearCarriedLiveness()
+	e.carryStopped = false
 	e.pendingUntil = time.Time{}
 }
 
@@ -309,6 +346,10 @@ type PlaybackLimiter struct {
 	// count; see playback_limiter_handoff.go for the slot lifecycle.
 	handoffs    map[streamKey]*handoffSlot
 	nextVersion uint64
+	// nowFn is the injectable clock. Production leaves it nil (clockNow falls
+	// back to time.Now); tests set it so liveness, pending and cleanup deadlines
+	// are deterministic instead of racing the wall clock.
+	nowFn func() time.Time
 }
 
 func NewPlaybackLimiter() *PlaybackLimiter {
@@ -385,7 +426,7 @@ func (l *PlaybackLimiter) TryReserve(userID, serverID, itemID string, maxConcurr
 		return playbackSlotReservation{}, true
 	}
 
-	now := time.Now()
+	now := l.clockNow()
 	key := streamKey{UserID: userID, ServerID: serverID}
 	if entry := l.dropExpiredLocked(key, now); entry != nil {
 		// Taking the unit over freezes the attempt that holds it. If a claim is
@@ -400,8 +441,10 @@ func (l *PlaybackLimiter) TryReserve(userID, serverID, itemID string, maxConcurr
 		}
 		// Keep the still-playing attempt's liveness while this takeover waits for
 		// its own start: the claim is frozen below, but the user is demonstrably
-		// still consuming this server's capacity (P1-1).
-		entry.recordCarry(now)
+		// still consuming this server's capacity (P1-1). The carried heartbeat is
+		// the anchor's live playback's latest proof; a failed release restores it
+		// together with the anchor instead of an older snapshot heartbeat.
+		entry.recordCarry()
 		version := l.bumpVersionLocked()
 		entry.Version = version
 		entry.ItemID = itemID
@@ -475,7 +518,7 @@ func (l *PlaybackLimiter) EnsureStreamSlot(userID string, serverID string, itemI
 		return 0, true
 	}
 
-	now := time.Now()
+	now := l.clockNow()
 	key := streamKey{UserID: userID, ServerID: serverID}
 	if entry := l.dropExpiredLocked(key, now); entry != nil {
 		previousVersion = entry.Version
@@ -637,6 +680,13 @@ func (l *PlaybackLimiter) BindReservationPlaySession(reservation playbackSlotRes
 // that never started are skipped rather than restored over it. When the later
 // takeover did start playing, its version no longer matches the failed
 // reservation, so the release stays a no-op and the new owner keeps the unit.
+//
+// The restore writes back the old playback's latest effective state, not just the
+// snapshot: the carried heartbeat is the freshest proof the frozen attempt kept
+// playing while the negotiation was pending, so it must survive the release.
+// And if that attempt's own Stopped event ended it during the pending window, the
+// release deletes the unit instead — restoring the anchor would resurrect a claim
+// whose playback already ended and keep an unused capacity slot counted.
 func (l *PlaybackLimiter) ReleaseReservation(reservation playbackSlotReservation) bool {
 	if l == nil || !reservation.valid() {
 		return false
@@ -650,8 +700,31 @@ func (l *PlaybackLimiter) ReleaseReservation(reservation playbackSlotReservation
 		return false
 	}
 	if anchor := reservation.restore; anchor != nil {
+		if entry.carryStopped {
+			// The attempt the takeover froze ended while the reservation was
+			// pending. Restoring its anchor would revive a claim whose playback
+			// already stopped: the unit would stay counted for a heartbeat window
+			// nobody is using, and the next attempt's Progress could be accepted
+			// by a claim it does not belong to. Nothing is playing and this
+			// negotiation failed, so release the unit.
+			delete(l.streams, key)
+			return true
+		}
+		// Restore the anchor (the last state that actually held a live claim) and
+		// keep the liveness the frozen attempt proved while the takeover was
+		// pending. The anchor's snapshot heartbeat is the takeover-time value;
+		// probing Progress events refresh only the carried heartbeat, so dropping
+		// it would expire a playback that is demonstrably still running.
+		carriedHeartbeat := entry.carryHeartbeat
 		anchor.restoreTo(entry)
-		entry.clearCarry()
+		if carriedHeartbeat.After(entry.LastHeartbeat) {
+			entry.LastHeartbeat = carriedHeartbeat
+		}
+		entry.clearCarriedLiveness()
+		entry.carryStopped = false
+		// The pending window belonged to the failed reservation; the restored
+		// claim's own heartbeat is its liveness proof again.
+		entry.pendingUntil = time.Time{}
 		return true
 	}
 	delete(l.streams, key)
@@ -715,11 +788,10 @@ func (l *PlaybackLimiter) carryEventLocked(entry *streamEntry, itemID string, id
 		return true, verdict
 	}
 	// Stopped from the frozen attempt: the old playback really ended, so its
-	// liveness stops now. The unit stays counted only while the pending
-	// reservation itself is still alive.
-	entry.carryHeartbeat = time.Time{}
-	entry.carryItemID = ""
-	entry.carryIdentity = playbackSessionIdentity{}
+	// liveness stops now and a failed takeover must not revive its claim. The
+	// unit stays counted only while the pending reservation itself is alive.
+	entry.clearCarriedLiveness()
+	entry.carryStopped = true
 	return true, verdict
 }
 
@@ -731,7 +803,7 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	now := time.Now()
+	now := l.clockNow()
 	key := streamKey{UserID: userID, ServerID: serverID}
 	entry := l.dropExpiredLocked(key, now)
 	if entry == nil {
@@ -945,7 +1017,7 @@ func (l *PlaybackLimiter) HasActiveUnit(userID, serverID string) bool {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.dropExpiredLocked(streamKey{UserID: userID, ServerID: serverID}, time.Now()) != nil
+	return l.dropExpiredLocked(streamKey{UserID: userID, ServerID: serverID}, l.clockNow()) != nil
 }
 
 // OwnsPlaySession reports whether playSessionID names the current attempt of the
@@ -957,7 +1029,7 @@ func (l *PlaybackLimiter) OwnsPlaySession(userID, serverID, playSessionID string
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	entry := l.dropExpiredLocked(streamKey{UserID: userID, ServerID: serverID}, time.Now())
+	entry := l.dropExpiredLocked(streamKey{UserID: userID, ServerID: serverID}, l.clockNow())
 	if entry == nil {
 		return false
 	}
@@ -985,19 +1057,32 @@ func (l *PlaybackLimiter) CountForServer(serverID string) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	return l.activeCountLocked(serverID, time.Now())
+	return l.activeCountLocked(serverID, l.clockNow())
 }
 
-// Cleanup removes all expired stream entries.
+// pruneExpiredStreamsLocked drops every unit whose liveness proof elapsed.
+// Callers hold l.mu.
+func (l *PlaybackLimiter) pruneExpiredStreamsLocked(now time.Time) {
+	for key, entry := range l.streams {
+		if entry.expired(now) {
+			delete(l.streams, key)
+		}
+	}
+}
+
+// Cleanup removes all expired stream units and handoff slots.
+//
+// It uses the same liveness predicate as capacity counting and request-time
+// eviction (streamEntry.expired), so a unit kept alive by a carried heartbeat or
+// a pending reservation is not deleted just because its own LastHeartbeat is old.
+// Reading LastHeartbeat alone here used to drop a still-playing attempt that a
+// takeover was carrying, which silently freed its capacity slot on the next
+// 30-minute sweep.
 func (l *PlaybackLimiter) Cleanup() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	now := time.Now()
-	for key, entry := range l.streams {
-		if now.Sub(entry.LastHeartbeat) >= playbackHeartbeatTimeout {
-			delete(l.streams, key)
-		}
-	}
+	now := l.clockNow()
+	l.pruneExpiredStreamsLocked(now)
 	l.pruneHandoffsLocked(now)
 }
