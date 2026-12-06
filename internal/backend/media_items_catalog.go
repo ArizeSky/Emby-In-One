@@ -168,14 +168,18 @@ func (a *App) buildItemsContainerBrowse(w http.ResponseWriter, r *http.Request, 
 		resolved, status := a.resolveRouteForRequest(reqCtx, parentID)
 		if status != 0 || resolved == nil {
 			// The container disappeared or became unavailable between
-			// classification and the first page: answer the ordinary empty
-			// result instead of publishing a partial round.
-			writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
+			// classification and the first page. This is not a confirmed empty
+			// library, so answer the route-access error rather than a 200 empty
+			// result clients would cache (review C-04).
+			if status == 0 {
+				status = http.StatusNotFound
+			}
+			a.writeRouteAccessError(w, status)
 			return nil, false, false
 		}
 		instances := a.collectAllowedInstances(reqCtx, resolved)
 		if len(instances) == 0 {
-			writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
+			a.writeRouteAccessError(w, http.StatusServiceUnavailable)
 			return nil, false, false
 		}
 

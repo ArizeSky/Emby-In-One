@@ -59,9 +59,14 @@ func (a *App) buildUserContainerBrowse(w http.ResponseWriter, r *http.Request, p
 	return func() ([]map[string]any, bool, bool) {
 		reqCtx := requestContextFrom(r.Context())
 		resolved, status := a.resolveRouteForRequest(reqCtx, parentID)
-		if status != 0 {
-			// Preserve the ordinary client-facing empty result for an unavailable parent.
-			writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
+		if status != 0 || resolved == nil {
+			// An unavailable or unauthorized container is not a confirmed empty
+			// library: answer the route-access error instead of an empty 200 that a
+			// client would cache as "this folder is empty" (review C-04).
+			if status == 0 {
+				status = http.StatusNotFound
+			}
+			a.writeRouteAccessError(w, status)
 			return nil, false, false
 		}
 		query := cloneValues(requested)

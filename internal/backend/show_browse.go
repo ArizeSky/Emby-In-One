@@ -19,8 +19,13 @@ func (a *App) serveShowBrowse(w http.ResponseWriter, r *http.Request, collect fu
 		Build: func() ([]map[string]any, bool, bool) {
 			reqCtx := requestContextFrom(r.Context())
 			resolved, status := a.resolveRouteForRequest(reqCtx, r.PathValue("seriesId"))
-			if status != 0 {
-				writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
+			if status != 0 || resolved == nil {
+				// A series whose route cannot be resolved is unavailable, not a
+				// confirmed empty season/episode list (review C-04).
+				if status == 0 {
+					status = http.StatusNotFound
+				}
+				a.writeRouteAccessError(w, status)
 				return nil, false, false
 			}
 			if !a.requireServerAccess(w, r, resolved) {
