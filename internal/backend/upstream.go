@@ -20,6 +20,15 @@ import (
 // timeouts are normally much shorter.
 const upstreamHeaderTimeout = 5 * time.Minute
 
+// fallbackDirectTransport is sharedTransport without environment-proxy
+// discovery. "Falling back to direct" after an invalid per-upstream proxy URL
+// must not silently route through HTTP(S)_PROXY inherited by the process.
+var fallbackDirectTransport = func() *http.Transport {
+	transport := sharedTransport.Clone()
+	transport.Proxy = nil
+	return transport
+}()
+
 var sharedTransport = &http.Transport{
 	Proxy:                 http.ProxyFromEnvironment,
 	MaxIdleConns:          64,
@@ -284,13 +293,13 @@ func buildProxyTransport(proxyURL string, logger *Logger, serverName string) (ht
 			// error embeds the raw URL); only redacted forms are logged.
 			logger.Errorf("[%s] Invalid proxy URL %q: %s, falling back to direct", serverName, redactProxyURLForLog(proxyURL), redactURLInError(err))
 		}
-		return sharedTransport, false
+		return fallbackDirectTransport, false
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		if logger != nil {
 			logger.Errorf("[%s] Proxy URL must be http or https, got %q, falling back to direct", serverName, parsed.Scheme)
 		}
-		return sharedTransport, false
+		return fallbackDirectTransport, false
 	}
 	return &http.Transport{
 		Proxy:                 http.ProxyURL(parsed),

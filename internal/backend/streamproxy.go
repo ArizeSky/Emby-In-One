@@ -9,6 +9,10 @@ import (
 var (
 	errUnsupportedHLSURIAttribute = errors.New("unsupported HLS URI attribute")
 	errMalformedHLSAttributes     = errors.New("malformed HLS attribute list")
+	// errUnroutableHLSURI refuses a URI this proxy cannot route. Passing the
+	// upstream's absolute address (and any credential it carries) through to the
+	// client would expose the upstream and either bypass or break this proxy.
+	errUnroutableHLSURI = errors.New("HLS URI cannot be routed through this proxy")
 )
 
 type hlsURIAttribute struct {
@@ -63,12 +67,15 @@ func streamBusinessPath(p string) (string, bool) {
 // has its api_key replaced with the proxy token.
 //
 // A line whose path has no /Videos/{id} or /Audio/{id} shape cannot be routed
-// by this proxy; it is passed through with upstream credentials stripped rather
-// than rewritten into a URL that could not work.
+// by this proxy. This compatibility wrapper is test-only: on any rewrite error
+// it returns an empty manifest rather than the original bytes, because the
+// original may carry the upstream's absolute address or credential and the
+// production callers use RewriteM3U8ForItemStrict, whose contract is to fail
+// closed.
 func RewriteM3U8ForItem(content, upstreamBase, proxyItemID, proxyToken string) string {
 	rewritten, err := RewriteM3U8ForItemStrict(content, upstreamBase, proxyItemID, proxyToken)
 	if err != nil {
-		return content
+		return ""
 	}
 	return rewritten
 }
@@ -77,21 +84,24 @@ func RewriteM3U8ForItem(content, upstreamBase, proxyItemID, proxyToken string) s
 // unknown URI-bearing EXT-X tags instead of silently passing them through.
 func RewriteM3U8ForItemStrict(content, upstreamBase, proxyItemID, proxyToken string) (string, error) {
 	baseURL, baseErr := url.Parse(upstreamBase)
-	rewrite := func(raw string) (string, bool) {
+	rewrite := func(raw string) (string, bool, error) {
 		resolved, err := url.Parse(raw)
 		if err != nil {
-			return "", false
+			return "", false, errUnroutableHLSURI
 		}
 		if !resolved.IsAbs() && baseErr == nil {
 			resolved = baseURL.ResolveReference(resolved)
 		}
+		if resolved.User != nil {
+			return "", false, errUnroutableHLSURI
+		}
 		businessPath, ok := streamBusinessPath(resolved.Path)
 		if !ok {
-			return stripUpstreamCredentials(resolved), true
+			return "", false, errUnroutableHLSURI
 		}
 		segments := strings.Split(strings.TrimPrefix(businessPath, "/"), "/")
 		if len(segments) < 3 {
-			return stripUpstreamCredentials(resolved), true
+			return "", false, errUnroutableHLSURI
 		}
 		segments[0] = canonicalStreamRoot(segments[0])
 		segments[1] = proxyItemID
@@ -105,7 +115,7 @@ func RewriteM3U8ForItemStrict(content, upstreamBase, proxyItemID, proxyToken str
 		if len(params) > 0 {
 			rewritten += "?" + params.Encode()
 		}
-		return rewritten, true
+		return rewritten, true, nil
 	}
 	lines := strings.Split(content, "\n")
 	for i, line := range lines {
@@ -120,17 +130,20 @@ func RewriteM3U8ForItemStrict(content, upstreamBase, proxyItemID, proxyToken str
 			}
 			values := make([]string, len(attrs))
 			for j, attr := range attrs {
-				values[j] = attr.value
-				if rewritten, rewritable := rewrite(attr.value); rewritable {
-					values[j] = rewritten
+				rewritten, _, rewriteErr := rewrite(attr.value)
+				if rewriteErr != nil {
+					return "", rewriteErr
 				}
+				values[j] = rewritten
 			}
 			lines[i] = replaceHLSURIAttributeValues(line, attrs, values)
 			continue
 		}
-		if rewritten, ok := rewrite(trimmed); ok {
-			lines[i] = rewritten
+		rewritten, _, rewriteErr := rewrite(trimmed)
+		if rewriteErr != nil {
+			return "", rewriteErr
 		}
+		lines[i] = rewritten
 	}
 	return strings.Join(lines, "\n"), nil
 }
@@ -238,23 +251,4 @@ func canonicalStreamRoot(root string) string {
 		return strings.ToUpper(root[:1]) + root[1:]
 	}
 	return root
-}
-
-// stripUpstreamCredentials removes api_key parameters from a manifest line this
-// proxy cannot route. The upstream token must not reach the client even on a
-// line that is passed through unchanged.
-func stripUpstreamCredentials(resolved *url.URL) string {
-	params, err := url.ParseQuery(resolved.RawQuery)
-	if err != nil {
-		return resolved.String()
-	}
-	if _, ok := params["api_key"]; !ok {
-		if _, ok := params["ApiKey"]; !ok {
-			return resolved.String()
-		}
-	}
-	delete(params, "api_key")
-	delete(params, "ApiKey")
-	resolved.RawQuery = params.Encode()
-	return resolved.String()
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -121,6 +122,14 @@ func (c *UpstreamClient) classifyOutboundTarget(target *url.URL) outboundTargetC
 	default:
 		return outboundTargetRejected
 	}
+	// The upstream SSRF policy deliberately allows loopback and RFC1918 (a
+	// self-hosted Emby may live there) but never link-local/unspecified, where
+	// cloud metadata services live. Screening IP literals here needs no DNS and
+	// also covers proxied deployments, where the transport dialer only sees the
+	// proxy address.
+	if ip := net.ParseIP(target.Hostname()); ip != nil && upstreamSSRFPolicy.blocks(ip) {
+		return outboundTargetRejected
+	}
 	origin := canonicalURLOrigin(target)
 	if origin == "" {
 		return outboundTargetRejected
@@ -131,6 +140,31 @@ func (c *UpstreamClient) classifyOutboundTarget(target *url.URL) outboundTargetC
 		}
 	}
 	return outboundTargetExternal
+}
+
+// prefilterProxiedOutboundTarget screens the logical destination when the
+// request will be carried by a forward proxy. Go's transport resolves and dials
+// the proxy address, so the connection-time SSRF check never sees the target;
+// without this a redirect or a registered media resource could point the proxy
+// at a link-local address (cloud metadata) and the response would be relayed
+// back. The pre-check is bounded and fails open on resolver errors, exactly like
+// an unresolvable hostname always has; IP literals are screened without DNS.
+func (c *UpstreamClient) prefilterProxiedOutboundTarget(ctx context.Context, target *url.URL) error {
+	if c == nil || target == nil {
+		return errUnsupportedOutboundTarget
+	}
+	transport, ok := c.transport.(*http.Transport)
+	if !ok || transport.Proxy == nil {
+		return nil
+	}
+	proxyURL, err := transport.Proxy(&http.Request{URL: target})
+	if err != nil || proxyURL == nil {
+		return nil
+	}
+	if reason, blocked := upstreamSSRFPolicy.blockedTargetReason(ctx, target.Hostname()); blocked {
+		return fmt.Errorf("outbound target blocked by the proxy-mode address policy: %s", reason)
+	}
+	return nil
 }
 
 // rewriteRawQueryCredentials rewrites known credential parameters in a raw
@@ -224,6 +258,9 @@ func (c *UpstreamClient) sendOutboundHop(ctx context.Context, reqCtx *RequestCon
 	class := c.classifyOutboundTarget(target)
 	if class == outboundTargetRejected {
 		return nil, errUnsupportedOutboundTarget
+	}
+	if err := c.prefilterProxiedOutboundTarget(ctx, target); err != nil {
+		return nil, err
 	}
 	method := hop.Method
 	if method == "" {

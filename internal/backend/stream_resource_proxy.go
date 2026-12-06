@@ -264,8 +264,13 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 && isPlaylistResponse(contentType, entry.ResourceURL) {
 		if r.Method == http.MethodHead {
 			// HEAD must answer with the manifest headers only; the body is never
-			// buffered or rewritten downstream.
+			// buffered or rewritten downstream. The GET for this URL is rewritten,
+			// so the upstream length/validators/cache policy do not describe the
+			// bytes GET returns.
 			copyStreamResponseHeaders(w, resp)
+			for _, name := range []string{"Content-Length", "ETag", "Last-Modified", "Cache-Control"} {
+				w.Header().Del(name)
+			}
 			w.WriteHeader(resp.StatusCode)
 			return
 		}

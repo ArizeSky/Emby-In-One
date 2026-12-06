@@ -337,6 +337,16 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 	// empty body as the media itself.
 	if r.Method == http.MethodHead {
 		copyStreamResponseHeaders(w, resp)
+		// The GET for a playlist is rewritten by this proxy, so the upstream
+		// Content-Length/validators/cache policy describe a different
+		// representation than the bytes GET returns.
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 &&
+			isPlaylistResponse(resp.Header.Get("Content-Type"), rest) &&
+			resp.Header.Get("Content-Encoding") == "" {
+			for _, name := range []string{"Content-Length", "ETag", "Last-Modified", "Cache-Control"} {
+				w.Header().Del(name)
+			}
+		}
 		w.WriteHeader(resp.StatusCode)
 		return
 	}
@@ -663,7 +673,7 @@ func isPlaylistResponse(contentType, rest string) bool {
 var streamResponseHeaders = []string{
 	"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges",
 	"Cache-Control", "ETag", "Last-Modified",
-	"Content-Disposition", "Content-Encoding", "Date", "Server",
+	"Content-Disposition", "Content-Encoding",
 }
 
 func copyStreamResponseHeaders(w http.ResponseWriter, resp *http.Response) {
