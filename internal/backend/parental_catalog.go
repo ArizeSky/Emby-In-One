@@ -171,7 +171,7 @@ func (a *App) containerBrowseBuild(w http.ResponseWriter, r *http.Request, resol
 func (a *App) recordShowDisplaySource(item map[string]any, virtualID, serverID string) {
 	originalID, _ := item["_originalId"].(string)
 	a.IDStore.SetDisplaySource(virtualID, serverID, originalID)
-	recordImageSourceTags(a.IDStore, virtualID, serverID, originalID, item)
+	recordImageSourceTags(a.IDStore, nil, virtualID, serverID, originalID, item)
 	if tag, ok := primaryImageTag(item); ok {
 		a.IDStore.SetImageSource(virtualID, "Primary", tag, serverID, originalID)
 	}

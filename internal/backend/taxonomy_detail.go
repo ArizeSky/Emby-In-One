@@ -655,7 +655,7 @@ func (a *App) finishTaxonomyDetailEntity(r *http.Request, kind taxonomyDetailKin
 	}
 	for _, candidate := range group {
 		associates = appendIfMissing(associates, AdditionalInstance{OriginalID: candidate.OriginalID, ServerID: candidate.ServerID})
-		recordImageSourceTags(a.IDStore, virtualID, candidate.ServerID, candidate.OriginalID, candidate.DTO)
+		recordImageSourceTags(a.IDStore, nil, virtualID, candidate.ServerID, candidate.OriginalID, candidate.DTO)
 	}
 	for _, instance := range associates {
 		batch.AssociateAdditionalInstance(virtualID, instance.OriginalID, instance.ServerID)

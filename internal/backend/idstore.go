@@ -200,6 +200,10 @@ func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore
 		_ = closeSQLite(db)
 		return nil, err
 	}
+	if err := store.loadImageSources(); err != nil {
+		_ = closeSQLite(db)
+		return nil, err
+	}
 	if logger != nil {
 		logger.Infof("SQLite ID store initialized: %d primary mapping(s), %d additional instance mapping(s) loaded", len(store.virtualToOriginal), store.additionalCount())
 	}
@@ -340,7 +344,11 @@ type idWriteBatch struct {
 	// the same commit: a page registers one edge per episode, and each of them used
 	// to cost its own fsync.
 	relations []resourceParentRow
-	closed    bool
+	// images holds image-owner hints recorded by this operation. They share the
+	// mapping transaction: one page can record a hint per tag, and each one used
+	// to cost its own autocommit.
+	images []imageSourceRow
+	closed bool
 }
 
 // beginWriteBatch starts collecting the mapping rows of one operation. The
@@ -372,6 +380,33 @@ func (b *idWriteBatch) enqueue(row idBatchRow) bool {
 	return true
 }
 
+// SetImageSource is the batched form: the memory hint is visible immediately and
+// the durable row commits with the batch. A closed batch falls back to the
+// direct write so a late caller never loses its hint.
+func (b *idWriteBatch) SetImageSource(virtualID, imageType, tag, serverID, originalID string) {
+	if virtualID == "" || tag == "" || serverID == "" || originalID == "" {
+		return
+	}
+	store := b.store
+	store.mu.Lock()
+	if store.imageSources == nil {
+		store.imageSources = map[string]imageSourceEntry{}
+	}
+	store.imageSources[imageSourceKey(virtualID, imageType, tag)] = imageSourceEntry{ServerID: serverID, OriginalID: originalID}
+	store.mu.Unlock()
+	row := imageSourceRow{virtualID: virtualID, imageType: imageType, tag: tag, serverID: serverID, originalID: originalID}
+	b.mu.Lock()
+	if !b.closed {
+		b.images = append(b.images, row)
+		b.mu.Unlock()
+		return
+	}
+	b.mu.Unlock()
+	if err := store.persistImageSource(row); err != nil && store.logger != nil {
+		store.logger.Warnf("image source hint not persisted: %v", err)
+	}
+}
+
 // enqueueRelation records one ownership edge for the batch commit. It reports false
 // once the batch has been committed, so a late caller writes the edge itself instead
 // of losing it.
@@ -398,12 +433,14 @@ func (b *idWriteBatch) commit() error {
 	relations := b.relations
 	b.pending = nil
 	b.relations = nil
+	images := b.images
+	b.images = nil
 	b.closed = true
 	b.mu.Unlock()
-	if len(pending) == 0 && len(relations) == 0 {
+	if len(pending) == 0 && len(relations) == 0 && len(images) == 0 {
 		return nil
 	}
-	return b.store.commitBatch(pending, relations)
+	return b.store.commitBatch(pending, relations, images)
 }
 
 // commitBatch persists the identities one batch touched from their live in-memory
@@ -422,7 +459,7 @@ func (b *idWriteBatch) commit() error {
 // Serializing and writing under the store lock is what keeps two committers and a
 // concurrent RemoveByServerID from interleaving: whoever writes last sees the live
 // entry, and INSERT OR IGNORE keeps the overlapping writes idempotent.
-func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRow) error {
+func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRow, images []imageSourceRow) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -467,7 +504,7 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 		}
 		liveRelations = append(liveRelations, relation)
 	}
-	if len(rows) == 0 && len(liveRelations) == 0 {
+	if len(rows) == 0 && len(liveRelations) == 0 && len(images) == 0 {
 		return nil
 	}
 	if s.db == nil {
@@ -478,7 +515,7 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 		}
 		return nil
 	}
-	if err := s.writeBatchRows(rows, liveRelations); err != nil {
+	if err := s.writeBatchRows(rows, liveRelations, images); err != nil {
 		// Same contract as the unbatched path: the mapping keeps resolving in this
 		// process and the durability loss is reported, never swallowed. The entries
 		// stay unpersisted, so the next caller that hands out the ID retries.
@@ -508,7 +545,7 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 
 // writeBatchRows persists the serialized rows of one batch: one transaction for
 // the whole batch, or plain autocommit statements for a single row.
-func (s *IDStore) writeBatchRows(rows []idBatchRow, relations []resourceParentRow) error {
+func (s *IDStore) writeBatchRows(rows []idBatchRow, relations []resourceParentRow, images []imageSourceRow) error {
 	write := func() error {
 		for _, row := range rows {
 			if row.additional {
@@ -530,9 +567,15 @@ func (s *IDStore) writeBatchRows(rows []idBatchRow, relations []resourceParentRo
 				return err
 			}
 		}
+		for _, image := range images {
+			if err := s.db.execParams(sqliteInsertImageSource,
+				image.virtualID, image.imageType, image.tag, image.serverID, image.originalID); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
-	if len(rows)+len(relations) == 1 {
+	if len(rows)+len(relations)+len(images) == 1 {
 		return s.db.writeStatements(write)
 	}
 	return s.db.withWriteTx(write)
@@ -1085,6 +1128,9 @@ func (s *IDStore) RemoveByServerID(serverID string) error {
 			if err := s.db.execParams(`DELETE FROM id_resource_parents WHERE server_id = ?`, serverID); err != nil {
 				return err
 			}
+			if err := s.deleteImageSourcesForServer(serverID); err != nil {
+				return err
+			}
 			return s.db.execParams(`DELETE FROM id_mappings WHERE server_id = ?`, serverID)
 		}); err != nil {
 			return err
@@ -1200,6 +1246,9 @@ func (s *IDStore) SetImageSource(virtualID, imageType, tag, serverID, originalID
 		s.imageSources = map[string]imageSourceEntry{}
 	}
 	s.imageSources[imageSourceKey(virtualID, imageType, tag)] = imageSourceEntry{ServerID: serverID, OriginalID: originalID}
+	if err := s.persistImageSource(imageSourceRow{virtualID: virtualID, imageType: imageType, tag: tag, serverID: serverID, originalID: originalID}); err != nil && s.logger != nil {
+		s.logger.Warnf("image source hint not persisted: %v", err)
+	}
 }
 
 // ResolveImageSource returns the recorded real source for a virtual item's image.

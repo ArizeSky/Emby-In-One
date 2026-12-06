@@ -383,7 +383,7 @@ func (a *App) mergeRoundRobinItems(results []upstreamItemsResult, clientUserID s
 					if !candidateHasImage && baseHasImage {
 						if tag, ok := primaryImageTag(base); ok {
 							copyPrimaryImageFields(item, base)
-							a.IDStore.SetImageSource(entry.virtualID, "Primary", tag, oldServerID, oldOriginalID)
+							batch.SetImageSource(entry.virtualID, "Primary", tag, oldServerID, oldOriginalID)
 						}
 					}
 				} else if !baseHasImage && candidateHasImage {
@@ -417,7 +417,7 @@ func (a *App) mergeRoundRobinItems(results []upstreamItemsResult, clientUserID s
 	for _, entry := range entries {
 		a.IDStore.SetDisplaySource(entry.virtualID, entry.serverID, entry.originalID)
 		if entry.mergedIndex >= 0 && entry.mergedIndex < len(merged) {
-			recordImageSourceTags(a.IDStore, entry.virtualID, entry.serverID, entry.originalID, merged[entry.mergedIndex])
+			recordImageSourceTags(a.IDStore, batch, entry.virtualID, entry.serverID, entry.originalID, merged[entry.mergedIndex])
 		}
 	}
 
@@ -465,14 +465,21 @@ func copyPrimaryImageFields(dst, src map[string]any) {
 // explicitly by the poster carryover, which knows the exact owning instance, so
 // it is skipped here. Backdrop tags arrive as an array and are recorded
 // individually so an indexed request with a tag still routes to the owner.
-func recordImageSourceTags(store *IDStore, virtualID, serverID, originalID string, item map[string]any) {
+func recordImageSourceTags(store *IDStore, batch *idWriteBatch, virtualID, serverID, originalID string, item map[string]any) {
+	set := func(imageType, tag string) {
+		if batch != nil {
+			batch.SetImageSource(virtualID, imageType, tag, serverID, originalID)
+			return
+		}
+		store.SetImageSource(virtualID, imageType, tag, serverID, originalID)
+	}
 	if tags, ok := item["ImageTags"].(map[string]any); ok {
 		for imageType, raw := range tags {
 			tag, _ := raw.(string)
 			if imageType == "" || imageType == "Primary" || tag == "" {
 				continue
 			}
-			store.SetImageSource(virtualID, imageType, tag, serverID, originalID)
+			set(imageType, tag)
 		}
 	}
 	if backdrops, ok := item["BackdropImageTags"].([]any); ok {
@@ -481,7 +488,7 @@ func recordImageSourceTags(store *IDStore, virtualID, serverID, originalID strin
 			if tag == "" {
 				continue
 			}
-			store.SetImageSource(virtualID, "Backdrop", tag, serverID, originalID)
+			set("Backdrop", tag)
 		}
 	}
 }

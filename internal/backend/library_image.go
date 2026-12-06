@@ -486,6 +486,13 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 	for _, src := range resolved.OtherInstances {
 		appendCandidate(src.ServerID, src.OriginalID)
 	}
+	// A single physical copy cannot disagree with a fallback representation, so it
+	// owns every tag it advertises. This restores conditional requests for cold or
+	// single-copy entries whose persisted hint does not exist yet (review T-3).
+	if tag != "" && !hasTagOwner && len(candidates) == 1 {
+		tagOwner = candidates[0]
+		hasTagOwner = true
+	}
 
 	// A HEAD probe stays HEAD on the first hop and on every followed hop.
 	method := http.MethodGet
@@ -629,6 +636,12 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "private, no-store")
 	case fallbackRepresentation:
 		w.Header().Set("Cache-Control", "no-store")
+	case tag != "" && !hasTagOwner:
+		// Multiple copies and no persisted owner: the representation cannot be
+		// bound to a validator, so do not ask the browser to revalidate a resource
+		// that can never answer 304. The tag itself is immutable; a short public
+		// cache is the conservative middle ground (review T-3).
+		w.Header().Set("Cache-Control", "public, max-age=60")
 	default:
 		w.Header().Set("Cache-Control", "public, max-age=0, must-revalidate")
 	}
