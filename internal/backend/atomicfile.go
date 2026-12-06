@@ -49,6 +49,10 @@ func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
 	if runtime.GOOS != "windows" {
 		_ = os.Chmod(path, mode)
 	}
+	// The rename itself is atomic, but its directory entry is only durable after
+	// the parent directory is fsynced. Without this a crash can leave the old
+	// name (or no name) even though the write returned success.
+	syncParentDir(dir)
 	return nil
 }
 
@@ -58,6 +62,33 @@ func replaceFile(tmpPath, path string) error {
 	} else if runtime.GOOS != "windows" {
 		return err
 	}
-	_ = os.Remove(path)
-	return os.Rename(tmpPath, path)
+	// Windows cannot atomically replace an existing file with os.Rename. Move the
+	// old file aside first, put the new one in place, and only then delete the old
+	// one: a crash leaves either the old or the new name, never neither.
+	backup := path + ".old"
+	_ = os.Remove(backup)
+	if err := os.Rename(path, backup); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Rename(backup, path)
+		return err
+	}
+	_ = os.Remove(backup)
+	return nil
+}
+
+// syncParentDir fsyncs a directory so a completed rename survives a crash. It is
+// best-effort on platforms/filesystems that do not permit syncing a directory
+// (the rename itself already succeeded); Windows has no directory fsync.
+func syncParentDir(dir string) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	handle, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	defer handle.Close()
+	_ = handle.Sync()
 }
