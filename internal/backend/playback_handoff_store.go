@@ -199,6 +199,10 @@ type playbackHandoffStore struct {
 	byLink    map[string]string
 	byAttempt map[string]string
 	perUser   map[string]int
+	// probes bounds HEAD probes per ticket: a HEAD never activates or renews the
+	// ticket, so without a limit a client could keep the media route busy (and the
+	// upstream reachable) indefinitely with cheap requests (review 04/P3-6).
+	probes map[string]*handoffProbeWindow
 
 	maxEntries       int
 	maxPerUser       int
@@ -230,6 +234,7 @@ func newPlaybackHandoffStoreWithClock(now func() time.Time) *playbackHandoffStor
 		byLink:           map[string]string{},
 		byAttempt:        map[string]string{},
 		perUser:          map[string]int{},
+		probes:           map[string]*handoffProbeWindow{},
 		maxEntries:       playbackHandoffMaxEntries,
 		maxPerUser:       playbackHandoffMaxPerUser,
 		maxLeasesPerItem: playbackHandoffMaxLeasesPerTicket,
@@ -548,6 +553,37 @@ func (s *playbackHandoffStore) revokePendingForKey(userID, serverID string) []pl
 // cleanup removes expired tickets and reports the PlaybackInfo attempts that have
 // to be failed with them. Expired entries are kept for one tombstone window so a
 // matching request still answers 410 instead of 401.
+// handoffProbeWindow counts HEAD probes inside one rolling minute.
+type handoffProbeWindow struct {
+	start time.Time
+	count int
+}
+
+const (
+	handoffProbeWindowDuration = time.Minute
+	// A player needs a few HEADs (existence, range and redirect checks); 30 per
+	// minute leaves ample headroom while bounding a probe flood.
+	handoffProbeLimit = 30
+)
+
+// allowProbe records one HEAD probe and reports whether it is inside the limit.
+// A pruned/unknown ticket is refused by the lookup before this runs.
+func (s *playbackHandoffStore) allowProbe(handoffID string) bool {
+	if s == nil || handoffID == "" {
+		return false
+	}
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	window := s.probes[handoffID]
+	if window == nil || now.Sub(window.start) >= handoffProbeWindowDuration {
+		window = &handoffProbeWindow{start: now}
+		s.probes[handoffID] = window
+	}
+	window.count++
+	return window.count <= handoffProbeLimit
+}
+
 func (s *playbackHandoffStore) cleanup() []playbackHandoffReclaimed {
 	if s == nil {
 		return nil
@@ -629,6 +665,15 @@ func (e *playbackHandoffEntry) expiresAt(s *playbackHandoffStore) time.Time {
 // pruneLocked drops entries whose retention window is over. Non-terminal expired
 // entries stay for the tombstone window, terminal ones for their terminal TTL.
 func (s *playbackHandoffStore) pruneLocked(now time.Time) {
+	for handoffID, window := range s.probes {
+		if now.Sub(window.start) >= handoffProbeWindowDuration {
+			delete(s.probes, handoffID)
+			continue
+		}
+		if _, ok := s.byID[handoffID]; !ok {
+			delete(s.probes, handoffID)
+		}
+	}
 	for digest, entry := range s.byDigest {
 		if entry.leases > 0 {
 			continue

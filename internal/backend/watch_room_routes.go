@@ -404,14 +404,21 @@ func (a *App) handleWatchRoomReady(w http.ResponseWriter, r *http.Request) {
 		a.writeWatchRoomStoreError(w, err)
 		return
 	}
+	// Both directions carry the epoch the client acted on. A late Ready(false) for
+	// an older source must not clear the readiness of the source the room moved to
+	// (review W-06 backend half).
+	if body.SourceEpoch != readyCtx.SourceEpoch {
+		writeWatchRoomError(w, http.StatusConflict, "watch-room-stale-source", "播放源已更新，请重新准备")
+		return
+	}
 	if body.Ready {
-		// The client states the epoch it prepared against; a room that moved to a
-		// newer source must reject the confirmation instead of recording it for
-		// the new epoch.
-		if body.SourceEpoch != readyCtx.SourceEpoch {
-			writeWatchRoomError(w, http.StatusConflict, "watch-room-stale-source", "播放源已更新，请重新准备")
+		if status, kind, message := a.validateWatchRoomAttempt(r, reqCtx, identity, readyCtx, body.AttemptID); status != 0 {
+			writeWatchRoomError(w, status, kind, message)
 			return
 		}
+	} else if body.AttemptID != "" {
+		// A cancellation may name its attempt; when it does, prove it belongs to the
+		// caller so one member cannot clear another member's readiness by guessing.
 		if status, kind, message := a.validateWatchRoomAttempt(r, reqCtx, identity, readyCtx, body.AttemptID); status != 0 {
 			writeWatchRoomError(w, status, kind, message)
 			return

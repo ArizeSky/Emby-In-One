@@ -627,6 +627,10 @@ func (a *App) handlePlaybackHandoffMedia(w http.ResponseWriter, r *http.Request)
 // serveHandoffProbe answers HEAD from the upstream's own HEAD answer. It reads the
 // frozen attempt but never activates, renews or reserves anything.
 func (a *App) serveHandoffProbe(w http.ResponseWriter, r *http.Request, reqCtx *RequestContext, client *UpstreamClient, owner playbackIdentityOwner, entry playbackHandoffEntry, token string) {
+	if !a.PlaybackHandoffs.allowProbe(entry.handoffID) {
+		writeHandoffError(w, &handoffFailure{Status: http.StatusTooManyRequests, Kind: "handoff-probe-rate", Message: "too many probe requests for this playback link", Retryable: true})
+		return
+	}
 	binding, err := a.PlaybackIdentities.resolve(entry.attemptID, owner)
 	if err != nil {
 		writeHandoffError(w, handoffBindingError(err))
