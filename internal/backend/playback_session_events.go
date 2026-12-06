@@ -472,9 +472,12 @@ func (a *App) finishStrictPlaybackFailedForward(w http.ResponseWriter, r *http.R
 }
 
 // finishStrictPlaybackWithoutUpstream handles an event whose bound upstream is
-// gone. A start/progress that never reached the upstream is not reported as
-// accepted; a stop still ends the playback locally (holding the concurrency unit
-// would leak it) while the answer still does not claim an upstream confirmation.
+// gone. A start that never reached the upstream is not reported as accepted; a
+// progress report is still the client's local fact and is stored through the same
+// ownership fence as the online path (04/P2-3 parity), while the answer keeps the
+// frozen "source unavailable; renegotiate" protocol. A stop still ends the
+// playback locally (holding the concurrency unit would leak it) while the answer
+// still does not claim an upstream confirmation.
 func (a *App) finishStrictPlaybackWithoutUpstream(w http.ResponseWriter, r *http.Request, event *strictPlaybackEvent) {
 	if event.Kind == playbackEventStopped {
 		_, outcome := a.finishStoppedSession(r, event.Binding.VirtualItemID, event.Binding.ServerID, event.Local, event.Identity, event.Binding.AttemptID, true)
@@ -484,6 +487,18 @@ func (a *App) finishStrictPlaybackWithoutUpstream(w http.ResponseWriter, r *http
 		}
 		writeStrictPlaybackStopUnconfirmed(w)
 		return
+	}
+	if event.Kind == playbackEventProgress {
+		// Reaching this function means the ingress already proved owner, identity,
+		// lifecycle and permission, and handleStrictSessionEvent resolved the
+		// attempt for this kind right before the upstream check. The upstream not
+		// being reachable does not make the position less local: losing it would
+		// repeat the offline-Progress hole 04/P2-3 closed on the legacy path. Only
+		// Progress writes here; a Started that never reached the upstream has no
+		// confirmed start order and stays reject-only (legacy offline start parity).
+		if _, outcome := a.applyStrictPlaybackEvent(r, event); outcome.writeFailed() && a.Logger != nil {
+			a.Logger.Warnf("strict playback Progress: source unavailable and the local progress was not stored")
+		}
 	}
 	writeStrictPlaybackError(w, &strictPlaybackError{
 		Status:    http.StatusConflict,
