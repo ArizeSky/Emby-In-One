@@ -77,6 +77,10 @@
       ? value : 'seek';
   }
 
+  // Bounded retries for the final domain release: only let a settling free land.
+  const DOMAIN_RELEASE_RETRY_LIMIT = 3;
+  const DOMAIN_RELEASE_RETRY_MS = 25;
+
   // C1 engine trace, consumed by player-playback-info.js through the session.
   // Only enums, booleans and numbers leave the engine here: no URL, header,
   // capability token, source object or diagnostic ever enters this record. The
@@ -153,6 +157,14 @@
       this._engineWedged = null;
       this._teardownToken = null;
       this._cleanup = null;
+      // Engine exits are per generation; a later teardown joins them instead of
+      // releasing the ownership domain ahead of them.
+      this._teardownTail = null;
+      this._teardownsInFlight = 0;
+      this._pendingEngineExits = new Map();
+      this._domainRelease = { status: 'idle', attempts: 0, lastCode: null };
+      this._domainReleaseDeferred = false;
+      this._domainReleaseRetryTimer = null;
       this.audioError = null;
       this.onProgress = this.onEnded = this.onError = this.onState = null;
       this._bindTelemetryEvents();
@@ -236,9 +248,13 @@
     }
 
     get engineTeardown() {
-      if (!this._engineWedged) return { released: true, wedged: false, error: null, since: null, generation: null };
-      const { error, since, generation } = this._engineWedged;
-      return { released: false, wedged: true, error, since, generation };
+      const pendingGenerations = Array.from(this._pendingEngineExits.keys());
+      const wedged = this._engineWedged;
+      return {
+        released: !wedged && pendingGenerations.length === 0, wedged: !!wedged,
+        error: wedged ? wedged.error : null, since: wedged ? wedged.since : null,
+        generation: wedged ? wedged.generation : null, pendingGenerations,
+      };
     }
 
     _assertEngineUsable() {
@@ -280,20 +296,27 @@
       if (!this._eioOwnershipDomain) this._eioOwnershipDomain = domain;
     }
 
-    async _releaseCore(_core) {
-      this._captureSharedMediaDomain(_core);
+    async _releaseCore(core, generation) {
+      this._captureSharedMediaDomain(core);
       const timeout = Number(this.options?.destroyTimeout ?? this.options?.engineTeardownTimeout) || 4000;
-      const token = {};
+      const token = { generation: generation };
       this._teardownToken = token;
-      // libmedia cannot cancel a pending destroy. Keep a handler on it so a
-      // late rejection never surfaces unhandled, and clear the latch only when
-      // the orphaned teardown really finishes.
-      const pending = Promise.resolve().then(() => _core.destroy());
-      pending.catch(() => {});
-      pending.then(() => {
+      // One exit promise per generation. libmedia cannot cancel a pending
+      // destroy, so keep a handler on it: a late rejection never surfaces
+      // unhandled and the latch clears only when the orphaned exit really
+      // finishes. The ownership domain is never released while it is pending.
+      const exit = Promise.resolve().then(() => core.destroy());
+      exit.catch(() => {});
+      this._pendingEngineExits.set(generation, exit);
+      exit.then(() => {
+        this._pendingEngineExits.delete(generation);
         if (this._teardownToken === token) this._teardownToken = null;
         if (this._engineWedged?.token === token) this._engineWedged = null;
+        // The cleanup deadline may already have rejected while this real exit
+        // was pending: release the deferred domain only now, never on timeout.
+        if (this._domainReleaseDeferred && !this._engineWedged) this._releaseSharedOwnershipDomain();
       }, () => {
+        this._pendingEngineExits.delete(generation);
         if (this._teardownToken === token) this._teardownToken = null;
       });
       let timer;
@@ -302,12 +325,12 @@
           const error = new Error('旧解码器销毁超时（' + timeout + 'ms）');
           error.name = 'EngineTeardownError';
           error.wedged = true;
-          error.generation = this._engineGeneration;
+          error.generation = generation;
           reject(error);
         }, timeout);
         timer.unref?.();
       });
-      try { return await Promise.race([pending, guard]); }
+      try { return await Promise.race([exit, guard]); }
       finally { clearTimeout(timer); }
     }
 
@@ -1125,16 +1148,28 @@
       this._emitState();
     }
 
-    async _resetEngine() {
+    // Engine teardowns are ordered: a compatibility-fallback rebuild and a user
+    // close can overlap, and the later one must not finish (nor release the
+    // domain) while an earlier generation's decoder is still exiting.
+    _resetEngine() {
+      const previous = this._teardownTail;
+      const run = this._teardownEngine(previous);
+      this._teardownsInFlight += 1;
+      run.then(() => { this._teardownsInFlight -= 1; }, () => { this._teardownsInFlight -= 1; });
+      // The tail only orders teardowns and never rejects; callers still see the
+      // real failure through the returned promise.
+      this._teardownTail = run.then(() => true, () => false);
+      return run;
+    }
+
+    async _teardownEngine(previous) {
+      const generation = this._engineGeneration; // engine this teardown replaces
       this._resize?.disconnect();
       this._resize = null;
       const core = this.core;
       const video = this.video;
-      this.core = null;
-      this.video = null;
-      // Invalidate queued/running seeks before destroying the old decoder.
+      this.core = this.video = null;
       this._bumpEngineGeneration();
-      // An engine rebuild owns a fresh fact record.
       this._playbackTrace = emptyPlaybackTrace(this._engineGeneration);
       if (video) {
         video.pause();
@@ -1144,53 +1179,104 @@
       }
       let teardownError = null;
       if (core) {
-        try { await this._releaseCore(core); }
+        try { await this._releaseCore(core, generation); }
         catch (error) { teardownError = error; this._wedgeEngine(error); }
       }
+      // Join an earlier teardown that is still waiting for its own decoder.
+      if (previous) await previous;
       this.host.replaceChildren();
       this.playing = false;
-      // Report the deadline failure instead of pretending cleanup succeeded;
-      // the host cleanup gate must not create a new engine over a live decoder.
+      // A deadline escape is not a successful cleanup.
+      if (!teardownError && this._engineWedged) teardownError = this._engineWedged.error;
       if (teardownError) throw teardownError;
     }
 
-    // Release the ownership domain this player created. It may only run after
-    // every engine actor stopped: libmedia creates one domain per player task,
-    // and without this final release every playback leaves a ~2 MiB ownership
-    // SAB registered until the realm dies. After 64 registered domains the
-    // vendor registry refuses the next attach (EIO_DOMAIN_REGISTRY_FULL), which
-    // the strict path turns into a failed playback (review 07/F1).
-    // A wedged engine may still hold real charges, so the domain is kept (and
-    // stays visible in the registry snapshot) instead of pretending the release
-    // succeeded.
+    // Final ownership-domain release (review 07/F1): only after every actor of
+    // this realm stopped. Each unreleased ~2 MiB table consumes one of the
+    // vendor registry's 64 slots. A wedged engine or a retained unregister
+    // (bytes or a live, possibly zero-byte record remain) keeps both the entry
+    // and the control block intact; it is never destroyed behind live ownership.
     _releaseSharedOwnershipDomain() {
+      if (this._domainRelease.status === 'released') return true;
       const domain = this._eioOwnershipDomain;
-      if (!domain || this._engineWedged) return;
+      if (!domain || !this._destroyed || this._engineWedged) return false;
+      if (this._teardownsInFlight > 0 || this._pendingEngineExits.size > 0) {
+        this._domainReleaseDeferred = true;
+        return false;
+      }
       const api = typeof globalThis !== 'undefined' ? globalThis.__eioSharedMediaDomainFacade : null;
-      if (!api || typeof api.unregisterDomain !== 'function') return;
-      this._eioOwnershipDomain = null;
-      try {
-        const unregistered = api.unregisterDomain(domain.domainId);
-        if (unregistered && unregistered.ok === false) {
-          console.warn('[eio] shared domain was not registered at release', unregistered.code);
-          return;
+      if (!api || typeof api.unregisterDomain !== 'function') return false;
+      this._domainRelease.attempts += 1;
+      let unregistered = null;
+      try { unregistered = api.unregisterDomain(domain.domainId); }
+      catch (error) {
+        this._domainRelease.status = 'faulted';
+        this._domainRelease.lastCode = error && (error.code || error.message) || 'unregister-threw';
+        console.warn('[eio] shared domain unregister failed', this._domainRelease.lastCode);
+        return false;
+      }
+      if (!unregistered || unregistered.ok !== true) {
+        const code = unregistered && unregistered.code ? unregistered.code : 'EIO_DOMAIN_UNKNOWN';
+        this._domainRelease.lastCode = code;
+        if (code === 'EIO_DOMAIN_UNKNOWN') {
+          // This realm has no entry any more (never registered here, or a retired
+          // entry removed after it emptied), so the facade's own byte, counter
+          // and all-slot-FREE check decides instead.
+          return this._destroyReleasedDomainDescriptor(domain);
         }
-      } catch (error) {
-        console.warn('[eio] shared domain unregister failed', error && (error.code || error.message));
-        return;
+        this._domainRelease.status = 'faulted';
+        console.warn('[eio] shared domain was not registered at release', code);
+        return false;
       }
-      if (typeof api.destroyDomainDescriptor !== 'function') return;
-      try {
-        api.destroyDomainDescriptor(domain);
-      } catch (error) {
-        // The registry entry is gone, so no new player can attach this table; the
-        // control block release failed and is reported rather than retried.
-        console.warn('[eio] shared domain descriptor release failed', error && (error.code || error.message));
+      if (unregistered.retained === true) {
+        this._retainDomainRelease('shared media domain retained: ownership records still live; descriptor kept');
+        return false;
       }
+      return this._destroyReleasedDomainDescriptor(domain);
+    }
+
+    _retainDomainRelease(message) {
+      this._domainRelease.status = 'retained';
+      this._domainReleaseDeferred = true;
+      console.warn('[eio] ' + message);
+      if (this._domainReleaseRetryTimer != null) return;
+      // Bounded retries only give a settling final free a chance to land.
+      if (this._domainRelease.attempts >= DOMAIN_RELEASE_RETRY_LIMIT) return;
+      this._domainReleaseRetryTimer = setTimeout(() => {
+        this._domainReleaseRetryTimer = null;
+        this._releaseSharedOwnershipDomain();
+      }, DOMAIN_RELEASE_RETRY_MS);
+      this._domainReleaseRetryTimer.unref?.();
+    }
+
+    _destroyReleasedDomainDescriptor(domain) {
+      const api = typeof globalThis !== 'undefined' ? globalThis.__eioSharedMediaDomainFacade : null;
+      if (!api || typeof api.destroyDomainDescriptor !== 'function') {
+        this._retainDomainRelease('shared domain destroyDomainDescriptor is missing; control block kept');
+        return false;
+      }
+      try { api.destroyDomainDescriptor(domain); }
+      catch (error) {
+        const code = error && (error.code || error.message) || 'descriptor-release-failed';
+        this._domainRelease.lastCode = code;
+        if (code === 'EIO_DOMAIN_STILL_HELD') {
+          this._retainDomainRelease('shared domain still holds ownership; descriptor kept');
+        } else {
+          this._domainRelease.status = 'faulted';
+          console.warn('[eio] shared domain descriptor release failed', code);
+        }
+        return false;
+      }
+      this._domainRelease.status = 'released';
+      this._domainReleaseDeferred = false;
+      return true;
     }
 
     destroy() {
-      if (this._destroyed) return this._cleanup || Promise.reject(this._engineWedged?.error || abortError());
+      if (this._destroyed) {
+        if (this._domainReleaseDeferred && !this._engineWedged) this._releaseSharedOwnershipDomain();
+        return this._cleanup || Promise.reject(this._engineWedged?.error || abortError());
+      }
       this._destroyed = true;
       this._abort.abort();
       clearInterval(this._progressTimer);
@@ -1198,13 +1284,12 @@
       this._cancelSubtitleWork();
       this.subtitles?.destroy();
       this.host.remove();
-      // The returned promise stays diagnosably rejected when the old decoder
-      // outlives its deadline. The extra handler only logs; it does not replace
-      // the promise the cleanup gate waits on.
+      // Joins every generation that was already tearing down, so a second
+      // teardown cannot resolve (and release the domain) ahead of the first.
       this._cleanup = this._resetEngine();
       this._cleanup.then(
-        () => this._releaseSharedOwnershipDomain(),
-        () => { /* wedged teardown: keep the domain registered until a real release */ },
+        () => { this._releaseSharedOwnershipDomain(); },
+        () => { this._domainReleaseDeferred = true; /* keep domain until a real exit */ },
       );
       this._cleanup.catch(error => console.warn('Player cleanup failed', error));
       return this._cleanup;
