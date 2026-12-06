@@ -79,10 +79,22 @@ func (a *App) handleUserItemsResume(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		results, report := a.aggregateUpstreamsWithReport(r.Context(), aggregationConfig{gracePeriod: grace, globalTimeout: globalTimeout}, tasks)
-		a.writeMergedParentalResponse(w, r, results, report.Incomplete)
+		incomplete := report.Incomplete
+		// Resume is another merged list exit: without the parent-series facts an
+		// already-alias-merged family would not dedupe its episodes here even
+		// though /Items, NextUp and Counts do (review C-01).
+		seriesResolution := a.ensureEpisodeSeriesIdentities(r.Context(), reqCtx, results, requestCatalogBudget(reqCtx))
+		if !seriesResolution.ParentFactsComplete {
+			incomplete = true
+		}
+		a.writeMergedParentalResponse(w, r, results, incomplete)
 		return
 	}
 	results, incomplete := a.fetchItemsAcrossUpstreams(r.Context(), reqCtx, "/Users/%s/Items/Resume", query, nil)
+	seriesResolution := a.ensureEpisodeSeriesIdentities(r.Context(), reqCtx, results, requestCatalogBudget(reqCtx))
+	if !seriesResolution.ParentFactsComplete {
+		incomplete = true
+	}
 	a.writeMergedParentalResponse(w, r, results, incomplete)
 }
 
@@ -111,6 +123,18 @@ func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *
 	limit := 20
 	if requested, ok := queryInt(query, "Limit"); ok && requested > 0 {
 		limit = requested
+	}
+	// The scan is bounded by localResumeRecordScanLimit; clamp the client window
+	// to that bound before adding so startIndex+limit cannot overflow or request
+	// work the scan can never satisfy.
+	if startIndex > localResumeRecordScanLimit {
+		startIndex = localResumeRecordScanLimit
+	}
+	if limit > localResumeRecordScanLimit {
+		limit = localResumeRecordScanLimit
+	}
+	if limit <= 0 {
+		limit = 1
 	}
 	pageQuery := cloneValues(r.URL.Query())
 	if _, ok := queryInt(pageQuery, "Limit"); !ok || queryValue(query, "Limit") == "0" {
