@@ -199,7 +199,10 @@ func (a *App) corsMiddleware(next http.Handler) http.Handler {
 			applyWebSecurityHeaders(w)
 		}
 		if isAdminAPIPath(r.URL.Path) {
-			if origin := r.Header.Get("Origin"); origin != "" && sameOrigin(origin, adminRequestOrigin(r)) {
+			// Admin API bodies carry account, upstream and log data; no proxy or
+			// browser cache may retain them. Handlers keep their own headers.
+			w.Header().Set("Cache-Control", "private, no-store")
+			if origin := r.Header.Get("Origin"); origin != "" && sameOrigin(origin, a.requestOrigin(r)) {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Vary", "Origin")
 			}
@@ -271,6 +274,9 @@ const adminPanelCSP = "default-src 'self'; " +
 func applyAdminSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+	// The panel never needs to hand a referrer to another origin; a deep link can
+	// still describe internal state.
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	// X-XSS-Protection is deliberately not set: browsers have removed the filter,
 	// and the legacy Safari auditor it enabled introduced bypasses of its own.
 	w.Header().Set("Content-Security-Policy", adminPanelCSP)
@@ -323,6 +329,10 @@ const webPlayerCSP = "default-src 'self'; " +
 func applyWebSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+	// Media and theme URLs may carry short-lived capabilities in their query
+	// string; never forward them as a referrer to a cross-origin target.
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 	w.Header().Set("Content-Security-Policy", webPlayerCSP)
 }
 
@@ -359,15 +369,4 @@ func sameOrigin(aOrigin, bOrigin string) bool {
 		return false
 	}
 	return strings.EqualFold(parsedA.Scheme, parsedB.Scheme) && strings.EqualFold(parsedA.Host, parsedB.Host)
-}
-
-func adminRequestOrigin(r *http.Request) string {
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	if proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); proto != "" {
-		scheme = proto
-	}
-	return scheme + "://" + r.Host
 }
