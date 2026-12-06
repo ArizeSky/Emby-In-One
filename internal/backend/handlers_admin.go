@@ -338,7 +338,7 @@ func (a *App) handleAdminUpstreamUpdate(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	if duplicateUpstream(cfg.Upstream, index, draft) {
+	if upstreamInstanceKey(draft) != upstreamInstanceKey(*existing) && duplicateUpstream(cfg.Upstream, index, draft) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "该服务器地址与凭据已存在", "conflict": true})
 		return
 	}
