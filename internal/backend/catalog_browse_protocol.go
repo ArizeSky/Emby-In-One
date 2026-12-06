@@ -84,7 +84,12 @@ func browseOwnerDigest(reqCtx *RequestContext) string {
 			device = strings.TrimSpace(reqCtx.Headers.Get("X-Emby-Client"))
 		}
 	}
-	sum := sha256.Sum256([]byte(reqCtx.ProxyUser.UserID + "\x00" + reqCtx.ProxyToken + "\x00" + device))
+	// The token is deliberately excluded: it is re-issued on login, refresh or a
+	// rebuilt tokens.json, which used to invalidate every paging round the same
+	// user had open. Authorization is still re-checked per request by the auth
+	// middleware; this digest only prevents sharing a round across users/devices
+	// (review C-05).
+	sum := sha256.Sum256([]byte(reqCtx.ProxyUser.UserID + "\x00" + device))
 	return hex.EncodeToString(sum[:16])
 }
 
