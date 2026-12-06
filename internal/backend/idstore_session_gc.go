@@ -164,29 +164,39 @@ const sqliteStaleSessionMappings = `SELECT virtual_id, last_seen, original_id, s
 // staleSessionMappings reads one batch of session rows whose stored last_seen is
 // older than cutoff. The stored value is only a hint — a row can be fresher in
 // memory — so the collector re-checks every candidate before deleting it.
+//
+// The whole prepare/step/finalize sequence runs under the connection read lock:
+// this is a runtime read on the shared handle, so it must not interleave with
+// another store's open transaction (see sqlite_cgo.go withReadLock).
 func (s *IDStore) staleSessionMappings(cutoff int64) ([]idMappingCandidate, error) {
-	stmt, err := s.db.prepare(sqliteStaleSessionMappings)
+	var candidates []idMappingCandidate
+	err := s.db.withReadLock(func() error {
+		stmt, err := s.db.prepare(sqliteStaleSessionMappings)
+		if err != nil {
+			return err
+		}
+		defer stmt.finalize()
+		if err := stmt.bindAll(cutoff, sessionMappingGCBatch); err != nil {
+			return err
+		}
+		for {
+			hasRow, err := stmt.step()
+			if err != nil {
+				return err
+			}
+			if !hasRow {
+				return nil
+			}
+			candidates = append(candidates, idMappingCandidate{
+				virtualID: stmt.columnText(0), lastSeen: stmt.columnInt64(1),
+				originalID: stmt.columnText(2), serverID: stmt.columnText(3),
+			})
+		}
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.finalize()
-	if err := stmt.bindAll(cutoff, sessionMappingGCBatch); err != nil {
-		return nil, err
-	}
-	var candidates []idMappingCandidate
-	for {
-		hasRow, err := stmt.step()
-		if err != nil {
-			return nil, err
-		}
-		if !hasRow {
-			return candidates, nil
-		}
-		candidates = append(candidates, idMappingCandidate{
-			virtualID: stmt.columnText(0), lastSeen: stmt.columnInt64(1),
-			originalID: stmt.columnText(2), serverID: stmt.columnText(3),
-		})
-	}
+	return candidates, nil
 }
 
 // collectSessionMappings re-checks one batch of candidates against the live

@@ -121,8 +121,16 @@ type App struct {
 	bgWorkCtx    context.Context
 	bgWorkCancel context.CancelFunc
 	bgWorkWG     sync.WaitGroup
-	// evictCancel kills the periodic stream-state/limiter eviction loop from
-	// Run; Close stops it before touching the stores.
+	// closeOnce makes Close idempotent: the first call performs the ordered
+	// teardown and records its error, later calls return that same result instead
+	// of re-running the shutdown against already-closed stores.
+	closeOnce sync.Once
+	closeErr  error
+	// evictCtx/evictCancel own the periodic stream-state/limiter eviction loop.
+	// They are created with the App (not inside Run) so Close can stop the loop
+	// with the same ownership discipline regardless of whether Run ever started,
+	// and so no goroutine-visible field is assigned without synchronisation.
+	evictCtx    context.Context
 	evictCancel context.CancelFunc
 	evictWG     sync.WaitGroup
 }
@@ -232,6 +240,7 @@ func NewApp() (*App, error) {
 	// cancel funcs live for the whole App lifetime and Close uses them.
 	uaJobsCtx, uaJobsCancel := context.WithCancel(context.Background())
 	bgWorkCtx, bgWorkCancel := context.WithCancel(context.Background())
+	evictCtx, evictCancel := context.WithCancel(context.Background())
 
 	app := &App{
 		ConfigStore:          configStore,
@@ -264,6 +273,8 @@ func NewApp() (*App, error) {
 		uaJobsCancel:  uaJobsCancel,
 		bgWorkCtx:     bgWorkCtx,
 		bgWorkCancel:  bgWorkCancel,
+		evictCtx:      evictCtx,
+		evictCancel:   evictCancel,
 	}
 	// An explicit played/unplayed decision is one user action on one media item,
 	// so the watch store must write it to every verified alias of that item.
@@ -305,13 +316,24 @@ func logTimeoutNotice(logger *Logger, timeouts TimeoutsConfig) {
 }
 
 func (a *App) Close() error {
+	a.closeOnce.Do(func() {
+		a.closeErr = a.closeAll()
+	})
+	return a.closeErr
+}
+
+// closeAll performs the ordered teardown once; Close makes it idempotent.
+func (a *App) closeAll() error {
+	var closeErr error
 	// Cancel targeted login jobs first and wait for them: they hold client
 	// references and must not outlive the pool's health checks.
 	if a.uaJobsCancel != nil {
 		a.uaJobsCancel()
 		a.uaJobsWG.Wait()
 	}
-	// Stop accepting new background work and wait for the detached drains
+	// Stop accepting new background work and wait for the detached drains. The
+	// eviction context was created with the App, so this is safe whether or not
+	// Run ever started its goroutine (a zero WaitGroup returns immediately).
 	if a.evictCancel != nil {
 		a.evictCancel()
 	}
@@ -336,21 +358,35 @@ func (a *App) Close() error {
 	// The theme store shares the IDStore-owned connection; stop it before the
 	// connection goes away. It never closes the database itself.
 	if a.ThemeStore != nil {
-		if err := a.ThemeStore.CloseSafety(); err != nil && a.Logger != nil {
-			a.Logger.Warnf("theme store close: %v", err)
+		if err := a.ThemeStore.CloseSafety(); err != nil {
+			if a.Logger != nil {
+				a.Logger.Warnf("theme store close: %v", err)
+			}
+			if closeErr == nil {
+				closeErr = err
+			}
 		}
 	}
 	// Stores come off the shared SQLite connection: it is closed under its
 	// exclusive lock (closeSQLite), so no reader or writer can be mid-statement.
+	// A close failure means the handle (and possibly WAL checkpointing) did not
+	// finish; it is returned to the caller instead of being reported as success.
 	if a.IDStore != nil {
-		if err := a.IDStore.Close(); err != nil && a.Logger != nil {
-			a.Logger.Warnf("ID store close: %v", err)
+		if err := a.IDStore.Close(); err != nil {
+			if a.Logger != nil {
+				a.Logger.Warnf("ID store close: %v", err)
+			}
+			if closeErr == nil {
+				closeErr = err
+			}
 		}
 	}
 	if a.Logger != nil {
-		_ = a.Logger.Close()
+		if err := a.Logger.Close(); err != nil && closeErr == nil {
+			closeErr = err
+		}
 	}
-	return nil
+	return closeErr
 }
 
 // shutdownDrainTimeout bounds how long the graceful drain waits for in-flight
@@ -427,8 +463,7 @@ func (a *App) Run() error {
 	}
 
 	// Start periodic stream URL eviction, tracked on the App so Close stops it.
-	evictCtx, evictCancel := context.WithCancel(context.Background())
-	a.evictCancel = evictCancel
+	// The context itself is created with the App; Run only starts the goroutine.
 	a.evictWG.Add(1)
 	go func() {
 		defer a.evictWG.Done()
@@ -436,7 +471,7 @@ func (a *App) Run() error {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-evictCtx.Done():
+			case <-a.evictCtx.Done():
 				return
 			case <-ticker.C:
 				a.IDStore.evictExpiredStreamState()
@@ -464,7 +499,9 @@ func (a *App) Run() error {
 	a.Logger.Infof("Go Emby-in-One listening on port %d", cfg.Server.Port)
 	lifecycle := make(chan struct{})
 	return serveHTTPWithShutdown(server, shutdownCh, lifecycle, handlerCancel, shutdownDrainTimeout, func() {
-		evictCancel()
+		if a.evictCancel != nil {
+			a.evictCancel()
+		}
 		a.Upstream.stopHealthChecks()
 	}, a.Logger)
 }

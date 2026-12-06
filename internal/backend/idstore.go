@@ -120,7 +120,7 @@ func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore
 	db, err := openSQLite(dbPath)
 	if err != nil {
 		if logger != nil {
-			logger.Warnf("SQLite unavailable (%v), using in-memory ID store", err)
+			logger.Errorf("SQLite unavailable (%v): persistent storage is disabled for this process; ID mappings, watch history and client preferences will not survive a restart", err)
 		}
 		return store, nil
 	}
@@ -152,6 +152,21 @@ func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore
     `); err != nil {
 		_ = closeSQLite(db)
 		return nil, err
+	}
+	// PRAGMA journal_mode returns the mode actually in effect; ignore the result
+	// and a filesystem that refuses WAL would silently run a different
+	// durability/concurrency profile than the code assumes. Verify it instead,
+	// and state the real mode when it is not WAL (the single-connection design
+	// does not depend on WAL for correctness, but operators must not be told
+	// "WAL" when it is not).
+	switch mode, modeErr := db.queryText(`PRAGMA journal_mode`); {
+	case modeErr != nil:
+		_ = closeSQLite(db)
+		return nil, fmt.Errorf("sqlite journal_mode: %w", modeErr)
+	case !strings.EqualFold(mode, "wal"):
+		if logger != nil {
+			logger.Warnf("SQLite journal_mode is %q, not WAL; continuing with the mode the filesystem accepted", mode)
+		}
 	}
 	// CREATE TABLE IF NOT EXISTS leaves an existing table alone, so a database
 	// written before the mapping life cycle existed still needs the two columns.

@@ -45,6 +45,14 @@ type sqliteDB struct {
 	// inferring them from timings. Production leaves it nil and pays one atomic
 	// load per commit.
 	commitObserver atomic.Pointer[func(explicitTransaction bool)]
+
+	// rollbackFailures counts ROLLBACK statements that failed to abort a
+	// transaction. A failed rollback can leave the shared connection inside an
+	// open transaction, so the count and last error are the diagnostic surface
+	// for that state (withWriteTx retries nothing: retrying an unverified
+	// rollback on a shared handle is not safe).
+	rollbackFailures  atomic.Int64
+	lastRollbackError atomic.Pointer[string]
 }
 
 // noteCommit reports one durable commit to the installed observer, if any.
@@ -134,22 +142,63 @@ func (db *sqliteDB) withWriteLock(fn func() error) error {
 // Lock order is store.mu -> db.mu. Nothing inside fn may call back into a
 // store, so db.mu is only ever held for one statement, one transaction, or
 // one read.
+//
+// The rollback is registered immediately after a successful BEGIN and is
+// released only by a confirmed COMMIT: when fn returns an error (or panics),
+// the connection is rolled back on the same goroutine before the lock is
+// released. Without that, a panic recovered by net/http would leave the
+// shared connection inside an open transaction, and every later
+// BEGIN IMMEDIATE would fail until the process restarted.
 func (db *sqliteDB) withWriteTx(fn func() error) error {
 	return db.withWriteLock(func() error {
 		if err := db.exec(`BEGIN IMMEDIATE`); err != nil {
 			return err
 		}
+		committed := false
+		defer func() {
+			if committed {
+				return
+			}
+			// fn failed or panicked after BEGIN. The panic is not recovered
+			// here: it keeps propagating to the caller after the rollback.
+			if rbErr := db.exec(`ROLLBACK`); rbErr != nil {
+				msg := rbErr.Error()
+				db.rollbackFailures.Add(1)
+				db.lastRollbackError.Store(&msg)
+			}
+		}()
 		if err := fn(); err != nil {
-			_ = db.exec(`ROLLBACK`)
 			return err
 		}
 		if err := db.exec(`COMMIT`); err != nil {
-			_ = db.exec(`ROLLBACK`)
 			return err
 		}
+		committed = true
 		db.noteCommit(true)
 		return nil
 	})
+}
+
+// rollbackFailureCount reports how many ROLLBACK statements issued by
+// withWriteTx failed. A non-zero count means the shared connection may still be
+// inside a transaction; it exists so tests and future health reporting can
+// detect that state instead of inferring it from later statement failures.
+func (db *sqliteDB) rollbackFailureCount() int64 {
+	if db == nil {
+		return 0
+	}
+	return db.rollbackFailures.Load()
+}
+
+// lastRollbackFailure returns the most recent rollback error message, if any.
+func (db *sqliteDB) lastRollbackFailure() string {
+	if db == nil {
+		return ""
+	}
+	if msg := db.lastRollbackError.Load(); msg != nil {
+		return *msg
+	}
+	return ""
 }
 
 // writeParams runs a parameterized write statement under the connection write lock.
@@ -174,12 +223,18 @@ func (db *sqliteDB) changes() int {
 	return int(C.sqlite3_changes(db.ptr))
 }
 
-// writeStatements runs the autocommit statements of one deferred row under the
+// writeStatements runs the autocommit statement(s) of one logical row under the
 // connection write lock and reports the group once as a commit. It is only used
 // for a single row: N autocommit statements cost N commits, so a multi-row group
-// goes through withWriteTx instead. The group is normally the one INSERT; a
-// second statement only appears when an existing row must be realigned, and the
-// observer still counts the group as the one commit the caller paid for.
+// goes through withWriteTx instead.
+//
+// Today every call site performs exactly one effective write: the historical
+// "insert, then realign a stale row" pair was folded into one UPSERT (see
+// watch_store.go execProgressRow), and the remaining callers persist one row
+// each. The helper is kept for the commit accounting and the single write-lock
+// section, not because a second statement is expected. If a future caller needs
+// more than one statement, use withWriteTx so a failure cannot leave a half
+// written row.
 func (db *sqliteDB) writeStatements(fn func() error) error {
 	if err := db.withWriteLock(fn); err != nil {
 		return err
@@ -223,6 +278,34 @@ func (db *sqliteDB) exec(query string) error {
 		return errors.New(C.GoString(C.sqlite3_errmsg(db.ptr)))
 	}
 	return nil
+}
+
+// queryText runs a single-row, single-column read under the connection read
+// lock and returns the value as text. It exists for introspection statements
+// (PRAGMA journal_mode and similar) whose result must be verified instead of
+// assumed; the caller never sees the statement pointer.
+func (db *sqliteDB) queryText(query string) (string, error) {
+	var value string
+	err := db.withReadLock(func() error {
+		stmt, err := db.prepare(query)
+		if err != nil {
+			return err
+		}
+		defer stmt.finalize()
+		hasRow, err := stmt.step()
+		if err != nil {
+			return err
+		}
+		if !hasRow {
+			return errors.New("sqlite: query returned no row")
+		}
+		value = stmt.columnText(0)
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return value, nil
 }
 
 // execParams runs a write query with parameterized arguments to prevent SQL injection.

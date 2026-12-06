@@ -36,9 +36,17 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	app.Version = Version
-	defer app.Close()
-	if err := app.Run(); err != nil {
-		_, _ = io.WriteString(stderr, err.Error()+"\n")
+	runErr := app.Run()
+	// Close explicitly instead of deferring it: a failed close (e.g. the SQLite
+	// handle could not be released) is then reported to the caller and makes the
+	// process exit non-zero, matching the "no fake success" rule.
+	closeErr := app.Close()
+	if runErr != nil {
+		_, _ = io.WriteString(stderr, runErr.Error()+"\n")
+		return 1
+	}
+	if closeErr != nil {
+		_, _ = io.WriteString(stderr, "close: "+closeErr.Error()+"\n")
 		return 1
 	}
 	return 0
