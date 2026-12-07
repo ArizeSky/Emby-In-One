@@ -119,8 +119,9 @@
   }
 
   class EIOPlayer {
-    constructor(container) {
+    constructor(container, subtitleSettings) {
       this.container = container;
+      this.subtitleSettings = subtitleSettings || null;
       // Vue owns the controls; each engine owns only its separate host.
       this.host = document.createElement('div');
       this.host.className = 'absolute inset-0 eio-player-surface';
@@ -182,6 +183,10 @@
       // transport/engine/reason must not survive into this attempt.
       this._playbackTrace = emptyPlaybackTrace(this._engineGeneration);
       this.subtitles = new EIOSubtitles(this);
+      // Bind before the default track is resolved: the saved text style and the
+      // (zero) session offset must already apply to the first selection, and
+      // every rebuilt engine re-applies them through the same binding.
+      this.subtitleSettings?.bind(this.subtitles, this);
       try { await this._attempt(this.url, options.playbackChoice); }
       catch (error) {
         this._checkAlive();
@@ -922,7 +927,7 @@
         localTimer.unref?.();
         this._subtitleTimer = localTimer;
       });
-      const request = Promise.resolve().then(() => this.subtitles.select(normalized, { signal: controller.signal }));
+      const request = Promise.resolve().then(() => this.subtitles.select(normalized, { signal: controller.signal, ...options }));
       request.catch(() => {});
       try {
         const result = await Promise.race([request, timeoutGuard]);
@@ -935,9 +940,11 @@
           if (normalized >= 0) this._emitState({ subtitleError: '字幕轨道不可用' });
           return false;
         }
-        this.subtitleIndex = normalized;
+        // A local file has no server stream: report -1 so session telemetry
+        // never attributes the imported track to a server index.
+        this.subtitleIndex = normalized === EIOSubtitles.LOCAL_INDEX ? -1 : normalized;
         this._subtitleStateKnown = true;
-        this._emitState({ subtitleIndex: normalized });
+        this._emitState({ subtitleIndex: this.subtitleIndex });
         return true;
       } catch (error) {
         if (!current()) throw abortError();

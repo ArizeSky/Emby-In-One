@@ -30,7 +30,7 @@
       compatibleStream, createCleanupGate,
       page, navPage, toasts,
       playbackFeatures, refreshPlaybackFeatures, dualCacheBudget,
-      openItem, refreshIcons,
+      openItem, refreshIcons, subtitleSettings,
       DETAIL_FIELDS, STARTUP_SEEK_TIMEOUT_MS,
     } = deps;
 
@@ -211,7 +211,7 @@
       },
     }));
     const playerExperience = window.EIOPlayerExperience.create({
-      reactive, getArtwork: deps.getArtwork, roomLocked: roomSeam.roomTransportBlocked,
+      reactive, getArtwork: deps.getArtwork, roomLocked: roomSeam.roomTransportBlocked, subtitleSettings,
       seekBy, seekTo: commitScrubValue, playAdjacent,
       getAdjacent: direction => trackBusy.value || episodeQueueLoading.value ? null : (direction < 0 ? previousEpisode : nextEpisode).value,
       onPiPError: () => toasts.push({ message: '无法切换画中画', kind: 'error' }),
@@ -604,7 +604,7 @@
     }
 
     function createPlaybackInstance(item, generation, attempt) {
-      const instance = new EIOPlayer(playerContainer.value);
+      const instance = new EIOPlayer(playerContainer.value, subtitleSettings);
       player = instance;
       playerAlive.value = true;
       // The selected candidate's own attempt and session. Never the top-level

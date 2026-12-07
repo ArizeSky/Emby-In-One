@@ -8,6 +8,10 @@
     font: 16 * 1024 * 1024,
   });
 
+  // Sentinel index for an imported local file. No MediaStream uses it, and the
+  // player maps it back to "no server subtitle track" (-1) for reporting.
+  const LOCAL_INDEX = 100000;
+
   // Frozen strict playback prefix. A URL under it is bound to one playback
   // attempt and authenticates with that attempt's capability, not with the
   // local metadata session.
@@ -161,6 +165,8 @@
     constructor(player) {
       this.player = player;
       this.serial = 0;
+      this.delay = 0;
+      this.local = null;
       this._resize = new ResizeObserver(() => this.resize());
       this._resize.observe(player.container);
     }
@@ -174,8 +180,29 @@
       this.pgs?.destroy();
       this.layer?.remove();
       this.jassub = this.pgs = this.layer = this.cues = null;
+      this.local = null;
+      this.player.container?.classList?.remove('eio-sub-plain');
       this.text = '';
       this.player.core?.setSubtitleEnable(false);
+    }
+
+    // Positive seconds delay the subtitle (it is rendered as if the video were
+    // that much earlier). libmedia's embedded renderer owns its own clock, so
+    // it gets the same value through the vendor delay setter.
+    setDelay(seconds) {
+      const value = Math.max(-10, Math.min(10, Math.round((Number(seconds) || 0) * 10) / 10));
+      if (this.delay === value) return value;
+      this.delay = value;
+      this._applyCoreDelay();
+      // Refresh immediately: a paused player emits no time event, and an
+      // adjustment must still be reflected at the current position.
+      this.render(this.player.positionTicks / 10000000);
+      return value;
+    }
+
+    _applyCoreDelay() {
+      const core = this.player.core;
+      if (typeof core?.setSubtitleDelay === 'function') core.setSubtitleDelay(Math.round(this.delay * 1000));
     }
 
     _url(track, ext) {
@@ -232,7 +259,10 @@
       this.clear();
       if (index < 0) return true;
       if (this.player._destroyed) throw abortError();
-      const track = this.player.mediaSource.MediaStreams?.find(s => s.Type === 'Subtitle' && s.Index === index);
+      const local = index === LOCAL_INDEX;
+      const track = local
+        ? { Index: LOCAL_INDEX, Codec: options.format || '', IsExternal: true }
+        : this.player.mediaSource.MediaStreams?.find(s => s.Type === 'Subtitle' && s.Index === index);
       if (!track) return false;
       const serial = this.serial;
       const { signal, unlink } = this._linkSignal(options.signal);
@@ -240,12 +270,16 @@
         const core = this.player.core;
         const codec = (track.Codec || '').toLowerCase();
         const isHls = typeof core?.isHls === 'function' ? core.isHls() : !!core?.isHls;
-        const stream = core && !isHls && !track.IsExternal
+        const stream = !local && core && !isHls && !track.IsExternal
           && core.getStreams().find(s => s.mediaType?.toLowerCase() === 'subtitle' && s.index === index);
         if (stream && !['pgs', 'pgssub', 'hdmv_pgs_subtitle'].includes(codec)) {
           if (core.getSelectedSubtitleStreamId() !== stream.id) await core.selectSubtitle(stream.id);
           if (serial !== this.serial || this.player._destroyed) return false;
           core.setSubtitleEnable(true);
+          this._applyCoreDelay();
+          // libmedia renders embedded plain text itself; the marker makes the
+          // style variables apply to that renderer only, never to ASS/SSA.
+          if (!['ass', 'ssa'].includes(codec)) this.player.container?.classList?.add('eio-sub-plain');
           // Embedded cues may have been consumed while subtitles were disabled.
           // Repositioning goes through the same engine queue as user seeks and
           // reads the current position only when the job executes.
@@ -269,7 +303,9 @@
           await this.pgs.load(this._url(track, 'sup'), signal);
         } else {
           const ass = codec === 'ass' || codec === 'ssa';
-          const text = fetchSubtitle(this._url(track, ass ? 'ass' : 'vtt'), LIMITS.text, 'text', signal);
+          const text = local
+            ? options.fileText
+            : fetchSubtitle(this._url(track, ass ? 'ass' : 'vtt'), LIMITS.text, 'text', signal);
           const [content, font] = ass
             ? await untilAbort(Promise.all([text, loadAssFont(), window.EIOPlayerAssets?.ass()]), signal)
             : [await text];
@@ -291,14 +327,16 @@
             this.resize();
           } else {
             this.cues = parseCues(content);
+            if (local && !this.cues.length) throw new Error('字幕文件没有可用的字幕行');
             this.layer = document.createElement('div');
             this.layer.className = 'player-subtitle-text';
             this.player.container.append(this.layer);
           }
         }
         if (signal.aborted || serial !== this.serial || this.player._destroyed) return false;
+        if (local) this.local = { name: options.name || '本地字幕' };
         const seconds = this.player.positionTicks / 10000000;
-        if (this.pgs) this.pgs.render(seconds);
+        if (this.pgs) this.pgs.render(Math.max(0, seconds - this.delay));
         else this.render(seconds);
         return true;
       } catch (error) {
@@ -339,15 +377,18 @@
     }
 
     render(seconds) {
-      try { this.pgs?.render(seconds); }
+      // Every text/PGS/ASS layer shares this shifted clock: a positive delay
+      // means the subtitle is shown later, so the cue lookup looks backwards.
+      const time = Math.max(0, seconds - this.delay);
+      try { this.pgs?.render(time); }
       catch (error) {
         this.clear();
         this.player._subtitleStateKnown = false;
         this.player._emitState({ subtitleError: '字幕渲染失败：' + error.message });
       }
-      this.jassub?.setCurrentTime(!this.player.playing, seconds, 1);
+      this.jassub?.setCurrentTime(!this.player.playing, time, 1);
       if (this.cues && this.layer) {
-        const text = this.cues.filter(cue => cue.start <= seconds && seconds < cue.end)
+        const text = this.cues.filter(cue => cue.start <= time && time < cue.end)
           .map(cue => cue.text).join('\n');
         if (text !== this.text) this.layer.textContent = this.text = text;
       }
@@ -356,5 +397,6 @@
     destroy() { this.clear(); this._resize.disconnect(); }
   }
 
+  EIOSubtitles.LOCAL_INDEX = LOCAL_INDEX;
   window.EIOSubtitles = EIOSubtitles;
 })();

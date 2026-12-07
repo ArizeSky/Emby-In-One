@@ -822,6 +822,13 @@
       function heroImageUrl(item) { return item?.BackdropImageTags?.length ? backdropUrl(item) : ''; }
 
       /* ---- player ---- */
+      // Subtitle options (timeline offset, text style, local import) are page
+      // state: the style is a browser preference and the session binds the
+      // controller to each engine it creates, so a version switch keeps it.
+      const subtitleSettings = window.EIOPlayerSubtitleOptions.create({
+        reactive,
+        storage: { get: storageGet, set: storageSet },
+      });
       // The /play lifecycle lives in public/web/playback-session.js. Its
       // factory is pure: the Vue reactive factories, the api helpers, the page
       // refs, the data/orchestrator helpers, the playback feature flags and the
@@ -850,10 +857,25 @@
         compatibleStream, createCleanupGate,
         page, navPage, toasts,
         playbackFeatures, refreshPlaybackFeatures, dualCacheBudget,
-        openItem, refreshIcons,
+        openItem, refreshIcons, subtitleSettings,
         getArtwork: item => imageUrl(item, 256),
         DETAIL_FIELDS, STARTUP_SEEK_TIMEOUT_MS,
       });
+
+      // Imported subtitles stay local: the file is read with File.text() and
+      // passed to the same serialized selection path as a server track.
+      async function importLocalSubtitle(event) {
+        const input = event?.target;
+        const file = input?.files?.[0];
+        if (input) input.value = '';
+        if (!file) return;
+        try { await subtitleSettings.importLocal(file); }
+        catch (error) { toasts.push({ message: '本地字幕导入失败：' + safeError(error), kind: 'error' }); }
+      }
+      function closeSubtitles() {
+        if (subtitleSettings.view.localName) subtitleSettings.removeLocal();
+        else selectSubtitle(-1);
+      }
 
       /* ---- watch party (execution ticket I: 一起看 MVP) ---- */
       // The room controller owns transport/clock/state (watch-room.js); the UI
@@ -1216,6 +1238,7 @@
         playerContainer, playerUI, playerTelemetry, playerAlive, playerMode, playerExperience,
         rateUI, playbackRate: rateUI.playbackRate, ratePending: rateUI.ratePending, rateError: rateUI.rateError, selectPlaybackRate, roomTransportLocked, playAdjacent, playItem, playItemId, playSrc, playingItem, playVersions, playMediaSourceId,
         playAudioIndex, audioTracks, subtitleTracks, versionOptions, audioOptions, subtitleOptions,
+        subtitleSettings, importLocalSubtitle, closeSubtitles,
         previousEpisode, nextEpisode, queueError, retryEpisodeQueue, toggleEpisodeMenu, episodeQueue, episodeQueueLoading, episodeQueuePartial, trackBusy, subtitleBusy, switchVersion, selectAudio, selectSubtitle,
         wasmSubTrack, seekPreview, seekTitle, seekPercent, playerVolume, previewSeek, changeVolume, toggleMute, toggleFullscreen,
         wasmTime, wasmDuration, wasmTimeHuman, wasmDurationHuman, wasmPlaying, playerLoadingText,

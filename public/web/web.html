@@ -13,7 +13,7 @@
 <link rel="stylesheet" href="/web/web/detail-config.css?v=v1.4.4-rc7-detail1">
 <link rel="stylesheet" href="/web/web/floating-panels.css?v=v1.4.4-rc7-detail1">
 <link rel="stylesheet" href="/web/web/home-library-rows.css?v=v1.4.4-rc7-cinema18">
-<link rel="stylesheet" href="/web/web/player-progress.css?v=eio-player-experience-1">
+<link rel="stylesheet" href="/web/web/player-progress.css?v=eio-subtitle-options-1">
 <link rel="stylesheet" href="/web/web/pwa-install.css?v=v1.4.4-rc7">
 </head>
 <body class="eio-web font-sans">
@@ -901,9 +901,68 @@
             <eio-track-menu v-if="audioTracks.length" label="音频" menu-id="eio-menu-audio" :options="audioOptions"
                             :value="playAudioIndex" :open="playerUI.openMenu==='audio'" :disabled="trackBusy || playerUI.busy"
                             @toggle="playerUI.toggleMenu('audio')" @select="selectAudio" @close="playerUI.closeMenu()"></eio-track-menu>
-            <eio-track-menu v-if="subtitleTracks.length" label="字幕" menu-id="eio-menu-subtitle" :options="subtitleOptions"
-                            :value="wasmSubTrack" :open="playerUI.openMenu==='subtitle'" :disabled="trackBusy || subtitleBusy"
-                            @toggle="playerUI.toggleMenu('subtitle')" @select="selectSubtitle" @close="playerUI.closeMenu()"></eio-track-menu>
+            <div v-if="playerAlive" class="eio-menu-btn">
+              <button type="button" class="eio-play-btn eio-play-text-btn" aria-label="字幕" aria-haspopup="menu"
+                      aria-controls="eio-menu-subtitle" :aria-expanded="playerUI.openMenu==='subtitle' ? 'true' : 'false'"
+                      :disabled="trackBusy || subtitleBusy" @click="playerUI.toggleMenu('subtitle')">字幕{{ subtitleSettings.view.localName ? '（本地）' : '' }}</button>
+              <div v-if="playerUI.openMenu==='subtitle'" id="eio-menu-subtitle" class="eio-menu eio-sub-menu"
+                   role="menu" aria-label="字幕" @keydown.esc="playerUI.closeMenu()">
+                <button type="button" role="menuitemradio" class="eio-menu-item"
+                        :class="{ selected: wasmSubTrack === -1 && !subtitleSettings.view.localName }"
+                        :aria-checked="wasmSubTrack === -1 && !subtitleSettings.view.localName ? 'true' : 'false'"
+                        @click="closeSubtitles()"><span class="eio-menu-check" aria-hidden="true">{{ wasmSubTrack === -1 && !subtitleSettings.view.localName ? '✓' : '' }}</span><span class="eio-menu-label">关闭字幕</span></button>
+                <button v-for="opt in subtitleOptions.slice(1)" :key="opt.value" type="button" role="menuitemradio"
+                        class="eio-menu-item" :class="{ selected: wasmSubTrack === opt.value }"
+                        :aria-checked="wasmSubTrack === opt.value ? 'true' : 'false'" :title="opt.label"
+                        @click="selectSubtitle(opt.value)"><span class="eio-menu-check" aria-hidden="true">{{ wasmSubTrack === opt.value ? '✓' : '' }}</span><span class="eio-menu-label">{{ opt.label }}</span></button>
+                <div class="eio-sub-section">
+                  <div class="eio-sub-row">
+                    <span class="eio-sub-label">偏移</span>
+                    <button type="button" class="eio-sub-chip" aria-label="字幕提前 0.5 秒" @click="subtitleSettings.adjustDelay(-0.5)">-0.5</button>
+                    <button type="button" class="eio-sub-chip" aria-label="字幕提前 0.1 秒" @click="subtitleSettings.adjustDelay(-0.1)">-0.1</button>
+                    <span class="eio-sub-chip">{{ subtitleSettings.view.delay > 0 ? '+' : '' }}{{ subtitleSettings.view.delay }}s</span>
+                    <button type="button" class="eio-sub-chip" @click="subtitleSettings.resetDelay()">归零</button>
+                    <button type="button" class="eio-sub-chip" aria-label="字幕延后 0.1 秒" @click="subtitleSettings.adjustDelay(0.1)">+0.1</button>
+                    <button type="button" class="eio-sub-chip" aria-label="字幕延后 0.5 秒" @click="subtitleSettings.adjustDelay(0.5)">+0.5</button>
+                  </div>
+                  <div class="eio-sub-row">
+                    <span class="eio-sub-label">字号</span>
+                    <button v-for="opt in subtitleSettings.options.size" :key="opt.value" type="button" class="eio-sub-chip"
+                            :class="{ selected: subtitleSettings.view.style.size === opt.value }"
+                            :aria-pressed="subtitleSettings.view.style.size === opt.value ? 'true' : 'false'"
+                            @click="subtitleSettings.setStyle({ size: opt.value })">{{ opt.label }}</button>
+                  </div>
+                  <div class="eio-sub-row">
+                    <span class="eio-sub-label">颜色</span>
+                    <button v-for="opt in subtitleSettings.options.color" :key="opt.value" type="button" class="eio-sub-chip"
+                            :class="{ selected: subtitleSettings.view.style.color === opt.value }"
+                            :aria-pressed="subtitleSettings.view.style.color === opt.value ? 'true' : 'false'"
+                            @click="subtitleSettings.setStyle({ color: opt.value })">{{ opt.label }}</button>
+                  </div>
+                  <div class="eio-sub-row">
+                    <span class="eio-sub-label">背景</span>
+                    <button v-for="opt in subtitleSettings.options.bg" :key="opt.value" type="button" class="eio-sub-chip"
+                            :class="{ selected: subtitleSettings.view.style.bg === opt.value }"
+                            :aria-pressed="subtitleSettings.view.style.bg === opt.value ? 'true' : 'false'"
+                            @click="subtitleSettings.setStyle({ bg: opt.value })">{{ opt.label }}</button>
+                  </div>
+                  <div class="eio-sub-row">
+                    <span class="eio-sub-label">位置</span>
+                    <button v-for="opt in subtitleSettings.options.bottom" :key="opt.value" type="button" class="eio-sub-chip"
+                            :class="{ selected: subtitleSettings.view.style.bottom === opt.value }"
+                            :aria-pressed="subtitleSettings.view.style.bottom === opt.value ? 'true' : 'false'"
+                            @click="subtitleSettings.setStyle({ bottom: opt.value })">{{ opt.label }}</button>
+                    <button type="button" class="eio-sub-chip" @click="subtitleSettings.resetStyle()">重置样式</button>
+                  </div>
+                  <div class="eio-sub-row">
+                    <label class="eio-sub-chip eio-sub-import">导入本地字幕
+                      <input type="file" accept=".srt,.vtt,.ass,.ssa" @change="importLocalSubtitle($event)">
+                    </label>
+                    <span v-if="subtitleSettings.view.localName" class="eio-sub-local" :title="subtitleSettings.view.localName">{{ subtitleSettings.view.localName }}</span>
+                  </div>
+                </div>
+              </div>
+            </div>
 
             <div class="eio-menu-btn">
               <button type="button" class="eio-play-btn eio-play-text-btn" :disabled="roomTransportLocked || !playerAlive || ratePending || playerUI.busy || trackBusy"
@@ -944,13 +1003,14 @@
 <script src="/web/vendor/lucide.min.js?v=v1.4.4-rc7"></script>
 <script src="/web/web/player-assets-loader.js?v=eio-perf-1"></script>
 <script src="/web/web/subtitles.js?v=v1.4.4-rc7"></script>
-<script src="/web/web/subtitle-controller.js?v=eio-playback-identity-1"></script>
+<script src="/web/web/subtitle-controller.js?v=eio-subtitle-options-1"></script>
+<script src="/web/web/player-subtitle-options.js?v=eio-subtitle-options-1"></script>
 <script src="/web/web/player-progress.js?v=v1.4.4-rc7"></script>
 <script src="/web/web/player-buffer.js?v=v1.4.4-rc7"></script>
 <script src="/web/web/player-telemetry-ui.js?v=v1.4.4-rc7"></script>
 <script src="/web/web/player-playback-info.js?v=v1.4.4-rc7-plan1"></script>
 <script src="/web/web/player-realm-lifecycle.js?v=eio-realm-lifecycle-2"></script>
-<script src="/web/web/player-libmedia.js?v=eio-player-experience-1"></script>
+<script src="/web/web/player-libmedia.js?v=eio-subtitle-options-1"></script>
 <script src="/web/web/playback-orchestrator.js?v=v1.4.4-rc7"></script>
 <script src="/web/web/data.js?v=eio-browse-2"></script>
 <script src="/web/web/ui.js?v=v1.4.4-rc7"></script>
@@ -972,13 +1032,13 @@
 <script src="/web/web/playback-reporting.js?v=eio-playback-reporting-1"></script>
 <script src="/web/web/playback-room-seam.js?v=v1.4.4-rc7-watch1"></script>
 <script src="/web/web/playback-seek-queue.js?v=eio-playback-seek-1"></script>
-<script src="/web/web/player-experience.js?v=eio-player-experience-1"></script>
-<script src="/web/web/playback-session.js?v=eio-player-experience-1"></script>
+<script src="/web/web/player-experience.js?v=eio-subtitle-options-1"></script>
+<script src="/web/web/playback-session.js?v=eio-subtitle-options-1"></script>
 <script src="/web/web/playback-handoff.js?v=v1.4.4-rc7-handoff2"></script>
 <script src="/web/web/watch-room.js?v=eio-watch-stream-2"></script>
 <script src="/web/web/watch-room-ui.js?v=v1.4.4-rc7-watch1"></script>
 <script src="/web/web/detail-tracks.js?v=v1.4.4-rc7-detail1"></script>
 <script src="/web/web/pwa-install.js?v=v1.4.4-rc7"></script>
-<script src="/web/web/app.js?v=eio-player-experience-1"></script>
+<script src="/web/web/app.js?v=eio-subtitle-options-1"></script>
 </body>
 </html>

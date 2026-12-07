@@ -252,3 +252,101 @@
   .eio-playback-info-list dt { font-size: 11px; }
   .eio-playback-info-list dd { justify-content: flex-start; text-align: left; margin-bottom: 6px; }
 }
+
+/* ---- subtitle layers ------------------------------------------------------
+ * player-subtitle-options.js writes the four `--eio-sub-*` variables on the
+ * player container. Only plain-text renderers read them: our own text layer and
+ * libmedia's embedded text renderer (marked `.eio-sub-plain` for non-ASS
+ * tracks). ASS/SSA author styles and PGS bitmaps keep their own rendering. */
+.player-container {
+  --eio-sub-size: 1;
+  --eio-sub-color: #ffffff;
+  --eio-sub-bg: rgba(0, 0, 0, .45);
+  --eio-sub-bottom: 9%;
+}
+
+.player-subtitle-text {
+  position: absolute;
+  left: 50%;
+  bottom: var(--eio-sub-bottom, 9%);
+  transform: translateX(-50%);
+  z-index: 11;
+  width: max-content;
+  max-width: 88%;
+  padding: 2px 10px;
+  border-radius: 6px;
+  background: var(--eio-sub-bg, rgba(0, 0, 0, .45));
+  color: var(--eio-sub-color, #ffffff);
+  font-size: clamp(14px, calc(var(--eio-sub-size, 1) * 3cqh), 40px);
+  line-height: 1.35;
+  text-align: center;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, .9);
+  pointer-events: none;
+}
+.player-subtitle-text:empty { display: none; }
+
+/* libmedia positions `.ASS-box` itself and sizes dialogue text from the
+ * `--ass-*` variables. The marker only exists for plain text, so authored ASS
+ * colours/fonts are never re-declared here. */
+.player-container.eio-sub-plain .ASS-box {
+  transform: translateY(calc(9% - var(--eio-sub-bottom, 9%)));
+}
+.player-container.eio-sub-plain .ASS-box .ASS-dialogue {
+  background: var(--eio-sub-bg, rgba(0, 0, 0, .45));
+}
+.player-container.eio-sub-plain .ASS-box .ASS-dialogue > [data-text] {
+  color: var(--eio-sub-color, #ffffff);
+  font-size: calc(var(--ass-scale) * var(--ass-real-fs) * var(--eio-sub-size, 1) * 1px);
+  line-height: calc(var(--ass-scale) * var(--ass-tag-fs) * var(--eio-sub-size, 1) * 1px);
+}
+
+/* ---- subtitle menu (offset / style / local import) -----------------------
+ * Reuses the shared `.eio-menu` surface and opens upward from its top-bar
+ * trigger. Section rows are compact chips so the whole panel still fits a
+ * phone viewport in one scroll. */
+.eio-menu.eio-sub-menu {
+  right: 0;
+  left: auto;
+  width: min(320px, calc(100vw - 32px));
+  max-height: min(72vh, 560px);
+}
+
+.eio-sub-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 6px 4px 2px;
+  border-top: 1px solid rgba(255, 255, 255, .12);
+}
+
+.eio-sub-row { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.eio-sub-label { flex: none; min-width: 62px; color: rgba(203, 213, 225, .82); font-size: 11px; }
+
+.eio-sub-chip {
+  flex: none;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, .4);
+  background: rgba(255, 255, 255, .04);
+  color: #f8fafc;
+  font-size: 11px;
+  line-height: 1.6;
+  cursor: pointer;
+}
+.eio-sub-chip:hover { background: rgba(255, 255, 255, .12); }
+.eio-sub-chip.selected { border-color: var(--ac, #3b82f6); background: var(--ac-soft, rgba(59, 130, 246, .16)); }
+.eio-sub-import { cursor: pointer; }
+.eio-sub-import input { display: none; }
+
+.eio-sub-local {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: rgba(203, 213, 225, .72);
+  font-size: 11px;
+}

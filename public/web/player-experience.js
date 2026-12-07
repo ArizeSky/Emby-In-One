@@ -10,7 +10,7 @@
   const FITS = ['contain', 'cover', 'fill'];
   const FIT_LABELS = { contain: '适应', cover: '裁切', fill: '铺满' };
 
-  function create({ reactive, getArtwork, roomLocked, seekBy, seekTo, getAdjacent, playAdjacent, onPiPError }) {
+  function create({ reactive, getArtwork, roomLocked, seekBy, seekTo, getAdjacent, playAdjacent, onPiPError, subtitleSettings }) {
     const { document, navigator } = browser;
     const mediaSession = navigator?.mediaSession;
     let fitMode = 'contain';
@@ -173,6 +173,10 @@
 
     function update(player, state = {}) {
       if (session?.player !== player) return;
+      // Local imports live on the subtitle controller, so the menu follows the
+      // engine's own state instead of keeping a second copy that can go stale.
+      const localName = player.subtitles?.local?.name || '';
+      if (subtitleSettings && subtitleSettings.view.localName !== localName) subtitleSettings.view.localName = localName;
       const engine = state.playbackInfo;
       if (!session.ready && engine?.phase !== 'confirmed') return;
       session.ready = true;
@@ -195,6 +199,9 @@
 
     function start(player, item, engine) {
       const current = session = { player, item, ready: true, playing: null, abort: new AbortController() };
+      // A new playback starts on the source clock and without a local file.
+      subtitleSettings?.resetDelay();
+      subtitleSettings?.clearLocal();
       if (navigator?.wakeLock) document.addEventListener('visibilitychange', syncWakeLock);
       if (mediaSession) {
         setActions(current);
@@ -208,6 +215,8 @@
 
     function resetEngine(player) {
       if (session?.player !== player) return;
+      // An engine rebuild drops every subtitle layer, including a local file.
+      subtitleSettings?.clearLocal();
       session.engine = null;
       session.ready = false;
       session.playing = false;
@@ -223,6 +232,7 @@
       if (!session) return;
       session.abort.abort();
       session = null;
+      subtitleSettings?.clearLocal();
       if (navigator?.wakeLock) document.removeEventListener('visibilitychange', syncWakeLock);
       setVideo(null);
       syncWakeLock();
