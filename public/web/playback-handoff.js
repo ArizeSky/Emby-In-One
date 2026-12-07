@@ -33,9 +33,11 @@
  *     return a LinkId keeps the previous open/copy behavior without a revoke
  *     action. The effect starts at the external player's next media request, so
  *     a response already being written is not interrupted;
- *   - copy with a selectable-link fallback, and a frozen scheme allow-table
- *     (`iina:` on macOS only in the first version) whose launch URL encodes the
- *     absolute media address exactly once.
+ *   - copy with a selectable-link fallback, and the frozen multi-client launch
+ *     table from `player-launch-schemes.js` (IINA / Infuse / VLC / PotPlayer /
+ *     MPV, platform-scoped). Query-style schemes encode the absolute media
+ *     address exactly once; path-style schemes keep it as issued. A scheme
+ *     outside that table is never built or launched.
  *
  * 语义约束（审查 F：已激活的外放链接仍需可撤销）：`OpenBefore` 是 pending TTL，
  * 已激活票据由服务端的活动窗口与 8 小时绝对期限约束，二者不可混用。因此只要
@@ -70,6 +72,7 @@
     });
 
     var PLATFORM = Object.freeze({
+      IOS: 'ios',
       MACOS: 'macos',
       WINDOWS: 'windows',
       LINUX: 'linux',
@@ -99,20 +102,18 @@
       ERROR: 'error'
     });
 
-    // Scheme allow-table. A scheme is only ever launched when its platform
-    // matches the detected/injected one, and the absolute address is encoded
-    // exactly once (the external app decodes the query parameter once).
-    var SCHEMES = Object.freeze({
-      iina: Object.freeze({
-        id: 'iina',
-        label: 'IINA',
-        platform: PLATFORM.MACOS,
-        build: function (absoluteUrl) {
-          return 'iina://open?url=' + encodeURIComponent(absoluteUrl);
-        }
-      })
-    });
-    var SCHEME_ORDER = Object.freeze(['iina']);
+    // Scheme allow-table lives in player-launch-schemes.js (loaded first by
+    // web.html, or injected through `deps.launchSchemes` in tests). Without it
+    // only copy/refresh/revoke remain available; nothing launches.
+    function launchSchemesApi() {
+      var scope = typeof window !== 'undefined'
+        ? window
+        : (typeof globalThis !== 'undefined' ? globalThis : null);
+      var api = scope ? scope.EIOPlayerLaunchSchemes : null;
+      return api && typeof api.listSchemes === 'function' && typeof api.buildScheme === 'function'
+        ? api
+        : null;
+    }
 
     function isObject(value) {
       return value !== null && typeof value === 'object';
@@ -128,6 +129,9 @@
       if (name === 'macos' || name === 'mac' || name === 'darwin' || name === 'osx' || name === 'macintosh') {
         return PLATFORM.MACOS;
       }
+      if (name === 'ios' || name === 'ipados' || name === 'iphone' || name === 'ipad') {
+        return PLATFORM.IOS;
+      }
       if (name === 'windows' || name === 'win' || name === 'win32' || name === 'win64') {
         return PLATFORM.WINDOWS;
       }
@@ -135,20 +139,13 @@
       return PLATFORM.OTHER;
     }
 
-    // Pure platform probe kept separate so the UI can be tested with an
-    // injected platform instead of a real browser.
+    // The probe (including iPadOS desktop-UAs) belongs to the shared schemes
+    // module; without it no platform is claimed, so no launch entry is shown.
     function detectPlatform(nav) {
-      var parts = [];
-      if (isObject(nav)) {
-        if (typeof nav.platform === 'string') parts.push(nav.platform);
-        if (typeof nav.userAgent === 'string') parts.push(nav.userAgent);
-        if (typeof nav.vendor === 'string') parts.push(nav.vendor);
-      }
-      var probe = parts.join(' ');
-      if (/macintosh|mac os x|macos/i.test(probe)) return PLATFORM.MACOS;
-      if (/windows|win32|win64/i.test(probe)) return PLATFORM.WINDOWS;
-      if (/linux|x11/i.test(probe)) return PLATFORM.LINUX;
-      return PLATFORM.OTHER;
+      var api = launchSchemesApi();
+      return api && typeof api.detectPlatform === 'function'
+        ? api.detectPlatform(nav)
+        : PLATFORM.OTHER;
     }
 
     function readOrigin(locationObject) {
@@ -322,6 +319,7 @@
       var origin = readOrigin(deps.location);
       var nav = readNavigator(deps.navigator);
       var platform = normalizePlatform(deps.platform) || detectPlatform(nav);
+      var launchSchemes = isObject(deps.launchSchemes) ? deps.launchSchemes : launchSchemesApi();
       var clipboard = deps.clipboard !== undefined ? deps.clipboard : defaultClipboard(nav);
       var opener = typeof deps.open === 'function' ? deps.open : defaultOpen;
       var now = typeof deps.now === 'function' ? deps.now : Date.now;
@@ -409,23 +407,17 @@
       }
 
       function allowedSchemes() {
-        var list = [];
-        for (var index = 0; index < SCHEME_ORDER.length; index += 1) {
-          var adapter = SCHEMES[SCHEME_ORDER[index]];
-          if (!adapter || adapter.platform !== platform) continue;
-          list.push(Object.freeze({ id: adapter.id, label: adapter.label }));
-        }
-        return list;
+        return launchSchemes && typeof launchSchemes.listSchemes === 'function'
+          ? launchSchemes.listSchemes(platform)
+          : [];
       }
 
       function buildSchemeUrl(schemeId) {
-        var adapter = SCHEMES[schemeId];
-        if (!adapter) return '';
-        if (adapter.platform !== platform) return '';
         if (state.status.value !== STATUS.READY || !state.link.value) return '';
         // 未打开的链接过了首次打开期限就不再构造唤起地址；这只影响分发，不影响撤销。
         if (revokedLink() || isExpired()) return '';
-        return adapter.build(state.link.value);
+        if (!launchSchemes || typeof launchSchemes.buildScheme !== 'function') return '';
+        return launchSchemes.buildScheme(schemeId, platform, state.link.value) || '';
       }
 
       function issue(context) {
@@ -758,7 +750,6 @@
       create: create,
       STATUS: STATUS,
       PLATFORM: PLATFORM,
-      SCHEMES: SCHEMES,
       detectPlatform: detectPlatform,
       issuePrefix: ISSUE_PREFIX,
       mediaPrefix: MEDIA_PREFIX,

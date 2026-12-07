@@ -905,7 +905,8 @@
 
       /* ---- external playback handoff (plan §A2) ---- */
       // A1 issues short-lived tickets; the new module owns request/validation/
-      // copy state. Opening the panel or launching IINA has no playback meaning.
+      // copy state. Opening the panel or launching an external player has no
+      // playback meaning.
       const handoff = (typeof window !== 'undefined' && window.EIOPlaybackHandoff
         && typeof window.EIOPlaybackHandoff.create === 'function')
         ? window.EIOPlaybackHandoff.create({

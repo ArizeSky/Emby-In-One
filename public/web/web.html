@@ -519,8 +519,8 @@
             </div>
 
             <!-- External playback (plan A2). The panel requests its ticket when
-                 it opens; IINA/copy only run on the user's next explicit click,
-                 so a slow POST cannot swallow the browser activation. -->
+                 it opens; scheme launch/copy only run on the user's next explicit
+                 click, so a slow POST cannot swallow the browser activation. -->
             <div v-if="handoff && handoff.panel==='detail'" id="eio-handoff-detail-panel"
                  ref="detailHandoffPanel" class="eio-pop eio-action-pop" :style="detailActionStyle"
                  role="region" aria-label="外部播放器" tabindex="-1" @keydown.esc.stop="closeHandoff()">
@@ -1063,7 +1063,8 @@
 <script src="/web/web/playback-seek-queue.js?v=eio-playback-seek-1"></script>
 <script src="/web/web/player-experience.js?v=eio-chapters-1"></script>
 <script src="/web/web/playback-session.js?v=eio-chapters-1"></script>
-<script src="/web/web/playback-handoff.js?v=v1.4.4-rc7-handoff2"></script>
+<script src="/web/web/player-launch-schemes.js?v=eio-launch-schemes-1"></script>
+<script src="/web/web/playback-handoff.js?v=v1.4.4-rc7-handoff3"></script>
 <script src="/web/web/watch-room.js?v=eio-watch-stream-2"></script>
 <script src="/web/web/watch-room-ui.js?v=v1.4.4-rc7-watch1"></script>
 <script src="/web/web/detail-tracks.js?v=v1.4.4-rc7-detail1"></script>
