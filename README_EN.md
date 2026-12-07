@@ -741,6 +741,7 @@ Access `http://your-ip:8096/admin`, logging in with the admin credentials from t
 |------|-----------|
 | **System Overview** | Online server count, ID mapping count, storage engine (SQLite) |
 | **Upstream Nodes** | Add / edit / delete / reconnect servers, drag-and-drop ordering; Supports configuring maximum concurrent playback (`maxConcurrent`); each row has an aggregation toggle, shows last activity / qualified watching and the retention-reminder state, and opens its own retention settings dialog |
+| **Current Playback** | Read-only view of the playback units counted against the concurrency limit: per-server usage / limit, and for each unit the user, state (playing / reserved / switching / no session / external player), item ID, last heartbeat and remaining lifetime; refreshes every 10 seconds (can be turned off) |
 | **User Mgmt** | Create, edit, enable/disable, delete regular users; Visually configure accessible servers |
 | **Network Proxies** | HTTP/HTTPS proxy pool management, supports one-click connectivity testing |
 | **Global Settings** | System name, default playback mode, admin account, timeout & grace period configuration |
@@ -758,6 +759,8 @@ Access `http://your-ip:8096/admin`, logging in with the admin credentials from t
 - **Requests and saving**: closing the dialog or switching it to another node cancels unfinished requests, so an old GET/PUT response cannot overwrite the new dialog. Duplicate submits are blocked while saving; save failures and conflicts (409) stay visible and a conflict requires a refresh; unavailable data can be refreshed but cannot be saved with a default revision.
 - **Limits**: a reminder is only a local observation by this proxy and **does not guarantee the upstream account stayed alive**; it never plays media automatically or performs scheduled keep-alive. Cycles use the UTC calendar (rolling calendar months, month-end clamped to the last day of the target month) while the UI shows local time. An account-scope change (for example a different upstream URL, username or API key) resets that node's statistics and manual reference; the old scope is never reused. The page never shows the account-scope digest, credentials or any user's viewing entries.
 
+**Current playback (read-only)**: one unit means "one user on one server", the same rule `maxConcurrent` counts by; a unit with no heartbeat for 3 minutes expires and is neither shown nor counted. Remaining lifetime is computed from the server time returned by the backend, not the browser clock. The page is read-only: it offers no release or stop action and does not show session identifiers or external-player links.
+
 ### Admin API
 
 All APIs require authentication (`X-Emby-Token` header or `api_key` query parameter). For security reasons, `/admin/api/*` endpoints only open to same-origin requests, denying unhindered cross-origin acceptances.
@@ -765,6 +768,7 @@ All APIs require authentication (`X-Emby-Token` header or `api_key` query parame
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/admin/api/status` | System status |
+| GET | `/admin/api/playback/active` | Read-only list of playback units counted against the concurrency limit |
 | GET | `/admin/api/upstream` | List upstream servers |
 | POST | `/admin/api/upstream` | Add upstream server |
 | PUT | `/admin/api/upstream/:index` | Modify upstream server |

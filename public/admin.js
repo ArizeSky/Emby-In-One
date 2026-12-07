@@ -4,6 +4,8 @@ const { createApp } = Vue;
 const activityModule = typeof EIOAdminActivity === 'undefined' ? null : EIOAdminActivity;
 // T3：主题管理的状态机/CAS/预览集中在 admin-theme.js（模板中也先于本文件加载）。
 const themeModule = typeof EIOAdminTheme === 'undefined' ? null : EIOAdminTheme;
+// 当前播放（只读）：快照、自动刷新与格式化都在 admin-playback.js。
+const playbackModule = typeof EIOAdminPlayback === 'undefined' ? null : EIOAdminPlayback;
 // 会话级状态的初值工厂：data() 与 clearSession() 共用同一份字面量，退出后才能
 // 精确回到“首次登录”的状态（尤其是 settings 里的口令字段），不会因为两处各写
 // 一份字面量而漂移。
@@ -26,6 +28,7 @@ createApp({
       currentPage: 'dashboard', pages: [
         {id:'dashboard', name:'系统概览', icon:'layout-dashboard'},
         {id:'servers', name:'上游节点', icon:'server'},
+        {id:'playback', name:'当前播放', icon:'activity'},
         {id:'ua', name:'UA 管理', icon:'fingerprint'},
         {id:'users', name:'用户管理', icon:'users'},
         {id:'proxies', name:'网络代理', icon:'shield'},
@@ -58,6 +61,7 @@ createApp({
       activityDialog: activityModule ? activityModule.newDialogState() : null,
       // 主题管理只保存可序列化视图；AbortController/File 在 admin-theme.js 内部。
       themeAdmin: themeModule ? themeModule.newState() : null,
+      playbackPanel: playbackModule ? playbackModule.newState() : null,
     };
   },
   computed: { pageTitle() { return this.pages.find(p => p.id === this.currentPage)?.name || '管理面板'; },
@@ -99,7 +103,7 @@ createApp({
     themeCanInstall() { return themeModule && this.themeAdmin ? themeModule.canInstall(this.themeAdmin) : false; }
   },
   watch: {
-    currentPage(v) { if (v === 'ua') { this.uaLoading = true; if (!this.uaLoadedOnce) this.uaError = ''; } this.stopUAReconnectPoll(); if (v !== 'servers') this.closeActivity(); if (v !== 'themes') this.themeLeave(); if(this._refreshTimer) clearTimeout(this._refreshTimer); this.abortRefresh(); this._refreshTimer = setTimeout(()=>{this.refresh(); this.$nextTick(() => lucide.createIcons());}, 50); }
+    currentPage(v) { if (v === 'ua') { this.uaLoading = true; if (!this.uaLoadedOnce) this.uaError = ''; } this.stopUAReconnectPoll(); if (v !== 'servers') this.closeActivity(); if (v !== 'themes') this.themeLeave(); if (v !== 'playback') this.playbackLeave(); if(this._refreshTimer) clearTimeout(this._refreshTimer); this.abortRefresh(); this._refreshTimer = setTimeout(()=>{this.refresh(); this.$nextTick(() => lucide.createIcons());}, 50); }
   },
   mounted() { const t = localStorage.getItem('eio_admin_token'); if(t) this.checkAuth(t); this.$nextTick(() => lucide.createIcons()); },
   methods: {
@@ -178,7 +182,7 @@ createApp({
       this.sessionEpoch++;
       this.abortRefresh();
       this.settingsRequestID++;
-      this.stopUAReconnectPoll(); this.closeActivity(); this.themeReset();
+      this.stopUAReconnectPoll(); this.closeActivity(); this.themeReset(); this.playbackReset();
       this.uaRequestID++; this.uaLoadedOnce = false; this.uaLoading = false; this.uaError = ''; this.uaRecent = []; this.uaResident = []; this.uaServers = [];
       this.uaDetail = null; this.uaSaveDialog = null; this.uaReplaceDialog = null; this.uaAssignmentDialog = null;
       this.uaPending = {}; this.aggregationPending = {};
@@ -237,6 +241,7 @@ createApp({
       if(this.currentPage === 'proxies') this.refreshProxies(signal);
       if(this.currentPage === 'settings') this.refreshSettings(signal);
       if(this.currentPage === 'themes') this.themeRefresh();
+      if(this.currentPage === 'playback') this.playbackRefresh();
       if(this.currentPage === 'logs') this.refreshLogs(signal);
       if(this.currentPage === 'ua') this.refreshUAs(signal);
     },
@@ -500,6 +505,17 @@ createApp({
       if (!themeModule || !this.themeAdmin) return Promise.resolve();
       return themeModule.refreshThemes(this.themeAdmin, { api: (path, opts) => this.api(path, opts) });
     },
+    // --- 当前播放（只读，逻辑在 admin-playback.js） ------------------------
+    playbackRefresh() {
+      if (!playbackModule || !this.playbackPanel) return Promise.resolve();
+      return playbackModule.refresh(this.playbackPanel, { api: (path, opts) => this.api(path, opts) });
+    },
+    playbackSetAuto(enabled) {
+      if (playbackModule && this.playbackPanel) playbackModule.setAutoRefresh(this.playbackPanel, enabled, { api: (path, opts) => this.api(path, opts) });
+    },
+    playbackLeave() { if (playbackModule && this.playbackPanel) playbackModule.leave(this.playbackPanel); },
+    playbackReset() { if (playbackModule && this.playbackPanel) playbackModule.reset(this.playbackPanel); },
+    playbackFmt(name, ...args) { return playbackModule && typeof playbackModule[name] === 'function' ? playbackModule[name](...args) : ''; },
     themeLeave() { if (themeModule && this.themeAdmin) themeModule.leave(this.themeAdmin); },
     themeReset() { if (themeModule && this.themeAdmin) themeModule.reset(this.themeAdmin); },
     themeOpenUpload() { if (themeModule && this.themeAdmin) themeModule.openUploadDialog(this.themeAdmin); },

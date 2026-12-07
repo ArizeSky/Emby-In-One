@@ -103,6 +103,7 @@
         <button v-if="currentPage === 'servers'" @click="openAddServer" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">添加服务器</span></button>
         <button v-if="currentPage === 'proxies'" @click="openAddProxy" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">添加代理</span></button>
         <button v-if="currentPage === 'users'" @click="openAddUser" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">添加用户</span></button>
+        <button v-if="currentPage === 'playback' && playbackPanel" @click="playbackRefresh()" :disabled="playbackPanel.loading" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="refresh-cw" class="w-4 h-4"></i><span class="hidden sm:inline">刷新</span></button>
         <button v-if="currentPage === 'logs'" @click="refreshLogs()" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="refresh-cw" class="w-4 h-4"></i><span class="hidden sm:inline">刷新</span></button>
         <button v-if="currentPage === 'logs'" @click="downloadLogs" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="download" class="w-4 h-4"></i><span class="hidden sm:inline">下载日志</span></button>
         <button v-if="currentPage === 'logs'" @click="clearLogs" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2 text-red-600 hover:bg-red-50"><i data-lucide="trash-2" class="w-4 h-4"></i><span class="hidden sm:inline">清空日志</span></button>
@@ -176,6 +177,57 @@
           </tr>
         </tbody>
       </table>
+    </div>
+
+    <!-- Current playback (read-only) -->
+    <div v-if="currentPage === 'playback' && playbackPanel" class="space-y-4">
+      <div class="card p-4 flex flex-wrap items-center gap-3 text-sm text-slate-600">
+        <span class="flex-1">这里列出当前计入并发限制的播放名额（每个用户在每台服务器上占 1 个）。名额超过 {{ playbackPanel.heartbeatSeconds ? Math.round(playbackPanel.heartbeatSeconds / 60) : 3 }} 分钟没有心跳会自动过期。本页只读，不会释放或修改任何名额。</span>
+        <label class="flex items-center space-x-2">
+          <input type="checkbox" :checked="playbackPanel.autoRefresh" @change="playbackSetAuto($event.target.checked)">
+          <span>每 10 秒自动刷新</span>
+        </label>
+        <span v-if="playbackPanel.serverNow" class="text-xs text-slate-400">服务器时间 {{ playbackFmt('localTime', playbackPanel.serverNow) }}</span>
+      </div>
+      <div v-if="playbackPanel.error" role="alert" class="card p-4 text-amber-700 bg-amber-50 border border-amber-200">当前播放加载失败：{{ playbackPanel.error }} <button @click="playbackRefresh()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
+      <div v-if="!playbackPanel.loadedOnce && playbackPanel.loading" class="card p-8 text-center text-slate-400 italic">正在加载…</div>
+      <template v-if="playbackPanel.loadedOnce">
+        <div class="card overflow-x-auto">
+          <table class="w-full min-w-[600px] text-left border-collapse">
+            <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase"><tr><th class="px-6 py-4">服务器</th><th class="px-6 py-4">占用 / 上限</th></tr></thead>
+            <tbody class="divide-y divide-slate-100">
+              <tr v-if="playbackPanel.servers.length === 0"><td colspan="2" class="px-6 p-8 text-center text-slate-400 italic">没有配置上游服务器。</td></tr>
+              <tr v-for="srv in playbackPanel.servers" :key="srv.serverId" class="hover:bg-slate-50/50">
+                <td class="px-6 py-4 font-medium">{{ playbackFmt('serverLabel', srv) }}</td>
+                <td class="px-6 py-4"><span :class="playbackFmt('atLimit', srv) ? 'bg-red-50 text-red-600' : 'bg-slate-100 text-slate-600'" class="px-2 py-1 rounded-full text-xs font-bold border">{{ playbackFmt('limitLabel', srv) }}</span><span v-if="playbackFmt('atLimit', srv)" class="ml-2 text-xs text-red-600">已满</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="card overflow-x-auto">
+          <table class="w-full min-w-[820px] text-left border-collapse">
+            <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase"><tr><th class="px-6 py-4">用户</th><th class="px-6 py-4">服务器</th><th class="px-6 py-4">状态</th><th class="px-6 py-4">条目 ID</th><th class="px-6 py-4">最后心跳</th><th class="px-6 py-4">剩余有效期</th></tr></thead>
+            <tbody class="divide-y divide-slate-100">
+              <tr v-if="playbackPanel.units.length === 0"><td colspan="6" class="px-6 p-8 text-center text-slate-400 italic">当前没有占用中的播放名额。</td></tr>
+              <tr v-for="unit in playbackPanel.units" :key="unit.serverId + '/' + unit.userId" class="hover:bg-slate-50/50">
+                <td class="px-6 py-4 font-medium">{{ playbackFmt('userLabel', unit) }}</td>
+                <td class="px-6 py-4 text-sm">{{ playbackFmt('serverLabel', unit) }}</td>
+                <td class="px-6 py-4 text-sm">
+                  <span v-if="unit.session" :class="playbackFmt('stateMeta', unit.session.state).className" :title="playbackFmt('stateMeta', unit.session.state).hint" class="px-2 py-1 rounded-full text-xs font-bold border">{{ playbackFmt('stateMeta', unit.session.state).label }}</span>
+                  <div v-if="unit.handoff" class="text-xs text-slate-500 mt-1">{{ playbackFmt('handoffLabel', unit.handoff) }}</div>
+                </td>
+                <td class="px-6 py-4 text-sm text-slate-500 max-w-xs truncate" :title="unit.session ? unit.session.itemId : ''">{{ unit.session && unit.session.itemId ? unit.session.itemId : '—' }}</td>
+                <td class="px-6 py-4 text-sm" :title="unit.session ? playbackFmt('localTime', unit.session.lastHeartbeatAt) : (unit.handoff ? playbackFmt('localTime', unit.handoff.lastActivityAt) : '')">{{ unit.session ? playbackFmt('ago', unit.session.lastHeartbeatAt, playbackPanel.serverNow) : (unit.handoff ? playbackFmt('ago', unit.handoff.lastActivityAt, playbackPanel.serverNow) : '—') }}</td>
+                <td class="px-6 py-4 text-sm">
+                  <span v-if="unit.session">{{ playbackFmt('remaining', unit.session.expiresAt, playbackPanel.serverNow) }}</span>
+                  <span v-else-if="unit.handoff && unit.handoff.expiresAt">{{ playbackFmt('remaining', unit.handoff.expiresAt, playbackPanel.serverNow) }}</span>
+                  <span v-else-if="unit.handoff" class="text-slate-500">读取中</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
     </div>
 
     <!-- UA Management -->
@@ -732,6 +784,7 @@
 <script src="vendor/lucide.min.js"></script>
 <script src="admin-activity.js"></script>
 <script src="admin-theme.js"></script>
+<script src="admin-playback.js"></script>
 <script src="admin.js"></script>
 </body>
 </html>
