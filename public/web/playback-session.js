@@ -595,7 +595,7 @@
 
     let latestEngine;
     function updatePlaybackInfo(details) {
-      playerPlaybackInfo.update({ ...details, telemetry: { bufferText: playerTelemetry.bufferText } });
+      playerPlaybackInfo.update({ ...details, telemetry: { bufferText: playerTelemetry.bufferText }, startup: playerExperience.trace.snapshot() });
     }
 
     function refreshPlaybackInfo() {
@@ -604,7 +604,7 @@
     }
 
     function createPlaybackInstance(item, generation, attempt) {
-      const instance = new EIOPlayer(playerContainer.value, subtitleSettings);
+      const instance = new EIOPlayer(playerContainer.value, subtitleSettings, playerExperience.trace);
       player = instance;
       playerAlive.value = true;
       // The selected candidate's own attempt and session. Never the top-level
@@ -696,6 +696,7 @@
 
     async function startPlayback(item, mediaSourceId, generation, signal, options = {}) {
       const identity = protocol();
+      playerExperience.trace.begin(generation); // Startup trace: negotiation → confirmed.
       const negotiation = requestPlaybackInfo(item, mediaSourceId, signal, options);
       // The same-session feature probe can run during negotiation and cleanup.
       let featureTimer;
@@ -703,7 +704,7 @@
         refreshPlaybackFeatures(),
         new Promise(resolve => { featureTimer = setTimeout(resolve, 800); }),
       ]).catch(() => {}).finally(() => clearTimeout(featureTimer));
-      const info = await negotiation;
+      const info = await playerExperience.trace.stage('negotiate', negotiation);
       if (generation !== playbackGeneration) return;
       if (!info || !Array.isArray(info.MediaSources) || !info.MediaSources.length) {
         throw identity.createError('playback-info-invalid', '播放信息服务未返回可用媒体源', true);
@@ -757,8 +758,8 @@
       }
       // The previous generation's cleanup gets a bounded budget; a cleanup
       // that overruns is surfaced instead of stacking another decoder.
-      const cleanup = await engineCleanup.waitForIdle(
-        Number(window.EIO_ENGINE_CLEANUP_BUDGET_MS) || undefined);
+      const cleanup = await playerExperience.trace.stage('cleanup',
+        engineCleanup.waitForIdle(Number(window.EIO_ENGINE_CLEANUP_BUDGET_MS) || undefined));
       if (generation !== playbackGeneration) return;
       if (!cleanup.ok) {
         throw new Error(cleanup.reason === 'timeout'

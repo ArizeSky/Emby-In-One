@@ -701,6 +701,15 @@ func copyStreamResponseHeaders(w http.ResponseWriter, resp *http.Response) {
 		}
 		w.Header().Set(name, value)
 	}
+	// A throttled upstream (429/503) is the only response whose Retry-After the
+	// client can act on: forwarding it lets the HLS loader back off for exactly
+	// as long as the upstream asked instead of guessing. Any other status keeps
+	// dropping it like every other upstream-only header.
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+		if value := resp.Header.Get("Retry-After"); value != "" {
+			w.Header().Set("Retry-After", value)
+		}
+	}
 }
 
 func (a *App) handleDeleteActiveEncodings(w http.ResponseWriter, r *http.Request) {

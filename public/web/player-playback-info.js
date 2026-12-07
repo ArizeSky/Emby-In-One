@@ -37,6 +37,9 @@
  *    "active"; a page configuration that explicitly disabled it is "disabled";
  *    a requested feature whose interface is missing or whose empty answer cannot
  *    be explained stays "unknown". The full snapshot is never polled;
+ *  - the start-up trace row is a closed stage vocabulary (negotiate / cleanup /
+ *    load / play / firstFrame / confirmed / fallback) plus integer milliseconds
+ *    from `EIOPlayerStartupTrace`; URLs, item ids and error text never enter it;
  *  - every generation gate lives here too: a sample from an older engine
  *    generation is dropped whole and a newer generation first discards the
  *    previous engine's confirmed values, so an old source never receives the
@@ -67,11 +70,18 @@
     var MAX_UPSTREAM_REASONS = 3;
     var MAX_STREAM_INDEX = 100000;
     var MAX_DIMENSION = 20000;
+    var MAX_STARTUP_MS = 600000;
+    var MAX_STARTUP_ENTRIES = 8;
+    var MAX_STARTUP_ITEMS = 6;
 
     var TRANSPORTS = Object.freeze(['unknown', 'original', 'compatibility']);
     var ENGINES = Object.freeze(['unknown', 'native', 'libmedia-mse', 'libmedia-decoder']);
     var REASONS = Object.freeze(['unknown', 'user-request', 'engine-start-failed', 'engine-runtime-failed']);
     var DUAL_CACHE = Object.freeze(['unknown', 'active', 'disabled', 'not-applicable']);
+    var STARTUP_STAGES = Object.freeze({
+      negotiate: '协商', cleanup: '释放', load: '加载', play: '起播',
+      firstFrame: '首帧', confirmed: '确认', fallback: '回退',
+    });
     var UPSTREAM_REASONS = Object.freeze([
       'ContainerNotSupported', 'VideoCodecNotSupported', 'AudioCodecNotSupported',
       'AudioBitrateNotSupported', 'VideoBitrateNotSupported', 'AudioChannelsNotSupported',
@@ -153,6 +163,11 @@
 
     function readPositiveInteger(value, max) {
       return Number.isSafeInteger(value) && value > 0 && value <= max ? value : null;
+    }
+
+    function readMilliseconds(value) {
+      return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= MAX_STARTUP_MS
+        ? Math.round(value) : null;
     }
 
     // Display text never carries control characters or an unbounded upstream
@@ -289,6 +304,22 @@
       };
     }
 
+    // The startup trace sample is a closed stage vocabulary plus integer
+    // milliseconds; a malformed stage is dropped instead of being displayed.
+    function normalizeStartup(raw) {
+      if (!raw || typeof raw !== 'object') return null;
+      var stages = [];
+      if (Array.isArray(raw.stages)) {
+        for (var index = 0; index < raw.stages.length && stages.length < MAX_STARTUP_ENTRIES; index += 1) {
+          var stage = raw.stages[index];
+          if (!stage || typeof stage !== 'object' || typeof stage.name !== 'string'
+              || !has(STARTUP_STAGES, stage.name)) continue;
+          stages.push({ name: stage.name, ms: readMilliseconds(stage.ms), failed: stage.failed === true });
+        }
+      }
+      return { generation: readEpoch(raw.generation), totalMs: readMilliseconds(raw.totalMs), stages: stages };
+    }
+
     function initialState() {
       return {
         generation: null,     // accepted engine generation
@@ -306,6 +337,7 @@
         audioIndex: null,     // confirmed index, never the requested one
         subtitleIndex: null,  // confirmed index: -1 means subtitles off
         bufferText: null,     // same measurement the telemetry HUD shows
+        startup: null,        // normalized startup trace of the current route
       };
     }
 
@@ -434,6 +466,7 @@
         if (has(sample, 'playbackState')) applyPlaybackState(sample.playbackState);
         if (has(sample, 'telemetry')) applyTelemetry(sample.telemetry);
         if (has(sample, 'upstreamReasons')) state.upstreamReasons = normalizeUpstreamReasons(sample.upstreamReasons);
+        if (has(sample, 'startup')) state.startup = normalizeStartup(sample.startup);
         if (has(sample, 'engine')) {
           // An engine sample carrying an object but no readable generation
           // cannot be ordered against the accepted one. Dropping the engine
@@ -571,6 +604,21 @@
         return codec || subtitle.displayTitle || subtitle.title || ('已选 ' + state.subtitleIndex);
       }
 
+      // One compact line: total time to the confirmed start, then the
+      // non-zero phases in order (zero-length phases are omitted).
+      function startupTextValue() {
+        var startup = state.startup;
+        if (!startup) return UNKNOWN_TEXT;
+        var parts = [];
+        for (var index = 0; index < startup.stages.length && parts.length < MAX_STARTUP_ITEMS; index += 1) {
+          var stage = startup.stages[index];
+          if (stage.ms === null || stage.ms === 0 || stage.name === 'confirmed') continue;
+          parts.push(STARTUP_STAGES[stage.name] + ' ' + stage.ms + 'ms' + (stage.failed ? ' 失败' : ''));
+        }
+        var total = startup.totalMs === null ? UNKNOWN_TEXT : startup.totalMs + 'ms';
+        return parts.length ? total + ' \u00b7 ' + parts.join(' \u00b7 ') : total;
+      }
+
       function reasonTextValue() {
         if (transportValue() === 'compatibility') {
           if (state.reason !== 'unknown') return REASON_TEXT[state.reason];
@@ -596,6 +644,7 @@
           row('server', '来源节点', version && version.serverName ? version.serverName : UNKNOWN_TEXT),
           row('transport', '传输', TRANSPORT_TEXT[transportValue()]),
           row('engine', '引擎', engineTextValue()),
+          row('startup', '起播耗时', startupTextValue()),
           row('reason', '兼容原因', reasonTextValue()),
           row('container', '容器', version && version.container ? version.container : UNKNOWN_TEXT),
           row('videoCodec', '视频编码', videoCodec.value, videoCodec.source),
@@ -632,6 +681,7 @@
           hls: hlsConfirmed(),
           reason: reasonValue(),
           reasonText: reasonTextValue(),
+          startup: startupTextValue(),
           upstreamReasons: state.upstreamReasons,
           container: version && version.container ? version.container : UNKNOWN_TEXT,
           videoCodec: videoCodec.value,
@@ -674,6 +724,7 @@
         get hls() { return hlsConfirmed(); },
         get reason() { return reasonValue(); },
         get reasonText() { return reasonTextValue(); },
+        get startupText() { return startupTextValue(); },
         get containerText() {
           var version = versionValue();
           return version && version.container ? version.container : UNKNOWN_TEXT;

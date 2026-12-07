@@ -119,9 +119,11 @@
   }
 
   class EIOPlayer {
-    constructor(container, subtitleSettings) {
+    constructor(container, subtitleSettings, startupTrace) {
       this.container = container;
       this.subtitleSettings = subtitleSettings || null;
+      // Optional session-owned startup trace; null when the script is unavailable.
+      this._startupTrace = startupTrace || null;
       // Vue owns the controls; each engine owns only its separate host.
       this.host = document.createElement('div');
       this.host.className = 'absolute inset-0 eio-player-surface';
@@ -227,6 +229,12 @@
 
     _checkAlive() {
       if (this._destroyed) throw abortError();
+    }
+
+    // Startup-trace adapter: the trace measures an existing promise/thunk and
+    // never changes what this player does. Without a trace the work just runs.
+    _traceStage(name, work) {
+      return this._startupTrace ? this._startupTrace.stage(name, work) : work();
     }
 
     // Strict dual-cache is requested for this player and not yet declined.
@@ -628,7 +636,8 @@
       const engineKind = this._canNativePlay(url) ? 'native' : 'libmedia';
       // Engine construction bumps the generation synchronously, so the trace is
       // stamped with the generation of the engine this attempt really builds.
-      const pending = engineKind === 'native' ? this._native(url) : this._libmedia(url);
+      const pending = this._traceStage('load',
+        () => (engineKind === 'native' ? this._native(url) : this._libmedia(url)));
       const attemptGeneration = this._engineGeneration;
       this._playbackTrace = Object.freeze({
         ...this._playbackTrace, generation: attemptGeneration, phase: 'attempting',
@@ -705,13 +714,16 @@
           try {
             if (this.playbackRate !== 1) await this.setPlaybackRate(this.playbackRate);
             if (!current()) return;
-            await video.play();
+            await this._traceStage('play', () => video.play());
           } catch (error) {
             if (!current()) return;
             if (error.name !== 'NotAllowedError') { reject(error); return; }
           }
           if (current()) resolve();
         }, { once: true, signal });
+        // Bind before src: requestVideoFrameCallback must be queued for the
+        // first real frame; it is the only proof of a rendered frame on this path.
+        this._startupTrace?.observeFrame({ video, signal });
         video.src = url;
       });
     }
@@ -752,7 +764,7 @@
       startupFailure.catch(() => {});
       const current = () => this._isCurrentEngine(core, null, generation);
       let started = false;
-      core.on('firstVideoRendered', () => { if (current()) { started = true; resolveFrame(); } });
+      core.on('firstVideoRendered', () => { if (current()) { started = true; this._startupTrace?.mark('firstFrame'); resolveFrame(); } });
       core.on('firstAudioRendered', () => {
         if (current() && !core.hasVideo()) { started = true; resolveFrame(); }
       });
@@ -774,8 +786,10 @@
       if (!current()) return;
       const duration = Number(core.getDuration()) / 1000;
       if (duration > 0) this.duration = duration;
+      // MSE renders into a <video> in this host; observe it before play().
+      this._startupTrace?.observeFrame({ video: this.host.querySelector?.('video'), signal: this._abort.signal });
       this._coreStartup = core.play({ audio: true, video: true, subtitle: true });
-      await Promise.race([this._coreStartup, startupFailure]);
+      await this._traceStage('play', () => Promise.race([this._coreStartup, startupFailure]));
       if (!current()) return;
       if (this.playbackRate !== 1) {
         await this.setPlaybackRate(this.playbackRate);
@@ -838,6 +852,7 @@
 
     async _fallback(reason) {
       this._fallbackUsed = true;
+      this._startupTrace?.mark('fallback');
       // The compatibility stream is displayed only once this attempt succeeds;
       // until then the trace stays on the "attempting" compatibility branch.
       await this._restartEngine(this.fallbackUrl, { transport: 'compatibility', reason: reason });

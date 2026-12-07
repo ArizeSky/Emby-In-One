@@ -9,6 +9,10 @@
   const FIT_KEY = 'eio_player_fit_mode';
   const FITS = ['contain', 'cover', 'fill'];
   const FIT_LABELS = { contain: '适应', cover: '裁切', fill: '铺满' };
+  // A blocked/stale startup-trace script must not break playback: the session
+  // and the engine always receive a callable object that records nothing.
+  const NOOP_TRACE = { begin() {}, stage: (_name, work) => (typeof work === 'function' ? work() : work),
+    mark() {}, observeFrame: () => null, snapshot: () => null, cancel() {} };
 
   function create({ reactive, getArtwork, roomLocked, seekBy, seekTo, getAdjacent, playAdjacent, onPiPError, subtitleSettings, exit }) {
     const { document, navigator } = browser;
@@ -22,6 +26,11 @@
       fitMode, get fitLabel() { return FIT_LABELS[this.fitMode]; },
       pipAvailable: false, pipActive: false, cycleFitMode, togglePiP,
     });
+    // Start-up phases (negotiation, engine load, first frame) live in
+    // player-startup-trace.js; the session owns begin(), the engine reports its
+    // own load/play/first-frame facts, and the playback-info panel reads snapshots.
+    const startupTrace = browser.EIOPlayerStartupTrace && typeof browser.EIOPlayerStartupTrace.create === 'function'
+      ? browser.EIOPlayerStartupTrace.create() : NOOP_TRACE;
     // Chapter/marker state lives in player-chapters.js; this module only
     // forwards its own lifecycle and exposes the view to the template.
     const chapters = browser.EIOPlayerChapters.create({
@@ -205,6 +214,9 @@
 
     function start(player, item, engine, sourceId) {
       const current = session = { player, item, ready: true, playing: null, abort: new AbortController() };
+      // The engine loaded and the session is about to publish Playing: this is
+      // the start-up total the trace reports.
+      startupTrace.mark('confirmed');
       chapters.start(item, sourceId);
       // A new playback starts on the source clock and without a local file.
       subtitleSettings?.resetDelay();
@@ -243,6 +255,9 @@
       if (!session) return;
       session.abort.abort();
       session = null;
+      // Unbind a pending first-frame observation immediately; the next route
+      // begins its own generation.
+      startupTrace.cancel();
       chapters.cancel();
       subtitleSettings?.clearLocal();
       if (navigator?.wakeLock) document.removeEventListener('visibilitychange', syncWakeLock);
@@ -256,7 +271,7 @@
       clearPosition();
     }
 
-    return { controls, chapters: chapters.view, start, update, ended, resetEngine, stop };
+    return { controls, chapters: chapters.view, start, update, ended, resetEngine, stop, trace: startupTrace };
   }
 
   return { create };
