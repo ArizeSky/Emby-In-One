@@ -9,7 +9,7 @@
 <link rel="stylesheet" href="/web/vendor/inter.css?v=v1.4.4-rc7">
 <link rel="stylesheet" href="/web/vendor/tailwind.css?v=v1.4.4-rc7">
 <link rel="stylesheet" href="/web/web/ui.css?v=v1.4.4-rc7-cinema18">
-<link rel="stylesheet" href="/web/web/ui-views.css?v=v1.4.4-rc7-cinema18">
+<link rel="stylesheet" href="/web/web/ui-views.css?v=v1.4.4-rc7-cinema19">
 <link rel="stylesheet" href="/web/web/detail-config.css?v=v1.4.4-rc7-detail1">
 <link rel="stylesheet" href="/web/web/floating-panels.css?v=v1.4.4-rc7-detail1">
 <link rel="stylesheet" href="/web/web/home-library-rows.css?v=v1.4.4-rc7-cinema18">
@@ -452,8 +452,8 @@
             </template>
           </div>
 
-          <!-- technical info: read-only, collapsed; selection lives in the rows above -->
-          <details v-if="detailPicker.rows.length" class="eio-detail-section eio-tech">
+          <!-- technical info: read-only, expanded by default; selection lives in the rows above -->
+          <details v-if="detailPicker.rows.length" class="eio-detail-section eio-tech" open>
             <summary>
               <span>技术信息</span>
               <span class="eio-muted">当前版本</span>

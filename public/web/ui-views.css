@@ -634,6 +634,27 @@
 
 .eio-error-actions { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; }
 
+/* The failure card stays inside the player on narrow screens and with long
+ * version names: the card is bounded and scrolls, and the version picker
+ * fills its column instead of growing to the widest <option>. */
+.eio-play-error {
+  box-sizing: border-box;
+  max-width: min(520px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  overflow-y: auto;
+}
+.eio-play-error > * { max-width: 100%; }
+.eio-play-error p { overflow-wrap: anywhere; }
+.eio-play-error .eio-track-list > .eio-field { flex: 1 1 100%; min-width: 0; }
+.eio-play-error .eio-select {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* Fault number of a failed request: display-only text, kept selectable so it
  * can still be copied by hand when the clipboard API is unavailable. */
 .eio-play-trace {
