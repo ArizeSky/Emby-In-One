@@ -38,13 +38,24 @@
       },
       played() { return !!(this.item.UserData && this.item.UserData.Played); },
       showBar() { return this.showProgress && !this.played && this.ratio > 0 && this.ratio < 0.95; },
+      placeholderStyle() {
+        const id = String(this.item.Id || '');
+        let hash = 0;
+        for (let index = 0; index < id.length; index += 1) hash = (hash * 31 + id.charCodeAt(index)) >>> 0;
+        const hue = hash % 360;
+        return { background: `linear-gradient(145deg, hsl(${hue}, 36%, 34%), hsl(${(hue + 48) % 360}, 32%, 19%))` };
+      },
     },
     template: `
       <article class="eio-card">
         <a class="eio-card-link" :href="detailHref" :aria-label="displayTitle"></a>
         <div class="eio-card-media" :class="{ 'is-loading': imageSrc && !failed && !loaded }">
           <img v-if="imageSrc && !failed" :class="{ loaded }" :src="imageSrc" :alt="displayTitle" loading="lazy" decoding="async" @load="loaded = true" @error="failed = true">
-          <div v-else class="eio-card-placeholder">{{ initial }}</div>
+          <div v-else class="eio-card-placeholder" :style="placeholderStyle">
+            <span class="eio-card-placeholder-initial">{{ initial }}</span>
+            <span class="eio-card-placeholder-title">{{ displayTitle }}</span>
+          </div>
+          <div v-if="showBar" class="eio-card-progress" aria-hidden="true"><i :style="{ width: (ratio * 100) + '%' }"></i></div>
           <span v-if="played" class="eio-card-played">&#10003;</span>
           <button class="eio-card-play" type="button" :aria-label="'播放 ' + displayTitle" @click="$emit('play', item)">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
@@ -54,9 +65,41 @@
           <div class="eio-card-title" :title="displayTitle">{{ displayTitle }}</div>
           <div v-if="sub" class="eio-card-sub">{{ sub }}</div>
           <div v-else-if="item.ProductionYear" class="eio-card-sub">{{ item.ProductionYear }}</div>
-          <div v-if="showBar" class="eio-card-progress"><i :style="{ width: (ratio * 100) + '%' }"></i></div>
         </div>
       </article>`,
+  };
+
+  const EioOverviewText = {
+    name: 'EioOverviewText',
+    props: { text: { type: String, default: '' } },
+    data() { return { expanded: false, overflow: false }; },
+    watch: {
+      text() {
+        this.expanded = false;
+        this.$nextTick(this.measure);
+      },
+    },
+    mounted() {
+      this.$nextTick(this.measure);
+      window.addEventListener('resize', this.measure);
+    },
+    beforeUnmount() {
+      window.removeEventListener('resize', this.measure);
+    },
+    methods: {
+      measure() {
+        if (this.expanded || !this.$refs.text) return;
+        this.overflow = this.$refs.text.scrollHeight > this.$refs.text.clientHeight + 1;
+      },
+    },
+    template: `
+      <div class="eio-overview">
+        <p ref="text" class="eio-detail-overview" :class="{ clamped: !expanded }">{{ text }}</p>
+        <button v-if="overflow" type="button" class="eio-link-more"
+                :aria-expanded="expanded ? 'true' : 'false'" @click="expanded = !expanded">
+          {{ expanded ? '收起' : '展开' }}
+        </button>
+      </div>`,
   };
 
   const EioStateBlock = {
@@ -214,6 +257,7 @@
     register(app) {
       if (!app || typeof app.component !== 'function') return;
       app.component('EioPosterCard', EioPosterCard);
+      app.component('EioOverviewText', EioOverviewText);
       app.component('EioStateBlock', EioStateBlock);
       app.component('EioToastStack', EioToastStack);
       app.component('EioTrackMenu', EioTrackMenu);

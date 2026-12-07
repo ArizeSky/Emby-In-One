@@ -335,6 +335,12 @@
   font-variant-numeric: tabular-nums;
 }
 
+.eio-detail-meta > span:not(.eio-chip) + span:not(.eio-chip)::before {
+  content: "·";
+  margin-right: 6px;
+  color: var(--t3);
+}
+
 .eio-detail-title {
   font-size: clamp(26px, 3.6vw, 42px);
   font-weight: 800;
@@ -358,9 +364,7 @@
 }
 
 .eio-detail-overview.clamped {
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
+  max-height: calc(1.65em * 4);
   overflow: hidden;
 }
 
@@ -372,6 +376,11 @@
   font-weight: 600;
   cursor: pointer;
   padding: 4px 0;
+}
+
+.eio-overview .eio-link-more {
+  display: inline-flex;
+  margin-top: 4px;
 }
 
 .eio-detail-actions {
@@ -390,6 +399,13 @@
   margin-bottom: 8px;
 }
 
+/* Logos are usually light artwork; on the light detail header give them a
+ * tight dark halo so they stay legible without a dark plate. */
+html[data-eio-theme="light"] .eio-detail-head .eio-hero-logo {
+  filter: drop-shadow(0 0 1px color-mix(in oklch, var(--on-media-ink) 70%, transparent))
+    drop-shadow(0 2px 10px color-mix(in oklch, var(--on-media-ink) 45%, transparent));
+}
+
 .eio-detail-section {
   max-width: var(--page-max);
   margin: 0 auto 28px;
@@ -406,17 +422,19 @@
   margin-bottom: var(--sp-3);
 }
 
-@media (max-width: 720px) {
-  .eio-detail-inner { flex-direction: column; align-items: flex-start; }
-  .eio-detail-poster { width: 136px; }
+@media (max-width: 767px) {
+  .eio-detail-inner { flex-direction: column; align-items: flex-start; gap: 16px; }
+  .eio-detail-poster { width: 124px; }
+  .eio-detail-head { width: 100%; }
+  .eio-detail-actions { gap: 8px; }
 }
 
 .eio-season-tabs {
   display: flex;
-  gap: 8px;
+  gap: 6px;
   overflow-x: auto;
-  padding-bottom: 10px;
-  margin-bottom: 12px;
+  padding-bottom: 6px;
+  margin-bottom: 10px;
 }
 
 .eio-season-tab {
@@ -424,7 +442,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 7px 14px;
+  padding: 6px 12px;
   border-radius: var(--r-pill);
   border: 1px solid var(--line);
   background: var(--surface-2);
@@ -446,15 +464,15 @@
 .eio-ep-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
-  gap: 12px;
+  gap: 10px;
 }
 
 .eio-ep {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 10px;
+  gap: 10px;
+  padding: 8px;
   border-radius: var(--r-card);
   background: var(--bg-1);
   border: 1px solid var(--line);
@@ -464,14 +482,15 @@
 .eio-ep:hover {
   background: var(--bg-2);
   border-color: var(--line-2);
+  box-shadow: var(--shadow-card);
 }
 
 .eio-ep-link { position: absolute; inset: 0; z-index: 1; }
 .eio-ep-thumb {
-  width: 112px;
+  width: 108px;
   aspect-ratio: 16 / 9;
   flex: none;
-  border-radius: calc(var(--r-btn) - 2px);
+  border-radius: var(--r-btn);
   overflow: hidden;
   background: var(--bg-2);
 }
@@ -480,7 +499,7 @@
 .eio-ep-body { flex: 1; min-width: 0; }
 .eio-ep-num { font-size: 11px; font-weight: 700; color: var(--ac-text); font-variant-numeric: tabular-nums; }
 .eio-ep-name { font-size: var(--fs-sm); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.eio-ep-sub { font-size: 11px; color: var(--t3); margin-top: 2px; }
+.eio-ep-sub { font-size: var(--fs-xs); color: var(--t3); margin-top: 2px; font-variant-numeric: tabular-nums; }
 .eio-ep-progress { height: 3px; border-radius: var(--r-pill); background: var(--track); margin-top: 6px; overflow: hidden; }
 .eio-ep-progress i { display: block; height: 100%; background: var(--ac); }
 .eio-ep-play { position: relative; z-index: 2; }
@@ -888,8 +907,14 @@ html[data-eio-theme="light"] body.eio-web .eio-detail-shade {
 
 /* Media badges stay dark-on-image in both themes, with on-media text. */
 .eio-detail-meta .eio-chip {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in oklch, var(--on-media) 24%, transparent);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 1;
   background: color-mix(in oklch, var(--on-media-ink) 58%, transparent);
-  border-color: color-mix(in oklch, var(--on-media) 24%, transparent);
   color: var(--on-media);
   backdrop-filter: blur(6px);
 }

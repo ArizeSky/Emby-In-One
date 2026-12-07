@@ -141,10 +141,11 @@
   transition: transform var(--dur-base) var(--ease), box-shadow var(--dur-base) var(--ease);
 }
 
-.eio-card:hover,
-.eio-card:focus-within {
-  transform: translate3d(0, -4px, 0);
-  box-shadow: var(--ring-specular), var(--shadow-card);
+@media (hover: hover) {
+  .eio-card:hover {
+    transform: translateY(-4px) scale(1.02);
+    box-shadow: var(--ring-specular), var(--shadow-float), 0 0 0 1px var(--line-2);
+  }
 }
 
 .eio-card-link {
@@ -186,19 +187,51 @@
   animation: eio-shimmer 1.4s ease-in-out infinite;
 }
 
-.eio-card:hover .eio-card-media img {
-  transform: scale(1.04);
+@media (hover: hover) {
+  .eio-card:hover .eio-card-media img {
+    transform: scale(1.04);
+  }
+}
+
+.eio-card-media::before {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: 34%;
+  z-index: 1;
+  pointer-events: none;
+  background: linear-gradient(0deg, color-mix(in oklch, var(--on-media-ink) 34%, transparent), transparent);
 }
 
 .eio-card-placeholder {
   width: 100%;
   height: 100%;
-  display: grid;
-  place-items: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px;
+  text-align: center;
+  color: var(--on-media);
+}
+
+.eio-card-placeholder-initial {
   font-size: 30px;
   font-weight: 700;
-  color: var(--t3);
-  background: linear-gradient(145deg, var(--bg-2), var(--bg-3));
+  line-height: 1;
+}
+
+.eio-card-placeholder-title {
+  max-width: 100%;
+  color: color-mix(in oklch, var(--on-media) 88%, transparent);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 1.3;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .eio-card-played {
@@ -211,11 +244,13 @@
   border-radius: 50%;
   display: grid;
   place-items: center;
-  background: color-mix(in oklch, var(--on-media-ink) 76%, transparent);
-  border: 1px solid color-mix(in oklch, var(--on-media) 18%, transparent);
-  color: var(--atmos);
+  background: var(--surface-menu);
+  border: 1px solid var(--line-2);
+  color: var(--t1);
   font-size: var(--fs-xs);
   font-weight: 700;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   pointer-events: none;
 }
 
@@ -239,10 +274,16 @@
     background var(--dur-micro) var(--ease);
 }
 
-.eio-card:hover .eio-card-play,
 .eio-card:focus-within .eio-card-play {
   opacity: 1;
   transform: scale(1);
+}
+
+@media (hover: hover) {
+  .eio-card:hover .eio-card-play {
+    opacity: 1;
+    transform: scale(1);
+  }
 }
 
 .eio-card-play:hover {
@@ -262,9 +303,10 @@
   font-weight: 600;
   line-height: 1.3;
   color: var(--t1);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .eio-card-sub {
@@ -277,18 +319,23 @@
 }
 
 .eio-card-progress {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 6px;
+  z-index: 2;
   height: 3px;
-  margin-top: 6px;
   border-radius: var(--r-pill);
   background: var(--track);
   overflow: hidden;
+  pointer-events: none;
 }
 
 .eio-card-progress i {
   display: block;
   height: 100%;
   border-radius: var(--r-pill);
-  background: var(--ac);
+  background: var(--ac-grad);
 }
 
 .eio-grid.list .eio-card {

@@ -208,11 +208,9 @@
   function createDetailView() {
     const { ref } = window.Vue;
     const selectedSeasonId = ref(null);
-    const overviewExpanded = ref(false);
     function setSeason(id) { selectedSeasonId.value = id || null; }
-    function reset() { selectedSeasonId.value = null; overviewExpanded.value = false; }
-    function toggleOverview() { overviewExpanded.value = !overviewExpanded.value; }
-    return { selectedSeasonId, overviewExpanded, setSeason, reset, toggleOverview };
+    function reset() { selectedSeasonId.value = null; }
+    return { selectedSeasonId, setSeason, reset };
   }
 
   window.EIOUI = { createToasts, createHero, createRecentSearches, createLibraryView, createDetailView };

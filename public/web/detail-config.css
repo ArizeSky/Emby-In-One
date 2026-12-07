@@ -93,7 +93,15 @@
   color: var(--t2);
 }
 
-.eio-config-value .eio-chip { flex: none; padding: 1px 7px; font-size: 10px; }
+.eio-config-value .eio-chip {
+  flex: none;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 1;
+}
 
 .eio-config-meta {
   font-size: 12px;
