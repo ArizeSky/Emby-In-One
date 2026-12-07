@@ -10,7 +10,7 @@
   const FITS = ['contain', 'cover', 'fill'];
   const FIT_LABELS = { contain: '适应', cover: '裁切', fill: '铺满' };
 
-  function create({ reactive, getArtwork, roomLocked, seekBy, seekTo, getAdjacent, playAdjacent, onPiPError, subtitleSettings }) {
+  function create({ reactive, getArtwork, roomLocked, seekBy, seekTo, getAdjacent, playAdjacent, onPiPError, subtitleSettings, exit }) {
     const { document, navigator } = browser;
     const mediaSession = navigator?.mediaSession;
     let fitMode = 'contain';
@@ -21,6 +21,11 @@
     const controls = reactive({
       fitMode, get fitLabel() { return FIT_LABELS[this.fitMode]; },
       pipAvailable: false, pipActive: false, cycleFitMode, togglePiP,
+    });
+    // Chapter/marker state lives in player-chapters.js; this module only
+    // forwards its own lifecycle and exposes the view to the template.
+    const chapters = browser.EIOPlayerChapters.create({
+      reactive, seekTo, playAdjacent, getAdjacent, roomLocked, exit,
     });
     let session = null;
     let video = null;
@@ -173,6 +178,7 @@
 
     function update(player, state = {}) {
       if (session?.player !== player) return;
+      chapters.update({ time: state.time, duration: state.duration });
       // Local imports live on the subtitle controller, so the menu follows the
       // engine's own state instead of keeping a second copy that can go stale.
       const localName = player.subtitles?.local?.name || '';
@@ -197,8 +203,9 @@
       syncPosition(player, state, playingChanged);
     }
 
-    function start(player, item, engine) {
+    function start(player, item, engine, sourceId) {
       const current = session = { player, item, ready: true, playing: null, abort: new AbortController() };
+      chapters.start(item, sourceId);
       // A new playback starts on the source clock and without a local file.
       subtitleSettings?.resetDelay();
       subtitleSettings?.clearLocal();
@@ -228,10 +235,15 @@
       clearPosition();
     }
 
+    function ended() {
+      return chapters.ended();
+    }
+
     function stop() {
       if (!session) return;
       session.abort.abort();
       session = null;
+      chapters.cancel();
       subtitleSettings?.clearLocal();
       if (navigator?.wakeLock) document.removeEventListener('visibilitychange', syncWakeLock);
       setVideo(null);
@@ -244,7 +256,7 @@
       clearPosition();
     }
 
-    return { controls, start, update, resetEngine, stop };
+    return { controls, chapters: chapters.view, start, update, ended, resetEngine, stop };
   }
 
   return { create };

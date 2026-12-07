@@ -212,7 +212,7 @@
     }));
     const playerExperience = window.EIOPlayerExperience.create({
       reactive, getArtwork: deps.getArtwork, roomLocked: roomSeam.roomTransportBlocked, subtitleSettings,
-      seekBy, seekTo: commitScrubValue, playAdjacent,
+      seekBy, seekTo: commitScrubValue, playAdjacent, exit: exitPlayer,
       getAdjacent: direction => trackBusy.value || episodeQueueLoading.value ? null : (direction < 0 ? previousEpisode : nextEpisode).value,
       onPiPError: () => toasts.push({ message: '无法切换画中画', kind: 'error' }),
     });
@@ -664,7 +664,7 @@
           { PositionTicks: ticks, IsPaused: !instance.playing })
           .catch(error => reportEventFailure(instance, error));
       };
-      instance.onEnded = () => { if (player === instance) exitPlayer(); };
+      instance.onEnded = () => { if (player === instance && !playerExperience.ended()) exitPlayer(); };
       instance.onError = (msg) => {
         if (player !== instance || generation !== playbackGeneration) return;
         handlePlaybackFailure(new Error(msg), generation,
@@ -821,7 +821,7 @@
       // not reset it to the engine default.
       instance.setVolume(playerVolume.value);
       if (player !== instance || generation !== playbackGeneration) return;
-      playerExperience.start(instance, item, latestEngine);
+      playerExperience.start(instance, item, latestEngine, playMediaSourceId.value);
       // A protocol rejection of Playing is observable: it propagates to the
       // entry point, which reports it through handlePlaybackFailure, so the
       // session never claims a playback the attempt was not allowed to start.
@@ -1275,7 +1275,7 @@
       subtitleOptions, playerLoadingText, seekTitle, seekPercent,
       // Adapters (UI state, rate selection, telemetry HUD, playback information).
       playerUI, rateUI, playerTelemetry, playerPlaybackInfo,
-      playerExperience: playerExperience.controls,
+      playerExperience: playerExperience.controls, playerChapters: playerExperience.chapters,
       // Entry / teardown / retry.
       playItem, startPlayerFromRoute, stopPlayer, exitPlayer, retryPlayback, selectErrorSource,
       retryEpisodeQueue, toggleEpisodeMenu, refreshPlaybackInfo, switchVersion, selectAudio, selectSubtitle,

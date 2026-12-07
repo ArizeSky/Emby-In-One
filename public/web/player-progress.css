@@ -350,3 +350,90 @@
   color: rgba(203, 213, 225, .72);
   font-size: 11px;
 }
+
+/* ---- chapters, intro/credits skip and next-episode countdown ------------
+ * Ticks live inside the existing seek rail (which owns overflow and stays
+ * pointer-transparent). The skip buttons and countdown card are siblings of
+ * the control layer, so they stay usable while the chrome is hidden; they are
+ * still bounded to the player container and use fixed dark-surface colours. */
+.eio-seek-chapter {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: rgba(255, 255, 255, .88);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, .55);
+}
+
+.eio-skip-float {
+  position: absolute;
+  right: 24px;
+  bottom: 132px;
+  z-index: 12;
+}
+
+.eio-skip-btn {
+  min-height: 36px;
+  padding: 8px 16px;
+  border: 1px solid rgba(255, 255, 255, .45);
+  border-radius: 8px;
+  background: rgba(7, 10, 18, .84);
+  color: #f8fafc;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  backdrop-filter: blur(10px);
+}
+.eio-skip-btn:hover { background: rgba(30, 41, 59, .94); }
+.eio-skip-btn:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px #000;
+}
+
+.eio-next-card {
+  position: absolute;
+  right: 24px;
+  bottom: 132px;
+  z-index: 14;
+  width: min(300px, calc(100% - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid rgba(255, 255, 255, .24);
+  border-radius: 10px;
+  background: rgba(7, 10, 18, .9);
+  color: #f8fafc;
+  backdrop-filter: blur(14px);
+}
+.eio-next-head { color: #cbd5e1; font-size: 11px; }
+.eio-next-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 600;
+}
+.eio-next-actions { display: flex; gap: 8px; }
+.eio-next-actions .eio-skip-btn { flex: 1; padding: 6px 10px; }
+.eio-next-play { border-color: transparent; background: var(--ac, #3b82f6); }
+.eio-next-cancel { background: transparent; }
+.eio-next-progress {
+  height: 3px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, .18);
+}
+.eio-next-progress i {
+  display: block;
+  height: 100%;
+  background: var(--ac, #3b82f6);
+  transition: width 1s linear;
+}
+
+@media (max-width: 640px) {
+  .eio-skip-float,
+  .eio-next-card { right: 12px; bottom: 152px; }
+}

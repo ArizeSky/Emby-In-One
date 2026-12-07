@@ -586,7 +586,7 @@
       let itemRequest = null;
       const detailView = reactive(EIOUI.createDetailView());
 
-      const DETAIL_FIELDS = 'MediaSources,ProviderIds,Overview,Genres,GenreItems,ProductionYear,RunTimeTicks,OfficialRating,CommunityRating,BackdropImageTags,SeriesId,SeasonId,UserData,OriginalTitle,SeriesName,IndexNumber,ParentIndexNumber';
+      const DETAIL_FIELDS = 'MediaSources,ProviderIds,Overview,Genres,GenreItems,ProductionYear,RunTimeTicks,OfficialRating,CommunityRating,BackdropImageTags,SeriesId,SeasonId,UserData,OriginalTitle,SeriesName,IndexNumber,ParentIndexNumber,Chapters';
 
       async function loadItem(id) {
         itemRequest?.abort();
@@ -837,7 +837,7 @@
       // already use.
       const {
         playerContainer, playerUI, playerTelemetry, playerPlaybackInfo, playerAlive, playerMode, playItemId, playingItem,
-        playSrc, playMediaSourceId, wasmPlaying, wasmTime, wasmDuration, wasmTimeHuman, wasmDurationHuman, playerExperience,
+        playSrc, playMediaSourceId, wasmPlaying, wasmTime, wasmDuration, wasmTimeHuman, wasmDurationHuman, playerExperience, playerChapters,
         wasmSubTrack, playerMessage, playVersions, playAudioIndex, episodeQueue, episodeQueueLoading,
         episodeQueuePartial, queueError, trackBusy, subtitleBusy, playerVolume, lastNonZeroVolume,
         seekPreview, previousEpisode, nextEpisode, audioTracks, subtitleTracks, versionOptions,
@@ -1235,7 +1235,7 @@
         searchQuery, searchResults, searchLoading, search, recentSearches,
         onSearchInput, submitSearch, useRecent, removeRecent, recordRecent,
         imageUrl, backdropUrl, heroImageUrl,
-        playerContainer, playerUI, playerTelemetry, playerAlive, playerMode, playerExperience,
+        playerContainer, playerUI, playerTelemetry, playerAlive, playerMode, playerExperience, playerChapters,
         rateUI, playbackRate: rateUI.playbackRate, ratePending: rateUI.ratePending, rateError: rateUI.rateError, selectPlaybackRate, roomTransportLocked, playAdjacent, playItem, playItemId, playSrc, playingItem, playVersions, playMediaSourceId,
         playAudioIndex, audioTracks, subtitleTracks, versionOptions, audioOptions, subtitleOptions,
         subtitleSettings, importLocalSubtitle, closeSubtitles,

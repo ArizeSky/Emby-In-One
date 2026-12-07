@@ -13,7 +13,7 @@
 <link rel="stylesheet" href="/web/web/detail-config.css?v=v1.4.4-rc7-detail1">
 <link rel="stylesheet" href="/web/web/floating-panels.css?v=v1.4.4-rc7-detail1">
 <link rel="stylesheet" href="/web/web/home-library-rows.css?v=v1.4.4-rc7-cinema18">
-<link rel="stylesheet" href="/web/web/player-progress.css?v=eio-subtitle-options-1">
+<link rel="stylesheet" href="/web/web/player-progress.css?v=eio-chapters-1">
 <link rel="stylesheet" href="/web/web/pwa-install.css?v=v1.4.4-rc7">
 </head>
 <body class="eio-web font-sans">
@@ -870,6 +870,7 @@
             <div class="eio-seek-rail" aria-hidden="true">
               <span v-for="(seg, i) in (playerTelemetry.layers?.buffered?.segments || [])" :key="i" class="eio-seek-buffered" :style="{ left: seg.startPercent + '%', width: seg.widthPercent + '%' }"></span>
               <div class="eio-seek-played" :style="{ width: (playerTelemetry.layers?.played?.widthPercent || 0) + '%' }"></div>
+              <span v-for="chapter in playerChapters.chapters" :key="chapter.seconds" class="eio-seek-chapter" :style="{ left: chapter.percent + '%' }"></span>
             </div>
             <input type="range" class="eio-seek-input" min="0" step="any" :max="Number.isFinite(wasmDuration) && wasmDuration > 0 ? wasmDuration : 0" :value="seekPreview ?? wasmTime"
                    :disabled="roomTransportLocked || !playerAlive || !(Number.isFinite(wasmDuration) && wasmDuration > 0)" aria-label="播放进度" :aria-valuetext="wasmTimeHuman + ' / ' + wasmDurationHuman"
@@ -892,6 +893,17 @@
                 <button v-for="ep in episodeQueue" :key="ep.Id" type="button" class="eio-menu-item"
                         :aria-current="ep.Id === playingItem.Id ? 'true' : null"
                         :disabled="ep.Id === playingItem.Id || trackBusy" @click="playAdjacent(ep)">{{ ep.Name }}</button>
+              </div>
+            </div>
+            <div v-if="playerChapters.chapters.length" class="eio-menu-btn">
+              <button type="button" class="eio-play-btn eio-play-text-btn" aria-label="章节" aria-haspopup="menu"
+                      aria-controls="eio-menu-chapters" :aria-expanded="playerChapters.menuOpen ? 'true' : 'false'"
+                      :disabled="roomTransportLocked" @click="playerChapters.toggleMenu()">章节</button>
+              <div v-if="playerChapters.menuOpen" id="eio-menu-chapters" class="eio-menu" role="menu" aria-label="章节">
+                <button v-for="chapter in playerChapters.chapters" :key="chapter.seconds" type="button" role="menuitem"
+                        class="eio-menu-item" @click="playerChapters.jumpTo(chapter.seconds)">
+                  <span class="eio-menu-label">{{ chapter.time }} {{ chapter.name }}</span>
+                </button>
               </div>
             </div>
 
@@ -996,6 +1008,22 @@
           <eio-toast-stack :items="toasts.items" @dismiss="toasts.dismiss" @hold="toasts.hold" @release="toasts.release"></eio-toast-stack>
         </div>
       </div>
+
+      <div v-if="playerChapters.introVisible" class="eio-skip-float">
+        <button type="button" class="eio-skip-btn" @click="playerChapters.skipIntro()">跳过片头</button>
+      </div>
+      <div v-if="playerChapters.creditsVisible" class="eio-skip-float">
+        <button type="button" class="eio-skip-btn" @click="playerChapters.skipCredits()">跳过片尾</button>
+      </div>
+      <div v-if="playerChapters.countdownVisible" class="eio-next-card" aria-label="下一集倒计时">
+        <div class="eio-next-head">即将播放下一集 · {{ playerChapters.countdownSeconds }}s</div>
+        <div class="eio-next-title" :title="playerChapters.countdownTitle">{{ playerChapters.countdownTitle }}</div>
+        <div class="eio-next-actions">
+          <button type="button" class="eio-skip-btn eio-next-play" @click="playerChapters.playNextNow()">立即播放</button>
+          <button type="button" class="eio-skip-btn eio-next-cancel" @click="playerChapters.cancelCountdown()">取消</button>
+        </div>
+        <div class="eio-next-progress" aria-hidden="true"><i :style="{ width: playerChapters.countdownPercent + '%' }"></i></div>
+      </div>
     </div>
   </div>
 </div>
@@ -1005,6 +1033,7 @@
 <script src="/web/web/subtitles.js?v=v1.4.4-rc7"></script>
 <script src="/web/web/subtitle-controller.js?v=eio-subtitle-options-1"></script>
 <script src="/web/web/player-subtitle-options.js?v=eio-subtitle-options-1"></script>
+<script src="/web/web/player-chapters.js?v=eio-chapters-1"></script>
 <script src="/web/web/player-progress.js?v=v1.4.4-rc7"></script>
 <script src="/web/web/player-buffer.js?v=v1.4.4-rc7"></script>
 <script src="/web/web/player-telemetry-ui.js?v=v1.4.4-rc7"></script>
@@ -1032,13 +1061,13 @@
 <script src="/web/web/playback-reporting.js?v=eio-playback-reporting-1"></script>
 <script src="/web/web/playback-room-seam.js?v=v1.4.4-rc7-watch1"></script>
 <script src="/web/web/playback-seek-queue.js?v=eio-playback-seek-1"></script>
-<script src="/web/web/player-experience.js?v=eio-subtitle-options-1"></script>
-<script src="/web/web/playback-session.js?v=eio-subtitle-options-1"></script>
+<script src="/web/web/player-experience.js?v=eio-chapters-1"></script>
+<script src="/web/web/playback-session.js?v=eio-chapters-1"></script>
 <script src="/web/web/playback-handoff.js?v=v1.4.4-rc7-handoff2"></script>
 <script src="/web/web/watch-room.js?v=eio-watch-stream-2"></script>
 <script src="/web/web/watch-room-ui.js?v=v1.4.4-rc7-watch1"></script>
 <script src="/web/web/detail-tracks.js?v=v1.4.4-rc7-detail1"></script>
 <script src="/web/web/pwa-install.js?v=v1.4.4-rc7"></script>
-<script src="/web/web/app.js?v=eio-subtitle-options-1"></script>
+<script src="/web/web/app.js?v=eio-chapters-1"></script>
 </body>
 </html>
