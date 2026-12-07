@@ -12,6 +12,7 @@
 <link rel="stylesheet" href="/web/web/ui-hero.css?v=eio-polish-3">
 <link rel="stylesheet" href="/web/web/ui-cards.css?v=eio-polish-4">
 <link rel="stylesheet" href="/web/web/ui-views.css?v=eio-polish-4">
+<link rel="stylesheet" href="/web/web/ui-mobile.css?v=eio-polish-6">
 <link rel="stylesheet" href="/web/web/detail-config.css?v=eio-polish-4">
 <link rel="stylesheet" href="/web/web/floating-panels.css?v=v1.4.4-rc7-detail1">
 <link rel="stylesheet" href="/web/web/home-library-rows.css?v=eio-polish-2">
@@ -687,7 +688,9 @@
       </div>
     </main>
 
+    <eio-mobile-tabbar :pages="pages" :active="navPage" @navigate="navigateTo"></eio-mobile-tabbar>
     <eio-toast-stack v-if="navPage!=='player'" :items="toasts.items" @dismiss="toasts.dismiss" @hold="toasts.hold" @release="toasts.release"></eio-toast-stack>
+    <eio-context-menu></eio-context-menu>
   </div>
 
   <!-- ===== PLAYER ===== -->
@@ -1050,7 +1053,7 @@
 <script src="/web/web/player-ui.js?v=v1.4.4-rc7-control1"></script>
 <script src="/web/web/library-state.js?v=eio-browse-2"></script>
 <script src="/web/web/resume-card.js?v=v1.4.4-rc7"></script>
-<script src="/web/web/ui-components.js?v=eio-polish-4"></script>
+<script src="/web/web/ui-components.js?v=eio-polish-5"></script>
 <script src="/web/web/home-library-row.js?v=v1.4.4-rc7-cinema18"></script>
 <script src="/web/web/theme-player-controls.js?v=player-v2"></script>
 <script src="/web/web/theme.js?v=v1.4.4-rc7"></script>
@@ -1072,6 +1075,7 @@
 <script src="/web/web/detail-tracks.js?v=v1.4.4-rc7-detail1"></script>
 <script src="/web/web/pwa-install.js?v=v1.4.4-rc7"></script>
 <script src="/web/web/artwork.js?v=eio-polish-3"></script>
-<script src="/web/web/app.js?v=eio-polish-3"></script>
+<script src="/web/web/ui-nav.js?v=eio-polish-5"></script>
+<script src="/web/web/app.js?v=eio-polish-5"></script>
 </body>
 </html>

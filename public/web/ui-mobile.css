@@ -1,0 +1,130 @@
+/* Emby-in-One Web client — mobile navigation layer (S5).
+ *
+ * Bottom tab bar, poster context menu, view-transition rules and the topbar
+ * hamburger visibility over media. Also owns the menu styles, not only 767px.
+ */
+
+/* ---- topbar hamburger over media ---- */
+@media (max-width: 767px) {
+  .eio-topbar:not(.scrolled) .eio-topbar-menu-btn {
+    background: var(--surface-menu);
+    border-color: var(--line-2);
+    color: var(--t1);
+    box-shadow: var(--ring-specular);
+    backdrop-filter: blur(16px) saturate(150%);
+    -webkit-backdrop-filter: blur(16px) saturate(150%);
+  }
+}
+
+/* ---- bottom tab bar (mobile) ---- */
+.eio-mobile-tabbar {
+  display: none;
+}
+
+@media (max-width: 767px) {
+  .eio-mobile-tabbar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 95;
+    display: flex;
+    padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+    background: var(--surface-menu);
+    border-top: 1px solid var(--line-2);
+    backdrop-filter: blur(18px) saturate(160%);
+    -webkit-backdrop-filter: blur(18px) saturate(160%);
+    box-shadow: 0 -10px 30px color-mix(in oklch, var(--on-media-ink) 18%, transparent);
+  }
+
+  .eio-mobile-tab {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    padding: 5px 4px;
+    border: none;
+    background: none;
+    color: var(--t2);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .eio-mobile-tab.active {
+    color: var(--ac-text);
+  }
+
+  .eio-mobile-tab-icon {
+    width: 20px;
+    height: 20px;
+  }
+
+  .eio-main {
+    padding-bottom: calc(64px + env(safe-area-inset-bottom));
+  }
+}
+
+/* ---- poster context menu ---- */
+.eio-menu-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 140;
+  background: transparent;
+}
+
+.eio-context-menu {
+  position: fixed;
+  z-index: 141;
+  min-width: 190px;
+  padding: 6px;
+  border-radius: var(--r-card);
+  background: var(--surface-menu);
+  border: 1px solid var(--line-2);
+  box-shadow: var(--shadow-float);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.eio-context-menu-item {
+  display: flex;
+  align-items: center;
+  padding: 9px 12px;
+  border: none;
+  border-radius: 8px;
+  background: none;
+  color: var(--t1);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.eio-context-menu-item:hover,
+.eio-context-menu-item:focus-visible {
+  background: var(--hover-overlay);
+  outline: none;
+}
+
+/* ---- page transitions ---- */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: .22s;
+  animation-timing-function: var(--ease);
+}
+
+body.eio-vt .eio-detail-poster {
+  view-transition-name: eio-poster;
+}
+
+/* Long-press opens our menu: stop iOS link callouts and text selection. */
+.eio-card {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}

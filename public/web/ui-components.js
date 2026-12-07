@@ -25,8 +25,11 @@
       sub: { type: String, default: '' },
     },
     emits: ['play'],
-    data() { return { failed: false, loaded: false }; },
+    data() { return { failed: false, loaded: false, pressTimer: null, pressStart: null, suppressClick: false }; },
     watch: { imageSrc() { this.failed = false; this.loaded = false; } },
+    beforeUnmount() {
+      clearTimeout(this.pressTimer);
+    },
     computed: {
       displayTitle() { return this.title || String(this.item.Name || ''); },
       initial() { return String(this.displayTitle || '?').trim().charAt(0) || '?'; },
@@ -46,9 +49,54 @@
         return { background: `linear-gradient(145deg, hsl(${hue}, 36%, 34%), hsl(${(hue + 48) % 360}, 32%, 19%))` };
       },
     },
+    methods: {
+      openMenu(x, y) {
+        window.EIONav.openPosterMenu({ item: this.item, x, y });
+      },
+      onPointerDown(event) {
+        this.suppressClick = false;
+        if (event.pointerType === 'mouse' && event.button !== 0) return;
+        if (event.target.closest('.eio-card-play')) return;
+        this.cancelPress();
+        this.pressStart = { x: event.clientX, y: event.clientY };
+        const x = event.clientX;
+        const y = event.clientY;
+        this.pressTimer = setTimeout(() => {
+          this.suppressClick = true;
+          this.openMenu(x, y);
+        }, 500);
+      },
+      onPointerMove(event) {
+        if (!this.pressStart) return;
+        const distance = Math.hypot(event.clientX - this.pressStart.x, event.clientY - this.pressStart.y);
+        if (distance > 10) this.cancelPress();
+      },
+      cancelPress() {
+        clearTimeout(this.pressTimer);
+        this.pressTimer = null;
+        this.pressStart = null;
+      },
+      onContextMenu(event) {
+        this.cancelPress();
+        this.suppressClick = true;
+        this.openMenu(event.clientX, event.clientY);
+      },
+      onCardClick() {
+        window.EIONav.markPosterSource(this.$el.querySelector('.eio-card-media'));
+      },
+      onClickCapture(event) {
+        if (!this.suppressClick) return;
+        event.preventDefault();
+        event.stopPropagation();
+        this.suppressClick = false;
+      },
+    },
     template: `
-      <article class="eio-card">
-        <a class="eio-card-link" :href="detailHref" :aria-label="displayTitle"></a>
+      <article class="eio-card"
+               @pointerdown="onPointerDown" @pointermove="onPointerMove"
+               @pointerup="cancelPress" @pointercancel="cancelPress" @pointerleave="cancelPress"
+               @contextmenu.prevent.stop="onContextMenu" @click.capture="onClickCapture">
+        <a class="eio-card-link" :href="detailHref" :aria-label="displayTitle" @click="onCardClick"></a>
         <div class="eio-card-media" :class="{ 'is-loading': imageSrc && !failed && !loaded }">
           <img v-if="imageSrc && !failed" :class="{ loaded }" :src="imageSrc" :alt="displayTitle" loading="lazy" decoding="async" @load="loaded = true" @error="failed = true">
           <div v-else class="eio-card-placeholder" :style="placeholderStyle">

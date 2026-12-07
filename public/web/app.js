@@ -312,7 +312,8 @@
           return;
         }
         selfAppliedHash = null;
-        syncFromHash();
+        const update = () => syncFromHash();
+        if (window.EIONav) window.EIONav.withTransition(update); else update();
       }
 
       /* ---- navigation ---- */
@@ -1220,6 +1221,7 @@
         if (themeTransport) themeTransport.destroy();
       });
 
+      if (window.EIONav) window.EIONav.bindPosterMenu({ play: playItem, open: openItem, favorite: toggleFavorite });
       return {
         page, navPage, loginForm, loginError, loginLoading, loginShake, passwordVisible, currentUser, passWrap,
         appearance,
@@ -1270,6 +1272,7 @@
   });
 
   EIOComponents.register(app);
+  if (window.EIONav) window.EIONav.register(app);
   if (window.EIOHomeLibraryRow && typeof window.EIOHomeLibraryRow.register === 'function') {
     window.EIOHomeLibraryRow.register(app);
   }
