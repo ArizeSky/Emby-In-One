@@ -1,7 +1,6 @@
 /* Emby-In-One Web Player — single-page application (V1.4.4-rc2)
  *
- * Vue 3 global build, no build step. Loads the shared vendor/ scripts plus
- * libmedia and JASSUB. Player engine: player-libmedia.js (window.EIOPlayer).
+ * Vue 3 global build, no build step. Player engine: player-libmedia.js (window.EIOPlayer).
  * Playback session (player region): playback-session.js
  * (window.EIOPlaybackSession) — injected and destructured below.
  * Presentation state: ui.js / page-state.js / player-ui.js / ui-components.js.
@@ -25,10 +24,16 @@
   function storageGet(key) {
     try { return window.localStorage['getItem'](key); } catch (error) { return key in memoryStorage ? memoryStorage[key] : null; }
   }
+  const imageApiKey = ref(encodeURIComponent(storageGet('eio_token') || ''));
+  function syncImageToken(event) {
+    if (event.key === 'eio_token' || event.key === null) imageApiKey.value = encodeURIComponent(storageGet('eio_token') || '');
+  }
   function storageSet(key, value) {
+    if (key === 'eio_token') imageApiKey.value = encodeURIComponent(value);
     try { window.localStorage['setItem'](key, value); } catch (error) { memoryStorage[key] = String(value); }
   }
   function storageRemove(key) {
+    if (key === 'eio_token') imageApiKey.value = '';
     try { window.localStorage['removeItem'](key); } catch (error) { /* storage unavailable */ }
     delete memoryStorage[key];
   }
@@ -73,14 +78,28 @@
       maxForwardSeconds: num(b?.maxForwardSeconds, DEFAULT_DUAL_CACHE_BUDGET.maxForwardSeconds),
     };
   }
-  async function refreshPlaybackFeatures() {
+  let featureRequest;
+  let featureToken;
+  function refreshPlaybackFeatures() {
+    const token = storageGet('eio_token');
+    if (featureToken !== token) {
+      featureToken = token;
+      Object.assign(playbackFeatures, { dualCache: false, dualCacheBudget: null, watchParty: false });
+    }
+    if (featureRequest?.token === token) return featureRequest.pending;
+    const pending = readPlaybackFeatures(token);
+    featureRequest = { token, pending };
+    return pending;
+  }
+
+  async function readPlaybackFeatures(token) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4000);
     try {
       // Same auth/trace/401 handling as every other request; the timeout keeps a
       // slow endpoint from leaving the player on stale capability state.
       const data = await api('/System/PlaybackFeatures', { signal: controller.signal });
-      if (!data || typeof data !== 'object') return;
+      if (!data || typeof data !== 'object' || featureRequest?.token !== token || storageGet('eio_token') !== token) return;
       playbackFeatures.dualCache = data?.dualCache === true;
       playbackFeatures.dualCacheBudget = data?.dualCacheBudget ?? null;
       playbackFeatures.watchParty = data?.watchParty === true;
@@ -88,6 +107,7 @@
       // Baseline playback is the documented fallback when capabilities cannot be read.
     } finally {
       clearTimeout(timer);
+      if (featureRequest?.token === token) featureRequest = null;
     }
   }
   // A startup resume can race a cold/transcoding engine and is not an
@@ -175,15 +195,6 @@
       notifyPartialResults();
     }
     return data;
-  }
-
-  // Raw URLs (images, streams, subtitles) authenticate with api_key in the
-  // query string — same token, and equally free of client identity.
-  function apiRaw(path) {
-    const token = storageGet('eio_token');
-    const url = new URL(path, location.origin);
-    url.searchParams.set('api_key', token || '');
-    return url.pathname + url.search;
   }
 
   function fmtTicks(ticks) {
@@ -566,7 +577,6 @@
       const seriesLoading = ref(false);
       const seriesError = ref('');
       const seasonLoading = ref({});
-      const seasonLoadBusy = ref(false);
       const currentMediaSourceId = ref(null);
       const detailAudioIndex = ref(-1);
       const detailSubtitleIndex = ref(-1);
@@ -583,7 +593,7 @@
         const request = itemRequest = new AbortController();
         itemError.value = ''; seasonErrors.value = {}; seriesError.value = '';
         seriesSeasons.value = []; seasonEpisodes.value = {};
-        seasonLoading.value = {}; seriesLoading.value = false; seasonLoadBusy.value = false;
+        seasonLoading.value = {}; seriesLoading.value = false;
         detailView.reset();
         navPage.value = 'item'; itemDetailLoading.value = true; itemDetail.value = null;
         try {
@@ -602,7 +612,8 @@
       }
 
       async function loadSeriesSeasons(detail, request) {
-        seriesLoading.value = true; seriesError.value = ''; seasonLoadBusy.value = true;
+        if (seriesLoading.value || !request || request.signal.aborted) return;
+        seriesLoading.value = true; seriesError.value = '';
         const uid = storageGet('eio_user_id');
         try {
           let seasons;
@@ -615,23 +626,23 @@
           }
           if (itemRequest !== request || request.signal.aborted) return;
           seriesSeasons.value = seasons;
-          if (seasons.length && !detailView.selectedSeasonId) detailView.setSeason(seasons[0].Id);
-          // Preload seasons serially and bounded; one slow/failed season never
-          // hides the others or the main detail.
-          for (const season of seasons) {
-            if (itemRequest !== request) return;
-            await loadSeasonEpisodes(detail.Id, season.Id, request);
-          }
+          const selected = seasons.find(season => season.Id === detailView.selectedSeasonId) || seasons[0];
+          if (selected) await selectSeason(selected.Id);
+          else detailView.setSeason('');
         } catch (e) {
           if (e.name === 'AbortError') return;
           if (itemRequest === request) seriesError.value = '季列表加载失败，请重试';
         } finally {
-          if (itemRequest === request) { seriesLoading.value = false; seasonLoadBusy.value = false; }
+          if (itemRequest === request) seriesLoading.value = false;
         }
         if (itemRequest === request) refreshIcons();
       }
 
-      async function loadSeasonEpisodes(seriesId, seasonId, request) {
+      async function loadSeasonEpisodes(seasonId, retry = false) {
+        const request = itemRequest;
+        if (!itemDetail.value || !request || request.signal.aborted || seasonLoading.value[seasonId]) return;
+        if (!retry && seasonEpisodes.value[seasonId]) return;
+        const seriesId = itemDetail.value.Id;
         const uid = storageGet('eio_user_id');
         seasonLoading.value = { ...seasonLoading.value, [seasonId]: true };
         const cleared = { ...seasonErrors.value }; delete cleared[seasonId]; seasonErrors.value = cleared;
@@ -663,11 +674,12 @@
         }
       }
 
-      function retrySeason(seasonId) {
-        if (seasonLoadBusy.value || !itemRequest || !itemDetail.value) return Promise.resolve();
-        seasonLoading.value = { ...seasonLoading.value, [seasonId]: true };
-        return loadSeasonEpisodes(itemDetail.value.Id, seasonId, itemRequest);
+      function selectSeason(seasonId) {
+        detailView.setSeason(seasonId);
+        return loadSeasonEpisodes(seasonId);
       }
+
+      function retrySeason(seasonId) { return loadSeasonEpisodes(seasonId, true); }
 
       function retrySeries() {
         if (!itemDetail.value) return Promise.resolve();
@@ -799,12 +811,12 @@
         if (!item) return '';
         const tag = item.ImageTags?.Primary || item.PrimaryImageTag;
         if (!tag) return '';
-        return apiRaw(`/Items/${item.Id}/Images/Primary?tag=${tag}&maxWidth=${width}&quality=85`);
+        return `/Items/${encodeURIComponent(item.Id)}/Images/Primary?tag=${encodeURIComponent(tag)}&maxWidth=${encodeURIComponent(width)}&quality=85&api_key=${imageApiKey.value}`;
       }
       function backdropUrl(item) {
         const tag = item?.BackdropImageTags?.[0];
         if (!item || !tag) return '';
-        return apiRaw(`/Items/${item.Id}/Images/Backdrop/0?tag=${tag}&maxWidth=1920&quality=85`);
+        return `/Items/${encodeURIComponent(item.Id)}/Images/Backdrop/0?tag=${encodeURIComponent(tag)}&maxWidth=1920&quality=85&api_key=${imageApiKey.value}`;
       }
       // Hero background requires a real backdrop tag; otherwise CSS gradient.
       function heroImageUrl(item) { return item?.BackdropImageTags?.length ? backdropUrl(item) : ''; }
@@ -824,7 +836,7 @@
         seekPreview, previousEpisode, nextEpisode, audioTracks, subtitleTracks, versionOptions,
         audioOptions, subtitleOptions, playerLoadingText, seekTitle, seekPercent, rateUI,
         playItem, startPlayerFromRoute, stopPlayer, exitPlayer, retryPlayback, selectErrorSource,
-        retryEpisodeQueue, switchVersion, selectAudio, selectSubtitle, previewSeek, endScrub,
+        retryEpisodeQueue, toggleEpisodeMenu, refreshPlaybackInfo, switchVersion, selectAudio, selectSubtitle, previewSeek, endScrub,
         cancelScrub, onWasmSeek, changeVolume, toggleMute, toggleFullscreen, wasmTogglePause,
         playAdjacent, selectPlaybackRate, roomTransportLocked, setWatchRoomControl,
         awaitPlaybackStart,
@@ -832,7 +844,7 @@
         pendingSelection,
       } = EIOPlaybackSession.create({
         ref, computed, reactive, nextTick,
-        api, apiRaw, safeError,
+        api, safeError,
         allItems, episodeOrder, defaultAudio, audioTrackLabel, fmtTicks,
         isPartialResults, createPendingSelection, createEpisodeQueue,
         compatibleStream, createCleanupGate,
@@ -1045,6 +1057,7 @@
       // player calls playerPlaybackInfo.reset() in the session.
       function togglePlaybackInfo() {
         playerUI.toggleMenu('playback-info');
+        if (playerUI.isMenuOpen('playback-info')) refreshPlaybackInfo();
         refreshIcons();
       }
       function closePlaybackInfo() {
@@ -1105,6 +1118,7 @@
       function onScroll() { libraryScrolled.value = window.scrollY > 8; }
 
       onMounted(async () => {
+        window.addEventListener('storage', syncImageToken);
         window.addEventListener('hashchange', onHashChange);
         window.addEventListener('scroll', onScroll, { passive: true });
         window.addEventListener('resize', repositionDetailLayers, { passive: true });
@@ -1153,6 +1167,7 @@
       });
 
       onBeforeUnmount(() => {
+        window.removeEventListener('storage', syncImageToken);
         window.removeEventListener('hashchange', onHashChange);
         window.removeEventListener('scroll', onScroll);
         window.removeEventListener('resize', repositionDetailLayers);
@@ -1188,7 +1203,7 @@
         continueLibraryPartial: (...args) => library.continuePartial?.(...args),
         setLibraryFilter: library.setFilter, setLibrarySort: library.setSort, clearLibraryFilter: library.clearFilter,
         itemDetail, itemDetailLoading, itemError, retryItem, loadItem, seriesSeasons, seasonEpisodes, seasonErrors, seasonLoading,
-        seriesLoading, seriesError, seasonLoadBusy, retrySeason, retrySeries, detailView,
+        seriesLoading, seriesError, selectSeason, retrySeason, retrySeries, detailView,
         currentMediaSourceId, chooseDetailSource, detailAudioIndex, detailSubtitleIndex, playDetail, playButtonLabel,
         itemDetailIs4K, itemDetailIsHDR, itemDetailIsDV, itemDetailOfficialRating, runtimeMin, runtimeMin_, epProgress,
         latestErrors,
@@ -1200,7 +1215,7 @@
         playerContainer, playerUI, playerTelemetry, playerAlive, playerMode,
         rateUI, playbackRate: rateUI.playbackRate, ratePending: rateUI.ratePending, rateError: rateUI.rateError, selectPlaybackRate, roomTransportLocked, playAdjacent, playItem, playItemId, playSrc, playingItem, playVersions, playMediaSourceId,
         playAudioIndex, audioTracks, subtitleTracks, versionOptions, audioOptions, subtitleOptions,
-        previousEpisode, nextEpisode, queueError, retryEpisodeQueue, episodeQueue, episodeQueueLoading, episodeQueuePartial, trackBusy, subtitleBusy, switchVersion, selectAudio, selectSubtitle,
+        previousEpisode, nextEpisode, queueError, retryEpisodeQueue, toggleEpisodeMenu, episodeQueue, episodeQueueLoading, episodeQueuePartial, trackBusy, subtitleBusy, switchVersion, selectAudio, selectSubtitle,
         wasmSubTrack, seekPreview, seekTitle, seekPercent, playerVolume, previewSeek, changeVolume, toggleMute, toggleFullscreen,
         wasmTime, wasmDuration, wasmTimeHuman, wasmDurationHuman, wasmPlaying, playerLoadingText,
         exitPlayer, retryPlayback, selectErrorSource, wasmTogglePause, onWasmSeek, endScrub, cancelScrub,

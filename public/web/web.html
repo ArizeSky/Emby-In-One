@@ -124,7 +124,7 @@
       <div v-if="navPage==='home'" class="eio-page">
         <div v-if="hero.item" class="eio-hero" @mouseenter="hero.hold" @mouseleave="hero.release" @focusin="hero.hold" @focusout="hero.release">
           <div class="eio-hero-media">
-            <img v-if="heroImageUrl(hero.item)" :src="heroImageUrl(hero.item)" :alt="hero.item.Name">
+            <img v-if="heroImageUrl(hero.item)" :fetchpriority="hero.index === 0 ? 'high' : 'auto'" :src="heroImageUrl(hero.item)" :alt="hero.item.Name">
             <div v-else class="eio-hero-fallback"></div>
           </div>
           <div class="eio-hero-shade"></div>
@@ -298,7 +298,7 @@
             <div class="eio-detail-shade"></div>
             <div class="eio-detail-inner">
               <div class="eio-detail-poster">
-                <img v-if="imageUrl(itemDetail,400)" :src="imageUrl(itemDetail,400)" :alt="itemDetail.Name">
+                <img v-if="imageUrl(itemDetail,400)" :src="imageUrl(itemDetail,400)" :alt="itemDetail.Name" decoding="async">
                 <div v-else class="eio-card-placeholder">{{ (itemDetail.Name || '?').charAt(0) }}</div>
               </div>
               <div class="eio-detail-head">
@@ -414,16 +414,16 @@
             <div v-if="seriesLoading && !seriesSeasons.length" class="eio-hint">正在加载季列表…</div>
             <div v-if="seriesError" class="eio-inline-error" style="margin-bottom:12px"><span>{{ seriesError }}</span><button class="eio-btn eio-btn-sm" @click="retrySeries()">重试</button></div>
             <div v-if="seriesSeasons.length" class="eio-season-tabs">
-              <button v-for="s in seriesSeasons" :key="s.Id" class="eio-season-tab" :class="{ active: detailView.selectedSeasonId===s.Id }" @click="detailView.setSeason(s.Id)">
+              <button v-for="s in seriesSeasons" :key="s.Id" class="eio-season-tab" :class="{ active: detailView.selectedSeasonId===s.Id }" @click="selectSeason(s.Id)">
                 <span v-if="seasonErrors[s.Id]" class="eio-season-flag" aria-hidden="true"></span>
                 {{ s.Name || ('第 ' + s.IndexNumber + ' 季') }}
-                <span class="eio-muted">{{ (seasonEpisodes[s.Id] || []).length }} 集</span>
+                <span v-if="seasonEpisodes[s.Id] && !seasonErrors[s.Id]" class="eio-muted">{{ seasonEpisodes[s.Id].length }} 集</span>
               </button>
             </div>
             <template v-if="detailView.selectedSeasonId">
               <div v-if="seasonErrors[detailView.selectedSeasonId]" class="eio-inline-error" style="margin-bottom:12px">
                 <span>{{ seasonErrors[detailView.selectedSeasonId] }}</span>
-                <button class="eio-btn eio-btn-sm" :disabled="seasonLoadBusy" @click="retrySeason(detailView.selectedSeasonId)">重试本季</button>
+                <button class="eio-btn eio-btn-sm" :disabled="seasonLoading[detailView.selectedSeasonId]" @click="retrySeason(detailView.selectedSeasonId)">重试本季</button>
               </div>
               <div v-if="seasonLoading[detailView.selectedSeasonId] && !seasonEpisodes[detailView.selectedSeasonId]" class="eio-ep-grid">
                 <div v-for="n in 4" :key="n" class="eio-skeleton" style="height:96px"></div>
@@ -433,7 +433,7 @@
                 <article v-for="ep in (seasonEpisodes[detailView.selectedSeasonId] || [])" :key="ep.Id" class="eio-ep" :class="{ played: ep.UserData && ep.UserData.Played }">
                   <a class="eio-ep-link" :href="'#/item/' + ep.Id" :aria-label="ep.Name"></a>
                   <div class="eio-ep-thumb">
-                    <img v-if="imageUrl(ep,260)" :src="imageUrl(ep,260)" :alt="ep.Name" loading="lazy">
+                    <img v-if="imageUrl(ep,260)" :src="imageUrl(ep,260)" :alt="ep.Name" loading="lazy" decoding="async">
                     <div v-else class="eio-card-placeholder">{{ (ep.Name || '?').charAt(0) }}</div>
                   </div>
                   <div class="eio-ep-body">
@@ -653,7 +653,7 @@
               <div class="eio-grid" style="grid-template-columns:1fr">
                 <div v-for="it in search.movieResults" :key="it.Id" class="eio-result">
                   <a class="eio-card-link" :href="'#/item/' + it.Id" :aria-label="it.Name" @click="recordRecent()"></a>
-                  <img v-if="imageUrl(it,120)" :src="imageUrl(it,120)" :alt="it.Name" loading="lazy">
+                  <img v-if="imageUrl(it,120)" :src="imageUrl(it,120)" :alt="it.Name" loading="lazy" decoding="async">
                   <span v-else class="eio-result-ph">{{ (it.Name || '?').charAt(0) }}</span>
                   <div>
                     <div class="eio-result-name">{{ it.Name }}</div>
@@ -668,7 +668,7 @@
               <div class="eio-grid" style="grid-template-columns:1fr">
                 <div v-for="it in search.seriesResults" :key="it.Id" class="eio-result">
                   <a class="eio-card-link" :href="'#/item/' + it.Id" :aria-label="it.Name" @click="recordRecent()"></a>
-                  <img v-if="imageUrl(it,120)" :src="imageUrl(it,120)" :alt="it.Name" loading="lazy">
+                  <img v-if="imageUrl(it,120)" :src="imageUrl(it,120)" :alt="it.Name" loading="lazy" decoding="async">
                   <span v-else class="eio-result-ph">{{ (it.Name || '?').charAt(0) }}</span>
                   <div>
                     <div class="eio-result-name">{{ it.Name }}</div>
@@ -883,6 +883,17 @@
             <button class="eio-play-btn" aria-label="上一集" :disabled="roomTransportLocked || !previousEpisode || trackBusy || episodeQueueLoading" @click="playAdjacent(previousEpisode)"><svg viewBox="0 0 24 24" class="w-5 h-5" fill="currentColor" aria-hidden="true"><path d="M6 4H4v16h2zM20 4 8 12l12 8z"/></svg></button>
             <button class="eio-play-btn" aria-label="下一集" :disabled="roomTransportLocked || !nextEpisode || trackBusy || episodeQueueLoading" @click="playAdjacent(nextEpisode)"><svg viewBox="0 0 24 24" class="w-5 h-5" fill="currentColor" aria-hidden="true"><path d="M18 4h2v16h-2zM4 4l12 8-12 8z"/></svg></button>
             <span class="eio-time">{{ wasmTimeHuman }} / {{ wasmDurationHuman }}</span>
+            <div v-if="playingItem?.SeriesId && !roomTransportLocked" class="eio-menu-btn">
+              <button type="button" class="eio-play-btn" aria-controls="eio-menu-episodes"
+                      :aria-expanded="playerUI.openMenu==='episodes'" @click="toggleEpisodeMenu()">选集</button>
+              <div v-if="playerUI.openMenu==='episodes'" id="eio-menu-episodes" class="eio-menu" role="region" aria-label="选集">
+                <span v-if="episodeQueueLoading" class="eio-menu-item" role="status">正在加载…</span>
+                <span v-else-if="!episodeQueue.length && !queueError" class="eio-menu-item">暂无剧集</span>
+                <button v-for="ep in episodeQueue" :key="ep.Id" type="button" class="eio-menu-item"
+                        :aria-current="ep.Id === playingItem.Id ? 'true' : null"
+                        :disabled="ep.Id === playingItem.Id || trackBusy" @click="playAdjacent(ep)">{{ ep.Name }}</button>
+              </div>
+            </div>
 
             <eio-track-menu v-if="playVersions.length > 1" label="版本" menu-id="eio-menu-version" :options="versionOptions"
                             :value="playMediaSourceId" :open="playerUI.openMenu==='version'" :disabled="trackBusy || playerUI.busy"
@@ -927,22 +938,7 @@
 </div>
 <script src="/web/vendor/vue.global.prod.js?v=v1.4.4-rc7"></script>
 <script src="/web/vendor/lucide.min.js?v=v1.4.4-rc7"></script>
-<!-- Register shared ownership factories before the AVPlayer entry executes. -->
-<script src="/web/vendor/web/libmedia/shared-media-ownership.js?v=eio-structure-2"></script>
-<script src="/web/vendor/web/libmedia/shared-media-domain.js?v=eio-native-clock-2"></script>
-<script src="/web/vendor/web/libmedia/owned-media-resources.js?v=eio-structure-2"></script>
-<script src="/web/vendor/web/libmedia/shared-media-release-registry.js?v=eio-structure-2"></script>
-<script src="/web/vendor/web/libmedia/media-resource-handles.js?v=eio-handles-1"></script>
-<script src="/web/vendor/web/libmedia/codecpar-leases.js?v=eio-pull-lifetime-1"></script>
-<script src="/web/vendor/web/libmedia/mse-packet-ownership.js?v=eio-pull-lifetime-1"></script>
-<script src="/web/vendor/web/libmedia/native-playback-clock.js?v=eio-native-clock-1"></script>
-<script src="/web/vendor/web/libmedia/native-playback-clock-source.js?v=eio-native-clock-1"></script>
-<script src="/web/vendor/web/libmedia/payload-transfer.js?v=eio-payload-transfer-1"></script>
-<script src="/web/vendor/web/libmedia/mux-producers.js?v=eio-mux-producers-1"></script>
-<script src="/web/vendor/web/libmedia/mux-producer-lifecycle.js?v=eio-plan-reason-1"></script>
-<script src="/web/vendor/web/libmedia/mse-pull-lifetime.js?v=eio-pull-lifetime-1"></script>
-<script src="/web/vendor/web/libmedia/avplayer.js?v=eio-realm-lifecycle-2"></script>
-<script src="/web/vendor/web/jassub.umd.js?v=v1.4.4-rc7"></script>
+<script src="/web/web/player-assets-loader.js?v=eio-perf-1"></script>
 <script src="/web/web/subtitles.js?v=v1.4.4-rc7"></script>
 <script src="/web/web/subtitle-controller.js?v=eio-playback-identity-1"></script>
 <script src="/web/web/player-progress.js?v=v1.4.4-rc7"></script>

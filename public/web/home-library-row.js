@@ -176,21 +176,20 @@
         const target = this.$refs.scroller;
         if (!target) return;
         try {
-          this.resizeObserver = new window.ResizeObserver(() => { this.measure(); });
+          this.resizeObserver = new window.ResizeObserver(() => this.scheduleMeasure());
           this.resizeObserver.observe(target);
         } catch (e) {
           this.resizeObserver = null;
         }
       },
       onResize() {
-        this.measure();
+        this.scheduleMeasure();
       },
       onScroll() {
-        this.measure();
+        this.scheduleMeasure();
       },
       scheduleMeasure() {
-        if (this.destroyed) return;
-        this.cancelMeasureFrame();
+        if (this.destroyed || this.measureFrame != null) return;
         const raf = typeof window !== 'undefined' ? window.requestAnimationFrame : null;
         if (typeof raf !== 'function') {
           this.applyPendingStart();

@@ -176,18 +176,19 @@
      * holding that position. Never crosses a gap; a segment end reports 0.
      * @returns {number|null} `null` for unknown ranges or an invalid position.
      */
-    function continuousBufferedSeconds(ranges, currentTime, duration) {
+    function continuousBufferedSeconds(ranges, currentTime, duration, normalized) {
       if (!isFiniteNumber(currentTime) || currentTime < 0) return null;
       var limit = resolveLimit(duration);
       if (limit !== null && currentTime > limit) return null;
-      var normalized = normalizeRanges(ranges, duration);
-      if (normalized === null) return null;
+      var segments = normalized ? ranges : normalizeRanges(ranges, duration);
+      if (segments === null) return null;
       var index;
-      for (index = 0; index < normalized.length; index += 1) {
-        var range = normalized[index];
+      for (index = 0; index < segments.length; index += 1) {
+        var range = segments[index];
         if (range.start > currentTime) break;
-        if (currentTime <= range.end) {
-          var remaining = range.end - currentTime;
+        var end = limit === null ? range.end : Math.min(range.end, limit);
+        if (currentTime <= end) {
+          var remaining = end - currentTime;
           return remaining > 0 ? remaining : 0;
         }
       }

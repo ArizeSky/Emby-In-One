@@ -955,7 +955,6 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
   box-shadow: var(--ring-specular), var(--shadow-card);
   overflow: hidden;
   transition: transform var(--dur-base) var(--ease), box-shadow var(--dur-base) var(--ease);
-  will-change: transform;
 }
 
 .eio-card:hover,
@@ -1034,8 +1033,6 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
   cursor: pointer;
   opacity: 0;
   transform: scale(.88);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
   transition: opacity var(--dur-micro) var(--ease), transform var(--dur-micro) var(--ease),
     background var(--dur-micro) var(--ease);
 }

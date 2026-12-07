@@ -75,6 +75,7 @@
     // Round identity for the late-response guard. An id can be empty on older
     // backends, so the epoch — not the id — is what tells two rounds apart.
     let browseEpoch = 0;
+    const seenIds = new Set();
     let offset = 0;                    // StartIndex of the next page
     let id = '';
     let type = '';
@@ -122,6 +123,7 @@
     }
 
     function resetPaging() {
+      seenIds.clear();
       offset = 0; total.value = null; hasMore.value = false;
       partial.value = false; partialStalled.value = false;
       retryAppend.value = false; pageError.value = '';
@@ -218,9 +220,12 @@
         }
         const incomplete = result?.EioIncompleteResults === true;
         const batch = result.Items || [];
-        const existing = items.value;
-        const seen = new Set(existing.map(x => x.Id));
-        const fresh = batch.filter(x => !seen.has(x.Id));
+        if (!append) seenIds.clear();
+        const fresh = batch.filter(item => {
+          if (seenIds.has(item.Id)) return false;
+          seenIds.add(item.Id);
+          return true;
+        });
         if (append && !fresh.length) {
           const reported = result.TotalRecordCount != null ? result.TotalRecordCount : null;
           if (incomplete) {
@@ -251,7 +256,8 @@
             if (reported != null) total.value = reported;
           }
         } else {
-          items.value = append ? [...existing, ...fresh] : batch;
+          if (append) items.value.push(...fresh);
+          else items.value = fresh;
           // The cursor advances by the raw batch length, never by the deduped list.
           offset = requestOffset + batch.length;
           if (result.TotalRecordCount != null) {
@@ -352,7 +358,7 @@
       browseStale.value = false;
       dropBrowseRound();
     }
-    function dispose() { cancel(); items.value = []; }
+    function dispose() { cancel(); seenIds.clear(); items.value = []; }
 
     return { name, items, loading, pageLoading, total, retryAppend, filter, sort, genres, hasMore,
       partial, partialStalled, partialNotice, partialCanContinue, error, pageError, countText, view,

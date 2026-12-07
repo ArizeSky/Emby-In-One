@@ -231,7 +231,7 @@
     // copied here), so update/reset stay harmless no-ops.
     const playerTelemetry = (typeof EIOPlayerTelemetry === 'object' && EIOPlayerTelemetry !== null &&
       typeof EIOPlayerTelemetry.create === 'function')
-      ? EIOPlayerTelemetry.create({ reactive })
+      ? EIOPlayerTelemetry.create({ reactive, computed })
       : { update() {}, reset() {}, layers: null, receiveText: '\u2014', sourceText: '\u2014', bufferText: '\u2014' };
 
     /* ---- playback information panel ---- */
@@ -243,7 +243,7 @@
     // panel instead of aborting the page.
     const playerPlaybackInfo = (typeof EIOPlayerPlaybackInfo === 'object' && EIOPlayerPlaybackInfo !== null &&
       typeof EIOPlayerPlaybackInfo.create === 'function')
-      ? EIOPlayerPlaybackInfo.create({ reactive })
+      ? EIOPlayerPlaybackInfo.create({ reactive, computed })
       : { update() {}, reset() {}, view: Object.freeze({}), rows: Object.freeze([]) };
 
     /* ---- strict playback identity ---- */
@@ -503,13 +503,7 @@
         // so the container listeners were skipped. attach() detaches first,
         // so this is idempotent and re-binds the window/document listeners.
         playerUI.attach();
-        // The full-series queue is navigation-only: issue it alongside the
-        // play negotiation (PlaybackInfo goes on the wire first, since it is
-        // the critical path) and never await it before engine start (W03).
-        // Its failures stay inside the queue UI state.
-        const playback = startPlayback(item, sourceId, generation, signal, options);
-        loadEpisodeQueue(item, signal, () => generation === playbackGeneration);
-        await playback;
+        await startPlayback(item, sourceId, generation, signal, options);
         // startPlayback returns only after the engine confirmed the payload,
         // the exact media source and the initial pause/rate; resolve the
         // startup result here so the room can report Ready on a real fact.
@@ -533,6 +527,8 @@
     // The queue reports its own loading/partial/error state; start() in the
     // orchestrator never rejects, so a slow or failing series list cannot
     // block or fail the video.
+    let queueSeriesId;
+    let queueRequest;
     const episodeQueueLoader = createEpisodeQueue({
       load: (item, signal) => allItems(api, `/Shows/${item.SeriesId}/Episodes`, {
         UserId: storageGet('eio_user_id'), Fields: 'SeriesId,RunTimeTicks,UserData' }, { signal }),
@@ -551,23 +547,24 @@
       abort: () => { episodeQueueLoading.value = false; },
     });
 
-    function loadEpisodeQueue(item, signal, isValid) {
-      episodeQueueLoader.invalidate();
+    function loadEpisodeQueue(retry = false) {
+      const item = playingItem.value;
+      const generation = playbackGeneration;
+      const signal = playbackRequest?.signal;
+      if (!item?.SeriesId || !signal || signal.aborted) return;
+      if (queueSeriesId === item.SeriesId && (episodeQueueLoading.value || !retry)) return queueRequest;
+      queueSeriesId = item.SeriesId;
       queueError.value = '';
       episodeQueuePartial.value = false;
-      if (!item?.SeriesId) {
-        episodeQueue.value = [];
-        episodeQueueLoading.value = false;
-        return Promise.resolve();
-      }
       episodeQueueLoading.value = true;
-      return episodeQueueLoader.start(item, signal, isValid);
+      return queueRequest = episodeQueueLoader.start(item, signal, () => generation === playbackGeneration);
     }
 
-    function retryEpisodeQueue() {
-      toasts.push({ message: '正在重试相邻剧集…' });
-      return loadEpisodeQueue(playingItem.value, playbackRequest?.signal,
-        () => player === null || playerItemId === playingItem.value?.Id);
+    function retryEpisodeQueue() { return loadEpisodeQueue(true); }
+
+    function toggleEpisodeMenu() {
+      playerUI.toggleMenu('episodes');
+      if (playerUI.isMenuOpen('episodes')) loadEpisodeQueue();
     }
 
     // A browser DeviceProfile lets the upstream choose direct vs transcode.
@@ -588,6 +585,16 @@
           EnableTranscoding: options.forceTranscode ? true : undefined,
         }),
       });
+    }
+
+    let latestEngine;
+    function updatePlaybackInfo(details) {
+      playerPlaybackInfo.update({ ...details, telemetry: { bufferText: playerTelemetry.bufferText } });
+    }
+
+    function refreshPlaybackInfo() {
+      if (!player) return;
+      updatePlaybackInfo({ engine: latestEngine, mediaSource: playSrc.value, playbackState: player.playbackState });
     }
 
     function createPlaybackInstance(item, generation, attempt) {
@@ -614,15 +621,15 @@
       instance.onState = (state) => {
         if (player !== instance || generation !== playbackGeneration) return;
         playerTelemetry.update(state);
-        // C1: engine facts, selected version and confirmed track indices reach
-        // the playback-info view model only through this same instance +
-        // generation guard, so a superseded player can never label a new source.
-        playerPlaybackInfo.update({
-          engine: state.playbackInfo,
-          mediaSource: playSrc.value,
-          playbackState: instance.playbackState,
-          telemetry: { bufferText: playerTelemetry.bufferText },
-        });
+        if (Object.hasOwn(state, 'playbackInfo')) latestEngine = state.playbackInfo;
+        const telemetryOnly = state.timeTick || state.bufferOnly;
+        if (telemetryOnly) {
+          if (playerUI.isMenuOpen('playback-info')) updatePlaybackInfo();
+        } else {
+          const measured = instance.playbackState;
+          updatePlaybackInfo({ engine: latestEngine, mediaSource: playSrc.value, playbackState: measured });
+          if (instance.eioReporting.changed(measured)) instance.eioReporting.observe(measured);
+        }
         playerMode.value = state.mode;
         wasmPlaying.value = state.playing;
         // While an engine seek is pending, stale time events would snap the
@@ -642,7 +649,6 @@
         if (state.audioError) handleAudioError(instance, generation, state.audioError);
         if (state.subtitleError) handleSubtitleError(instance, generation, state.subtitleError);
         playerUI.acceptState(state);
-        instance.eioReporting.observe();
       };
       instance.onProgress = (ticks) => {
         if (player !== instance || generation !== playbackGeneration || !playbackStarted) return;
@@ -682,7 +688,14 @@
 
     async function startPlayback(item, mediaSourceId, generation, signal, options = {}) {
       const identity = protocol();
-      const info = await requestPlaybackInfo(item, mediaSourceId, signal, options);
+      const negotiation = requestPlaybackInfo(item, mediaSourceId, signal, options);
+      // The same-session feature probe can run during negotiation and cleanup.
+      let featureTimer;
+      const features = Promise.race([
+        refreshPlaybackFeatures(),
+        new Promise(resolve => { featureTimer = setTimeout(resolve, 800); }),
+      ]).catch(() => {}).finally(() => clearTimeout(featureTimer));
+      const info = await negotiation;
       if (generation !== playbackGeneration) return;
       if (!info || !Array.isArray(info.MediaSources) || !info.MediaSources.length) {
         throw identity.createError('playback-info-invalid', '播放信息服务未返回可用媒体源', true);
@@ -745,14 +758,7 @@
           : '上一个播放器释放资源失败，请刷新页面释放资源后重试');
       }
 
-      // First-play race guard: the login-time refresh is not awaited and
-      // may not have landed yet. Give a bounded refresh a chance to run
-      // before reading the flag below; on timeout or failure the current
-      // value (baseline false) is kept and playback is never blocked.
-      await Promise.race([
-        refreshPlaybackFeatures(),
-        new Promise((resolve) => setTimeout(resolve, 800)),
-      ]);
+      await features;
       if (generation !== playbackGeneration) return;
       const instance = createPlaybackInstance(item, generation, attempt);
       playbackStarted = false;
@@ -771,6 +777,12 @@
         } } : {}),
       });
       if (player !== instance || generation !== playbackGeneration) return;
+      const video = instance.video;
+      if (instance.mode === 'native' && video?.readyState < 2) {
+        video.addEventListener('loadeddata', () => {
+          if (player === instance && instance.video === video) loadEpisodeQueue();
+        }, { once: true, signal });
+      } else loadEpisodeQueue();
       await syncStartupSubtitle(instance, generation);
       const seconds = options.startSeconds ?? (item.UserData?.PlaybackPositionTicks || 0) / 10000000;
       if (seconds > 0 && seconds < instance.duration) {
@@ -832,6 +844,7 @@
       // A stopped/replaced source must not keep its version, transport, engine
       // or fallback reason on the playback-information panel.
       playerPlaybackInfo.reset();
+      latestEngine = undefined;
       playbackStarted = false;
       startupSubtitleError = null;
       reportedSubtitleIndex = null;
@@ -844,7 +857,11 @@
       subtitleBusy.value = false;
       trackBusy.value = false;
       episodeQueueLoader.invalidate();
+      queueSeriesId = queueRequest = null;
+      episodeQueue.value = [];
       episodeQueueLoading.value = false;
+      episodeQueuePartial.value = false;
+      queueError.value = '';
       playbackRequest?.abort(); playbackRequest = null;
       // A seek belongs to this generation: drop its debounce timer, watchdog
       // and queue, and settle every external waiter (watch party scheduled
@@ -1249,7 +1266,7 @@
       playerUI, rateUI, playerTelemetry, playerPlaybackInfo,
       // Entry / teardown / retry.
       playItem, startPlayerFromRoute, stopPlayer, exitPlayer, retryPlayback, selectErrorSource,
-      retryEpisodeQueue, switchVersion, selectAudio, selectSubtitle,
+      retryEpisodeQueue, toggleEpisodeMenu, refreshPlaybackInfo, switchVersion, selectAudio, selectSubtitle,
       // Transport controls driven by the template and playerUI actions.
       previewSeek, endScrub, cancelScrub, onWasmSeek, changeVolume, toggleMute, toggleFullscreen,
       wasmTogglePause, seekBy, toggleSubtitleKey, playAdjacent, selectPlaybackRate,

@@ -1,7 +1,6 @@
 /*
  * EIOPlayerBuffer: pure synchronous snapshot of buffered media ranges.
- * Reads player/core/host/video state once, never changes the DOM, never
- * installs listeners or timers, and never mutates the player.
+ * Tracks the media elements in each engine host without changing the DOM.
  */
 (function (root, factory) {
   'use strict';
@@ -19,6 +18,7 @@
 
   var MAX_TRACKS = 2;
   var MAX_RANGES = 128;
+  var mseHosts = new WeakMap();
 
   function isNum(value) {
     return typeof value === 'number' && isFinite(value);
@@ -40,28 +40,22 @@
       player.host === id.host;
   }
 
-  function normalize(list) {
-    if (!progress || typeof progress.normalizeRanges !== 'function') return null;
-    var normalized = progress.normalizeRanges(list);
-    if (!Array.isArray(normalized)) return null;
-    var out = [];
-    for (var i = 0; i < normalized.length; i++) {
-      var item = normalized[i];
-      if (!item || !isNum(item.start) || !isNum(item.end)) return null;
-      out.push({ start: item.start, end: item.end });
-    }
-    return out;
+  function forget(player) {
+    mseHosts.get(player)?.observer.disconnect();
+    mseHosts.delete(player);
   }
 
-  function clampToDuration(list, duration) {
-    if (!isNum(duration) || duration <= 0) return list;
-    var out = [];
-    for (var i = 0; i < list.length; i++) {
-      var start = Math.min(list[i].start, duration);
-      var end = Math.min(list[i].end, duration);
-      if (end > start) out.push({ start: start, end: end });
+  function mediaNodes(player, id) {
+    if (typeof MutationObserver !== 'function') return id.host.querySelectorAll('video,audio');
+    var cached = mseHosts.get(player);
+    if (cached && !unchanged(player, cached.id)) { forget(player); cached = null; }
+    if (!cached) {
+      cached = { id: id, nodes: null, observer: new MutationObserver(() => { cached.nodes = null; }) };
+      cached.observer.observe(id.host, { childList: true, subtree: true });
+      mseHosts.set(player, cached);
     }
-    return out;
+    if (cached.observer.takeRecords().length) cached.nodes = null;
+    return cached.nodes ||= id.host.querySelectorAll('video,audio');
   }
 
   function readTimeRanges(buffered) {
@@ -104,17 +98,16 @@
     return readTimeRanges(video.buffered);
   }
 
-  function readMse(id) {
+  function readMse(player, id) {
     var core = id.core;
     if (!core || typeof core.isMSE !== 'function') return null;
     if (core.isMSE() !== true) return null;
     var host = id.host;
     if (typeof host.querySelectorAll !== 'function') return null;
-    var nodes = host.querySelectorAll('video,audio');
+    var nodes = mediaNodes(player, id);
     if (!nodes || typeof nodes !== 'object') return null;
     var length = nodes.length;
     if (!Number.isSafeInteger(length) || length < 1 || length > MAX_TRACKS) return null;
-    if (!progress || typeof progress.intersectRanges !== 'function') return null;
     var lists = [];
     for (var i = 0; i < length; i++) {
       var element = nodes[i];
@@ -123,8 +116,7 @@
       if (!hasMetadata(element)) return null;
       lists.push(readTimeRanges(element.buffered));
     }
-    var merged = progress.intersectRanges(lists);
-    return Array.isArray(merged) ? merged : null;
+    return lists;
   }
 
   function collect(player) {
@@ -138,16 +130,15 @@
       host: host
     };
     var ranges;
-    if (player.mode === 'native') ranges = readNative(id);
-    else if (player.mode === 'libmedia') ranges = readMse(id);
-    else return null;
+    var mode = player.mode;
+    if (mode === 'native') {
+      forget(player);
+      ranges = readNative(id);
+    } else if (mode === 'libmedia') ranges = readMse(player, id);
     if (!ranges) return null;
     var duration = player.duration;
-    if (player._destroyed) return null;
-    if (!unchanged(player, id)) return null;
-    var normalized = normalize(ranges);
-    if (!normalized) return null;
-    return clampToDuration(normalized, duration);
+    if (player._destroyed || player.mode !== mode || !unchanged(player, id)) return null;
+    return mode === 'native' ? progress.normalizeRanges(ranges, duration) : progress.intersectRanges(ranges, duration);
   }
 
   function snapshot(player) {
@@ -171,5 +162,5 @@
     return { status: 'ok', ranges: ranges, epoch: epoch };
   }
 
-  return { snapshot: snapshot, MAX_TRACKS: MAX_TRACKS, MAX_RANGES: MAX_RANGES };
+  return { snapshot: snapshot, forget: forget, MAX_TRACKS: MAX_TRACKS, MAX_RANGES: MAX_RANGES };
 });

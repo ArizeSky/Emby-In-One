@@ -116,13 +116,14 @@
     }
 
     /**
-     * @param {{reactive?: Function}} [deps] `reactive` is Vue's reactive()
+     * @param {{reactive?: Function, computed?: Function}} [deps] `reactive` is Vue's reactive()
      *   factory; the module wraps its own state with it so templates track the
      *   getters below. Called without it the module stays plain (fake tests).
      */
     function create(deps) {
       var reactive = deps && typeof deps.reactive === 'function' ? deps.reactive : null;
       var linked = isLinked(progress);
+      var computed = deps && typeof deps.computed === 'function' ? deps.computed : read => ({ get value() { return read(); } });
       var state = initialState();
       if (reactive) state = reactive(state);
 
@@ -158,6 +159,11 @@
         state.duration = isNumber(snapshot.duration) && snapshot.duration > 0 ? snapshot.duration : null;
       }
 
+      function sameRanges(previous, next) {
+        return previous === next || (previous && Array.isArray(next) && previous.length === next.length &&
+          previous.every((range, index) => range.start === next[index]?.start && range.end === next[index]?.end));
+      }
+
       function applyBuffered(snapshot) {
         if (!has(snapshot, 'buffered')) return; // no new sample: keep the last one
         var buffered = snapshot.buffered;
@@ -167,8 +173,11 @@
         if (accepted === null || buffered.status !== STATUS_OK) { clearBuffer(); return; }
         // normalizeRanges returns null for any malformed segment, so a bad
         // sample becomes "unknown" rather than a partial prefix buffer.
-        var ranges = linked ? progress.normalizeRanges(buffered.ranges) : null;
-        state.ranges = Array.isArray(ranges) ? ranges : null;
+        var input = buffered.ranges;
+        var previous = state.ranges;
+        if (sameRanges(previous, input)) return;
+        var ranges = linked ? progress.normalizeRanges(input) : null;
+        if (!sameRanges(previous, ranges)) state.ranges = ranges;
       }
 
       function applyReceive(snapshot) {
@@ -234,34 +243,27 @@
         state.sourceMbps = fresh.sourceMbps;
       }
 
+      var bufferedLayer = computed(() => linked
+        ? progress.progressLayers({ currentTime: 0, duration: state.duration, ranges: state.ranges })?.buffered
+        : null);
+      var layers = computed(() => {
+        if (!linked) return null;
+        var result = progress.progressLayers({ currentTime: state.time, duration: state.duration, ranges: null });
+        if (result) result.buffered = bufferedLayer.value;
+        return result;
+      });
+      var receiveText = computed(() => linked ? progress.formatReceiveRate(state.receiveBytes, state.receiveStatus) : UNKNOWN_TEXT);
+      var sourceText = computed(() => linked ? progress.formatSourceBitrate(state.sourceMbps) : UNKNOWN_TEXT);
+      var bufferText = computed(() => linked ? progress.formatBufferedSeconds(
+        progress.continuousBufferedSeconds(state.ranges, state.time, state.duration, true)) : UNKNOWN_TEXT);
+
       var api = {
         update: update,
         reset: reset,
-        // Layered progress geometry (track / white islands / blue played) or
-        // null while the duration or position is unusable.
-        get layers() {
-          if (!linked) return null;
-          return progress.progressLayers({
-            currentTime: state.time,
-            duration: state.duration,
-            ranges: state.ranges
-          });
-        },
-        get receiveText() {
-          if (!linked) return UNKNOWN_TEXT;
-          return progress.formatReceiveRate(state.receiveBytes, state.receiveStatus);
-        },
-        get sourceText() {
-          if (!linked) return UNKNOWN_TEXT;
-          return progress.formatSourceBitrate(state.sourceMbps);
-        },
-        // Continuous seconds from the real position inside its own segment;
-        // two islands are never added together.
-        get bufferText() {
-          if (!linked) return UNKNOWN_TEXT;
-          return progress.formatBufferedSeconds(
-            progress.continuousBufferedSeconds(state.ranges, state.time, state.duration));
-        }
+        get layers() { return layers.value; },
+        get receiveText() { return receiveText.value; },
+        get sourceText() { return sourceText.value; },
+        get bufferText() { return bufferText.value; }
       };
 
       return reactive ? reactive(api) : api;

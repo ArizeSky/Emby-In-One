@@ -116,16 +116,7 @@
         room.playing = !!(state.timeline && state.timeline.playing);
         room.positionTicks = state.positionTicks;
         room.runtimeTicks = state.runtimeTicks;
-        room.members = state.members.map(function (member) {
-          return {
-            memberId: member.memberId,
-            name: member.name,
-            owner: member.owner,
-            ready: member.ready,
-            online: member.online,
-            self: member.self
-          };
-        });
+        if (room.members !== state.members) room.members = state.members;
         room.ready = state.ready;
         room.isOwner = state.isOwner;
         room.invite = state.invite;

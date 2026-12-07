@@ -104,21 +104,55 @@
   window.EIOReadLimited = readLimited;
   window.EIO_SUBTITLE_LIMITS = LIMITS;
 
+  let assFont;
+  async function fetchSubtitle(url, limit, mode, signal) {
+    const response = await fetch(url, { signal });
+    if (!response.ok) throw new Error('字幕资源加载失败（HTTP ' + response.status + '）');
+    return readLimited(response, limit, { mode, signal });
+  }
+
+  function loadAssFont() {
+    if (!assFont) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 20000);
+      assFont = fetchSubtitle('/web/vendor/web/NotoSansSC-Regular.otf', LIMITS.font, 'bytes', controller.signal)
+        .catch(error => { assFont = null; throw error; })
+        .finally(() => clearTimeout(timeout));
+    }
+    return assFont;
+  }
+
+  async function untilAbort(pending, signal) {
+    let onAbort;
+    const aborted = new Promise((_, reject) => {
+      onAbort = () => reject(abortError());
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try { return await Promise.race([pending, aborted]); }
+    finally { signal.removeEventListener('abort', onAbort); }
+  }
+
   function parseTime(value) {
     return value.replace(',', '.').split(':').reduce((total, part) => total * 60 + Number(part), 0);
   }
 
   function parseCues(text) {
     const cues = [];
+    let decoder;
     for (const block of text.replace(/\r/g, '').split(/\n\s*\n/)) {
       const lines = block.split('\n');
       const timing = lines.findIndex(line => line.includes('-->'));
       if (timing < 0) continue;
       const times = lines[timing].match(/([\d:. ,]+)\s*-->\s*([\d:.,]+)/);
       if (!times) continue;
-      const decoder = document.createElement('textarea');
-      decoder.innerHTML = lines.slice(timing + 1).join('\n').replace(/<[^>]*>/g, '');
-      cues.push({ start: parseTime(times[1].trim()), end: parseTime(times[2]), text: decoder.value });
+      let cueText = lines.slice(timing + 1).join('\n').replace(/<[^>]*>/g, '');
+      if (cueText.includes('&')) {
+        decoder ||= document.createElement('textarea');
+        decoder.innerHTML = cueText;
+        cueText = decoder.value;
+      }
+      cues.push({ start: parseTime(times[1].trim()), end: parseTime(times[2]), text: cueText });
     }
     return cues;
   }
@@ -140,6 +174,7 @@
       this.pgs?.destroy();
       this.layer?.remove();
       this.jassub = this.pgs = this.layer = this.cues = null;
+      this.text = '';
       this.player.core?.setSubtitleEnable(false);
     }
 
@@ -234,16 +269,13 @@
           await this.pgs.load(this._url(track, 'sup'), signal);
         } else {
           const ass = codec === 'ass' || codec === 'ssa';
-          const response = await fetch(this._url(track, ass ? 'ass' : 'vtt'), { signal });
-          if (!response.ok) throw new Error('HTTP ' + response.status);
-          const content = await readLimited(response, LIMITS.text, { mode: 'text', signal });
-          if (serial !== this.serial || this.player._destroyed) return false;
+          const text = fetchSubtitle(this._url(track, ass ? 'ass' : 'vtt'), LIMITS.text, 'text', signal);
+          const [content, font] = ass
+            ? await untilAbort(Promise.all([text, loadAssFont(), window.EIOPlayerAssets?.ass()]), signal)
+            : [await text];
+          if (signal.aborted || serial !== this.serial || this.player._destroyed) return false;
           if (ass) {
-            // Native video and HLS external ASS need a separate libass overlay.
-            const fontResponse = await fetch('/web/vendor/web/NotoSansSC-Regular.otf', { signal });
-            if (!fontResponse.ok) throw new Error('ASS 字体加载失败');
-            const font = await readLimited(fontResponse, LIMITS.font, { mode: 'bytes', signal });
-            if (serial !== this.serial || this.player._destroyed) return false;
+            // Native video and HLS external ASS use the existing libass canvas clock.
             this.layer = this._canvas();
             this.jassub = new JASSUB({ canvas: this.layer, subContent: content,
               workerUrl: '/web/vendor/web/jassub-worker.js?v=20260930', wasmUrl: '/web/vendor/web/jassub-worker.wasm?v=1.7.17',
@@ -264,9 +296,15 @@
             this.player.container.append(this.layer);
           }
         }
-        if (serial !== this.serial || this.player._destroyed) return false;
-        this.render(this.player.positionTicks / 10000000);
+        if (signal.aborted || serial !== this.serial || this.player._destroyed) return false;
+        const seconds = this.player.positionTicks / 10000000;
+        if (this.pgs) this.pgs.render(seconds);
+        else this.render(seconds);
         return true;
+      } catch (error) {
+        if (serial !== this.serial) return false;
+        this.clear();
+        throw error;
       } finally {
         unlink();
         // Only clear the shared field when it still points at this request;
@@ -284,7 +322,10 @@
     }
 
     resize() {
-      if (this.pgs) this.pgs.render(this.player.positionTicks / 10000000);
+      if (this.pgs) {
+        this.pgs.invalidateSize();
+        this.render(this.player.positionTicks / 10000000);
+      }
       if (!this.jassub || !this.layer) return;
       const video = this.player.mediaSource.MediaStreams?.find(s => s.Type === 'Video');
       const host = this.player.container;
@@ -298,11 +339,17 @@
     }
 
     render(seconds) {
-      this.pgs?.render(seconds);
+      try { this.pgs?.render(seconds); }
+      catch (error) {
+        this.clear();
+        this.player._subtitleStateKnown = false;
+        this.player._emitState({ subtitleError: '字幕渲染失败：' + error.message });
+      }
       this.jassub?.setCurrentTime(!this.player.playing, seconds, 1);
       if (this.cues && this.layer) {
-        this.layer.textContent = this.cues.filter(cue => cue.start <= seconds && seconds < cue.end)
+        const text = this.cues.filter(cue => cue.start <= seconds && seconds < cue.end)
           .map(cue => cue.text).join('\n');
+        if (text !== this.text) this.layer.textContent = this.text = text;
       }
     }
 

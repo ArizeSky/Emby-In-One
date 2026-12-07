@@ -43,7 +43,7 @@
       <article class="eio-card">
         <a class="eio-card-link" :href="detailHref" :aria-label="displayTitle"></a>
         <div class="eio-card-media">
-          <img v-if="imageSrc && !failed" :src="imageSrc" :alt="displayTitle" loading="lazy" @error="failed = true">
+          <img v-if="imageSrc && !failed" :src="imageSrc" :alt="displayTitle" loading="lazy" decoding="async" @error="failed = true">
           <div v-else class="eio-card-placeholder">{{ initial }}</div>
           <span v-if="played" class="eio-card-played">&#10003;</span>
           <button class="eio-card-play" type="button" :aria-label="'播放 ' + displayTitle" @click="$emit('play', item)">
@@ -164,7 +164,8 @@
     },
     methods: {
       scheduleMeasure() {
-        if (this.rafId || typeof requestAnimationFrame !== 'function') { this.measure(); return; }
+        if (this.rafId) return;
+        if (typeof requestAnimationFrame !== 'function') { this.measure(); return; }
         this.rafId = requestAnimationFrame(() => { this.rafId = 0; this.measure(); });
       },
       onScroll() { this.scheduleMeasure(); },

@@ -16,10 +16,9 @@
     ['VolumeLevel', 'VolumeChange'],
   ];
 
-  function snapshot(player) {
+  function snapshot(player, measured = player.playbackState) {
     // A missing optional engine measurement stays absent. The small fallback
     // also supports adapters that only expose the common player interface.
-    const measured = player.playbackState || {};
     return { PositionTicks: player.positionTicks, IsPaused: !player.playing,
       PlaybackRate: player.playbackRate, ...measured };
   }
@@ -46,21 +45,28 @@
   function watch(player, notify) {
     let active = false;
     let previous = null;
-    function start() { previous = payload(player, 'Progress'); active = true; }
+    function start() { previous = snapshot(player); active = true; }
     function stop() { active = false; }
-    function observe() {
-      // Decoder replacement has transient empty/paused state. Report the
-      // restored engine once recovery completes, not those intermediate values.
+    function changed(measured) {
+      // A replacement reports once recovery completes, after restoring its tracks.
+      return active && !player._recovering && !player._destroyed &&
+        CHANGES.some(([key]) => (measured?.[key] ?? fallback(key)) !== previous[key]);
+    }
+    function fallback(key) {
+      if (key === 'IsPaused') return !player.playing;
+      if (key === 'PlaybackRate') return player.playbackRate;
+    }
+    function observe(measured) {
       if (!active || player._recovering || player._destroyed) return;
-      const current = payload(player, 'Progress');
-      const change = CHANGES.find(([key]) => current[key] !== undefined && current[key] !== previous[key]);
+      const current = snapshot(player, measured);
+      const change = CHANGES.find(([key]) => validField(key, current[key]) && current[key] !== previous[key]);
       previous = current;
       if (!change) return;
       const eventName = change[0] === 'IsPaused'
         ? (current.IsPaused ? 'Pause' : 'Unpause') : change[1];
       notify({ EventName: eventName });
     }
-    return { start, stop, observe };
+    return { start, stop, changed, observe };
   }
 
   window.EIOPlaybackReporting = { payload, watch };

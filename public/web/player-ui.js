@@ -43,6 +43,7 @@
     let containerEl = null;
     let hideTimer = null;
     let clickTimer = null;
+    let pointerFrame = null;
     let pressed = false;        // pointer held on the container
     let keyboardIntent = false; // last interaction was keyboard (Tab)
     let focusWithin = false;    // keyboard focus is locked inside the container
@@ -217,7 +218,14 @@
       if (typeof document !== 'undefined' && document.hidden) clearHide();
       else scheduleHide();
     }
-    function onMove() { activity(); }
+    function onMove() {
+      if (pointerFrame != null) return;
+      if (!controlsVisible.value || typeof window.requestAnimationFrame !== 'function') { activity(); return; }
+      pointerFrame = window.requestAnimationFrame(() => {
+        pointerFrame = null;
+        activity();
+      });
+    }
     function onEnter() { activity(); }
     function onPointerDown() {
       if (disposed) return;
@@ -253,6 +261,8 @@
 
     /* ---- listener lifecycle ---- */
     function detach() {
+      if (pointerFrame != null) window.cancelAnimationFrame(pointerFrame);
+      pointerFrame = null;
       if (containerEl) {
         containerEl.removeEventListener('pointermove', onMove);
         containerEl.removeEventListener('pointerdown', onPointerDown);

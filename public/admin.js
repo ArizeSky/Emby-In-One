@@ -156,22 +156,36 @@ createApp({
     // 启动自检的迟到响应不能把已经退出的界面重新打开：clearSession（登出、401
     // 过期、改密强退）都会递增 sessionEpoch，发起时记下代次、返回后比对，变了就
     // 整份丢弃——否则先登出、后收到启动时那个 200，isLoggedIn 会被置回 true。
-    async checkAuth() {
+    async checkAuth(token = localStorage.getItem('eio_admin_token')) {
       const epoch = this.sessionEpoch;
       try {
         const s = await this.api('/admin/api/status');
-        if (this.sessionEpoch !== epoch) return;
+        if (this.staleSession(epoch) || localStorage.getItem('eio_admin_token') !== token) return;
         if (!s || s.error) { this.logout(); return; }
-        this.isLoggedIn = true; this.refresh(); this.refreshClientInfo();
+        this.finishLogin(s);
       } catch(e) { /* api() already logs out on 401; a transient failure (server restart, network blip) keeps the stored token so a refresh can retry */ }
     },
     async doLogin() { try {
+      const epoch = this.sessionEpoch;
       const r = await fetch('/Users/AuthenticateByName', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({Username:this.loginForm.user, Pw:this.loginForm.pass}) });
       if(!r.ok) throw new Error(); const data = await r.json();
+      if (this.staleSession(epoch)) return;
       localStorage.setItem('eio_admin_token', data.AccessToken);
-      try { await this.api('/admin/api/status'); } catch(e) { localStorage.removeItem('eio_admin_token'); this.loginError = '需要管理员权限'; return; }
-      this.isLoggedIn = true; this.refresh(); this.refreshClientInfo();
+      let status;
+      try { status = await this.api('/admin/api/status', { skipAuthLogout: true }); }
+      catch(e) {
+        if (!this.staleSession(epoch) && localStorage.getItem('eio_admin_token') === data.AccessToken) {
+          localStorage.removeItem('eio_admin_token'); this.loginError = '需要管理员权限';
+        }
+        return;
+      }
+      if (!this.staleSession(epoch) && localStorage.getItem('eio_admin_token') === data.AccessToken) this.finishLogin(status);
     } catch(e) { this.loginError = '用户名或密码错误'; } },
+    finishLogin(status) {
+      this.isLoggedIn = true;
+      this.refresh(status);
+      if (this.currentPage !== 'dashboard') this.refreshClientInfo(this.refreshSignal());
+    },
     // 只做本地清理：退出登录、401 过期、改密后强制重登都汇到这里，保证下一次
     // 会话拿不到上一个管理员的任何状态（列表、统计、客户端 UA/设备名、错误横幅、
     // 表单里的口令）。在途请求也要在这里统一失效：sessionEpoch 让早先发出的请求
@@ -232,10 +246,10 @@ createApp({
     isAbort(e) { return e && e.name === 'AbortError'; },
     // 会话已切换（退出/401/改密）：在途请求的响应无论成功还是失败都不得再写状态。
     staleSession(epoch) { return epoch !== this.sessionEpoch; },
-    refresh() {
+    refresh(verifiedStatus) {
       this.abortRefresh();
       const signal = this.refreshSignal();
-      if(this.currentPage === 'dashboard') this.refreshDashboard(signal);
+      if(this.currentPage === 'dashboard') this.refreshDashboard(signal, verifiedStatus);
       if(this.currentPage === 'servers') this.refreshServers(signal);
       if(this.currentPage === 'users') this.refreshUsers(signal);
       if(this.currentPage === 'proxies') this.refreshProxies(signal);
@@ -245,14 +259,14 @@ createApp({
       if(this.currentPage === 'logs') this.refreshLogs(signal);
       if(this.currentPage === 'ua') this.refreshUAs(signal);
     },
-    async refreshDashboard(signal) {
+    async refreshDashboard(signal, verifiedStatus) {
       const epoch = this.sessionEpoch;
       try {
-        const stats = await this.api('/admin/api/status', { signal });
+        const stats = verifiedStatus ?? await this.api('/admin/api/status', { signal });
         // 退出后迟到的旧 200 是 401 校验挡不住的：epoch 变了就丢弃，不写 stats。
-        if (this.staleSession(epoch)) return;
+        if (this.staleSession(epoch) || signal?.aborted) return;
         this.stats = stats;
-      } catch(e) { if (this.staleSession(epoch) || this.isAbort(e)) return; }
+      } catch(e) { if (this.staleSession(epoch) || signal?.aborted || this.isAbort(e)) return; }
       this.refreshClientInfo(signal);
       this.$nextTick(()=>lucide.createIcons());
     },
@@ -260,31 +274,31 @@ createApp({
       const epoch = this.sessionEpoch;
       try {
         const info = await this.api('/admin/api/client-info', { signal });
-        if (this.staleSession(epoch)) return;
+        if (this.staleSession(epoch) || signal?.aborted) return;
         this.clientInfo = info;
       } catch(e) { if (this.staleSession(epoch) || this.isAbort(e)) return; }
       this.$nextTick(()=>lucide.createIcons());
     },
-    async refreshServers(signal) {
+    async refreshList(path, field, errorKey, errorText, signal) {
       const epoch = this.sessionEpoch;
       try {
-        const list = await this.api('/admin/api/upstream', { signal });
-        if (this.staleSession(epoch)) return;
-        this.upstreamList = list; this.listErrors.upstream = '';
-      } catch(e) { if (this.staleSession(epoch) || this.isAbort(e)) return; this.listErrors.upstream = e.message || '加载服务器列表失败'; }
-      try { await this.refreshProxies(signal); } catch(e) {}
-      try { await this.refreshServerUAOptions(signal); } catch(e) {}
-      if (this.staleSession(epoch)) return;
-      this.$nextTick(()=>lucide.createIcons());
+        const list = await this.api('/admin/api/' + path, { signal });
+        if (this.staleSession(epoch) || signal?.aborted) return;
+        this[field] = list; this.listErrors[errorKey] = '';
+      } catch(e) {
+        if (this.staleSession(epoch) || signal?.aborted || this.isAbort(e)) return;
+        this.listErrors[errorKey] = e.message || errorText;
+      }
+      this.$nextTick(() => lucide.createIcons());
     },
-    async refreshProxies(signal) {
-      const epoch = this.sessionEpoch;
-      try {
-        const list = await this.api('/admin/api/proxies', { signal });
-        if (this.staleSession(epoch)) return;
-        this.proxyList = list; this.listErrors.proxies = '';
-      } catch(e) { if (!this.isAbort(e) && !this.staleSession(epoch)) this.listErrors.proxies = e.message || '加载代理列表失败'; }
-      this.$nextTick(()=>lucide.createIcons());
+    refreshUpstream(signal) {
+      return this.refreshList('upstream', 'upstreamList', 'upstream', '加载服务器列表失败', signal);
+    },
+    refreshServers(signal) {
+      return Promise.all([this.refreshUpstream(signal), this.refreshProxies(signal), this.refreshServerUAOptions(signal)]);
+    },
+    refreshProxies(signal) {
+      return this.refreshList('proxies', 'proxyList', 'proxies', '加载代理列表失败', signal);
     },
     async refreshSettings(signal) {
       const requestID = ++this.settingsRequestID;
@@ -646,19 +660,11 @@ createApp({
     },
     async saveProxy() { if (this._savingProxy) return; this._savingProxy = true; try { await this.api('/admin/api/proxies', { method:'POST', body:JSON.stringify(this.proxyForm) }); this.showProxyModal = false; await this.refreshProxies(); } catch(e) { alert('添加失败：' + (e.message || '未知错误')); } finally { this._savingProxy = false; } },
     async deleteProxy(id) { if(!confirm('删除代理？')) return; try { await this.api('/admin/api/proxies/'+id, { method:'DELETE' }); await this.refreshProxies(); } catch(e) { alert('删除失败：' + (e.message || '未知错误')); } },
-    async refreshUsers(signal) {
-      const epoch = this.sessionEpoch;
-      try {
-        const users = await this.api('/admin/api/users', { signal });
-        if (this.staleSession(epoch)) return;
-        this.userList = users; this.listErrors.users = '';
-      } catch(e) { if (this.staleSession(epoch) || this.isAbort(e)) return; this.listErrors.users = e.message || '加载用户列表失败'; }
-      try {
-        const list = await this.api('/admin/api/upstream', { signal });
-        if (this.staleSession(epoch)) return;
-        this.upstreamList = list; this.listErrors.upstream = '';
-      } catch(e) { if (this.staleSession(epoch) || this.isAbort(e)) return; this.listErrors.upstream = e.message || '加载服务器列表失败'; }
-      this.$nextTick(()=>lucide.createIcons());
+    refreshUsers(signal) {
+      return Promise.all([
+        this.refreshList('users', 'userList', 'users', '加载用户列表失败', signal),
+        this.refreshUpstream(signal),
+      ]);
     },
     openAddUser() { this.editUserId = null; this.userForm = { username:'', password:'', enabled:true, allowedServers:[], maxParentalRating:0, blockUnratedItems:false }; this.userLibraryGroups = []; this.showUserModal = true; this.$nextTick(()=>lucide.createIcons()); },
     editUser(u) {
@@ -895,18 +901,28 @@ createApp({
     // 状态，最多 30 秒；离页或登出取消。轮询停止不等于任务失败，仍在
     // 重连的状态保留，用户可手动刷新。
     startUAReconnectPoll() {
-      this.stopUAReconnectPoll();
-      const deadline = Date.now() + 30000;
-      this._uaPollTimer = setInterval(async () => {
-        if (!this.isLoggedIn || Date.now() >= deadline) { this.stopUAReconnectPoll(); return; }
-        const epoch = this.sessionEpoch;
+      if (!this.isLoggedIn) return;
+      clearTimeout(this._uaPollDeadline);
+      this._uaPollDeadline = setTimeout(() => this.stopUAReconnectPoll(), 30000);
+      if (this._uaPollController) return;
+      const controller = this._uaPollController = new AbortController();
+      const { signal } = controller;
+      const poll = async () => {
         try {
-          const list = await this.api('/admin/api/upstream');
-          if (this.staleSession(epoch)) return; // 轮询途中退出：结果不写列表
+          const list = await this.api('/admin/api/upstream', { signal });
+          if (signal.aborted) return;
           this.upstreamList = list; this.$nextTick(() => lucide.createIcons());
         } catch (e) { /* 轮询失败不弹窗，下一轮重试 */ }
-      }, 2000);
+        if (!signal.aborted) this._uaPollTimer = setTimeout(poll, 2000);
+      };
+      this._uaPollTimer = setTimeout(poll, 2000);
     },
-    stopUAReconnectPoll() { if (this._uaPollTimer) { clearInterval(this._uaPollTimer); this._uaPollTimer = null; } },
+    stopUAReconnectPoll() {
+      clearTimeout(this._uaPollTimer);
+      clearTimeout(this._uaPollDeadline);
+      this._uaPollTimer = this._uaPollDeadline = null;
+      this._uaPollController?.abort();
+      this._uaPollController = null;
+    },
   }
 }).mount('#app');

@@ -335,6 +335,7 @@
       // project its allowlisted fields once instead of on every engine state
       // emission (time updates arrive several times per second).
       var projectedSource = null;
+      var computed = deps && typeof deps.computed === 'function' ? deps.computed : read => ({ get value() { return read(); } });
 
       function clearEngineConfirmed() {
         state.mse = null;
@@ -373,13 +374,13 @@
 
       function applyTelemetry(value) {
         var text = value && typeof value === 'object' ? value.bufferText : null;
+        if (text === state.bufferText) return;
         state.bufferText = typeof text === 'string' && text.length > 0
           && text.length <= MAX_BUFFER_TEXT && !/[\u0000-\u001f\u007f]/.test(text)
           ? text : null;
       }
 
-      function applyEngine(raw) {
-        var sample = normalizeEngineSample(raw);
+      function applyEngine(sample) {
         if (!sample || sample.phase === 'idle') {
           clearEngine();
           return;
@@ -440,7 +441,7 @@
           // marker; an explicit null engine still clears.
           var unordered = sample.engine !== null && typeof sample.engine === 'object'
             && read.generation === null;
-          if (!unordered) applyEngine(sample.engine);
+          if (!unordered) applyEngine(read.engineSample);
         }
       }
 
@@ -612,56 +613,56 @@
         return text;
       }
 
+      var view = computed(() => {
+        var version = versionValue();
+        var resolution = resolutionInfo();
+        var hdr = hdrInfo();
+        var videoCodec = videoCodecInfo();
+        var audioCodec = audioCodecInfo();
+        var bitrate = bitrateInfo();
+        var audio = currentAudio();
+        var subtitle = currentSubtitle();
+        return Object.freeze({
+          versionName: version && version.name ? version.name : UNKNOWN_TEXT,
+          serverName: version && version.serverName ? version.serverName : UNKNOWN_TEXT,
+          transport: transportValue(),
+          transportText: TRANSPORT_TEXT[transportValue()],
+          engine: engineValue(),
+          engineText: engineTextValue(),
+          hls: hlsConfirmed(),
+          reason: reasonValue(),
+          reasonText: reasonTextValue(),
+          upstreamReasons: state.upstreamReasons,
+          container: version && version.container ? version.container : UNKNOWN_TEXT,
+          videoCodec: videoCodec.value,
+          videoCodecSource: videoCodec.source,
+          resolution: resolution.value,
+          resolutionSource: resolution.source,
+          hdr: hdr.value,
+          hdrSource: hdr.source,
+          audioCodec: audioCodec.value,
+          audioCodecSource: audioCodec.source,
+          audioTrack: audio ? (audio.displayTitle || audio.title || audio.language || UNKNOWN_TEXT) : UNKNOWN_TEXT,
+          subtitle: subtitleTextValue(),
+          subtitleTrack: subtitle
+            ? (subtitle.displayTitle || subtitle.title || subtitle.language || UNKNOWN_TEXT)
+            : UNKNOWN_TEXT,
+          bitrate: bitrate.value,
+          bitrateSource: bitrate.source,
+          buffer: state.bufferText || UNKNOWN_TEXT,
+          dualCache: dualCacheValue(),
+          dualCacheText: DUAL_CACHE_TEXT[dualCacheValue()],
+          dualCachePlanReason: dualCacheValue() === 'declined' && state.dualCacheFacts
+            ? state.dualCacheFacts.planReason : null,
+          unknown: UNKNOWN_TEXT,
+        });
+      });
+      var rows = computed(rowsValue);
       var api = {
         update: update,
         reset: reset,
-        get view() {
-          var version = versionValue();
-          var resolution = resolutionInfo();
-          var hdr = hdrInfo();
-          var videoCodec = videoCodecInfo();
-          var audioCodec = audioCodecInfo();
-          var bitrate = bitrateInfo();
-          var audio = currentAudio();
-          var subtitle = currentSubtitle();
-          return Object.freeze({
-            versionName: version && version.name ? version.name : UNKNOWN_TEXT,
-            serverName: version && version.serverName ? version.serverName : UNKNOWN_TEXT,
-            transport: transportValue(),
-            transportText: TRANSPORT_TEXT[transportValue()],
-            engine: engineValue(),
-            engineText: engineTextValue(),
-            hls: hlsConfirmed(),
-            reason: reasonValue(),
-            reasonText: reasonTextValue(),
-            upstreamReasons: state.upstreamReasons,
-            container: version && version.container ? version.container : UNKNOWN_TEXT,
-            videoCodec: videoCodec.value,
-            videoCodecSource: videoCodec.source,
-            resolution: resolution.value,
-            resolutionSource: resolution.source,
-            hdr: hdr.value,
-            hdrSource: hdr.source,
-            audioCodec: audioCodec.value,
-            audioCodecSource: audioCodec.source,
-            audioTrack: audio ? (audio.displayTitle || audio.title || audio.language || UNKNOWN_TEXT) : UNKNOWN_TEXT,
-            subtitle: subtitleTextValue(),
-            subtitleTrack: subtitle
-              ? (subtitle.displayTitle || subtitle.title || subtitle.language || UNKNOWN_TEXT)
-              : UNKNOWN_TEXT,
-            bitrate: bitrate.value,
-            bitrateSource: bitrate.source,
-            buffer: state.bufferText || UNKNOWN_TEXT,
-            dualCache: dualCacheValue(),
-            dualCacheText: DUAL_CACHE_TEXT[dualCacheValue()],
-            dualCachePlanReason: dualCacheValue() === 'declined' && state.dualCacheFacts
-              ? state.dualCacheFacts.planReason : null,
-            unknown: UNKNOWN_TEXT,
-          });
-        },
-        get rows() {
-          return rowsValue();
-        },
+        get view() { return view.value; },
+        get rows() { return rows.value; },
         // Individual getters keep template bindings and accessibility labels
         // working without re-reading the whole view object.
         get versionName() { return this.view.versionName; },

@@ -339,6 +339,7 @@
     }
 
     _bumpEngineGeneration() {
+      telemetryApi('EIOPlayerBuffer')?.forget?.(this);
       this._engineGeneration++;
       if (this._playbackTrace) {
         this._playbackTrace = Object.freeze({
@@ -545,7 +546,7 @@
       if (!target || target === host) return;
       // Only media elements owned by this host may refresh this player's state.
       if (host.contains(target) !== true) return;
-      this._emitState();
+      this._emitState({ bufferOnly: event.type === 'progress' });
     }
 
     // Thin wiring to the optional EIOPlayerBuffer module. A missing module or a
@@ -713,6 +714,9 @@
     async _libmedia(url) {
       const generation = this._bumpEngineGeneration();
       this.mode = 'libmedia';
+      if (typeof AVPlayer !== 'function') await window.EIOPlayerAssets.libmedia();
+      this._checkAlive();
+      if (generation !== this._engineGeneration) return;
       const lifecycle = this._realmLifecycle();
       if (lifecycle) await lifecycle.acquirePipelines(this, generation);
       this._checkAlive();
@@ -795,7 +799,7 @@
     _updateTime(seconds) {
       this.positionTicks = Math.round(seconds * 10000000);
       this.subtitles?.render(seconds);
-      this._emitState();
+      this._emitState({ timeTick: true });
     }
 
     async _requireHardware(core) {

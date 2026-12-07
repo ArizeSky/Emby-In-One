@@ -142,7 +142,7 @@
           runtimeTicks: 0,
           timeline: null,
           pending: null,
-          members: [],
+          members: Object.freeze([]),
           isOwner: false,
           ready: false,
           invite: '',
@@ -192,18 +192,13 @@
         return Math.max(0, Math.round(position));
       }
 
-      // Public state is a copy: UI code can never mutate the controller.
+      function sameFields(previous, next) {
+        return previous === next || (!!previous && !!next && Object.keys(next).every(key => previous[key] === next[key]));
+      }
+
+      var published;
+      // Member rows are immutable and shared between snapshots until changed.
       function getState() {
-        var members = state.members.map(function (member) {
-          return {
-            memberId: member.memberId,
-            name: member.name,
-            owner: !!member.owner,
-            ready: !!member.ready,
-            online: !!member.online,
-            self: member.memberId === state.memberId
-          };
-        });
         return {
           status: state.status,
           roomId: state.roomId,
@@ -232,7 +227,7 @@
             targetPositionTicks: number(state.pending.targetPositionTicks),
             revision: number(state.pending.revision)
           } : null,
-          members: members,
+          members: state.members,
           isOwner: state.isOwner,
           ready: state.ready,
           invite: state.invite,
@@ -266,6 +261,12 @@
 
       function emit() {
         var snapshot = getState();
+        for (const key of ['timeline', 'pending', 'clock', 'local']) {
+          snapshot[key] = published && sameFields(published[key], snapshot[key])
+            ? published[key] : Object.freeze(snapshot[key]);
+        }
+        if (sameFields(published, snapshot)) return;
+        published = Object.freeze(snapshot);
         listeners.forEach(function (listener) {
           try { listener(snapshot); } catch (error) { /* listeners are UI-only */ }
         });
@@ -381,15 +382,23 @@
           playing: !!timeline.playing,
           serverTimeMs: number(timeline.serverTimeMs, serverNowMs())
         };
-        state.members = Array.isArray(snapshot.members) ? snapshot.members.map(function (member) {
-          return {
-            memberId: String(member.memberId || ''),
+        var members = Array.isArray(snapshot.members) ? snapshot.members : [];
+        var updated = false;
+        var rows = members.map(function (member, index) {
+          var memberId = String(member.memberId || '');
+          var next = {
+            memberId: memberId,
             name: String(member.name || ''),
             owner: !!member.owner,
             ready: !!member.ready,
-            online: !!member.online
+            online: !!member.online,
+            self: memberId === state.memberId
           };
-        }) : [];
+          if (sameFields(state.members[index], next)) return state.members[index];
+          updated = true;
+          return Object.freeze(next);
+        });
+        if (updated || rows.length !== state.members.length) state.members = Object.freeze(rows);
         state.pending = snapshot.pendingTransition ? {
           kind: String(snapshot.pendingTransition.kind || ''),
           atServerTimeMs: number(snapshot.pendingTransition.atServerTimeMs),
@@ -1217,8 +1226,6 @@
         unsubscribeSessionEnd = playback.onSessionEnd(handlePlaybackSessionEnd);
       }
 
-      // Invite links keep the token out of the URL and the room id/invite in the
-      // fragment: the browser never sends a fragment to the server.
       function buildInviteLink(roomId, invite) {
         if (!roomId || !invite) return '';
         var origin = locationRef && locationRef.origin ? locationRef.origin : '';

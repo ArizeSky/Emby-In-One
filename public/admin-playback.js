@@ -17,6 +17,7 @@
   'use strict';
 
   var REFRESH_MS = 10000;
+  var doc = root.document || (typeof document !== 'undefined' ? document : null);
 
   // Timers and AbortControllers never live on the (Vue-reactive) state: a
   // proxied AbortController throws "Illegal invocation" on abort(). They are
@@ -141,7 +142,7 @@
   function schedule(state, options) {
     stopTimer(state);
     var r = rt(state);
-    if (!state.autoRefresh || !r.active) return;
+    if (!state.autoRefresh || !r.active || doc?.hidden) return;
     r.timer = setTimeout(function () {
       r.timer = null;
       refresh(state, options);
@@ -154,9 +155,17 @@
     if (!state || !options || typeof options.api !== 'function') return Promise.resolve();
     var r = rt(state);
     r.active = true;
-    stopTimer(state);
-    abort(state);
-    var generation = ++state.generation;
+    r.options = options;
+    if (!r.onVisibility && doc) {
+      r.onVisibility = function () {
+        if (doc.hidden) suspend(state);
+        else refresh(state, r.options);
+      };
+      doc.addEventListener('visibilitychange', r.onVisibility);
+    }
+    suspend(state);
+    if (doc?.hidden) return Promise.resolve();
+    var generation = state.generation;
     var controller = typeof AbortController === 'function' ? new AbortController() : null;
     r.controller = controller;
     state.loading = true;
@@ -192,14 +201,23 @@
     else stopTimer(state);
   }
 
-  // leave() is called when the admin navigates away: no background polling.
-  function leave(state) {
-    if (!state) return;
-    rt(state).active = false;
+  function suspend(state) {
     state.generation++;
     stopTimer(state);
     abort(state);
     state.loading = false;
+  }
+
+  function leave(state) {
+    if (!state) return;
+    var r = rt(state);
+    r.active = false;
+    if (r.onVisibility) {
+      doc.removeEventListener('visibilitychange', r.onVisibility);
+      r.onVisibility = null;
+    }
+    r.options = null;
+    suspend(state);
   }
 
   // reset() is called on logout: forget everything the previous session saw.

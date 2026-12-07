@@ -5,15 +5,22 @@
     PDS: 0x14, ODS: 0x15, PCS: 0x16, WDS: 0x17, END: 0x80,
   };
 
+  const MAX_WORKING_BYTES = 160 * 1024 * 1024;
+  const MAX_RENDER_WORK = 32 * 1024 * 1024;
+  const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
+  function clampByte(value) { return Math.max(0, Math.min(255, value)); }
+
   class PGSRenderer {
     constructor(canvas) {
       this.canvas = canvas;
       this.ctx = canvas.getContext('2d');
-      this.displaySets = new Map(); // pts -> {pcs, wds, pds, ods, rendered}
+      this.displaySets = new Map();
       this.currentDS = null;
       this.palettes = new Map();
       this.objects = new Map();
       this.fragments = new Map();
+      this.retainedBytes = 0;
     }
 
     async load(url, signal) {
@@ -23,14 +30,43 @@
       if (typeof window.EIOReadLimited !== 'function') throw new Error('字幕加载器不可用');
       const limit = window.EIO_SUBTITLE_LIMITS?.pgs || 64 * 1024 * 1024;
       const data = await window.EIOReadLimited(res, limit, { mode: 'bytes', signal });
-      this._parse(data);
+      try { await this._parse(data, signal); }
+      catch (error) { this.destroy(); throw error; }
     }
 
-    _parse(data) {
+    _reserve(bytes) {
+      // Cumulative charge for the track, including abandoned fragments and
+      // superseded display sets. Both the input and these allocations can
+      // coexist during parsing.
+      this.retainedBytes += bytes;
+      if (this.retainedBytes + this.inputBytes > MAX_WORKING_BYTES) throw this._budgetError();
+    }
+
+    _budgetError() {
+      return new Error('PGS 字幕超过工作集上限');
+    }
+
+    async _parse(data, signal) {
+      this.inputBytes = data.byteLength;
       let off = 0;
       let ds = null;
+      let blockEnd = 0;
+      let segments = 0;
+      const checkCancelled = () => {
+        if (this.destroyed || signal?.aborted) throw new DOMException('Subtitle cancelled', 'AbortError');
+      };
+      checkCancelled();
       while (off <= data.length - 13) {
+        if (off >= blockEnd || segments >= 512) {
+          if (off) {
+            await new Promise(resolve => setTimeout(resolve, 0));
+            checkCancelled();
+          }
+          blockEnd = off + 256 * 1024;
+          segments = 0;
+        }
         if (data[off] !== 0x50 || data[off + 1] !== 0x47) { off++; continue; }
+        segments++;
         const pts = ((data[off + 2] << 24) | (data[off + 3] << 16) | (data[off + 4] << 8) | data[off + 5]) >>> 0;
         const type = data[off + 10];
         const size = (data[off + 11] << 8) | data[off + 12];
@@ -42,31 +78,36 @@
           case PGS.PCS: {
             const pcs = this._parsePCS(body);
             if (pcs.state === 0x80) { this.palettes.clear(); this.objects.clear(); this.fragments.clear(); }
-            ds = { pcs, wds: [], pds: [], ods: [], end: false };
+            this._reserve(160 + 128 * pcs.objects.length);
+            ds = { pcs, palette: null, ods: null, end: false };
             this.displaySets.set(ptsSec, ds);
             break;
           }
-          case PGS.WDS: if (ds) ds.wds.push(this._parseWDS(body)); break;
-          case PGS.PDS: {
-            const palette = this._parsePDS(body);
-            const entries = new Map((this.palettes.get(palette.id)?.entries || []).map(e => [e.idx, e]));
-            for (const entry of palette.entries) entries.set(entry.idx, entry);
-            this.palettes.set(palette.id, { ...palette, entries: [...entries.values()] });
+          case PGS.WDS:
+            if (ds && (!body.length || body.length < 1 + body[0] * 9)) throw new Error('Truncated PGS window');
             break;
-          }
+          case PGS.PDS: this._parsePDS(body); break;
           case PGS.ODS: {
             const object = this._parseODS(body);
             if (object) this.objects.set(object.objId, object);
             break;
           }
           case PGS.END:
-            if (ds) { ds.pds = [...this.palettes.values()]; ds.ods = [...this.objects.values()]; ds.end = true; }
+            if (ds) {
+              ds.palette = this.palettes.get(ds.pcs.paletteId) || this.palettes.values().next().value;
+              ds.ods = ds.pcs.objects.map(object => this.objects.get(object.objId));
+              ds.end = true;
+              ds = null;
+            }
             break;
         }
         off += 13 + size;
       }
-      // Sort by PTS
       this.sortedPts = [...this.displaySets.keys()].sort((a, b) => a - b);
+      this.inputBytes = 0;
+      this.fragments.clear();
+      this.palettes.clear();
+      this.objects.clear();
     }
 
     _parsePCS(d) {
@@ -105,37 +146,22 @@
       return { width, height, state, paletteId, objects };
     }
 
-    _parseWDS(d) {
-      if (!d.length || d.length < 1 + d[0] * 9) throw new Error('Truncated PGS window');
-      let off = 0;
-      const numWindows = d[off]; off += 1;
-      const windows = [];
-      for (let i = 0; i < numWindows; i++) {
-        const id = d[off]; off += 1;
-        const x = (d[off] << 8) | d[off + 1]; off += 2;
-        const y = (d[off] << 8) | d[off + 1]; off += 2;
-        const w = (d[off] << 8) | d[off + 1]; off += 2;
-        const h = (d[off] << 8) | d[off + 1]; off += 2;
-        windows.push({ id, x, y, w, h });
-      }
-      return windows;
-    }
-
     _parsePDS(d) {
       if (d.length < 2 || (d.length - 2) % 5) throw new Error('Truncated PGS palette');
-      let off = 0;
-      const id = d[off]; off += 1;
-      const version = d[off]; off += 1;
-      const entries = [];
-      while (off + 5 <= d.length) {
-        const idx = d[off]; off += 1;
-        const y = d[off]; off += 1;
-        const cr = d[off]; off += 1;
-        const cb = d[off]; off += 1;
-        const alpha = d[off]; off += 1;
-        entries.push({ idx, y, cr, cb, alpha });
+      this._reserve(1152);
+      const id = d[0];
+      const palette = this.palettes.get(id)?.slice() || new Uint32Array(256);
+      for (let off = 2; off < d.length; off += 5) {
+        const c = d[off + 1] - 16, e = d[off + 2] - 128, b = d[off + 3] - 128;
+        const red = clampByte((298 * c + 409 * e + 128) >> 8);
+        const green = clampByte((298 * c - 100 * b - 208 * e + 128) >> 8);
+        const blue = clampByte((298 * c + 516 * b + 128) >> 8);
+        const alpha = d[off + 4];
+        palette[d[off]] = LITTLE_ENDIAN
+          ? red | green << 8 | blue << 16 | alpha << 24
+          : red << 24 | green << 16 | blue << 8 | alpha;
       }
-      return { id, version, entries };
+      this.palettes.set(id, palette);
     }
 
     _parseODS(d) {
@@ -149,6 +175,7 @@
         const width = (d[7] << 8) | d[8];
         const height = (d[9] << 8) | d[10];
         if (length < 0 || !width || !height || width * height > 16777216) throw new Error('Invalid PGS object size');
+        this._reserve(length + 128);
         this.fragments.set(objId, { width, height, data: new Uint8Array(length), offset: 0 });
         offset = 11;
       }
@@ -158,9 +185,8 @@
       fragment.offset += d.length - offset;
       if (!(flags & 0x40)) return null;
       if (fragment.offset !== fragment.data.length) throw new Error('Incomplete PGS object');
-      const pixels = this._decodeRLE(fragment.data, fragment.width, fragment.height);
       this.fragments.delete(objId);
-      return { objId, width: fragment.width, height: fragment.height, pixels };
+      return { objId, width: fragment.width, height: fragment.height, rle: fragment.data };
     }
 
     _decodeRLE(data, width, height) {
@@ -174,20 +200,14 @@
           const bytes = next < 0x40 ? 2 : next < 0xC0 ? 3 : 4;
           if (off + bytes > data.length) throw new Error('Truncated PGS run');
           if (next === 0) { x = 0; y++; off += 2; }
-          else if (next < 0x40) { x += next; off += 2; }
-          else if (next < 0x80) {
-            const count = ((next & 0x3F) << 8) | data[off + 2];
-            x += count; off += 3;
-          } else if (next < 0xC0) {
-            const count = next & 0x3F;
-            const color = data[off + 2];
-            for (let i = 0; i < count && x < width; i++) pixels[y * width + x++] = color;
-            off += 3;
-          } else {
-            const count = ((next & 0x3F) << 8) | data[off + 2];
-            const color = data[off + 3];
-            for (let i = 0; i < count && x < width; i++) pixels[y * width + x++] = color;
-            off += 4;
+          else {
+            const count = next & 0x40 ? ((next & 0x3f) << 8) | data[off + 2] : next & 0x3f;
+            if (next & 0x80) {
+              const end = Math.min(x + count, width);
+              if (x < end) pixels.fill(data[off + bytes - 1], y * width + x, y * width + end);
+              x = end;
+            } else x += count;
+            off += bytes;
           }
         } else {
           if (x < width) pixels[y * width + x++] = b;
@@ -197,92 +217,112 @@
       return pixels;
     }
 
-    _yuvToRgb(y, cr, cb) {
-      const c = y - 16, d = cb - 128, e = cr - 128;
-      return [
-        Math.max(0, Math.min(255, (298 * c + 409 * e + 128) >> 8)),
-        Math.max(0, Math.min(255, (298 * c - 100 * d - 208 * e + 128) >> 8)),
-        Math.max(0, Math.min(255, (298 * c + 516 * d + 128) >> 8)),
-      ];
-    }
-
     _renderDS(ds) {
-      if (!ds.pcs?.objects.length || !ds.pds.length || !ds.ods.length) return null;
-      const pcs = ds.pcs;
-      const pds = ds.pds.find(p => p.id === pcs.paletteId) || ds.pds[0];
-      const palette = new Array(256);
-      for (const e of pds.entries) {
-        const [r, g, b] = this._yuvToRgb(e.y, e.cr, e.cb);
-        palette[e.idx] = [r, g, b, e.alpha];
+      if (!ds.pcs.objects.length || !ds.palette || !ds.ods.some(Boolean)) return null;
+      const { pcs } = ds;
+      const decoded = new Map();
+      let decodedBytes = 0;
+      let drawPixels = 0;
+      let rleBytes = 0;
+      for (const [index, obj] of pcs.objects.entries()) {
+        const ods = ds.ods[index];
+        if (!ods) continue;
+        if (!decoded.has(ods)) {
+          decodedBytes += ods.width * ods.height;
+          rleBytes += ods.rle.length;
+          decoded.set(ods, null);
+        }
+        drawPixels += Math.min(obj.crop?.w ?? ods.width, pcs.width) *
+          Math.min(obj.crop?.h ?? ods.height, pcs.height);
       }
+      const compositionBytes = pcs.width * pcs.height * 8; // Canvas and ImageData.
+      const surfaceBytes = this.canvas.width * this.canvas.height * 4;
+      if (this.retainedBytes + compositionBytes + surfaceBytes + decodedBytes > MAX_WORKING_BYTES ||
+          rleBytes + decodedBytes > MAX_RENDER_WORK || drawPixels > MAX_RENDER_WORK) throw this._budgetError();
 
-      // One offscreen canvas and one ImageData are reused across display
-      // sets: allocating a fresh 1920x1080 pair per subtitle used to churn
-      // ~16 MB of canvas memory every few seconds. The buffers are only
-      // reallocated when the composition size changes.
       if (!this._offscreen || this._offscreen.width !== pcs.width || this._offscreen.height !== pcs.height) {
+        this._imgData = this._rgba = null;
+        if (this._offscreen) this._offscreen.width = this._offscreen.height = 0;
         const offscreen = document.createElement('canvas');
-        offscreen.width = pcs.width;
+        offscreen.width = 0;
         offscreen.height = pcs.height;
+        offscreen.width = pcs.width;
         this._offscreen = offscreen;
-        this._imgData = null;
       }
       const octx = this._offscreen.getContext('2d');
-      if (!this._imgData) this._imgData = octx.createImageData(pcs.width, pcs.height);
-      const imgData = this._imgData;
-      // A fresh ImageData starts zeroed; the reused one must be cleared
-      // because a display set may not cover every pixel.
-      imgData.data.fill(0);
+      if (!this._imgData) {
+        this._imgData = octx.createImageData(pcs.width, pcs.height);
+        const data = this._imgData.data;
+        this._rgba = new Uint32Array(data.buffer, data.byteOffset, data.byteLength / 4);
+      }
+      this._rgba.fill(0);
 
-      for (const obj of pcs.objects) {
-        const ods = ds.ods.find(o => o.objId === obj.objId);
+      for (const [index, obj] of pcs.objects.entries()) {
+        const ods = ds.ods[index];
         if (!ods) continue;
-        const sx = obj.crop ? obj.crop.x : 0;
-        const sy = obj.crop ? obj.crop.y : 0;
-        const sw = obj.crop ? obj.crop.w : ods.width;
-        const sh = obj.crop ? obj.crop.h : ods.height;
-        for (let row = 0; row < sh; row++) {
-          for (let col = 0; col < sw; col++) {
-            const px = ods.pixels[(sy + row) * ods.width + (sx + col)];
-            const [r, g, b, a] = palette[px] || [0, 0, 0, 0];
-            const dx = obj.x + col, dy = obj.y + row;
-            if (dx >= 0 && dx < pcs.width && dy >= 0 && dy < pcs.height) {
-              const di = (dy * pcs.width + dx) * 4;
-              imgData.data[di] = r;
-              imgData.data[di + 1] = g;
-              imgData.data[di + 2] = b;
-              imgData.data[di + 3] = a;
-            }
-          }
+        let pixels = decoded.get(ods);
+        if (!pixels) {
+          pixels = this._decodeRLE(ods.rle, ods.width, ods.height);
+          decoded.set(ods, pixels);
+        }
+        const sx = obj.crop?.x ?? 0;
+        const sy = obj.crop?.y ?? 0;
+        const width = Math.min(obj.crop?.w ?? ods.width, ods.width - sx, pcs.width - obj.x);
+        const height = Math.min(obj.crop?.h ?? ods.height, ods.height - sy, pcs.height - obj.y);
+        for (let row = 0; row < height; row++) {
+          const source = (sy + row) * ods.width + sx;
+          const target = (obj.y + row) * pcs.width + obj.x;
+          for (let col = 0; col < width; col++) this._rgba[target + col] = ds.palette[pixels[source + col]];
         }
       }
-      octx.putImageData(imgData, 0, 0);
+      octx.putImageData(this._imgData, 0, 0);
       return this._offscreen;
     }
 
-    render(time) {
-      if (!this.sortedPts || !this.sortedPts.length) return;
-      const width = Math.round(this.canvas.clientWidth * (window.devicePixelRatio || 1));
-      const height = Math.round(this.canvas.clientHeight * (window.devicePixelRatio || 1));
+    invalidateSize() { this.dpr = null; }
+
+    _resizeIfNeeded() {
+      const dpr = window.devicePixelRatio || 1;
+      if (this.dpr === dpr) return;
+      const width = Math.round(this.canvas.clientWidth * dpr);
+      const height = Math.round(this.canvas.clientHeight * dpr);
       if (this.canvas.width !== width || this.canvas.height !== height) {
-        this.canvas.width = width;
+        const compositionBytes = this._offscreen ? this._offscreen.width * this._offscreen.height * 8 : 0;
+        if (this.retainedBytes + compositionBytes + width * height * 4 > MAX_WORKING_BYTES) throw this._budgetError();
+        // Clear first so changing both dimensions cannot allocate a larger
+        // intermediate canvas than the new dimensions require.
+        this.canvas.width = 0;
         this.canvas.height = height;
+        this.canvas.width = width;
         this.currentDS = null;
       }
-      // Find the display set active at this time
-      let activePts = null;
-      for (let i = this.sortedPts.length - 1; i >= 0; i--) {
-        if (this.sortedPts[i] <= time) { activePts = this.sortedPts[i]; break; }
+      this.dpr = dpr;
+    }
+
+    render(time) {
+      const points = this.sortedPts;
+      if (!points?.length) return;
+      this._resizeIfNeeded();
+      let low = 0, high = points.length;
+      while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (points[mid] <= time) low = mid + 1;
+        else high = mid;
       }
+      const activePts = low ? points[low - 1] : null;
+      if (this.currentDS === activePts) return;
       if (activePts === null) {
         this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
         this.currentDS = null;
         return;
       }
-      if (this.currentDS === activePts) return; // already rendered
       const ds = this.displaySets.get(activePts);
       if (!ds || !ds.end) return;
-      const rendered = this._renderDS(ds);
+      if (this.composedDS !== ds) {
+        this.composed = this._renderDS(ds);
+        this.composedDS = ds;
+      }
+      const rendered = this.composed;
       this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
       if (rendered) {
         // Scale to canvas size
@@ -294,14 +334,17 @@
     }
 
     destroy() {
+      this.destroyed = true;
+      this.retainedBytes = this.inputBytes = 0;
+      this.sortedPts = null;
       this.displaySets.clear();
       this.palettes.clear();
       this.objects.clear();
       this.fragments.clear();
       this.currentDS = null;
-      this._offscreen = null;
-      this._imgData = null;
-      this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+      if (this._offscreen) this._offscreen.width = this._offscreen.height = 0;
+      this.composedDS = this.composed = this._offscreen = this._imgData = this._rgba = null;
+      this.canvas.width = this.canvas.height = 0;
     }
   }
 
