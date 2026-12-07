@@ -22,6 +22,43 @@
   --eio-progress-thumb: #3b82f6;
 }
 
+.player-container[data-fit-mode] {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  container-type: size;
+  --eio-video-fit: contain;
+}
+.player-container[data-fit-mode="cover"] { --eio-video-fit: cover; }
+.player-container[data-fit-mode="fill"] { --eio-video-fit: fill; }
+.player-container > .eio-player-surface > video {
+  object-fit: var(--eio-video-fit);
+}
+
+/* The decoder's ResizeObserver sizes its render viewport to this surface.
+ * Use the source aspect there so CSS can fit the resulting canvas as a frame. */
+.player-container > .eio-player-decoder {
+  width: min(100cqw, 100cqh * var(--eio-video-aspect));
+  height: min(100cqh, 100cqw / var(--eio-video-aspect));
+}
+.player-container > .eio-player-surface > .avplayer-canvas {
+  position: absolute;
+  left: 50cqw;
+  top: 50cqh;
+  transform: translate(-50%, -50%);
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: fill;
+}
+.player-container[data-fit-mode="cover"] > .eio-player-decoder > .avplayer-canvas {
+  width: max(100cqw, 100cqh * var(--eio-video-aspect)) !important;
+  height: max(100cqh, 100cqw / var(--eio-video-aspect)) !important;
+}
+.player-container[data-fit-mode="fill"] > .eio-player-decoder > .avplayer-canvas {
+  width: 100cqw !important;
+  height: 100cqh !important;
+}
+
 /* ---- layered seek bar -----------------------------------------------------
  * Three background layers under the transparent native range input:
  * dark track (rail background), white buffered islands, blue played. The

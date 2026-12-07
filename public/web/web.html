@@ -13,7 +13,7 @@
 <link rel="stylesheet" href="/web/web/detail-config.css?v=v1.4.4-rc7-detail1">
 <link rel="stylesheet" href="/web/web/floating-panels.css?v=v1.4.4-rc7-detail1">
 <link rel="stylesheet" href="/web/web/home-library-rows.css?v=v1.4.4-rc7-cinema18">
-<link rel="stylesheet" href="/web/web/player-progress.css?v=v1.4.4-rc7-cinema16">
+<link rel="stylesheet" href="/web/web/player-progress.css?v=eio-player-experience-1">
 <link rel="stylesheet" href="/web/web/pwa-install.css?v=v1.4.4-rc7">
 </head>
 <body class="eio-web font-sans">
@@ -691,7 +691,7 @@
 
   <!-- ===== PLAYER ===== -->
   <div v-if="navPage==='player'" class="eio-player" style="position:fixed;inset:0;background:#000;z-index:900">
-    <div class="player-container" ref="playerContainer">
+    <div class="player-container" ref="playerContainer" :data-fit-mode="playerExperience.fitMode">
       <!-- The player engine creates and owns its video/subtitle/HDR canvases
            inside this container; the template only adds the control layer. -->
       <div class="eio-play-layer" :class="{ hidden: !playerUI.controlsVisible }">
@@ -917,6 +917,10 @@
               <span v-if="rateError" role="alert" style="color:#f87171;font-size:12px">{{ rateError }}</span>
             </div>
             <span class="eio-play-spacer"></span>
+            <button type="button" class="eio-play-btn eio-play-text-btn" :aria-label="'画面比例：' + playerExperience.fitLabel"
+                    @click="playerExperience.cycleFitMode()">画面 {{ playerExperience.fitLabel }}</button>
+            <button v-if="playerExperience.pipAvailable" type="button" class="eio-play-btn eio-play-text-btn"
+                    :aria-pressed="playerExperience.pipActive" @click="playerExperience.togglePiP()">画中画</button>
             <div class="eio-volume">
               <button class="eio-play-btn" :aria-label="playerVolume > 0 ? '静音' : '取消静音'" @click="toggleMute()">
                 <svg v-if="playerVolume > 0" viewBox="0 0 24 24" class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
@@ -946,7 +950,7 @@
 <script src="/web/web/player-telemetry-ui.js?v=v1.4.4-rc7"></script>
 <script src="/web/web/player-playback-info.js?v=v1.4.4-rc7-plan1"></script>
 <script src="/web/web/player-realm-lifecycle.js?v=eio-realm-lifecycle-2"></script>
-<script src="/web/web/player-libmedia.js?v=eio-realm-lifecycle-2"></script>
+<script src="/web/web/player-libmedia.js?v=eio-player-experience-1"></script>
 <script src="/web/web/playback-orchestrator.js?v=v1.4.4-rc7"></script>
 <script src="/web/web/data.js?v=eio-browse-2"></script>
 <script src="/web/web/ui.js?v=v1.4.4-rc7"></script>
@@ -968,12 +972,13 @@
 <script src="/web/web/playback-reporting.js?v=eio-playback-reporting-1"></script>
 <script src="/web/web/playback-room-seam.js?v=v1.4.4-rc7-watch1"></script>
 <script src="/web/web/playback-seek-queue.js?v=eio-playback-seek-1"></script>
-<script src="/web/web/playback-session.js?v=eio-playback-watch-2"></script>
+<script src="/web/web/player-experience.js?v=eio-player-experience-1"></script>
+<script src="/web/web/playback-session.js?v=eio-player-experience-1"></script>
 <script src="/web/web/playback-handoff.js?v=v1.4.4-rc7-handoff2"></script>
 <script src="/web/web/watch-room.js?v=eio-watch-stream-2"></script>
 <script src="/web/web/watch-room-ui.js?v=v1.4.4-rc7-watch1"></script>
 <script src="/web/web/detail-tracks.js?v=v1.4.4-rc7-detail1"></script>
 <script src="/web/web/pwa-install.js?v=v1.4.4-rc7"></script>
-<script src="/web/web/app.js?v=v1.4.4-rc7-cinema18"></script>
+<script src="/web/web/app.js?v=eio-player-experience-1"></script>
 </body>
 </html>

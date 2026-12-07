@@ -830,7 +830,7 @@
       // already use.
       const {
         playerContainer, playerUI, playerTelemetry, playerPlaybackInfo, playerAlive, playerMode, playItemId, playingItem,
-        playSrc, playMediaSourceId, wasmPlaying, wasmTime, wasmDuration, wasmTimeHuman, wasmDurationHuman,
+        playSrc, playMediaSourceId, wasmPlaying, wasmTime, wasmDuration, wasmTimeHuman, wasmDurationHuman, playerExperience,
         wasmSubTrack, playerMessage, playVersions, playAudioIndex, episodeQueue, episodeQueueLoading,
         episodeQueuePartial, queueError, trackBusy, subtitleBusy, playerVolume, lastNonZeroVolume,
         seekPreview, previousEpisode, nextEpisode, audioTracks, subtitleTracks, versionOptions,
@@ -851,6 +851,7 @@
         page, navPage, toasts,
         playbackFeatures, refreshPlaybackFeatures, dualCacheBudget,
         openItem, refreshIcons,
+        getArtwork: item => imageUrl(item, 256),
         DETAIL_FIELDS, STARTUP_SEEK_TIMEOUT_MS,
       });
 
@@ -1212,7 +1213,7 @@
         searchQuery, searchResults, searchLoading, search, recentSearches,
         onSearchInput, submitSearch, useRecent, removeRecent, recordRecent,
         imageUrl, backdropUrl, heroImageUrl,
-        playerContainer, playerUI, playerTelemetry, playerAlive, playerMode,
+        playerContainer, playerUI, playerTelemetry, playerAlive, playerMode, playerExperience,
         rateUI, playbackRate: rateUI.playbackRate, ratePending: rateUI.ratePending, rateError: rateUI.rateError, selectPlaybackRate, roomTransportLocked, playAdjacent, playItem, playItemId, playSrc, playingItem, playVersions, playMediaSourceId,
         playAudioIndex, audioTracks, subtitleTracks, versionOptions, audioOptions, subtitleOptions,
         previousEpisode, nextEpisode, queueError, retryEpisodeQueue, toggleEpisodeMenu, episodeQueue, episodeQueueLoading, episodeQueuePartial, trackBusy, subtitleBusy, switchVersion, selectAudio, selectSubtitle,

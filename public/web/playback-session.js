@@ -210,6 +210,12 @@
         exit: () => exitPlayer(),
       },
     }));
+    const playerExperience = window.EIOPlayerExperience.create({
+      reactive, getArtwork: deps.getArtwork, roomLocked: roomSeam.roomTransportBlocked,
+      seekBy, seekTo: commitScrubValue, playAdjacent,
+      getAdjacent: direction => trackBusy.value || episodeQueueLoading.value ? null : (direction < 0 ? previousEpisode : nextEpisode).value,
+      onPiPError: () => toasts.push({ message: '无法切换画中画', kind: 'error' }),
+    });
 
     // Playback-rate helper (public/web/player-rate-ui.js). Same lifecycle as
     // playerUI: one instance per setup, fed the shared engine snapshot, no
@@ -618,6 +624,7 @@
       startupSubtitleError = null;
       reportedSubtitleIndex = null;
       lastAudioError = '';
+      instance.onEngineReset = () => playerExperience.resetEngine(instance);
       instance.onState = (state) => {
         if (player !== instance || generation !== playbackGeneration) return;
         playerTelemetry.update(state);
@@ -649,6 +656,7 @@
         if (state.audioError) handleAudioError(instance, generation, state.audioError);
         if (state.subtitleError) handleSubtitleError(instance, generation, state.subtitleError);
         playerUI.acceptState(state);
+        playerExperience.update(instance, state);
       };
       instance.onProgress = (ticks) => {
         if (player !== instance || generation !== playbackGeneration || !playbackStarted) return;
@@ -812,6 +820,8 @@
       // Volume is user state: a compatibility retry or version switch must
       // not reset it to the engine default.
       instance.setVolume(playerVolume.value);
+      if (player !== instance || generation !== playbackGeneration) return;
+      playerExperience.start(instance, item, latestEngine);
       // A protocol rejection of Playing is observable: it propagates to the
       // entry point, which reports it through handlePlaybackFailure, so the
       // session never claims a playback the attempt was not allowed to start.
@@ -832,6 +842,7 @@
       const endedInstance = player;
       const endedGeneration = playbackGeneration;
       playbackGeneration++;
+      playerExperience.stop();
       // Fail the in-flight route generation before the room layer is notified:
       // a room waiting on this startup must observe the cancellation, and a
       // page leave must also settle callers still waiting for a next start.
@@ -1264,6 +1275,7 @@
       subtitleOptions, playerLoadingText, seekTitle, seekPercent,
       // Adapters (UI state, rate selection, telemetry HUD, playback information).
       playerUI, rateUI, playerTelemetry, playerPlaybackInfo,
+      playerExperience: playerExperience.controls,
       // Entry / teardown / retry.
       playItem, startPlayerFromRoute, stopPlayer, exitPlayer, retryPlayback, selectErrorSource,
       retryEpisodeQueue, toggleEpisodeMenu, refreshPlaybackInfo, switchVersion, selectAudio, selectSubtitle,

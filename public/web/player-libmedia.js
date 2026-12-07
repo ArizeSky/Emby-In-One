@@ -123,7 +123,7 @@
       this.container = container;
       // Vue owns the controls; each engine owns only its separate host.
       this.host = document.createElement('div');
-      this.host.className = 'absolute inset-0';
+      this.host.className = 'absolute inset-0 eio-player-surface';
       container.prepend(this.host);
       this.mode = 'native';
       this.core = null;
@@ -1187,6 +1187,7 @@
       const startup = core?.options?.eioDualCache?.enabled ? this._coreStartup : null;
       this._coreStartup = null;
       this.core = this.video = null;
+      this.onEngineReset?.();
       this._bumpEngineGeneration();
       this._playbackTrace = emptyPlaybackTrace(this._engineGeneration);
       if (video) {
