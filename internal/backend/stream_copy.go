@@ -20,8 +20,10 @@ const (
 	// streamCopyBufferSize is the fixed copy buffer. Media bytes are streamed,
 	// never buffered whole, so memory use per request stays bounded regardless of
 	// the item size or how slowly the client reads.
-	streamCopyBufferSize = 32 * 1024
+	streamCopyBufferSize = 64 * 1024
 )
+
+var streamCopyBuffers = sync.Pool{New: func() any { return new([streamCopyBufferSize]byte) }}
 
 // streamCopyOutcome is the safe classification of one completed copy. It is the
 // only classification that is logged (never a URL or a token), and it separates
@@ -161,13 +163,14 @@ func copyStreamBody(w io.Writer, req streamCopyRequest) streamCopyResult {
 		return finish(streamCopyOutcomeUpstreamReadFailed, req.PrefixErr)
 	}
 
-	buffer := make([]byte, streamCopyBufferSize)
+	buffer := streamCopyBuffers.Get().(*[streamCopyBufferSize]byte)
+	defer streamCopyBuffers.Put(buffer)
 	watch := newStreamIdleWatch(req)
 	for {
 		if err := ctx.Err(); err != nil {
 			return finish(streamCopyOutcomeDownstreamCanceled, err)
 		}
-		read, readErr, timedOut := watch.read(req.Body, buffer)
+		read, readErr, timedOut := watch.read(req.Body, buffer[:])
 		if read > 0 {
 			if outcome, err, failed := writeBody(buffer[:read]); failed {
 				return finish(outcome, err)
@@ -242,25 +245,20 @@ func streamCopyExpectedLength(resp *http.Response) int64 {
 	return resp.ContentLength
 }
 
-// streamIdleWatch enforces the optional per-read deadline. One timer is armed
-// before each blocking Read and stopped as soon as it returns; the mutex plus
-// generation make a callback that is already scheduled when the read finishes a
-// no-op, so a late callback cannot cancel the next read.
+// streamIdleWatch reuses a timer across sequential reads. If Stop reports expiry,
+// read waits for the cancel callback before returning or rearming the timer.
 type streamIdleWatch struct {
-	timeout    time.Duration
-	cancel     func()
-	mu         sync.Mutex
-	active     bool
-	generation uint64
-	timedOut   bool
+	timeout time.Duration
+	cancel  func()
+	timer   *time.Timer
+	fired   chan struct{}
 }
 
 func newStreamIdleWatch(req streamCopyRequest) *streamIdleWatch {
-	watch := &streamIdleWatch{timeout: req.IdleTimeout, cancel: req.CancelRead}
-	if watch.timeout <= 0 || watch.cancel == nil {
+	if req.IdleTimeout <= 0 || req.CancelRead == nil {
 		return nil
 	}
-	return watch
+	return &streamIdleWatch{timeout: req.IdleTimeout, cancel: req.CancelRead, fired: make(chan struct{}, 1)}
 }
 
 // read performs one blocking read under the optional idle deadline and reports
@@ -270,33 +268,20 @@ func (w *streamIdleWatch) read(body io.Reader, buffer []byte) (int, error, bool)
 		read, err := body.Read(buffer)
 		return read, err, false
 	}
-	w.mu.Lock()
-	w.generation++
-	generation := w.generation
-	w.active = true
-	w.timedOut = false
-	w.mu.Unlock()
-	timer := time.AfterFunc(w.timeout, func() {
-		w.mu.Lock()
-		fire := w.active && w.generation == generation
-		if fire {
-			w.active = false
-			w.timedOut = true
-		}
-		w.mu.Unlock()
-		if fire {
+	if w.timer == nil {
+		w.timer = time.AfterFunc(w.timeout, func() {
 			w.cancel()
-		}
-	})
-	read, err := body.Read(buffer)
-	timer.Stop()
-	w.mu.Lock()
-	if w.generation == generation {
-		w.active = false
+			w.fired <- struct{}{}
+		})
+	} else {
+		w.timer.Reset(w.timeout)
 	}
-	timedOut := w.generation == generation && w.timedOut
-	w.mu.Unlock()
-	return read, err, timedOut
+	read, err := body.Read(buffer)
+	if w.timer.Stop() {
+		return read, err, false
+	}
+	<-w.fired
+	return read, err, true
 }
 
 // streamCopyIdleTimeout is the single source of the configured upstream read-idle

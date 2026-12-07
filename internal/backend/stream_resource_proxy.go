@@ -317,6 +317,9 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 	}
 	body, rewritten, readErr := rewriteHLSSegmentBody(r, resp, entry.TimelineSession, "eio-resource/"+opaqueID, originalPath)
 	if readErr != nil {
+		if r.Context().Err() != nil {
+			return
+		}
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -13,21 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-
-	publicfs "emby-in-one/public"
 )
-
-func (a *App) adminFileServer() http.Handler {
-	sub, _ := fs.Sub(publicfs.Assets, ".")
-	handler := http.FileServer(http.FS(sub))
-	if dir := detectPublicDir(); dir != "" {
-		handler = preferDiskFileServer(dir, handler)
-	}
-	// The panel document, its scripts/styles and the shared vendor tree are the
-	// only files the panel contract serves; everything else in public/ (internal
-	// maintenance documents, directory indexes, stray backups) answers 404.
-	return http.StripPrefix("/admin/", publicStaticAssetFilter(revalidateStatic(handler)))
-}
 
 // handleAdminPanel answers /admin/ with the panel markup instead of the directory
 // listing http.FileServer would otherwise produce there.
@@ -38,18 +23,14 @@ func (a *App) adminFileServer() http.Handler {
 // relative ("vendor/vue.global.prod.js", "admin.js"), so they only resolve when the
 // document URL ends in a slash — which is also why "/admin" still redirects here
 // rather than serving the same bytes.
-//
-// Reusing adminFileServer keeps the disk-copy-or-embedded-copy decision in one place:
-// it is rooted at /admin/, so handing it the path it already knows how to resolve is
-// enough. http.StripPrefix copies the request before rewriting the path, so the
-// original is left alone for the redirect handler that shares it.
-func (a *App) handleAdminPanel(w http.ResponseWriter, r *http.Request) {
-	page := r.Clone(r.Context())
-	pageURL := *page.URL
-	page.URL = &pageURL
-	page.URL.Path = "/admin/admin.html"
-	page.URL.RawPath = ""
-	a.adminFileServer().ServeHTTP(w, page)
+func handleAdminPanel(files http.Handler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		page, pageURL := *r, *r.URL
+		pageURL.Path = "/admin/admin.html"
+		pageURL.RawPath = ""
+		page.URL = &pageURL
+		files.ServeHTTP(w, &page)
+	}
 }
 
 // preferDiskFileServer answers from dir when that file is on disk and from the

@@ -29,9 +29,9 @@ func (a *App) registerLibraryAndImageRoutes(mux *http.ServeMux) {
 			a.handleLibraryTaxonomy(w, r, current)
 		})))
 	}
-	mux.HandleFunc("GET /Shows/{seriesId}/Seasons", a.withContext(a.requireAuth(a.handleShowsSeasons)))
-	mux.HandleFunc("GET /Shows/{seriesId}/Episodes", a.withContext(a.requireAuth(a.handleShowsEpisodes)))
-	mux.HandleFunc("GET /Search/Hints", a.withContext(a.requireAuth(a.handleSearchHints)))
+	mux.HandleFunc("GET /Shows/{seriesId}/Seasons", gzipResponse(a.withContext(a.requireAuth(a.handleShowsSeasons))))
+	mux.HandleFunc("GET /Shows/{seriesId}/Episodes", gzipResponse(a.withContext(a.requireAuth(a.handleShowsEpisodes))))
+	mux.HandleFunc("GET /Search/Hints", gzipResponse(a.withContext(a.requireAuth(a.handleSearchHints))))
 	mux.HandleFunc("GET /Items/{itemId}/Images/{imageType}", a.withContext(a.handleItemImage))
 	mux.HandleFunc("GET /Items/{itemId}/Images/{imageType}/{imageIndex}", a.withContext(a.handleItemImage))
 	mux.HandleFunc("GET /Users/{userId}/Images/{imageType}", a.withContext(a.handleUserImageNotFound))

@@ -2,6 +2,7 @@ package backend
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,8 +32,9 @@ var fallbackDirectTransport = func() *http.Transport {
 
 var sharedTransport = &http.Transport{
 	Proxy:                 http.ProxyFromEnvironment,
-	MaxIdleConns:          64,
-	MaxIdleConnsPerHost:   16,
+	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          256,
+	MaxIdleConnsPerHost:   64,
 	IdleConnTimeout:       90 * time.Second,
 	TLSHandshakeTimeout:   10 * time.Second,
 	ExpectContinueTimeout: 1 * time.Second,
@@ -303,8 +305,9 @@ func buildProxyTransport(proxyURL string, logger *Logger, serverName string) (ht
 	}
 	return &http.Transport{
 		Proxy:                 http.ProxyURL(parsed),
-		MaxIdleConns:          64,
-		MaxIdleConnsPerHost:   16,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   64,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
@@ -619,21 +622,46 @@ func (c *UpstreamClient) loginWithHeaders(ctx context.Context, reqCtx *RequestCo
 }
 
 func (c *UpstreamClient) RequestJSON(ctx context.Context, reqCtx *RequestContext, identity *ClientIdentityService, method, path string, params url.Values, body any) (any, error) {
-	resp, err := c.doRequest(ctx, reqCtx, method, path, params, body, c.requestHeaders(reqCtx, identity), false)
+	// Opt in at the JSON consumer so raw responses can share the connection pool.
+	headers := c.requestHeaders(reqCtx, identity)
+	if method != http.MethodHead && headers.Get("Range") == "" {
+		headers.Set("Accept-Encoding", "gzip")
+	}
+	resp, err := c.doRequest(ctx, reqCtx, method, path, params, body, headers, false)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	success := resp.StatusCode >= 200 && resp.StatusCode < 300
+	reader := io.Reader(resp.Body)
+	var compressed *gzip.Reader
+	if resp.StatusCode != http.StatusPartialContent && strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		compressed, err = gzip.NewReader(resp.Body)
+		if err == nil {
+			defer compressed.Close()
+			reader = compressed
+		} else if success {
+			return nil, err
+		} else {
+			reader = http.NoBody
+		}
+	}
+	if !success {
 		// The body is only echoed into the error message, so a bounded read is enough.
 		// The structured error carries the status code so a scanner can branch on a
 		// window-too-large 400 without string matching (plan §6.2).
-		payload, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		payload, _ := io.ReadAll(io.LimitReader(reader, 64*1024))
 		return nil, &upstreamResponseError{StatusCode: resp.StatusCode, Method: method, Path: path, Detail: trimErrorDetail(payload)}
 	}
 	var decoded any
-	if err := json.NewDecoder(resp.Body).Decode(&decoded); err != nil {
+	if err := json.NewDecoder(reader).Decode(&decoded); err != nil {
 		return nil, err
+	}
+	if compressed != nil {
+		// Consume the footer to check the checksum and release the connection.
+		if _, err := io.Copy(io.Discard, compressed); err != nil {
+			return nil, err
+		}
 	}
 	return decoded, nil
 }

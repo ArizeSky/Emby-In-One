@@ -76,8 +76,9 @@ func (a *App) Handler() http.Handler {
 	// The panel answers on /admin/, the URL every install script, the CLI and the
 	// README print. "GET /admin/{$}" is the exact-path pattern: without it the
 	// "/admin/" subtree below would answer the directory with a file listing.
-	mux.HandleFunc("GET /admin/{$}", a.handleAdminPanel)
-	mux.Handle("/admin/", a.adminFileServer())
+	adminFileServer := staticFileServer("/admin/", detectPublicDir())
+	mux.HandleFunc("GET /admin/{$}", handleAdminPanel(adminFileServer))
+	mux.Handle("/admin/", adminFileServer)
 	mux.HandleFunc("GET /admin", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/admin/", http.StatusFound)
 	})
@@ -91,9 +92,12 @@ func (a *App) Handler() http.Handler {
 	// The manifest is fetched from the exact URL in web.html's <link
 	// rel="manifest"> and answers with its own media type; it is not a document
 	// or worker, so it is not wrapped in webCrossOriginIsolation.
-	mux.HandleFunc("GET /web/manifest.webmanifest", a.handleWebManifest)
-	mux.Handle("GET /web/{$}", webCrossOriginIsolation(http.HandlerFunc(a.handleWebPanel)))
-	mux.Handle("/web/", webCrossOriginIsolation(http.HandlerFunc(a.handleWebSPA)))
+	webDir := detectWebDir()
+	webFileServer := staticFileServer("/web/", webDir)
+	webDocument := serveWebDocument(webDir)
+	mux.HandleFunc("GET /web/manifest.webmanifest", handleWebManifest(webDir))
+	mux.Handle("GET /web/{$}", webCrossOriginIsolation(webDocument))
+	mux.Handle("/web/", webCrossOriginIsolation(handleWebSPA(webFileServer, webDocument)))
 	mux.HandleFunc("GET /web", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/web/", http.StatusFound)
 	})

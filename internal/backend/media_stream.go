@@ -446,6 +446,9 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 	}
 	body, rewritten, readErr := rewriteHLSSegmentBody(r, resp, timelineSession, rest)
 	if readErr != nil {
+		if r.Context().Err() != nil {
+			return
+		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Failed to read HLS segment"})
 		return
 	}
@@ -466,8 +469,9 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 	var prefix []byte
 	var prefixErr error
 	if idle := streamCopyIdleTimeout(a); idle > 0 && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		buffer := make([]byte, streamCopyBufferSize)
-		read, readErr, timedOut := streamCopyReadIdlePrefix(resp.Body, buffer, idle, cancelUpstream)
+		buffer := streamCopyBuffers.Get().(*[streamCopyBufferSize]byte)
+		defer streamCopyBuffers.Put(buffer)
+		read, readErr, timedOut := streamCopyReadIdlePrefix(resp.Body, buffer[:], idle, cancelUpstream)
 		if r.Context().Err() != nil {
 			return
 		}

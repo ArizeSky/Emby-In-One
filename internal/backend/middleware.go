@@ -27,6 +27,8 @@ type statusCapture struct {
 	wrote  bool
 }
 
+func (sc *statusCapture) Unwrap() http.ResponseWriter { return sc.ResponseWriter }
+
 func (sc *statusCapture) WriteHeader(code int) {
 	if !sc.wrote {
 		sc.status = code
@@ -156,7 +158,8 @@ func identifyTokenSource(r *http.Request) string {
 	if r.Header.Get("X-Emby-Token") != "" {
 		return "X-Emby-Token"
 	}
-	if _, key := queryTokenLookup(r.URL.Query()); key != "" {
+	query := r.URL.Query()
+	if _, key := queryTokenLookup(query); key != "" {
 		return "query:" + key
 	}
 	// The legacy MediaBrowser carrier is reported by its own name: it is a
@@ -166,7 +169,7 @@ func identifyTokenSource(r *http.Request) string {
 	if r.Header.Get(mediaBrowserTokenHeader) != "" {
 		return mediaBrowserTokenHeader
 	}
-	if _, key := queryMediaBrowserTokenLookup(r.URL.Query()); key != "" {
+	if _, key := queryMediaBrowserTokenLookup(query); key != "" {
 		return "query:" + key
 	}
 	if r.Header.Get("X-Emby-Authorization") != "" {
@@ -180,26 +183,17 @@ func identifyTokenSource(r *http.Request) string {
 
 func (a *App) prefixCompatMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/emby" || r.URL.Path == "/emby/" {
-			clone := r.Clone(r.Context())
-			copiedURL := *clone.URL
-			clone.URL = &copiedURL
-			clone.URL.Path = "/"
-			next.ServeHTTP(w, clone)
+		if r.URL.Path != "/emby" && !strings.HasPrefix(r.URL.Path, "/emby/") {
+			next.ServeHTTP(w, r)
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/emby/") {
-			clone := r.Clone(r.Context())
-			copiedURL := *clone.URL
-			clone.URL = &copiedURL
-			clone.URL.Path = strings.TrimPrefix(r.URL.Path, "/emby")
-			if clone.URL.Path == "" {
-				clone.URL.Path = "/"
-			}
-			next.ServeHTTP(w, clone)
-			return
+		request, target := *r, *r.URL
+		target.Path = strings.TrimPrefix(target.Path, "/emby")
+		if target.Path == "" {
+			target.Path = "/"
 		}
-		next.ServeHTTP(w, r)
+		request.URL = &target
+		next.ServeHTTP(w, &request)
 	})
 }
 

@@ -2,6 +2,7 @@ package backend
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"strings"
@@ -34,7 +35,27 @@ func rewriteHLSSegmentBody(r *http.Request, resp *http.Response, session, rest s
 	if !ok || resp.ContentLength > maxHLSSegmentRewriteSize {
 		return nil, false, nil
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHLSSegmentRewriteSize+1))
+	ctx := r.Context()
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	// The upstream HTTP body already aborts a blocked Read on request cancellation.
+	// Check the context between reads as well, including when bytes are buffered.
+	reader := io.LimitReader(segmentContextReader{ctx, resp.Body}, maxHLSSegmentRewriteSize+1)
+	var body []byte
+	var err error
+	if resp.ContentLength > 0 {
+		var buffer bytes.Buffer
+		// Leave ReadFrom room for the final EOF check without growing the buffer.
+		buffer.Grow(int(resp.ContentLength) + bytes.MinRead)
+		_, err = buffer.ReadFrom(reader)
+		body = buffer.Bytes()
+	} else {
+		body, err = io.ReadAll(reader)
+	}
+	if canceled := ctx.Err(); canceled != nil {
+		return nil, false, canceled
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -51,6 +72,18 @@ func rewriteHLSSegmentBody(r *http.Request, resp *http.Response, session, rest s
 		resp.Header.Del("Last-Modified")
 	}
 	return body, true, nil
+}
+
+type segmentContextReader struct {
+	ctx  context.Context
+	body io.Reader
+}
+
+func (r segmentContextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.body.Read(p)
 }
 
 type prefixedSegmentBody struct {

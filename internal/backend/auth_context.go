@@ -85,10 +85,11 @@ func queryMediaBrowserTokenLookup(values url.Values) (token, key string) {
 // the request to the wrong session, so it answers 400 with the stable
 // client-credential-conflict kind instead of guessing.
 func resolveClientCredential(r *http.Request) (string, *clientCredentialFailure) {
+	query := r.URL.Query()
 	primaryHeader := r.Header.Get("X-Emby-Token")
-	primaryQuery, _ := queryTokenLookup(r.URL.Query())
+	primaryQuery, _ := queryTokenLookup(query)
 	legacyHeader := r.Header.Get(mediaBrowserTokenHeader)
-	legacyQuery, _ := queryMediaBrowserTokenLookup(r.URL.Query())
+	legacyQuery, _ := queryMediaBrowserTokenLookup(query)
 	// A strict playback credential must never be accepted on a legacy route,
 	// whichever carrier carried it. The refusal stays identical for every
 	// carrier so a ticket cannot be used to probe routes.
@@ -115,7 +116,10 @@ func resolveClientCredential(r *http.Request) (string, *clientCredentialFailure)
 		}
 	}
 	legacy := firstNonEmpty(legacyHeader, legacyQuery)
-	primary := extractToken(r)
+	primary := firstNonEmpty(primaryHeader, primaryQuery)
+	if primary == "" {
+		primary = extractCompoundToken(r.Header)
+	}
 	if primary != "" && legacy != "" && primary != legacy {
 		return "", &clientCredentialFailure{
 			status: http.StatusBadRequest,
@@ -300,8 +304,12 @@ func extractToken(r *http.Request) string {
 	if token, _ := queryTokenLookup(r.URL.Query()); token != "" {
 		return token
 	}
+	return extractCompoundToken(r.Header)
+}
+
+func extractCompoundToken(headers http.Header) string {
 	for _, headerName := range []string{"X-Emby-Authorization", "Authorization"} {
-		if auth := r.Header.Get(headerName); auth != "" {
+		if auth := headers.Get(headerName); auth != "" {
 			if token := extractTokenFromAuthHeader(auth); token != "" {
 				return token
 			}
