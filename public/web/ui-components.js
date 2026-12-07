@@ -25,8 +25,8 @@
       sub: { type: String, default: '' },
     },
     emits: ['play'],
-    data() { return { failed: false }; },
-    watch: { imageSrc() { this.failed = false; } },
+    data() { return { failed: false, loaded: false }; },
+    watch: { imageSrc() { this.failed = false; this.loaded = false; } },
     computed: {
       displayTitle() { return this.title || String(this.item.Name || ''); },
       initial() { return String(this.displayTitle || '?').trim().charAt(0) || '?'; },
@@ -42,8 +42,8 @@
     template: `
       <article class="eio-card">
         <a class="eio-card-link" :href="detailHref" :aria-label="displayTitle"></a>
-        <div class="eio-card-media">
-          <img v-if="imageSrc && !failed" :src="imageSrc" :alt="displayTitle" loading="lazy" decoding="async" @error="failed = true">
+        <div class="eio-card-media" :class="{ 'is-loading': imageSrc && !failed && !loaded }">
+          <img v-if="imageSrc && !failed" :class="{ loaded }" :src="imageSrc" :alt="displayTitle" loading="lazy" decoding="async" @load="loaded = true" @error="failed = true">
           <div v-else class="eio-card-placeholder">{{ initial }}</div>
           <span v-if="played" class="eio-card-played">&#10003;</span>
           <button class="eio-card-play" type="button" :aria-label="'播放 ' + displayTitle" @click="$emit('play', item)">

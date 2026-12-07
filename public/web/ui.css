@@ -10,7 +10,7 @@
 
 html {
   color-scheme: dark;
-  background: #06080d;
+  background: var(--bg-0);
   --bg-0: #090a0d;
   --bg-1: #14161b;
   --bg-2: #1c1f26;
@@ -54,11 +54,15 @@ html {
   --eio-theme-bg-scrim: transparent;
   --eio-density-space: 24px;
   --eio-density-gap: 20px;
+  --fs-xs: 12px; --fs-sm: 13px; --fs-md: 14px; --fs-lg: 16px; --fs-xl: 20px;
+  --fs-2xl: clamp(22px, 2.2vw, 28px); --fs-display: clamp(30px, 4.4vw, 56px);
+  --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 20px; --sp-6: 24px; --sp-7: 32px; --sp-8: 48px;
+  --on-media: #f8fafc; --on-media-ink: #06080d; --hdr: #38bdf8;
 }
 
 html[data-eio-theme="light"] {
   color-scheme: light;
-  background: #f0f2f5;
+  background: var(--bg-0);
   --bg-0: #f0f2f5;
   --bg-1: #ffffff;
   --bg-2: #e6e9ef;
@@ -117,6 +121,7 @@ html[data-eio-theme="light"] {
 body.eio-web {
   background: var(--bg-0);
   color: var(--t1);
+  font-family: Inter, "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
@@ -134,7 +139,7 @@ body.eio-web :focus-visible {
   background-image:
     linear-gradient(var(--eio-theme-bg-scrim), var(--eio-theme-bg-scrim)),
     var(--eio-theme-bg-image),
-    radial-gradient(85% 460px at 50% 0%, rgba(255, 255, 255, .045), transparent 72%);
+    radial-gradient(85% 460px at 50% 0%, color-mix(in oklch, var(--on-media) 4.5%, transparent), transparent 72%);
   background-position: center, center, top center;
   background-size: cover, cover, 100% 100%;
   background-repeat: no-repeat;
@@ -145,7 +150,7 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
   background-image:
     linear-gradient(var(--eio-theme-bg-scrim), var(--eio-theme-bg-scrim)),
     var(--eio-theme-bg-image),
-    radial-gradient(85% 460px at 50% 0%, rgba(255, 255, 255, .65), transparent 72%);
+    radial-gradient(85% 460px at 50% 0%, color-mix(in oklch, var(--on-media) 65%, transparent), transparent 72%);
 }
 
 .eio-topbar {
@@ -224,7 +229,7 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
   -webkit-backdrop-filter: blur(16px) saturate(150%);
   color: var(--t1);
   font-weight: 700;
-  font-size: 15px;
+  font-size: var(--fs-lg);
   letter-spacing: -.015em;
   text-decoration: none;
   white-space: nowrap;
@@ -261,7 +266,7 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
   padding: 7px 14px;
   border-radius: var(--r-pill);
   color: var(--t2);
-  font-size: 13px;
+  font-size: var(--fs-sm);
   font-weight: 500;
   text-decoration: none;
   white-space: nowrap;
@@ -288,7 +293,7 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
   padding: 0 11px;
   border-radius: var(--r-pill);
   background: transparent;
-  font-size: 13px;
+  font-size: var(--fs-sm);
   color: var(--t2);
   max-width: 150px;
 }
@@ -319,14 +324,14 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
   background: transparent;
   border: none;
   color: var(--t2);
-  font-size: 13px;
+  font-size: var(--fs-sm);
   font-weight: 500;
   cursor: pointer;
   transition: background var(--dur-micro) var(--ease), color var(--dur-micro) var(--ease);
 }
 
 .eio-logout:hover {
-  background: rgba(248, 113, 113, .14);
+  background: color-mix(in oklch, var(--danger) 14%, transparent);
   color: var(--danger);
 }
 
@@ -361,10 +366,11 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
 }
 
 .eio-page-title {
-  font-size: clamp(22px, 2.2vw, 28px);
+  font-size: var(--fs-2xl);
   font-weight: 700;
-  letter-spacing: -.02em;
-  margin-bottom: 20px;
+  letter-spacing: -0.01em;
+  line-height: 1.2;
+  margin-bottom: var(--sp-5);
 }
 
 @media (max-width: 900px) {
@@ -388,7 +394,7 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
   min-height: 40px;
   border-radius: var(--r-pill);
   border: 1px solid transparent;
-  font-size: 14px;
+  font-size: var(--fs-md);
   font-weight: 600;
   cursor: pointer;
   text-decoration: none;
@@ -432,7 +438,7 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
 .eio-btn-sm {
   padding: 6px 14px;
   min-height: 32px;
-  font-size: 12px;
+  font-size: var(--fs-xs);
 }
 
 .eio-input,
@@ -444,7 +450,7 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
   background: var(--bg-2);
   border: 1px solid var(--line-2);
   color: var(--t1);
-  font-size: 14px;
+  font-size: var(--fs-md);
   transition: border-color var(--dur-micro) var(--ease), box-shadow var(--dur-micro) var(--ease);
 }
 
@@ -465,7 +471,7 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
   border-radius: var(--r-pill);
   padding: 6px 14px;
   min-height: 36px;
-  font-size: 13px;
+  font-size: var(--fs-sm);
 }
 
 /* ---- library quick chips ---- */
@@ -490,7 +496,7 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
   border: 1px solid var(--line);
   box-shadow: var(--ring-specular);
   color: var(--t1);
-  font-size: 13px;
+  font-size: var(--fs-sm);
   font-weight: 600;
   cursor: pointer;
   text-align: left;
@@ -543,7 +549,7 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
   background: var(--surface-2);
   border: 1px solid var(--line);
   color: var(--t2);
-  font-size: 12px;
+  font-size: var(--fs-xs);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   vertical-align: middle;
@@ -575,7 +581,7 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
   border: 1px solid var(--line);
   background: var(--surface-2);
   color: var(--t2);
-  font-size: 12px;
+  font-size: var(--fs-xs);
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -642,10 +648,10 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
   color: var(--t1);
 }
 
-.eio-chip-4k { color: var(--gold); border-color: rgba(245, 181, 68, .35); background: rgba(245, 181, 68, .12); }
-.eio-chip-hdr { color: #38bdf8; border-color: rgba(56, 189, 248, .35); background: rgba(56, 189, 248, .12); }
-.eio-chip-dv { color: var(--dv); border-color: rgba(167, 139, 250, .35); background: rgba(167, 139, 250, .14); }
-.eio-chip-atmos { color: var(--atmos); border-color: rgba(52, 211, 153, .35); background: rgba(52, 211, 153, .12); }
+.eio-chip-4k { color: var(--gold); border-color: color-mix(in oklch, var(--gold) 35%, transparent); background: color-mix(in oklch, var(--gold) 12%, transparent); }
+.eio-chip-hdr { color: var(--hdr); border-color: color-mix(in oklch, var(--hdr) 35%, transparent); background: color-mix(in oklch, var(--hdr) 12%, transparent); }
+.eio-chip-dv { color: var(--dv); border-color: color-mix(in oklch, var(--dv) 35%, transparent); background: color-mix(in oklch, var(--dv) 14%, transparent); }
+.eio-chip-atmos { color: var(--atmos); border-color: color-mix(in oklch, var(--atmos) 35%, transparent); background: color-mix(in oklch, var(--atmos) 12%, transparent); }
 .eio-chip-rating { font-variant-numeric: tabular-nums; }
 
 /* ---- states & skeletons ---- */
@@ -673,9 +679,9 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
   min-height: 0;
   padding: 28px 24px;
   background: var(--surface-1);
-  border: 1px solid rgba(248, 113, 113, .32);
+  border: 1px solid color-mix(in oklch, var(--danger) 32%, transparent);
 }
-.eio-state-msg { font-size: 14px; color: var(--t2); }
+.eio-state-msg { font-size: var(--fs-md); color: var(--t2); }
 .eio-state-error-actions { display: flex; gap: 10px; flex-wrap: wrap; }
 
 .eio-spinner {
@@ -700,7 +706,7 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
   position: fixed;
   inset: 0;
   z-index: 120;
-  background: rgba(0, 0, 0, .56);
+  background: color-mix(in oklch, var(--on-media-ink) 56%, transparent);
   backdrop-filter: blur(6px);
   -webkit-backdrop-filter: blur(6px);
   display: flex;
@@ -748,10 +754,10 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
   box-shadow: var(--shadow-float);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
-  font-size: 13px;
+  font-size: var(--fs-sm);
 }
 
-.eio-toast.error { border-color: rgba(248, 113, 113, .45); }
+.eio-toast.error { border-color: color-mix(in oklch, var(--danger) 45%, transparent); }
 .eio-toast-close { background: none; border: none; color: var(--t2); cursor: pointer; }
 
 .eio-muted { color: var(--t2); }

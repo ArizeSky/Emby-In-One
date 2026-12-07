@@ -1096,6 +1096,9 @@
       function refreshIcons() {
         nextTick(() => { try { lucide.createIcons(); } catch (e) {} });
       }
+      // The drawer is a v-if subtree created after mount, so its icons need a
+      // refresh once it exists; the topbar button itself is already converted.
+      watch(mobileMenu, open => { if (open) refreshIcons(); });
       // The library chips render as soon as Views commits; converting their
       // icons must not wait for the Latest/Resume requests that follow it.
       watch([libServerFilter, libExpanded, filteredLibraries, () => home.viewsLoading], () => {

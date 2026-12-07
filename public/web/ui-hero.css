@@ -50,8 +50,14 @@
   inset: 0;
   z-index: 1;
   background:
-    linear-gradient(0deg, var(--bg-0) 0%, rgba(6, 8, 13, .72) 28%, rgba(6, 8, 13, .18) 65%, rgba(6, 8, 13, .45) 100%),
-    linear-gradient(90deg, rgba(6, 8, 13, .88) 0%, rgba(6, 8, 13, .46) 44%, transparent 78%);
+    linear-gradient(0deg, var(--bg-0) 0%,
+      color-mix(in oklch, var(--bg-0) 72%, transparent) 28%,
+      color-mix(in oklch, var(--bg-0) 18%, transparent) 65%,
+      color-mix(in oklch, var(--bg-0) 45%, transparent) 100%),
+    linear-gradient(90deg,
+      color-mix(in oklch, var(--bg-0) 88%, transparent) 0%,
+      color-mix(in oklch, var(--bg-0) 46%, transparent) 44%,
+      transparent 78%);
 }
 
 .eio-hero-body {
@@ -59,22 +65,22 @@
   z-index: 2;
   max-width: 680px;
   padding: calc(var(--topbar-h) + 28px) clamp(18px, 4vw, 48px) 38px clamp(56px, 5.5vw, 72px);
-  color: #f8fafc;
+  color: var(--on-media);
 }
 
 .eio-hero-title {
-  font-size: clamp(28px, 4.2vw, 48px);
+  font-size: var(--fs-display);
   font-weight: 800;
-  line-height: 1.08;
-  letter-spacing: -.025em;
-  color: #fff;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  color: var(--on-media);
   text-wrap: balance;
   margin-bottom: 6px;
 }
 
 .eio-hero-sub {
-  font-size: 14px;
-  color: rgba(241, 245, 249, .78);
+  font-size: var(--fs-md);
+  color: color-mix(in oklch, var(--on-media) 78%, transparent);
   margin-bottom: 10px;
 }
 
@@ -82,17 +88,17 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  font-size: 13px;
+  gap: var(--sp-2);
+  font-size: var(--fs-sm);
   font-variant-numeric: tabular-nums;
-  color: rgba(241, 245, 249, .86);
+  color: color-mix(in oklch, var(--on-media) 86%, transparent);
   margin-bottom: 12px;
 }
 
 .eio-hero-overview {
-  font-size: 14px;
+  font-size: var(--fs-md);
   line-height: 1.6;
-  color: rgba(241, 245, 249, .84);
+  color: color-mix(in oklch, var(--on-media) 84%, transparent);
   display: -webkit-box;
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
@@ -112,13 +118,13 @@
 }
 
 .eio-hero-body .eio-btn-ghost {
-  background: rgba(255, 255, 255, .14);
-  border-color: rgba(255, 255, 255, .26);
-  color: #fff;
+  background: color-mix(in oklch, var(--on-media) 14%, transparent);
+  border-color: color-mix(in oklch, var(--on-media) 26%, transparent);
+  color: var(--on-media);
 }
 
 .eio-hero-body .eio-btn-ghost:hover:not(:disabled) {
-  background: rgba(255, 255, 255, .22);
+  background: color-mix(in oklch, var(--on-media) 22%, transparent);
 }
 
 .eio-hero-dots {
@@ -131,8 +137,8 @@
   gap: 8px;
   padding: 6px 10px;
   border-radius: var(--r-pill);
-  background: rgba(6, 8, 13, .48);
-  border: 1px solid rgba(255, 255, 255, .12);
+  background: color-mix(in oklch, var(--on-media-ink) 48%, transparent);
+  border: 1px solid color-mix(in oklch, var(--on-media) 12%, transparent);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
 }
@@ -142,7 +148,7 @@
   height: 8px;
   border-radius: var(--r-pill);
   border: none;
-  background: rgba(255, 255, 255, .36);
+  background: color-mix(in oklch, var(--on-media) 36%, transparent);
   cursor: pointer;
   padding: 0;
   transition: width var(--dur-base) var(--ease), background var(--dur-micro) var(--ease);
@@ -150,7 +156,7 @@
 
 .eio-hero-dot.active {
   width: 24px;
-  background: #fff;
+  background: var(--on-media);
 }
 
 .eio-hero-nav {
@@ -163,9 +169,9 @@
   height: 38px;
   padding: 0;
   border-radius: 50%;
-  border: 1px solid rgba(255, 255, 255, .18);
-  background: rgba(6, 8, 13, .44);
-  color: #fff;
+  border: 1px solid color-mix(in oklch, var(--on-media) 18%, transparent);
+  background: color-mix(in oklch, var(--on-media-ink) 44%, transparent);
+  color: var(--on-media);
   cursor: pointer;
   transform: translateY(-50%);
   opacity: .55;
@@ -193,3 +199,15 @@
   .eio-hero-nav { display: none; }
 }
 
+
+/* Media badges stay dark-on-image in both themes, with on-media text. */
+.eio-hero-meta .eio-chip {
+  background: color-mix(in oklch, var(--on-media-ink) 58%, transparent);
+  border-color: color-mix(in oklch, var(--on-media) 24%, transparent);
+  color: var(--on-media);
+  backdrop-filter: blur(6px);
+}
+.eio-hero-meta .eio-chip-4k { color: color-mix(in oklch, var(--gold) 50%, var(--on-media)); border-color: color-mix(in oklch, var(--gold) 45%, transparent); }
+.eio-hero-meta .eio-chip-hdr { color: color-mix(in oklch, var(--hdr) 50%, var(--on-media)); border-color: color-mix(in oklch, var(--hdr) 45%, transparent); }
+.eio-hero-meta .eio-chip-dv { color: color-mix(in oklch, var(--dv) 50%, var(--on-media)); border-color: color-mix(in oklch, var(--dv) 45%, transparent); }
+.eio-hero-meta .eio-chip-atmos { color: color-mix(in oklch, var(--atmos) 50%, var(--on-media)); border-color: color-mix(in oklch, var(--atmos) 45%, transparent); }
