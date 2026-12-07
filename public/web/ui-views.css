@@ -259,7 +259,9 @@
 
 /* ---- item detail ---- */
 .eio-detail-hero {
+  --ambient: var(--ac);
   position: relative;
+  transition: --ambient 600ms var(--ease);
   min-height: clamp(380px, 56dvh, 560px);
   display: flex;
   align-items: flex-end;
@@ -282,7 +284,8 @@
   position: absolute;
   inset: 0;
   background:
-    linear-gradient(0deg, var(--bg-0) 2%,
+    radial-gradient(70% 60% at 78% 0%, color-mix(in oklch, var(--ambient) 16%, transparent), transparent 72%),
+    linear-gradient(0deg, var(--bg-0) 2%, color-mix(in oklch, var(--ambient) 18%, var(--bg-0)) 12%,
       color-mix(in oklch, var(--bg-0) 76%, transparent) 46%,
       color-mix(in oklch, var(--bg-0) 35%, transparent) 100%);
 }
@@ -376,6 +379,15 @@
   flex-wrap: wrap;
   gap: 10px;
   margin-top: 18px;
+}
+
+.eio-detail-actions .eio-btn-primary,
+.eio-detail-actions .eio-btn-primary:hover:not(:disabled) {
+  box-shadow: 0 8px 24px color-mix(in oklch, var(--ambient) 32%, transparent);
+}
+
+.eio-detail-head .eio-hero-logo {
+  margin-bottom: 8px;
 }
 
 .eio-detail-section {
@@ -852,7 +864,7 @@
  * detail surface for the dark detail text. */
 html[data-eio-theme="light"] body.eio-web .eio-hero-shade {
   background:
-    linear-gradient(0deg, var(--bg-0) 0%,
+    linear-gradient(0deg, var(--bg-0) 0%, color-mix(in oklch, var(--ambient) 18%, var(--bg-0)) 10%,
       color-mix(in oklch, var(--bg-0) 30%, transparent) 18%,
       transparent 52%),
     linear-gradient(90deg,
@@ -867,7 +879,8 @@ html[data-eio-theme="light"] body.eio-web .eio-hero-body .eio-btn-ghost {
 }
 html[data-eio-theme="light"] body.eio-web .eio-detail-shade {
   background:
-    linear-gradient(0deg, var(--bg-0) 4%,
+    radial-gradient(70% 60% at 78% 0%, color-mix(in oklch, var(--ambient) 12%, transparent), transparent 72%),
+    linear-gradient(0deg, var(--bg-0) 4%, color-mix(in oklch, var(--ambient) 18%, var(--bg-0)) 14%,
       color-mix(in oklch, var(--bg-0) 84%, transparent) 58%,
       color-mix(in oklch, var(--bg-0) 38%, transparent) 100%);
 }

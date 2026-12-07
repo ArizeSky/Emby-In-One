@@ -9,9 +9,9 @@
 <link rel="stylesheet" href="/web/vendor/inter.css?v=v1.4.4-rc7">
 <link rel="stylesheet" href="/web/vendor/tailwind.css?v=v1.4.4-rc7">
 <link rel="stylesheet" href="/web/web/ui.css?v=eio-polish-2">
-<link rel="stylesheet" href="/web/web/ui-hero.css?v=eio-polish-2">
+<link rel="stylesheet" href="/web/web/ui-hero.css?v=eio-polish-3">
 <link rel="stylesheet" href="/web/web/ui-cards.css?v=eio-polish-2">
-<link rel="stylesheet" href="/web/web/ui-views.css?v=eio-polish-2">
+<link rel="stylesheet" href="/web/web/ui-views.css?v=eio-polish-3">
 <link rel="stylesheet" href="/web/web/detail-config.css?v=v1.4.4-rc7-detail1">
 <link rel="stylesheet" href="/web/web/floating-panels.css?v=v1.4.4-rc7-detail1">
 <link rel="stylesheet" href="/web/web/home-library-rows.css?v=eio-polish-2">
@@ -126,13 +126,14 @@
       <div v-if="navPage==='home'" class="eio-page">
         <div v-if="hero.item" class="eio-hero" @mouseenter="hero.hold" @mouseleave="hero.release" @focusin="hero.hold" @focusout="hero.release">
           <div class="eio-hero-media">
-            <img v-if="heroImageUrl(hero.item)" :fetchpriority="hero.index === 0 ? 'high' : 'auto'" :src="heroImageUrl(hero.item)" :alt="hero.item.Name">
+            <img v-if="heroImageUrl(hero.item)" :fetchpriority="hero.index === 0 ? 'high' : 'auto'" :src="heroImageUrl(hero.item)" :alt="hero.item.Name" @load="onHeroImageLoad">
             <div v-else class="eio-hero-fallback"></div>
           </div>
           <div class="eio-hero-shade"></div>
           <div class="eio-hero-body">
-            <h1 class="eio-hero-title">{{ hero.item.Name }}</h1>
-            <div v-if="hero.item.OriginalTitle && hero.item.OriginalTitle!==hero.item.Name" class="eio-hero-sub">{{ hero.item.OriginalTitle }}</div>
+            <h1 class="eio-hero-title" :class="{ 'eio-sr-only': logoFor(hero.item) && !logoErrors[hero.item.Id] }">{{ hero.item.Name }}</h1>
+            <img v-if="logoFor(hero.item) && !logoErrors[hero.item.Id]" class="eio-hero-logo" :src="logoFor(hero.item)" alt="" @error="logoFailed(hero.item.Id)">
+            <div v-if="hero.item.OriginalTitle && hero.item.OriginalTitle!==hero.item.Name && !(logoFor(hero.item) && !logoErrors[hero.item.Id])" class="eio-hero-sub">{{ hero.item.OriginalTitle }}</div>
             <div class="eio-hero-meta">
               <span v-if="hero.item.ProductionYear">{{ hero.item.ProductionYear }}</span>
               <span v-if="runtimeMin_(hero.item)">{{ runtimeMin_(hero.item) }} 分钟</span>
@@ -294,7 +295,7 @@
         <template v-else-if="itemDetail">
           <div class="eio-detail-hero">
             <div class="eio-detail-backdrop">
-              <img v-if="itemDetail.BackdropImageTags && itemDetail.BackdropImageTags.length" :src="backdropUrl(itemDetail)" alt="">
+              <img v-if="itemDetail.BackdropImageTags && itemDetail.BackdropImageTags.length" :src="backdropUrl(itemDetail)" alt="" @load="onBackdropLoad">
               <div v-else class="eio-hero-fallback"></div>
             </div>
             <div class="eio-detail-shade"></div>
@@ -316,8 +317,9 @@
                 <button v-if="itemDetail.SeriesId" class="eio-link-more" @click="openItem(itemDetail.SeriesId)">
                   {{ itemDetail.SeriesName }} · S{{ itemDetail.ParentIndexNumber }} E{{ itemDetail.IndexNumber }}
                 </button>
-                <h1 class="eio-detail-title">{{ itemDetail.Name }}</h1>
-                <div v-if="itemDetail.OriginalTitle && itemDetail.OriginalTitle!==itemDetail.Name" class="eio-detail-genres">{{ itemDetail.OriginalTitle }}</div>
+                <h1 class="eio-detail-title" :class="{ 'eio-sr-only': logoFor(itemDetail) && !logoErrors[itemDetail.Id] }">{{ itemDetail.Name }}</h1>
+                <img v-if="logoFor(itemDetail) && !logoErrors[itemDetail.Id]" class="eio-hero-logo eio-detail-logo" :src="logoFor(itemDetail)" alt="" @error="logoFailed(itemDetail.Id)">
+                <div v-if="itemDetail.OriginalTitle && itemDetail.OriginalTitle!==itemDetail.Name && !(logoFor(itemDetail) && !logoErrors[itemDetail.Id])" class="eio-detail-genres">{{ itemDetail.OriginalTitle }}</div>
                 <div v-if="genreList.length" class="eio-detail-genres">{{ genreList.join(' · ') }}</div>
                 <p v-if="itemDetail.Overview" class="eio-detail-overview" :class="{ clamped: !detailView.overviewExpanded }">{{ itemDetail.Overview }}</p>
                 <button v-if="itemDetail.Overview && itemDetail.Overview.length > 120" class="eio-link-more" @click="detailView.toggleOverview()">
@@ -1072,6 +1074,7 @@
 <script src="/web/web/watch-room-ui.js?v=v1.4.4-rc7-watch1"></script>
 <script src="/web/web/detail-tracks.js?v=v1.4.4-rc7-detail1"></script>
 <script src="/web/web/pwa-install.js?v=v1.4.4-rc7"></script>
-<script src="/web/web/app.js?v=eio-polish-2"></script>
+<script src="/web/web/artwork.js?v=eio-polish-3"></script>
+<script src="/web/web/app.js?v=eio-polish-3"></script>
 </body>
 </html>

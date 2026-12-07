@@ -820,6 +820,17 @@
       }
       // Hero background requires a real backdrop tag; otherwise CSS gradient.
       function heroImageUrl(item) { return item?.BackdropImageTags?.length ? backdropUrl(item) : ''; }
+      const logoErrors = reactive({});
+      function logoFor(item) { return item ? window.EIOArtwork.logoUrl(item, imageApiKey.value) : ''; }
+      function logoFailed(id) { logoErrors[id] = true; }
+      function setAmbient(img, selector) {
+        const host = img.closest(selector);
+        const color = window.EIOArtwork.ambientFromImage(img);
+        if (color) host.style.setProperty('--ambient', color);
+        else host.style.removeProperty('--ambient');
+      }
+      function onHeroImageLoad(event) { setAmbient(event.target, '.eio-hero'); }
+      function onBackdropLoad(event) { setAmbient(event.target, '.eio-detail-hero'); }
 
       /* ---- player ---- */
       // Subtitle options (timeline offset, text style, local import) are page
@@ -1238,7 +1249,7 @@
         isAtmos, audioTrackLabel, genreList, toggleFavorite, favoriteBusyId, isFavorite,
         searchQuery, searchResults, searchLoading, search, recentSearches,
         onSearchInput, submitSearch, useRecent, removeRecent, recordRecent,
-        imageUrl, backdropUrl, heroImageUrl,
+        imageUrl, backdropUrl, heroImageUrl, logoFor, logoFailed, logoErrors, onHeroImageLoad, onBackdropLoad,
         playerContainer, playerUI, playerTelemetry, playerAlive, playerMode, playerExperience, playerChapters,
         rateUI, playbackRate: rateUI.playbackRate, ratePending: rateUI.ratePending, rateError: rateUI.rateError, selectPlaybackRate, roomTransportLocked, playAdjacent, playItem, playItemId, playSrc, playingItem, playVersions, playMediaSourceId,
         playAudioIndex, audioTracks, subtitleTracks, versionOptions, audioOptions, subtitleOptions,

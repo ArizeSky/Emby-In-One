@@ -2,9 +2,17 @@
  * Scoped to body.eio-web / .eio-hero*; loaded after ui.css, before ui-views.
  */
 
+@property --ambient {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+
 /* ---- cinema hero ---- */
 .eio-hero {
+  --ambient: var(--ac);
   position: relative;
+  transition: --ambient 600ms var(--ease);
   margin: 0 calc(-1 * clamp(14px, 3vw, 32px)) var(--eio-density-gap);
   min-height: clamp(430px, 66dvh, 660px);
   display: flex;
@@ -50,7 +58,7 @@
   inset: 0;
   z-index: 1;
   background:
-    linear-gradient(0deg, var(--bg-0) 0%,
+    linear-gradient(0deg, var(--bg-0) 0%, color-mix(in oklch, var(--ambient) 18%, var(--bg-0)) 10%,
       color-mix(in oklch, var(--bg-0) 72%, transparent) 28%,
       color-mix(in oklch, var(--bg-0) 18%, transparent) 65%,
       color-mix(in oklch, var(--bg-0) 45%, transparent) 100%),
@@ -115,6 +123,22 @@
 .eio-hero-actions .eio-btn {
   min-height: 44px;
   padding: 11px 24px;
+}
+
+.eio-hero-actions .eio-btn-primary,
+.eio-hero-actions .eio-btn-primary:hover:not(:disabled) {
+  box-shadow: 0 8px 24px color-mix(in oklch, var(--ambient) 32%, transparent);
+}
+
+.eio-hero-logo {
+  display: block;
+  width: auto;
+  max-height: clamp(64px, 12vw, 140px);
+  max-width: min(520px, 70%);
+  object-fit: contain;
+  object-position: left bottom;
+  margin-bottom: 10px;
+  filter: drop-shadow(0 4px 16px color-mix(in oklch, var(--on-media-ink) 60%, transparent));
 }
 
 .eio-hero-body .eio-btn-ghost {
