@@ -106,8 +106,10 @@ type UpstreamConfig struct {
 }
 
 type ConfigStore struct {
-	mu     sync.RWMutex
-	config *Config
+	mu                 sync.RWMutex
+	config             *Config
+	adminFingerprint   string
+	catalogFingerprint string
 }
 
 func DetectConfigPath() string {
@@ -196,7 +198,7 @@ func LoadConfigStore() (*ConfigStore, error) {
 	if cfg.DataDir == "" {
 		cfg.DataDir = defaultDataDir()
 	}
-	store := &ConfigStore{config: cfg}
+	store := &ConfigStore{config: cfg, adminFingerprint: adminCredentialFingerprint(cfg.Admin.Password)}
 	if dirty {
 		// The normalized config minted IDs (server.id / upstream ids) the
 		// persistent data is keyed by. Running with them while the file still
@@ -304,19 +306,43 @@ func normalizeStreamingURLs(upstream *UpstreamConfig) {
 func (s *ConfigStore) Snapshot() Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	clone := *s.config
-	clone.Proxies = append([]ProxyConfig(nil), s.config.Proxies...)
-	clone.Upstream = append([]UpstreamConfig(nil), s.config.Upstream...)
-	for i := range clone.Upstream {
-		clone.Upstream[i].StreamingURLs = append([]string(nil), s.config.Upstream[i].StreamingURLs...)
+	return cloneConfig(*s.config)
+}
+
+func (s *ConfigStore) adminCredentialFingerprint() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.adminFingerprint == "" {
+		return adminCredentialFingerprint(s.config.Admin.Password)
 	}
-	return clone
+	return s.adminFingerprint
+}
+
+func (s *ConfigStore) catalogSnapshotFingerprint() (string, error) {
+	s.mu.RLock()
+	digest := s.catalogFingerprint
+	s.mu.RUnlock()
+	if digest != "" {
+		return digest, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.catalogFingerprint == "" {
+		var err error
+		s.catalogFingerprint, err = catalogSnapshotJSONFingerprint(cloneConfig(*s.config))
+		if err != nil {
+			return "", err
+		}
+	}
+	return s.catalogFingerprint, nil
 }
 
 func (s *ConfigStore) Mutate(fn func(cfg *Config) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return fn(s.config)
+	err := fn(s.config)
+	s.refreshFingerprintsLocked()
+	return err
 }
 
 func (s *ConfigStore) Replace(cfg Config) {
@@ -324,6 +350,7 @@ func (s *ConfigStore) Replace(cfg Config) {
 	defer s.mu.Unlock()
 	clone := cloneConfig(cfg)
 	s.config = &clone
+	s.refreshFingerprintsLocked()
 }
 
 // SaveAndReplace renders the candidate config and writes it atomically under the
@@ -348,7 +375,13 @@ func (s *ConfigStore) SaveAndReplace(next Config) error {
 		}
 	}
 	s.config = &clone
+	s.refreshFingerprintsLocked()
 	return nil
+}
+
+func (s *ConfigStore) refreshFingerprintsLocked() {
+	s.adminFingerprint = adminCredentialFingerprint(s.config.Admin.Password)
+	s.catalogFingerprint = ""
 }
 
 // cloneConfig deep-copies the slices a caller could otherwise share with the

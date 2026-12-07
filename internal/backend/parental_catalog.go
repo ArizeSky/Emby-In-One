@@ -168,20 +168,20 @@ func (a *App) containerBrowseBuild(w http.ResponseWriter, r *http.Request, resol
 	}
 }
 
-func (a *App) recordShowDisplaySource(item map[string]any, virtualID, serverID string) {
+func (a *App) recordShowDisplaySource(item map[string]any, virtualID, serverID string, batch *idWriteBatch) {
 	originalID, _ := item["_originalId"].(string)
 	a.IDStore.SetDisplaySource(virtualID, serverID, originalID)
-	recordImageSourceTags(a.IDStore, nil, virtualID, serverID, originalID, item)
+	recordImageSourceTags(batch, virtualID, serverID, originalID, item)
 	if tag, ok := primaryImageTag(item); ok {
-		a.IDStore.SetImageSource(virtualID, "Primary", tag, serverID, originalID)
+		batch.SetImageSource(virtualID, "Primary", tag, serverID, originalID)
 	}
 }
 
 // Identity registration includes denied copies; only visible metadata is filtered.
 // This preserves the original virtual ID when the first copy is restricted.
-func (a *App) registerShowIdentities(rows []map[string]any, serverID string, episodes bool, identities map[string]string) {
+func (a *App) registerShowIdentities(rows []map[string]any, serverID string, episodes bool, identities map[string]string, batch *idWriteBatch) {
 	for _, item := range rows {
-		registerResponseRelations(item, serverID, a.IDStore, nil)
+		registerResponseRelations(item, serverID, a.IDStore, batch)
 		index, ok := numericInt(item["IndexNumber"])
 		id, _ := item["Id"].(string)
 		if !ok || id == "" {
@@ -196,9 +196,9 @@ func (a *App) registerShowIdentities(rows []map[string]any, serverID string, epi
 			key = strconv.Itoa(season) + ":" + key
 		}
 		if virtualID := identities[key]; virtualID != "" {
-			a.IDStore.AssociateAdditionalInstance(virtualID, id, serverID)
+			batch.AssociateAdditionalInstance(virtualID, id, serverID)
 		} else {
-			identities[key] = a.IDStore.GetOrCreateVirtualID(id, serverID)
+			identities[key] = batch.GetOrCreateVirtualID(id, serverID)
 		}
 	}
 }
@@ -214,22 +214,31 @@ func (a *App) registerShowIdentities(rows []map[string]any, serverID string, epi
 // pointing at an invisible instance behind (review C-14). The visible merge that
 // follows writes the display/image sources for what this user is actually served.
 func (a *App) parentalVisibleResults(r *http.Request, results []upstreamItemsResult) []upstreamItemsResult {
-	if !a.parentalSessionFor(r).restricted() {
+	session := a.parentalSessionFor(r)
+	if !session.restricted() {
 		return results
 	}
 	facts := make([]upstreamItemsResult, len(results))
+	count := 0
 	for i, result := range results {
 		facts[i] = result
-		facts[i].Items = make([]map[string]any, len(result.Items))
-		for j, item := range result.Items {
-			facts[i].Items[j] = deepCloneMap(item)
-		}
+		facts[i].Items = cloneCatalogRawItems(result.Items)
+		count += len(result.Items)
 	}
 	a.mergeRoundRobinIdentityFacts(facts, a.clientFacingUserIDFor(r))
+	// Prefetch across independent upstreams. Apply decisions to each server's
+	// original window so response order stays independent of fetch timing.
+	targets := make([]parentalTarget, 0, count)
+	for _, result := range results {
+		targets = appendParentalServerTargets(targets, a.Upstream.ClientByID(result.ServerID), result.Items)
+	}
+	a.prefetchParentalTargets(r, session, targets)
 	visible := make([]upstreamItemsResult, len(results))
 	for i, result := range results {
+		end := len(result.Items)
 		visible[i] = result
-		visible[i].Items = a.parentalFilterServerItems(r, a.Upstream.ClientByID(result.ServerID), result.Items)
+		visible[i].Items = a.applyParentalTargetDecisions(r, session, targets[:end])
+		targets = targets[end:]
 	}
 	return visible
 }

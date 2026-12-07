@@ -630,7 +630,7 @@ func (a *App) finishTaxonomyDetailEntity(r *http.Request, kind taxonomyDetailKin
 	if virtualID == "" {
 		virtualID = batch.GetOrCreateVirtualID(display.OriginalID, display.ServerID)
 	}
-	dto := deepCloneMap(display.DTO)
+	dto := cloneCatalogRawMap(display.DTO)
 	taxonomyDetailCanonicalizeDTO(dto, kind)
 	rewriteResponseIDsInto(dto, display.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r), batch)
 	dto["Id"] = virtualID
@@ -647,7 +647,7 @@ func (a *App) finishTaxonomyDetailEntity(r *http.Request, kind taxonomyDetailKin
 			continue
 		}
 		copyPrimaryImageFields(dto, candidate.DTO)
-		a.IDStore.SetImageSource(virtualID, "Primary", primaryImageTagOf(candidate.DTO), candidate.ServerID, candidate.OriginalID)
+		batch.SetImageSource(virtualID, "Primary", primaryImageTagOf(candidate.DTO), candidate.ServerID, candidate.OriginalID)
 	}
 	associates := make([]AdditionalInstance, 0, len(instances)+len(group))
 	for _, instance := range instances {
@@ -655,7 +655,7 @@ func (a *App) finishTaxonomyDetailEntity(r *http.Request, kind taxonomyDetailKin
 	}
 	for _, candidate := range group {
 		associates = appendIfMissing(associates, AdditionalInstance{OriginalID: candidate.OriginalID, ServerID: candidate.ServerID})
-		recordImageSourceTags(a.IDStore, nil, virtualID, candidate.ServerID, candidate.OriginalID, candidate.DTO)
+		recordImageSourceTags(batch, virtualID, candidate.ServerID, candidate.OriginalID, candidate.DTO)
 	}
 	for _, instance := range associates {
 		batch.AssociateAdditionalInstance(virtualID, instance.OriginalID, instance.ServerID)

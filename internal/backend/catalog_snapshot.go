@@ -424,9 +424,15 @@ func (s *catalogSnapshotStore) lowerWindow(e *catalogSnapshotEntry, window int) 
 	}
 }
 
-// appendPage clones the page, records its fingerprint and retains it only when
-// the store-wide byte budget can be met by evicting other non-filling entries.
+// appendPage measures and clones the already windowed page before taking the
+// store lock. Only the fill leader can append to e.
 func (s *catalogSnapshotStore) appendPage(e *catalogSnapshotEntry, items []map[string]any, fingerprint string, spec catalogSnapshotSpec) (int, bool, string) {
+	pageBytes := catalogSnapshotPayloadBytes(items)
+	var cloned []map[string]any
+	if pageBytes <= s.maxBytes {
+		cloned = cloneCatalogRawItems(items)
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.nowTime()
@@ -436,14 +442,9 @@ func (s *catalogSnapshotStore) appendPage(e *catalogSnapshotEntry, items []map[s
 	if _, seen := e.seenPages[fingerprint]; seen {
 		return 0, true, ""
 	}
-	room := spec.MaxCandidates - len(e.items)
-	if room <= 0 {
+	if len(items) > spec.MaxCandidates-len(e.items) {
 		return 0, false, catalogSnapshotPartialCandidateLimit
 	}
-	if len(items) > room {
-		items = items[:room]
-	}
-	pageBytes := catalogSnapshotPayloadBytes(items)
 	if pageBytes > s.maxBytes {
 		return 0, false, catalogSnapshotPartialByteLimit
 	}
@@ -452,7 +453,6 @@ func (s *catalogSnapshotStore) appendPage(e *catalogSnapshotEntry, items []map[s
 			return 0, false, catalogSnapshotPartialByteLimit
 		}
 	}
-	cloned := cloneCatalogRawItems(items)
 	e.items = append(e.items, cloned...)
 	e.bytes += pageBytes
 	e.nextOffset = len(e.items)

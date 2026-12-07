@@ -105,11 +105,12 @@ func (s uaLibrarySnapshot) clone() uaLibrarySnapshot {
 // runs under mu across "clone -> modify -> persist -> publish" so a failed write
 // never publishes a state the caller was told succeeded.
 type UALibraryStore struct {
-	mu       sync.Mutex
-	path     string
-	logger   *Logger
-	snapshot uaLibrarySnapshot
-	loadErr  error
+	mu                 sync.Mutex
+	path               string
+	logger             *Logger
+	snapshot           uaLibrarySnapshot
+	loadErr            error
+	catalogFingerprint string
 }
 
 var activeUALibraryState struct {
@@ -152,6 +153,23 @@ func (s *UALibraryStore) Snapshot() uaLibrarySnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.snapshot.clone()
+}
+
+func (s *UALibraryStore) catalogSnapshotFingerprint() (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.catalogFingerprint == "" {
+		residents := s.snapshot.Resident
+		if residents == nil {
+			residents = []ResidentUA{}
+		}
+		var err error
+		s.catalogFingerprint, err = catalogSnapshotJSONFingerprint(residents)
+		if err != nil {
+			return "", err
+		}
+	}
+	return s.catalogFingerprint, nil
 }
 
 // ResidentByID returns a copy of one resident identity.
@@ -364,6 +382,9 @@ func (s *UALibraryStore) CaptureAuthenticatedUA(headers http.Header) error {
 		s.warnf("save ua library failed: %v", err)
 		return err
 	}
+	if len(next.Resident) != len(s.snapshot.Resident) {
+		s.catalogFingerprint = ""
+	}
 	s.snapshot = next
 	return nil
 }
@@ -429,6 +450,7 @@ func (s *UALibraryStore) SaveRecent(input saveRecentUAInput) (ResidentUA, bool, 
 		return ResidentUA{}, false, err
 	}
 	s.snapshot = next
+	s.catalogFingerprint = ""
 	return resident, false, nil
 }
 
@@ -475,6 +497,7 @@ func (s *UALibraryStore) RenameResident(input renameResidentUAInput) (ResidentUA
 		return ResidentUA{}, err
 	}
 	s.snapshot = next
+	s.catalogFingerprint = ""
 	return next.Resident[index], nil
 }
 
@@ -544,6 +567,7 @@ func (s *UALibraryStore) ReplaceResident(input replaceResidentUAInput) (Resident
 		return ResidentUA{}, err
 	}
 	s.snapshot = next
+	s.catalogFingerprint = ""
 	return *target, nil
 }
 
@@ -578,5 +602,6 @@ func (s *UALibraryStore) DeleteResident(id string, expectedRevision uint64) erro
 		return err
 	}
 	s.snapshot = next
+	s.catalogFingerprint = ""
 	return nil
 }

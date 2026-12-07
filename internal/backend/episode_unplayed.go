@@ -348,6 +348,9 @@ func (a *App) episodeInventoryGroups(reqCtx *RequestContext, sources []episodeIn
 	groups := make([]*episodeInventoryGroup, 0)
 	providerBuckets := map[string][]*episodeInventoryGroup{}
 	signatureBuckets := map[string][]*episodeInventoryGroup{}
+	seriesGroups := func(serverID, seriesID string) map[string]struct{} {
+		return a.IDStore.episodeSeriesGroups(a.IDStore.GetOrCreateVirtualID(seriesID, serverID))
+	}
 	addBuckets := func(group *episodeInventoryGroup) {
 		for provider, providerID := range group.facts.providers {
 			key := providerBucketKey(group.facts, provider, providerID)
@@ -373,7 +376,7 @@ func (a *App) episodeInventoryGroups(reqCtx *RequestContext, sources []episodeIn
 			if facts.typ != "Episode" {
 				continue
 			}
-			if signature, ok := episodeSeriesSignature(entry.Metadata, source.key.ServerID, a.IDStore); ok {
+			if signature, ok := episodeSeriesSignature(entry.Metadata, source.key.ServerID, seriesGroups); ok {
 				facts.episodeSignatures = append(facts.episodeSignatures, signature)
 			}
 			if matched := matchEpisodeGroup(facts, providerBuckets, signatureBuckets); matched != nil {

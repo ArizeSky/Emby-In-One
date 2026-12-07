@@ -201,7 +201,7 @@ func (a *App) handleMergedItemDetail(w http.ResponseWriter, r *http.Request, ins
 			registerResponseRelations(data, si.ServerID, a.IDStore, nil)
 			var mediaSources []map[string]any
 			for _, raw := range asItems(map[string]any{"Items": data["MediaSources"]}) {
-				ms := deepCloneMap(raw)
+				ms := cloneCatalogRawMap(raw)
 				if originalID, _ := ms["Id"].(string); originalID != "" {
 					virtualSource := a.IDStore.GetOrCreateVirtualID(originalID, si.ServerID)
 					ms["Id"] = virtualSource
@@ -255,7 +255,7 @@ metadataDone:
 			continue
 		}
 		if base == nil || isBetterMetadata(base, baseServerID, res.data, res.serverID, cfg) {
-			base, baseServerID = deepCloneMap(res.data), res.serverID
+			base, baseServerID = cloneCatalogRawMap(res.data), res.serverID
 		}
 		allMediaSources = append(allMediaSources, res.mediaSources...)
 	}

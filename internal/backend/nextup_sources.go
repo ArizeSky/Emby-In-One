@@ -59,9 +59,11 @@ func (a *App) chooseNextEpisode(r *http.Request, pages []showInstancePage, progr
 	var server string
 	identities := map[string]string{}
 	cfg := a.ConfigStore.Snapshot()
+	batch := a.IDStore.beginWriteBatch()
+	defer batch.commit()
 	for _, page := range pages {
 		inst := page.instance
-		a.registerShowIdentities(page.rows, inst.ServerID, true, identities)
+		a.registerShowIdentities(page.rows, inst.ServerID, true, identities, batch)
 		// Confirm only upcoming coordinates, in bounded batches. Rechecking an
 		// entire watched season can exhaust the metadata budget before next-up.
 		candidates := nextEpisodeCandidates(page.rows, progress)
@@ -80,7 +82,7 @@ func (a *App) chooseNextEpisode(r *http.Request, pages []showInstancePage, progr
 			bestEpisode, _ := numericInt(best["IndexNumber"])
 			if best == nil || season < bestSeason || season == bestSeason && episode < bestEpisode ||
 				season == bestSeason && episode == bestEpisode && isBetterMetadata(best, server, candidate, inst.ServerID, cfg) {
-				best, server = deepCloneMap(candidate), inst.ServerID
+				best, server = cloneCatalogRawMap(candidate), inst.ServerID
 			}
 			break
 		}

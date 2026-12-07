@@ -97,20 +97,28 @@ func (a *App) parentalFilterItems(r *http.Request, items []map[string]any) []map
 }
 
 func (a *App) parentalFilterServerItems(r *http.Request, client *UpstreamClient, items []map[string]any) []map[string]any {
-	targets := make([]parentalTarget, len(items))
-	for i, item := range items {
-		id, _ := item["Id"].(string)
-		targets[i] = parentalTarget{item, client, id}
-	}
+	targets := appendParentalServerTargets(make([]parentalTarget, 0, len(items)), client, items)
 	return a.parentalFilterTargets(r, targets)
+}
+
+func appendParentalServerTargets(targets []parentalTarget, client *UpstreamClient, items []map[string]any) []parentalTarget {
+	for _, item := range items {
+		id, _ := item["Id"].(string)
+		targets = append(targets, parentalTarget{item, client, id})
+	}
+	return targets
 }
 
 func (a *App) parentalFilterTargets(r *http.Request, targets []parentalTarget) []map[string]any {
 	s := a.parentalSessionFor(r)
-	kept := make([]map[string]any, 0, len(targets))
 	if s.restricted() {
 		a.prefetchParentalTargets(r, s, targets)
 	}
+	return a.applyParentalTargetDecisions(r, s, targets)
+}
+
+func (a *App) applyParentalTargetDecisions(r *http.Request, s *parentalReadSession, targets []parentalTarget) []map[string]any {
+	kept := make([]map[string]any, 0, len(targets))
 	for _, t := range targets {
 		decision := parentalAllow
 		if s.restricted() {

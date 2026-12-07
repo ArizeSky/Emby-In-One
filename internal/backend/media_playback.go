@@ -121,7 +121,7 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		// (NullReferenceException), which surfaced as a 502 to the client.
 		instQuery := cloneValues(query)
 		setQueryValue(instQuery, "UserId", inst.Client.clientUserID())
-		instBody := deepCloneMap(body)
+		instBody := cloneCatalogRawMap(body)
 		instBody["UserId"] = inst.Client.clientUserID()
 		payload, err := a.requestPlaybackCandidate(r, inst.Client, inst.OriginalID, instQuery, instBody)
 		if err != nil {
@@ -141,14 +141,14 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if base == nil {
-			base = deepCloneMap(data)
+			base = cloneCatalogRawMap(data)
 			baseServerID = inst.ServerID
 		}
 		if session, _ := data["PlaySessionId"].(string); session != "" {
 			a.IDStore.RegisterResourceParent("session", inst.ServerID, session, inst.OriginalID)
 		}
 		for _, raw := range asItems(map[string]any{"Items": data["MediaSources"]}) {
-			mediaSource := deepCloneMap(raw)
+			mediaSource := cloneCatalogRawMap(raw)
 			annotateMediaSource(mediaSource, inst.Client)
 			if err := a.captureStrictPlaybackFields(r, mediaSource, inst.Client, inst.OriginalID); err != nil {
 				releaseSlot()
@@ -370,13 +370,6 @@ func readPlaybackInfoBody(r *http.Request) (map[string]any, []byte, bool) {
 		return nil, nil, false
 	}
 	return body, raw, true
-}
-
-func deepCloneMap(source map[string]any) map[string]any {
-	encoded, _ := json.Marshal(source)
-	var decoded map[string]any
-	_ = json.Unmarshal(encoded, &decoded)
-	return decoded
 }
 
 // resolveMediaSourceInPath resolves a virtual MediaSourceId embedded as the first path

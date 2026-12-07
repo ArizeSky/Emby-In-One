@@ -414,7 +414,7 @@ func (a *App) hydrateLocalContainerPage(r *http.Request, kind string, stubs []ma
 				incomplete[index] = true
 				return
 			}
-			item = deepCloneMap(item)
+			item = cloneCatalogRawMap(item)
 			rewriteResponseIDs(item, resolved.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
 			item["Id"] = virtualID
 			if kind == localMediaListKindPlaylist {

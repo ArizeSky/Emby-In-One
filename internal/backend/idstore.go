@@ -69,6 +69,7 @@ type imageSourceEntry struct {
 	// UpdatedAt is the freshness used by PruneImageSources. Zero values (a hint
 	// restored from a pre-TTL table) are pruned on the first tick.
 	UpdatedAt time.Time
+	persisted bool // the image_sources row matches this hint
 }
 
 // activeStreamTTL bounds how long a recorded playback server stays valid.
@@ -292,7 +293,7 @@ func (s *IDStore) Close() error {
 }
 
 func compositeKey(originalID, serverID string) string {
-	return fmt.Sprintf("%s:%s", originalID, serverID)
+	return originalID + ":" + serverID
 }
 
 // id_mappings and id_additional_instances rows are written one per mapping. One
@@ -328,8 +329,8 @@ type idBatchRow struct {
 // the ID is minted, so resolution (including the "this triple already has an ID"
 // check) behaves exactly as before. Callers own one batch for one operation and
 // commit it before the response is sent, so durability stays synchronous — once
-// per operation instead of once per row. A batch is owned by the goroutine
-// running that operation.
+// per operation instead of once per row. A batch belongs to one operation. Finish
+// populating it, including any upstream goroutines, before committing.
 //
 // The queued rows are not replayed verbatim: they record which virtual IDs this
 // operation touched, and commit serializes each of those identities from the live
@@ -350,7 +351,7 @@ type idWriteBatch struct {
 	// images holds image-owner hints recorded by this operation. They share the
 	// mapping transaction: one page can record a hint per tag, and each one used
 	// to cost its own autocommit.
-	images []imageSourceRow
+	images map[string]imageSourceRow
 	closed bool
 }
 
@@ -381,34 +382,6 @@ func (b *idWriteBatch) enqueue(row idBatchRow) bool {
 	}
 	b.pending = append(b.pending, row)
 	return true
-}
-
-// SetImageSource is the batched form: the memory hint is visible immediately and
-// the durable row commits with the batch. A closed batch falls back to the
-// direct write so a late caller never loses its hint.
-func (b *idWriteBatch) SetImageSource(virtualID, imageType, tag, serverID, originalID string) {
-	if virtualID == "" || tag == "" || serverID == "" || originalID == "" {
-		return
-	}
-	store := b.store
-	store.mu.Lock()
-	if store.imageSources == nil {
-		store.imageSources = map[string]imageSourceEntry{}
-	}
-	now := time.Now()
-	store.imageSources[imageSourceKey(virtualID, imageType, tag)] = imageSourceEntry{ServerID: serverID, OriginalID: originalID, UpdatedAt: now}
-	store.mu.Unlock()
-	row := imageSourceRowNow(virtualID, imageType, tag, serverID, originalID, now)
-	b.mu.Lock()
-	if !b.closed {
-		b.images = append(b.images, row)
-		b.mu.Unlock()
-		return
-	}
-	b.mu.Unlock()
-	if err := store.persistImageSource(row); err != nil && store.logger != nil {
-		store.logger.Warnf("image source hint not persisted: %v", err)
-	}
 }
 
 // enqueueRelation records one ownership edge for the batch commit. It reports false
@@ -463,7 +436,7 @@ func (b *idWriteBatch) commit() error {
 // Serializing and writing under the store lock is what keeps two committers and a
 // concurrent RemoveByServerID from interleaving: whoever writes last sees the live
 // entry, and INSERT OR IGNORE keeps the overlapping writes idempotent.
-func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRow, images []imageSourceRow) error {
+func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRow, images map[string]imageSourceRow) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -478,7 +451,7 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 	}
 	sort.Strings(touched)
 
-	var rows, primaryRows []idBatchRow
+	var primaryRows, additionalRows []idBatchRow
 	for _, virtualID := range touched {
 		entry, ok := s.virtualToOriginal[virtualID]
 		if !ok {
@@ -486,11 +459,10 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 		}
 		if !entry.persisted {
 			row := idBatchRow{virtualID: virtualID, originalID: entry.OriginalID, serverID: entry.ServerID, kind: entry.Kind, lastSeen: entry.lastSeen.Load()}
-			rows = append(rows, row)
 			primaryRows = append(primaryRows, row)
 		}
 		for _, instance := range entry.OtherInstances {
-			rows = append(rows, idBatchRow{additional: true, virtualID: virtualID, originalID: instance.OriginalID, serverID: instance.ServerID})
+			additionalRows = append(additionalRows, idBatchRow{additional: true, virtualID: virtualID, originalID: instance.OriginalID, serverID: instance.ServerID})
 		}
 	}
 	// Ownership edges are serialized from the live state for the same reason the
@@ -508,7 +480,14 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 		}
 		liveRelations = append(liveRelations, relation)
 	}
-	if len(rows) == 0 && len(liveRelations) == 0 && len(images) == 0 {
+	for key, row := range images {
+		entry := s.imageSources[key]
+		if entry.persisted || entry.ServerID != row.serverID || entry.OriginalID != row.originalID ||
+			entry.UpdatedAt.UnixMilli() != row.updatedAt {
+			delete(images, key) // a newer hint, a prune, or an earlier commit won
+		}
+	}
+	if len(primaryRows)+len(additionalRows)+len(liveRelations)+len(images) == 0 {
 		return nil
 	}
 	if s.db == nil {
@@ -519,11 +498,14 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 		}
 		return nil
 	}
-	if err := s.writeBatchRows(rows, liveRelations, images); err != nil {
+	if err := s.writeBatchRows(primaryRows, additionalRows, liveRelations, images); err != nil {
 		// Same contract as the unbatched path: the mapping keeps resolving in this
 		// process and the durability loss is reported, never swallowed. The entries
 		// stay unpersisted, so the next caller that hands out the ID retries.
-		for _, row := range rows {
+		for _, row := range primaryRows {
+			s.logPersistFailure(row, err)
+		}
+		for _, row := range additionalRows {
 			s.logPersistFailure(row, err)
 		}
 		// The edges stay visible but unpersisted. Deleting them here would erase an
@@ -544,104 +526,75 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 	for _, relation := range liveRelations {
 		s.markRelationDurableLocked(resourceRelationKey{relation.kind, relation.serverID, relation.resourceID}, relation.parentID)
 	}
+	for key := range images {
+		entry := s.imageSources[key]
+		entry.persisted = true
+		s.imageSources[key] = entry
+	}
 	return nil
 }
 
 // writeBatchRows persists the serialized rows of one batch: one transaction for
-// the whole batch, or plain autocommit statements for a single row.
-func (s *IDStore) writeBatchRows(rows []idBatchRow, relations []resourceParentRow, images []imageSourceRow) error {
+// the whole batch, or one autocommit write for a single row.
+func (s *IDStore) writeBatchRows(primary, additional []idBatchRow, relations []resourceParentRow, images map[string]imageSourceRow) error {
 	write := func() error {
-		for _, row := range rows {
-			if row.additional {
-				if err := s.db.execParams(sqliteInsertAdditionalInstance, row.virtualID, row.originalID, row.serverID); err != nil {
+		if len(primary) > 0 {
+			stmt, err := s.db.prepare(sqliteUpsertIDMapping)
+			if err != nil {
+				return err
+			}
+			defer stmt.finalize()
+			for _, row := range primary {
+				if err := stmt.exec(row.virtualID, row.originalID, row.serverID, row.effectiveKind(), row.lastSeen); err != nil {
 					return err
 				}
-				continue
-			}
-			if err := s.persistPrimaryRow(row); err != nil {
-				return err
 			}
 		}
-		// Ownership edges share the transaction. They are independent of the mappings
-		// (one can be new while the other already exists), so they are written
-		// unconditionally and INSERT OR IGNORE keeps the overlap idempotent.
-		for _, relation := range relations {
-			if err := s.db.execParams(sqliteInsertResourceParent,
-				relation.kind, relation.serverID, relation.resourceID, relation.parentID); err != nil {
+		if len(additional) > 0 {
+			stmt, err := s.db.prepare(sqliteInsertAdditionalInstance)
+			if err != nil {
 				return err
 			}
-		}
-		for _, image := range images {
-			if err := s.db.execParams(sqliteInsertImageSource,
-				image.virtualID, image.imageType, image.tag, image.serverID, image.originalID, image.updatedAt); err != nil {
-				return err
+			defer stmt.finalize()
+			for _, row := range additional {
+				if err := stmt.exec(row.virtualID, row.originalID, row.serverID); err != nil {
+					return err
+				}
 			}
 		}
-		return nil
+		if len(relations) > 0 {
+			stmt, err := s.db.prepare(sqliteInsertResourceParent)
+			if err != nil {
+				return err
+			}
+			defer stmt.finalize()
+			for _, relation := range relations {
+				if err := stmt.exec(relation.kind, relation.serverID, relation.resourceID, relation.parentID); err != nil {
+					return err
+				}
+			}
+		}
+		return s.writeBatchImageSources(images)
 	}
-	if len(rows)+len(relations)+len(images) == 1 {
+	if len(primary)+len(additional)+len(relations)+len(images) == 1 {
 		return s.db.writeStatements(write)
 	}
 	return s.db.withWriteTx(write)
 }
 
-// persistPrimaryRow makes id_mappings describe the row's (virtual, original,
-// server) triple. An open batch can outlive a re-home, so the durable row may be
-// missing entirely (the removed primary was never inserted) or may still name the
-// removed instance; INSERT OR IGNORE alone silently keeps such a stale row. The
-// row is updated in place instead of using INSERT OR REPLACE: id_additional_instances
-// and user_watch_progress reference virtual_id, and REPLACE deletes the old row,
-// which would drop those references. The caller must hold the connection write
-// lock.
-func (s *IDStore) persistPrimaryRow(row idBatchRow) error {
-	kind := row.effectiveKind()
-	if err := s.db.execParams(sqliteInsertIDMapping, row.virtualID, row.originalID, row.serverID, kind, row.lastSeen); err != nil {
-		return err
-	}
-	if s.db.changes() > 0 {
-		return nil
-	}
-	originalID, serverID, storedKind, storedLastSeen, found, err := s.primaryMappingValues(row.virtualID)
-	if err != nil {
-		return err
-	}
-	switch {
-	case !found:
-		// The row vanished between the INSERT and this read (a second connection on
-		// the same file); writing it again is safe and idempotent.
-		return s.db.execParams(sqliteInsertIDMapping, row.virtualID, row.originalID, row.serverID, kind, row.lastSeen)
-	case originalID == row.originalID && serverID == row.serverID && storedKind == kind && storedLastSeen >= row.lastSeen:
-		return nil
-	default:
-		// kind is part of the update: a session mapping that was promoted to a
-		// resource one has to stop being collectable in the durable row, not only in
-		// memory. A fresher last_seen already on disk is never moved backwards.
-		lastSeen := row.lastSeen
-		if storedLastSeen > lastSeen {
-			lastSeen = storedLastSeen
-		}
-		return s.db.execParams(`UPDATE id_mappings SET original_id = ?, server_id = ?, kind = ?, last_seen = ? WHERE virtual_id = ?`,
-			row.originalID, row.serverID, kind, lastSeen, row.virtualID)
-	}
-}
+// A re-home or session promotion can leave an obsolete primary row. Update it
+// in place to retain dependent rows, and preserve any fresher last_seen value.
+const sqliteUpsertIDMapping = sqliteInsertIDMapping + `
+	ON CONFLICT(virtual_id) DO UPDATE SET
+		original_id = excluded.original_id, server_id = excluded.server_id,
+		kind = excluded.kind, last_seen = MAX(id_mappings.last_seen, excluded.last_seen)
+	WHERE id_mappings.original_id != excluded.original_id OR id_mappings.server_id != excluded.server_id
+	   OR (id_mappings.kind = 'session') != (excluded.kind = 'session')
+	   OR id_mappings.last_seen < excluded.last_seen`
 
-// primaryMappingValues reads the durable primary row of one virtual ID. The
-// caller must hold the connection write lock, so the read sees exactly the row
-// this writer just left behind.
-func (s *IDStore) primaryMappingValues(virtualID string) (originalID, serverID, kind string, lastSeen int64, found bool, err error) {
-	stmt, err := s.db.prepare(`SELECT original_id, server_id, kind, last_seen FROM id_mappings WHERE virtual_id = ?`)
-	if err != nil {
-		return "", "", "", 0, false, err
-	}
-	defer stmt.finalize()
-	if err := stmt.bindAll(virtualID); err != nil {
-		return "", "", "", 0, false, err
-	}
-	hasRow, err := stmt.step()
-	if err != nil || !hasRow {
-		return "", "", "", 0, false, err
-	}
-	return stmt.columnText(0), stmt.columnText(1), normaliseIDKind(stmt.columnText(2)), stmt.columnInt64(3), true, nil
+// persistPrimaryRow is used for a repair under the connection write lock.
+func (s *IDStore) persistPrimaryRow(row idBatchRow) error {
+	return s.db.execParams(sqliteUpsertIDMapping, row.virtualID, row.originalID, row.serverID, row.effectiveKind(), row.lastSeen)
 }
 
 // logPersistFailure reports a mapping that could not be written, keeping the
@@ -677,9 +630,18 @@ func (s *IDStore) getOrCreateVirtualID(originalID, serverID, kind string, batch 
 	if originalID == "" {
 		return originalID
 	}
+	key := compositeKey(originalID, serverID)
+	s.mu.RLock()
+	existing := s.originalToVirtual[key]
+	if entry := s.virtualToOriginal[existing]; entry != nil && entry.persisted && entry.Kind != idKindSession &&
+		entry.OriginalID == originalID && entry.ServerID == serverID {
+		s.mu.RUnlock()
+		return existing
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := compositeKey(originalID, serverID)
 	if existing, ok := s.originalToVirtual[key]; ok {
 		// A resource reference promotes a session mapping: the same upstream string
 		// is now an item ID a client may present after any restart, so the row must
@@ -1229,70 +1191,4 @@ func (s *IDStore) GetActiveStream(virtualItemID string) (string, bool) {
 		return "", false
 	}
 	return entry.ServerID, true
-}
-
-// imageSourceKey identifies one (item, image type, tag) image-source record.
-func imageSourceKey(virtualID, imageType, tag string) string {
-	return virtualID + "|" + imageType + "|" + tag
-}
-
-// SetImageSource records which upstream instance actually owns the image bytes a
-// virtual item advertises. The merged DTO can borrow a sibling's poster tag while
-// keeping its own virtual id (plan §6.4.1), so the image handler needs this to
-// fetch from the server that really has the image instead of the primary that 404s.
-func (s *IDStore) SetImageSource(virtualID, imageType, tag, serverID, originalID string) {
-	if virtualID == "" || tag == "" || serverID == "" || originalID == "" {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.imageSources == nil {
-		s.imageSources = map[string]imageSourceEntry{}
-	}
-	now := time.Now()
-	s.imageSources[imageSourceKey(virtualID, imageType, tag)] = imageSourceEntry{ServerID: serverID, OriginalID: originalID, UpdatedAt: now}
-	if err := s.persistImageSource(imageSourceRowNow(virtualID, imageType, tag, serverID, originalID, now)); err != nil && s.logger != nil {
-		s.logger.Warnf("image source hint not persisted: %v", err)
-	}
-}
-
-// ResolveImageSource returns the recorded real source for a virtual item's image.
-func (s *IDStore) ResolveImageSource(virtualID, imageType, tag string) (AdditionalInstance, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	entry, ok := s.imageSources[imageSourceKey(virtualID, imageType, tag)]
-	if !ok {
-		return AdditionalInstance{}, false
-	}
-	return AdditionalInstance{OriginalID: entry.OriginalID, ServerID: entry.ServerID}, true
-}
-
-// SetDisplaySource records which real upstream instance supplied the display
-// metadata (and therefore the non-Primary image tags) for a virtual item. The
-// merged DTO can be served from a server other than the IDStore primary instance,
-// so the image handler must route Backdrop/Logo/Thumb to this winner instead of
-// the primary, which does not own those tags (plan §6.4.2). The source is only a
-// server-side fetch hint; it is never a permission grant.
-func (s *IDStore) SetDisplaySource(virtualID, serverID, originalID string) {
-	if virtualID == "" || serverID == "" || originalID == "" {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.displaySources == nil {
-		s.displaySources = map[string]imageSourceEntry{}
-	}
-	s.displaySources[virtualID] = imageSourceEntry{ServerID: serverID, OriginalID: originalID}
-}
-
-// ResolveDisplaySource returns the recorded display-winning instance for a
-// virtual item, if one has been recorded by a merge.
-func (s *IDStore) ResolveDisplaySource(virtualID string) (AdditionalInstance, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	entry, ok := s.displaySources[virtualID]
-	if !ok {
-		return AdditionalInstance{}, false
-	}
-	return AdditionalInstance{OriginalID: entry.OriginalID, ServerID: entry.ServerID}, true
 }

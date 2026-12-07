@@ -175,11 +175,13 @@ func (a *App) handleUserViews(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	allViews := make([]map[string]any, 0)
+	batch := a.IDStore.beginWriteBatch()
+	clientUserID := a.clientFacingUserIDFor(r)
 	for index, items := range collection.results {
 		c := onlineClients[index]
 		for _, item := range items {
-			rewritten := deepCloneMap(item)
-			rewriteResponseIDs(rewritten, c.ID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
+			rewritten := cloneCatalogRawMap(item)
+			rewriteResponseIDsInto(rewritten, c.ID, a.IDStore, cfg.Server.ID, clientUserID, batch)
 			if multiSource {
 				if name, _ := rewritten["Name"].(string); name != "" {
 					rewritten["Name"] = name + " (" + c.Name + ")"
@@ -188,6 +190,7 @@ func (a *App) handleUserViews(w http.ResponseWriter, r *http.Request) {
 			allViews = append(allViews, rewritten)
 		}
 	}
+	batch.commit()
 	payload := map[string]any{
 		"Items":            toAnySlice(allViews),
 		"TotalRecordCount": len(allViews),

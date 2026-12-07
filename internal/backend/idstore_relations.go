@@ -64,17 +64,22 @@ func (s *IDStore) RegisterResourceParent(kind, serverID, resourceID, parentID st
 
 // registerResourceParent records one ownership edge. With a batch the durable row
 // joins the batch transaction: a page registers an edge per episode, and each one
-// used to cost its own commit. Memory is updated immediately, and a commit that
-// cannot write drops exactly those bindings again (see commitBatch), so an
-// unpersisted edge never outlives the batch. The unbatched path writes first and
-// fails closed, as before.
+// used to cost its own commit. The edge is visible immediately, and a later
+// registration retries it if the batch cannot make it durable. The unbatched
+// path writes first and fails closed.
 func (s *IDStore) registerResourceParent(kind, serverID, resourceID, parentID string, batch *idWriteBatch) {
 	if resourceID == "" || parentID == "" || serverID == "" {
 		return
 	}
+	key := resourceRelationKey{kind, serverID, resourceID}
+	s.mu.RLock()
+	known := s.resourceParents[key][parentID] && s.relationDurableLocked(key, parentID)
+	s.mu.RUnlock()
+	if known {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := resourceRelationKey{kind, serverID, resourceID}
 	durable := s.relationDurableLocked(key, parentID)
 	if s.resourceParents[key][parentID] && durable {
 		return

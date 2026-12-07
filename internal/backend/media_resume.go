@@ -165,22 +165,18 @@ func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *
 		if len(page) == 0 {
 			break
 		}
-		// A hidden item is answered before it can claim a seenItems/seenSeries
-		// slot: hiding one episode must not hide the next legitimate episode of
-		// the same series from Continue Watching (design E.2).
-		hidden, hideErr := a.localResumeHiddenRows(reqCtx.ProxyUser.UserID, page)
-		if hideErr != nil {
+		// Resolve progress and hide decisions across aliases before a candidate
+		// can claim a seenItems/seenSeries slot.
+		identities, stateBatch, err := a.localResumePageState(reqCtx.ProxyUser.UserID, page)
+		if err != nil {
 			if a.Logger != nil {
-				a.Logger.Warnf("WatchStore resume hide read error: %s", redactURLInError(hideErr))
+				a.Logger.Warnf("WatchStore resume state read error: %s", redactURLInError(err))
 			}
 			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Failed to read resume history"})
 			return
 		}
 		var candidates []WatchProgress
 		for i := range page {
-			if hidden[i] {
-				continue
-			}
 			if scope != nil && scope.kind == "Series" && groups.key(page[i].SeriesVirtualID) != groups.key(parentID) {
 				continue
 			}
@@ -188,12 +184,8 @@ func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *
 			if seenItems[key] || seenSeries[groups.seriesKey(page[i])] {
 				continue
 			}
-			state, err := a.localUserState(reqCtx.ProxyUser.UserID, privacyItem{virtualID: page[i].VirtualItemID, aliases: a.privacyAliases(page[i].VirtualItemID)})
-			if err != nil {
-				writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Failed to read resume history"})
-				return
-			}
-			if state != nil && state.Played {
+			state := stateBatch.record(identities[i])
+			if state != nil && (state.HideFromResume || state.Played) {
 				continue
 			}
 			if _, _, ok := a.resolveWatchItemServer(reqCtx, &page[i]); !ok {
@@ -331,24 +323,17 @@ func applyLegacyResumePercentage(item map[string]any, source resumeItemSource) {
 	}
 }
 
-// localResumeHiddenRows reports which of one WatchStore resume page's candidates
-// the viewer explicitly hid from resume. It reads the whole page in one batch and
-// resolves each candidate through its alias family: an alias added after the hide
-// write still finds the decision, and a promoted primary copy keeps it. A read
-// failure is reported, never treated as "nothing is hidden": that would show
-// entries the viewer removed from Continue Watching.
-func (a *App) localResumeHiddenRows(userID string, rows []WatchProgress) ([]bool, error) {
-	hidden := make([]bool, len(rows))
-	if a.WatchStore == nil || len(rows) == 0 {
-		return hidden, nil
-	}
-	aliases := make([][]string, len(rows))
+// localResumePageState reads the viewer's alias-aware progress and preferences
+// for the entire candidate page. Late aliases and promoted copies still find
+// the viewer's explicit hide and played decisions.
+func (a *App) localResumePageState(userID string, rows []WatchProgress) ([]privacyItem, localUserStateBatch, error) {
+	identities := make([]privacyItem, len(rows))
 	ids := make([]string, 0, len(rows))
 	seen := make(map[string]bool, len(rows))
-	for i := range rows {
-		family := append([]string{rows[i].VirtualItemID}, a.privacyAliases(rows[i].VirtualItemID)...)
-		aliases[i] = family
-		for _, id := range family {
+	for i, row := range rows {
+		identity := privacyItem{virtualID: row.VirtualItemID, aliases: a.privacyAliases(row.VirtualItemID)}
+		identities[i] = identity
+		for _, id := range identity.recordIDs() {
 			if id == "" || seen[id] {
 				continue
 			}
@@ -356,15 +341,8 @@ func (a *App) localResumeHiddenRows(userID string, rows []WatchProgress) ([]bool
 			ids = append(ids, id)
 		}
 	}
-	preferences, err := a.WatchStore.GetItemPreferences(userID, ids)
-	if err != nil {
-		return nil, err
-	}
-	for i := range rows {
-		preference := mergeItemPreferences(aliases[i], preferences)
-		hidden[i] = preference.known() && preference.HideFromResume
-	}
-	return hidden, nil
+	batch, err := a.readLocalUserStateBatch(userID, ids)
+	return identities, batch, err
 }
 
 // enrichWatchItems fetches fresh metadata from upstream for a list of WatchProgress items,
@@ -398,7 +376,7 @@ func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []
 		if !ok {
 			continue
 		}
-		item := deepCloneMap(metadata)
+		item := cloneCatalogRawMap(metadata)
 		// Rewrite upstream IDs to virtual
 		rewriteResponseIDsInto(item, wp.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r), batch)
 		// Overlay local UserData
@@ -446,18 +424,6 @@ func (a *App) resolveWatchItemServer(reqCtx *RequestContext, wp *WatchProgress) 
 		}
 	}
 	return "", "", false
-}
-
-// joinComma joins strings with commas.
-func joinComma(ss []string) string {
-	if len(ss) == 0 {
-		return ""
-	}
-	result := ss[0]
-	for _, s := range ss[1:] {
-		result += "," + s
-	}
-	return result
 }
 
 // queryInt extracts an integer from a url.Values query parameter.

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -74,6 +75,7 @@ func (t *tokenInfo) UnmarshalJSON(data []byte) error {
 
 type AuthManager struct {
 	mu          sync.RWMutex
+	persistMu   sync.Mutex
 	configStore *ConfigStore
 	identity    *ClientIdentityService
 	logger      *Logger
@@ -82,7 +84,7 @@ type AuthManager struct {
 	tokens      map[string]tokenInfo
 	// legacyMigrationNotices records tokens whose migration outcome was already
 	// reported, so a stale token on a hot path does not flood the log on every
-	// request. Guarded by mu. Values are empty markers; no token or
+	// request. Guarded by persistMu. Values are empty markers; no token or
 	// credential value is ever stored in an error message.
 	legacyMigrationNotices map[string]struct{}
 }
@@ -207,16 +209,21 @@ func (m *AuthManager) load() error {
 }
 
 func (m *AuthManager) save() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.saveLocked()
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+	return m.writeTokens(m.cloneTokens())
 }
 
-// Token mutations hold mu through persistence and restore the previous state
-// before unlocking on failure. Readers only see completed mutations.
-func (m *AuthManager) saveLocked() error {
-	payload := map[string]any{"_proxyUserId": m.proxyUserID}
-	for token, info := range m.tokens {
+func (m *AuthManager) cloneTokens() map[string]tokenInfo {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return maps.Clone(m.tokens)
+}
+
+func (m *AuthManager) writeTokens(tokens map[string]tokenInfo) error {
+	payload := make(map[string]any, len(tokens)+1)
+	payload["_proxyUserId"] = m.proxyUserID
+	for token, info := range tokens {
 		payload[token] = info
 	}
 	encoded, err := json.MarshalIndent(payload, "", "  ")
@@ -226,15 +233,24 @@ func (m *AuthManager) saveLocked() error {
 	return WriteFileAtomic(m.tokenFile, encoded, PrivateFileMode())
 }
 
-func (m *AuthManager) issueToken(token string, info tokenInfo) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.tokens[token] = info
-	if err := m.saveLocked(); err != nil {
-		delete(m.tokens, token)
+// Callers hold persistMu across reading, writing and publishing the mutation.
+// Readers continue to see the last committed state while the file is written.
+func (m *AuthManager) persistTokens(next map[string]tokenInfo) error {
+	if err := m.writeTokens(next); err != nil {
 		return err
 	}
+	m.mu.Lock()
+	m.tokens = next
+	m.mu.Unlock()
 	return nil
+}
+
+func (m *AuthManager) issueToken(token string, info tokenInfo) error {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+	next := m.cloneTokens()
+	next[token] = info
+	return m.persistTokens(next)
 }
 
 func (m *AuthManager) Authenticate(username, password string) (map[string]any, bool, error) {
@@ -308,9 +324,11 @@ func (m *AuthManager) UserTokenCredentialCurrent(token string, info *tokenInfo, 
 // UserTokenCredentialCurrent. current is the account's generation read by the
 // caller.
 func (m *AuthManager) bindLegacyTokenCredentialVersion(token, userID string, current int64) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+	m.mu.RLock()
 	stored, present := m.tokens[token]
+	m.mu.RUnlock()
 	if !present || stored.UserID != userID || stored.Role != "user" {
 		return false
 	}
@@ -322,11 +340,10 @@ func (m *AuthManager) bindLegacyTokenCredentialVersion(token, userID string, cur
 		m.noteLegacyMigrationLocked(token, "warn", fmt.Sprintf("Refusing a pre-credential-generation token of user %s: the account already has credential generation %d, so the token cannot be proven current", userID, current))
 		return false
 	}
-	bound := stored
-	bound.CredentialVersion = &current
-	m.tokens[token] = bound
-	if err := m.saveLocked(); err != nil {
-		m.tokens[token] = stored
+	next := m.cloneTokens()
+	stored.CredentialVersion = &current
+	next[token] = stored
+	if err := m.persistTokens(next); err != nil {
 		m.noteLegacyMigrationLocked(token, "error", fmt.Sprintf("Legacy proxy token migration for user %s could not be persisted; refusing the token (fail closed): %s", userID, err))
 		return false
 	}
@@ -335,7 +352,7 @@ func (m *AuthManager) bindLegacyTokenCredentialVersion(token, userID string, cur
 }
 
 // noteLegacyMigrationLocked logs a migration outcome once per token. The caller
-// holds mu and passes a logger level name. The token value itself is
+// holds persistMu and passes a logger level name. The token value itself is
 // never logged.
 func (m *AuthManager) noteLegacyMigrationLocked(token, level, message string) {
 	if m.legacyMigrationNotices == nil {
@@ -416,8 +433,7 @@ func (m *AuthManager) ValidateToken(token string) *tokenInfo {
 	// live config and therefore also holds after a restart. An empty fingerprint
 	// never matches (fail closed for a token we could not bind).
 	if infoCopy.Role == "admin" {
-		cfg := m.configStore.Snapshot()
-		if infoCopy.AdminCredentialHash == "" || adminCredentialFingerprint(cfg.Admin.Password) != infoCopy.AdminCredentialHash {
+		if infoCopy.AdminCredentialHash == "" || m.configStore.adminCredentialFingerprint() != infoCopy.AdminCredentialHash {
 			if m.logger != nil {
 				m.logger.Debugf("Token rejected (admin credential changed)")
 			}
@@ -429,28 +445,27 @@ func (m *AuthManager) ValidateToken(token string) *tokenInfo {
 
 // RevokeToken removes one token and reports whether it existed and whether the
 // removal was persisted. A caller must not report a successful logout when the
-// removal could not be written: the token is put back so memory matches the file
-// a restart would read.
+// removal could not be written. The in-memory token is removed after persistence.
 func (m *AuthManager) RevokeToken(token string) (bool, error) {
 	if token == "" {
 		return false, nil
 	}
-	m.mu.Lock()
-	info, ok := m.tokens[token]
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+	m.mu.RLock()
+	_, ok := m.tokens[token]
+	m.mu.RUnlock()
 	if !ok {
-		m.mu.Unlock()
 		return false, nil
 	}
-	delete(m.tokens, token)
-	if err := m.saveLocked(); err != nil {
-		m.tokens[token] = info
-		m.mu.Unlock()
+	next := m.cloneTokens()
+	delete(next, token)
+	if err := m.persistTokens(next); err != nil {
 		if m.logger != nil {
 			m.logger.Errorf("revoke token: persisting tokens.json failed, keeping the token: %s", err)
 		}
 		return false, err
 	}
-	m.mu.Unlock()
 	if m.identity != nil {
 		m.identity.DeleteCaptured(token)
 	}
@@ -462,18 +477,15 @@ func (m *AuthManager) RevokeToken(token string) (bool, error) {
 // error for the same reason RevokeToken does: the caller must not claim the
 // sessions are gone when a restart would restore them.
 func (m *AuthManager) RevokeAllTokens() error {
-	m.mu.Lock()
-	old := m.tokens
-	m.tokens = make(map[string]tokenInfo)
-	if err := m.saveLocked(); err != nil {
-		m.tokens = old
-		m.mu.Unlock()
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+	old := m.cloneTokens()
+	if err := m.persistTokens(make(map[string]tokenInfo)); err != nil {
 		if m.logger != nil {
 			m.logger.Errorf("revoke all tokens: persisting tokens.json failed: %s", err)
 		}
 		return err
 	}
-	m.mu.Unlock()
 	if m.identity != nil {
 		for token := range old {
 			m.identity.DeleteCaptured(token)
@@ -569,31 +581,31 @@ func (m *AuthManager) BuildUserObjectForUser(user *User) map[string]any {
 // not be written, so the caller cannot report a session invalidation that a
 // restart would undo.
 func (m *AuthManager) RevokeTokensByUserID(userID string) error {
-	m.mu.Lock()
-	removed := make(map[string]tokenInfo)
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+	var removed []string
+	m.mu.RLock()
 	for token, info := range m.tokens {
 		if info.UserID == userID {
-			removed[token] = info
-			delete(m.tokens, token)
+			removed = append(removed, token)
 		}
 	}
+	m.mu.RUnlock()
 	if len(removed) == 0 {
-		m.mu.Unlock()
 		return nil
 	}
-	if err := m.saveLocked(); err != nil {
-		for token, info := range removed {
-			m.tokens[token] = info
-		}
-		m.mu.Unlock()
+	next := m.cloneTokens()
+	for _, token := range removed {
+		delete(next, token)
+	}
+	if err := m.persistTokens(next); err != nil {
 		if m.logger != nil {
 			m.logger.Errorf("revoke tokens for user %s: persisting tokens.json failed: %s", userID, err)
 		}
 		return err
 	}
-	m.mu.Unlock()
 	if m.identity != nil {
-		for token := range removed {
+		for _, token := range removed {
 			m.identity.DeleteCaptured(token)
 		}
 	}

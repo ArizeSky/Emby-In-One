@@ -52,6 +52,8 @@ func (a *App) handleLibraryNamedArray(w http.ResponseWriter, r *http.Request, up
 	cfg := a.ConfigStore.Snapshot()
 	multiSource := len(onlineClients) > 1
 	hidden := a.hiddenLibrariesFor(reqCtx)
+	batch := a.IDStore.beginWriteBatch()
+	clientUserID := a.clientFacingUserIDFor(r)
 
 	groups := fanOutClients(onlineClients, func(c *UpstreamClient) []map[string]any {
 		payload, err := c.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, upstreamPath, cloneValues(r.URL.Query()), nil)
@@ -61,7 +63,7 @@ func (a *App) handleLibraryNamedArray(w http.ResponseWriter, r *http.Request, up
 		items := asItems(payload)
 		items = filterHiddenLibraryItems(items, c.ID, hidden)
 		for _, item := range items {
-			rewriteResponseIDs(item, c.ID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
+			rewriteResponseIDsInto(item, c.ID, a.IDStore, cfg.Server.ID, clientUserID, batch)
 			if multiSource {
 				if name, _ := item["Name"].(string); name != "" {
 					item["Name"] = name + " (" + c.Name + ")"
@@ -70,6 +72,7 @@ func (a *App) handleLibraryNamedArray(w http.ResponseWriter, r *http.Request, up
 		}
 		return items
 	})
+	batch.commit()
 	writeJSON(w, http.StatusOK, flattenItems(groups))
 }
 
@@ -78,6 +81,8 @@ func (a *App) handleLibraryMediaFolders(w http.ResponseWriter, r *http.Request) 
 	clients := a.allowedClients(reqCtx)
 	cfg := a.ConfigStore.Snapshot()
 	hidden := a.hiddenLibrariesFor(reqCtx)
+	batch := a.IDStore.beginWriteBatch()
+	clientUserID := a.clientFacingUserIDFor(r)
 
 	groups := fanOutClients(clients, func(c *UpstreamClient) []map[string]any {
 		payload, err := c.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Library/MediaFolders", cloneValues(r.URL.Query()), nil)
@@ -87,10 +92,11 @@ func (a *App) handleLibraryMediaFolders(w http.ResponseWriter, r *http.Request) 
 		items := asItems(payload)
 		items = filterHiddenLibraryItems(items, c.ID, hidden)
 		for _, item := range items {
-			rewriteResponseIDs(item, c.ID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
+			rewriteResponseIDsInto(item, c.ID, a.IDStore, cfg.Server.ID, clientUserID, batch)
 		}
 		return items
 	})
+	batch.commit()
 	results := flattenItems(groups)
 	writeJSON(w, http.StatusOK, map[string]any{"Items": toAnySlice(results), "TotalRecordCount": len(results), "StartIndex": 0})
 }
@@ -103,6 +109,8 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 	}
 	clients := a.allowedClients(reqCtx)
 	cfg := a.ConfigStore.Snapshot()
+	batch := a.IDStore.beginWriteBatch()
+	clientUserID := a.clientFacingUserIDFor(r)
 	groups := fanOutClients(clients, func(c *UpstreamClient) []map[string]any {
 		query := cloneValues(r.URL.Query())
 		query.Set("UserId", c.clientUserID())
@@ -131,10 +139,11 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 		}
 		items := asItems(payload)
 		for _, item := range items {
-			rewriteResponseIDs(item, c.ID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
+			rewriteResponseIDsInto(item, c.ID, a.IDStore, cfg.Server.ID, clientUserID, batch)
 		}
 		return items
 	})
+	batch.commit()
 	results := flattenItems(groups)
 	writeJSON(w, http.StatusOK, map[string]any{"Items": toAnySlice(results), "TotalRecordCount": len(results), "StartIndex": 0})
 }
@@ -164,10 +173,10 @@ func (a *App) collectShowSeasons(r *http.Request, resolved *routeResolution) ([]
 	pages, availability := a.collectShowPages(r, instances, "Seasons", r.URL.Query())
 	for _, page := range pages {
 		inst, rows := page.instance, page.rows
-		a.registerShowIdentities(rows, inst.ServerID, false, identities)
+		a.registerShowIdentities(rows, inst.ServerID, false, identities, batch)
 		rows = a.parentalFilterServerItems(r, inst.Client, rows)
 		for _, item := range rows {
-			season := deepCloneMap(item)
+			season := cloneCatalogRawMap(item)
 			idx, ok := numericInt(season["IndexNumber"])
 			if !ok {
 				originalID, _ := season["Id"].(string)
@@ -212,7 +221,7 @@ func (a *App) collectShowSeasons(r *http.Request, resolved *routeResolution) ([]
 	for _, idx := range keys {
 		item := merged[idx].Item
 		preservedID, _ := item["Id"].(string)
-		a.recordShowDisplaySource(item, preservedID, merged[idx].ServerID)
+		a.recordShowDisplaySource(item, preservedID, merged[idx].ServerID, batch)
 		delete(item, "_originalId")
 		delete(item, "Id")
 		rewriteResponseIDsInto(item, merged[idx].ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r), batch)
@@ -221,7 +230,7 @@ func (a *App) collectShowSeasons(r *http.Request, resolved *routeResolution) ([]
 	}
 	for _, entry := range unknown {
 		preservedID, _ := entry.Item["Id"].(string)
-		a.recordShowDisplaySource(entry.Item, preservedID, entry.ServerID)
+		a.recordShowDisplaySource(entry.Item, preservedID, entry.ServerID, batch)
 		delete(entry.Item, "_originalId")
 		delete(entry.Item, "Id")
 		rewriteResponseIDsInto(entry.Item, entry.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r), batch)
@@ -261,10 +270,10 @@ func (a *App) collectShowEpisodes(r *http.Request, resolved *routeResolution) ([
 	pages, availability := a.collectShowPages(r, instances, "Episodes", r.URL.Query())
 	for _, page := range pages {
 		inst, rows := page.instance, page.rows
-		a.registerShowIdentities(rows, inst.ServerID, true, identities)
+		a.registerShowIdentities(rows, inst.ServerID, true, identities, batch)
 		rows = a.parentalFilterServerItems(r, inst.Client, rows)
 		for _, item := range rows {
-			episode := deepCloneMap(item)
+			episode := cloneCatalogRawMap(item)
 			seasonNum, okSeason := numericInt(episode["ParentIndexNumber"])
 			episodeNum, okEpisode := numericInt(episode["IndexNumber"])
 			if !okSeason || !okEpisode {
@@ -313,7 +322,7 @@ func (a *App) collectShowEpisodes(r *http.Request, resolved *routeResolution) ([
 	items := make([]map[string]any, 0, len(entries)+len(unkeyed))
 	for _, entry := range entries {
 		preservedID, _ := entry.Item["Id"].(string)
-		a.recordShowDisplaySource(entry.Item, preservedID, entry.ServerID)
+		a.recordShowDisplaySource(entry.Item, preservedID, entry.ServerID, batch)
 		delete(entry.Item, "_originalId")
 		delete(entry.Item, "Id")
 		rewriteResponseIDsInto(entry.Item, entry.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r), batch)
@@ -322,7 +331,7 @@ func (a *App) collectShowEpisodes(r *http.Request, resolved *routeResolution) ([
 	}
 	for _, entry := range unkeyed {
 		preservedID, _ := entry.Item["Id"].(string)
-		a.recordShowDisplaySource(entry.Item, preservedID, entry.ServerID)
+		a.recordShowDisplaySource(entry.Item, preservedID, entry.ServerID, batch)
 		delete(entry.Item, "_originalId")
 		delete(entry.Item, "Id")
 		rewriteResponseIDsInto(entry.Item, entry.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r), batch)

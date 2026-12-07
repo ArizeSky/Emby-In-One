@@ -123,9 +123,8 @@ type episodeInventoryStore struct {
 	// publishMu serializes publish/evict so two refreshes cannot each pass the
 	// capacity check and then both insert.
 	publishMu sync.Mutex
-	// stateMu guards the in-memory accounting and the eviction order. It is never
-	// held while the connection lock is taken, so a writer waiting for the
-	// connection cannot deadlock a reader that is finishing its bookkeeping.
+	// stateMu guards the in-memory accounting and eviction order. When both
+	// locks are needed, take the connection lock before stateMu.
 	stateMu     sync.Mutex
 	totalBytes  int64
 	seriesCount int
@@ -258,67 +257,63 @@ func (s *episodeInventoryStore) ensureSchema() error {
 // runs at startup so a crash or a hand-edited database cannot leave the process
 // believing it has more (or less) room than it does.
 func (s *episodeInventoryStore) audit() error {
-	type sizedSource struct {
-		key   episodeInventoryKey
-		bytes int64
-	}
-	var sources []sizedSource
-	err := s.db.withReadLock(func() error {
+	var total int64
+	series := map[[2]string]struct{}{}
+	access := map[episodeInventoryKey]time.Time{}
+	err := s.db.withWriteTx(func() error {
 		stmt, err := s.db.prepare(`
 			SELECT server_id, series_original_id, source_view_hash,
-			       COALESCE(SUM(LENGTH(metadata_json) + LENGTH(episode_original_id)
-			           + LENGTH(season_original_id) + LENGTH(virtual_item_id)), 0),
+			       SUM(LENGTH(CAST(metadata_json AS BLOB)) + LENGTH(CAST(episode_original_id AS BLOB))
+			           + LENGTH(CAST(season_original_id AS BLOB)) + LENGTH(CAST(virtual_item_id AS BLOB))),
 			       COUNT(*)
 			FROM episode_inventory_entries
-			GROUP BY server_id, series_original_id, source_view_hash, generation
+			GROUP BY server_id, series_original_id, source_view_hash
 		`)
 		if err != nil {
 			return err
 		}
 		defer stmt.finalize()
+		sizes := map[episodeInventoryKey]int64{}
 		for {
 			hasRow, err := stmt.step()
 			if err != nil {
 				return err
 			}
 			if !hasRow {
-				return nil
+				break
 			}
-			sources = append(sources, sizedSource{
-				key: episodeInventoryKey{
-					ServerID:         stmt.columnText(0),
-					SeriesOriginalID: stmt.columnText(1),
-					ViewHash:         stmt.columnText(2),
-				},
-				bytes: stmt.columnInt64(3) + stmt.columnInt64(4)*episodeInventoryRowOverhead,
-			})
+			key := episodeInventoryKey{stmt.columnText(0), stmt.columnText(1), stmt.columnText(2)}
+			sizes[key] = stmt.columnInt64(3) + stmt.columnInt64(4)*episodeInventoryRowOverhead
 		}
+
+		heads, err := s.loadCapacityHeads()
+		if err != nil {
+			return err
+		}
+		repair, err := s.db.prepare(`UPDATE episode_inventory_heads SET stored_bytes = ?
+			WHERE server_id = ? AND series_original_id = ? AND source_view_hash = ?`)
+		if err != nil {
+			return err
+		}
+		defer repair.finalize()
+		for _, head := range heads {
+			key := head.key
+			bytes := sizes[key]
+			total += bytes
+			if head.hasGeneration {
+				series[physicalInventorySeries(key)] = struct{}{}
+			}
+			access[key] = time.UnixMilli(head.lastAccessAt)
+			if bytes != head.storedBytes {
+				if err := repair.exec(bytes, key.ServerID, key.SeriesOriginalID, key.ViewHash); err != nil {
+					return fmt.Errorf("repair stored_bytes: %w", err)
+				}
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("episode inventory audit: %w", err)
-	}
-	sizes := map[episodeInventoryKey]int64{}
-	for _, source := range sources {
-		sizes[source.key] += source.bytes
-	}
-	var heads []episodeInventoryHead
-	err = s.db.withReadLock(func() error {
-		loaded, err := s.loadHeads()
-		heads = loaded
-		return err
-	})
-	if err != nil {
-		return fmt.Errorf("episode inventory audit: %w", err)
-	}
-	var total int64
-	series := map[string]struct{}{}
-	access := map[episodeInventoryKey]time.Time{}
-	for _, head := range heads {
-		total += sizes[head.Key]
-		if head.ActiveGeneration > 0 {
-			series[head.Key.ServerID+"\x00"+head.Key.SeriesOriginalID] = struct{}{}
-		}
-		access[head.Key] = time.UnixMilli(head.LastAccessAt)
 	}
 	s.stateMu.Lock()
 	s.totalBytes = total
@@ -327,37 +322,35 @@ func (s *episodeInventoryStore) audit() error {
 		s.access[key] = at
 	}
 	s.stateMu.Unlock()
-	for _, head := range heads {
-		if sizes[head.Key] == head.StoredBytes {
-			continue
-		}
-		query := "UPDATE episode_inventory_heads SET stored_bytes = ?" +
-			" WHERE server_id = ? AND series_original_id = ? AND source_view_hash = ?"
-		if err := s.db.writeParams(query, sizes[head.Key], head.Key.ServerID, head.Key.SeriesOriginalID, head.Key.ViewHash); err != nil {
-			return fmt.Errorf("episode inventory audit: repair stored_bytes: %w", err)
-		}
-	}
-	if s.logger != nil && len(heads) > 0 {
-		s.logger.Infof("episode inventory: %d source(s), %d series, %d stored bytes", len(heads), len(series), total)
+	if s.logger != nil && len(access) > 0 {
+		s.logger.Infof("episode inventory: %d source(s), %d series, %d stored bytes", len(access), len(series), total)
 	}
 	return nil
 }
 
-// loadHeads reads every head row. The caller holds the connection read lock.
-func (s *episodeInventoryStore) loadHeads() ([]episodeInventoryHead, error) {
+type inventoryCapacityHead struct {
+	key           episodeInventoryKey
+	hasGeneration bool
+	storedBytes   int64
+	lastAccessAt  int64
+}
+
+func physicalInventorySeries(key episodeInventoryKey) [2]string {
+	return [2]string{key.ServerID, key.SeriesOriginalID}
+}
+
+// loadCapacityHeads reads the accounting fields under the caller's connection lock.
+func (s *episodeInventoryStore) loadCapacityHeads() ([]inventoryCapacityHead, error) {
 	stmt, err := s.db.prepare(`
-		SELECT server_id, series_original_id, source_view_hash, active_generation,
-		       complete, completed_at, expires_at, last_attempt_at, retry_after,
-		       last_failure, refresh_epoch, stored_bytes, last_access_at,
-		       library_ids, library_verified
+		SELECT server_id, series_original_id, source_view_hash,
+		       active_generation, stored_bytes, last_access_at
 		FROM episode_inventory_heads
-		ORDER BY server_id, series_original_id, source_view_hash
 	`)
 	if err != nil {
 		return nil, err
 	}
 	defer stmt.finalize()
-	var heads []episodeInventoryHead
+	var heads []inventoryCapacityHead
 	for {
 		hasRow, err := stmt.step()
 		if err != nil {
@@ -366,31 +359,24 @@ func (s *episodeInventoryStore) loadHeads() ([]episodeInventoryHead, error) {
 		if !hasRow {
 			return heads, nil
 		}
-		heads = append(heads, scanInventoryHead(stmt))
+		heads = append(heads, inventoryCapacityHead{
+			key:           episodeInventoryKey{stmt.columnText(0), stmt.columnText(1), stmt.columnText(2)},
+			hasGeneration: stmt.columnInt64(3) > 0,
+			storedBytes:   stmt.columnInt64(4),
+			lastAccessAt:  stmt.columnInt64(5),
+		})
 	}
 }
 
-func scanInventoryHead(stmt *sqliteStmt) episodeInventoryHead {
-	libraryIDs, libraryVerified := decodeInventoryLibraryAttribution(stmt.columnText(13), stmt.columnInt(14) != 0)
-	return episodeInventoryHead{
-		Key: episodeInventoryKey{
-			ServerID:         stmt.columnText(0),
-			SeriesOriginalID: stmt.columnText(1),
-			ViewHash:         stmt.columnText(2),
-		},
-		ActiveGeneration: stmt.columnInt64(3),
-		Complete:         stmt.columnInt(4) != 0,
-		CompletedAt:      stmt.columnInt64(5),
-		ExpiresAt:        stmt.columnInt64(6),
-		LastAttemptAt:    stmt.columnInt64(7),
-		RetryAfter:       stmt.columnInt64(8),
-		LastFailure:      stmt.columnText(9),
-		RefreshEpoch:     stmt.columnInt64(10),
-		StoredBytes:      stmt.columnInt64(11),
-		LastAccessAt:     stmt.columnInt64(12),
-		LibraryIDs:       libraryIDs,
-		LibraryVerified:  libraryVerified,
-	}
+type episodeInventoryHeadRow struct {
+	episodeInventoryHead
+	libraryIDsJSON string
+}
+
+func (r episodeInventoryHeadRow) decodedHead() episodeInventoryHead {
+	head := r.episodeInventoryHead
+	head.LibraryIDs, head.LibraryVerified = decodeInventoryLibraryAttribution(r.libraryIDsJSON, head.LibraryVerified)
+	return head
 }
 
 // normalizeInventoryLibraryIDs keeps one generation's bounded, deduplicated
@@ -465,28 +451,43 @@ func decodeInventoryLibraryIDs(raw string) []string {
 	return normalizeInventoryLibraryIDs(ids)
 }
 
-// loadHead reads one head row. The caller holds the connection read lock.
-func (s *episodeInventoryStore) loadHead(key episodeInventoryKey) (episodeInventoryHead, bool, error) {
+// loadHead reads one head row. The caller holds the connection lock.
+func (s *episodeInventoryStore) loadHead(key episodeInventoryKey) (episodeInventoryHeadRow, bool, error) {
 	stmt, err := s.db.prepare(`
-		SELECT server_id, series_original_id, source_view_hash, active_generation,
-		       complete, completed_at, expires_at, last_attempt_at, retry_after,
+		SELECT active_generation, complete, completed_at, expires_at, last_attempt_at, retry_after,
 		       last_failure, refresh_epoch, stored_bytes, last_access_at,
 		       library_ids, library_verified
 		FROM episode_inventory_heads
 		WHERE server_id = ? AND series_original_id = ? AND source_view_hash = ?
 	`)
 	if err != nil {
-		return episodeInventoryHead{}, false, err
+		return episodeInventoryHeadRow{}, false, err
 	}
 	defer stmt.finalize()
 	if err := stmt.bindAll(key.ServerID, key.SeriesOriginalID, key.ViewHash); err != nil {
-		return episodeInventoryHead{}, false, err
+		return episodeInventoryHeadRow{}, false, err
 	}
 	hasRow, err := stmt.step()
 	if err != nil || !hasRow {
-		return episodeInventoryHead{}, false, err
+		return episodeInventoryHeadRow{}, false, err
 	}
-	return scanInventoryHead(stmt), true, nil
+	return episodeInventoryHeadRow{
+		episodeInventoryHead: episodeInventoryHead{
+			Key:              key,
+			ActiveGeneration: stmt.columnInt64(0),
+			Complete:         stmt.columnInt(1) != 0,
+			CompletedAt:      stmt.columnInt64(2),
+			ExpiresAt:        stmt.columnInt64(3),
+			LastAttemptAt:    stmt.columnInt64(4),
+			RetryAfter:       stmt.columnInt64(5),
+			LastFailure:      stmt.columnText(6),
+			RefreshEpoch:     stmt.columnInt64(7),
+			StoredBytes:      stmt.columnInt64(8),
+			LastAccessAt:     stmt.columnInt64(9),
+			LibraryVerified:  stmt.columnInt(11) != 0,
+		},
+		libraryIDsJSON: stmt.columnText(10),
+	}, true, nil
 }
 
 // head reports the stored state of one source without reading its entries.
@@ -494,20 +495,18 @@ func (s *episodeInventoryStore) head(key episodeInventoryKey) (episodeInventoryH
 	if s == nil || s.db == nil {
 		return episodeInventoryHead{}, false, errEpisodeInventoryUnavailable
 	}
-	var head episodeInventoryHead
+	var head episodeInventoryHeadRow
 	var found bool
 	err := s.db.withReadLock(func() error {
 		var err error
 		head, found, err = s.loadHead(key)
 		return err
 	})
-	return head, found, err
+	return head.decodedHead(), found, err
 }
 
-// snapshot reads one source's head and the entries of its active generation in a
-// single locked read window: the head can never be paired with another
-// generation's entries, because a publish needs the connection write lock this
-// read holds. The source is protected from eviction for the duration.
+// snapshot copies the head and its active generation under the same read lock.
+// The owned strings can be decoded after releasing the shared connection.
 func (s *episodeInventoryStore) snapshot(key episodeInventoryKey) (episodeInventorySnapshot, bool, error) {
 	if s == nil || s.db == nil {
 		return episodeInventorySnapshot{}, false, errEpisodeInventoryUnavailable
@@ -517,34 +516,35 @@ func (s *episodeInventoryStore) snapshot(key episodeInventoryKey) (episodeInvent
 	}
 	s.beginUse(key)
 	defer s.endUse(key)
-	var snapshot episodeInventorySnapshot
+	var head episodeInventoryHeadRow
 	var found bool
+	var entries []episodeInventoryEntry
+	var metadata []string
 	err := s.db.withReadLock(func() error {
-		head, ok, err := s.loadHead(key)
-		if err != nil || !ok {
+		var err error
+		head, found, err = s.loadHead(key)
+		if err != nil || !found || head.ActiveGeneration <= 0 {
 			return err
 		}
-		found = true
-		snapshot.Head = head
-		if head.ActiveGeneration <= 0 {
-			return nil
-		}
-		entries, err := s.loadEntries(key, head.ActiveGeneration)
-		if err != nil {
-			return err
-		}
-		snapshot.Entries = entries
-		return nil
+		entries, metadata, err = s.loadEntries(key, head.ActiveGeneration)
+		return err
 	})
-	if err != nil {
+	if err != nil || !found {
 		return episodeInventorySnapshot{}, false, err
 	}
-	return snapshot, found, nil
+	for i, raw := range metadata {
+		if raw == "" {
+			continue
+		}
+		if err := json.Unmarshal([]byte(raw), &entries[i].Metadata); err != nil {
+			return episodeInventorySnapshot{}, false, fmt.Errorf("episode inventory: decode metadata: %w", err)
+		}
+	}
+	return episodeInventorySnapshot{Head: head.decodedHead(), Entries: entries}, true, nil
 }
 
-// loadEntries reads the entries of one generation. The caller holds the connection
-// read lock.
-func (s *episodeInventoryStore) loadEntries(key episodeInventoryKey, generation int64) ([]episodeInventoryEntry, error) {
+// loadEntries reads one generation without decoding metadata under the read lock.
+func (s *episodeInventoryStore) loadEntries(key episodeInventoryKey, generation int64) ([]episodeInventoryEntry, []string, error) {
 	stmt, err := s.db.prepare(`
 		SELECT episode_original_id, season_original_id, season_number,
 		       episode_number, virtual_item_id, metadata_json
@@ -554,36 +554,30 @@ func (s *episodeInventoryStore) loadEntries(key episodeInventoryKey, generation 
 		ORDER BY season_number, episode_number, episode_original_id
 	`)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer stmt.finalize()
 	if err := stmt.bindAll(key.ServerID, key.SeriesOriginalID, key.ViewHash, generation); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var entries []episodeInventoryEntry
+	var metadata []string
 	for {
 		hasRow, err := stmt.step()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if !hasRow {
-			return entries, nil
+			return entries, metadata, nil
 		}
-		entry := episodeInventoryEntry{
+		entries = append(entries, episodeInventoryEntry{
 			EpisodeOriginalID: stmt.columnText(0),
 			SeasonOriginalID:  stmt.columnText(1),
 			SeasonNumber:      stmt.columnInt(2),
 			EpisodeNumber:     stmt.columnInt(3),
 			VirtualItemID:     stmt.columnText(4),
-		}
-		if raw := stmt.columnText(5); raw != "" {
-			var metadata map[string]any
-			if err := json.Unmarshal([]byte(raw), &metadata); err != nil {
-				return nil, fmt.Errorf("episode inventory: decode metadata: %w", err)
-			}
-			entry.Metadata = metadata
-		}
-		entries = append(entries, entry)
+		})
+		metadata = append(metadata, stmt.columnText(5))
 	}
 }
 
@@ -730,18 +724,24 @@ func (s *episodeInventoryStore) publish(pub episodeInventoryPublish) (episodeInv
 		if observed != pub.RefreshEpoch {
 			return errEpisodeInventoryEpochChanged
 		}
-		for i, entry := range pub.Entries {
-			if err := s.db.execParams(`
+		if len(pub.Entries) > 0 {
+			stmt, err := s.db.prepare(`
 				INSERT OR REPLACE INTO episode_inventory_entries (
 					server_id, series_original_id, source_view_hash, generation,
 					episode_original_id, season_original_id, season_number,
 					episode_number, virtual_item_id, metadata_json
 				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			`,
-				pub.Key.ServerID, pub.Key.SeriesOriginalID, pub.Key.ViewHash, generation,
-				entry.EpisodeOriginalID, entry.SeasonOriginalID, entry.SeasonNumber,
-				entry.EpisodeNumber, entry.VirtualItemID, encoded[i]); err != nil {
+			`)
+			if err != nil {
 				return err
+			}
+			defer stmt.finalize()
+			for i, entry := range pub.Entries {
+				if err := stmt.exec(pub.Key.ServerID, pub.Key.SeriesOriginalID, pub.Key.ViewHash, generation,
+					entry.EpisodeOriginalID, entry.SeasonOriginalID, entry.SeasonNumber,
+					entry.EpisodeNumber, entry.VirtualItemID, encoded[i]); err != nil {
+					return err
+				}
 			}
 		}
 		if err := s.writeHeadComplete(pub.Key, generation, observed, bytes, completedAt, libraryIDs, libraryVerified); err != nil {
@@ -820,90 +820,124 @@ func (s *episodeInventoryStore) reserve(key episodeInventoryKey, need int64) err
 		countsAsNewSeries = head.ActiveGeneration <= 0
 	}
 	total, series := s.refreshTotals()
-	for {
-		projected := total - existing + need
-		newSeries := series
-		if countsAsNewSeries {
-			newSeries++
-		}
-		if projected <= s.maxBytes && newSeries <= s.maxSeries {
-			return nil
-		}
-		candidate, ok := s.evictionCandidate(key)
-		if !ok {
-			return fmt.Errorf("%w: cannot release room for %d bytes", errEpisodeInventoryCapExceeded, projected)
-		}
-		if err := s.evict(candidate); err != nil {
+	if countsAsNewSeries {
+		series++
+	}
+	if total-existing+need <= s.maxBytes && series <= s.maxSeries {
+		return nil
+	}
+
+	var victims []episodeInventoryKey
+	err := s.db.withWriteTx(func() error {
+		heads, err := s.loadCapacityHeads()
+		if err != nil {
 			return err
 		}
-		total, series = s.refreshTotals()
-	}
-}
-
-// evictionCandidate returns the oldest accessed source that is neither protected by
-// an active read nor the source being published. Ties fall back to the key so the
-// order is deterministic.
-func (s *episodeInventoryStore) evictionCandidate(exclude episodeInventoryKey) (episodeInventoryKey, bool) {
-	var heads []episodeInventoryHead
-	err := s.db.withReadLock(func() error {
-		loaded, err := s.loadHeads()
-		heads = loaded
-		return err
+		victims, err = s.selectEvictions(heads, key, need)
+		if err != nil || len(victims) == 0 {
+			return err
+		}
+		return s.evict(victims)
 	})
 	if err != nil {
-		return episodeInventoryKey{}, false
+		return err
 	}
+	if len(victims) > 0 {
+		s.stateMu.Lock()
+		for _, key := range victims {
+			delete(s.access, key)
+		}
+		s.stateMu.Unlock()
+		s.refreshTotals()
+	}
+	return nil
+}
+
+// selectEvictions computes both caps against the same set of heads. Different
+// content views share one physical-series slot, including the incoming view.
+func (s *episodeInventoryStore) selectEvictions(heads []inventoryCapacityHead, incoming episodeInventoryKey, need int64) ([]episodeInventoryKey, error) {
 	type candidate struct {
-		key  episodeInventoryKey
+		inventoryCapacityHead
 		when time.Time
 	}
 	var candidates []candidate
+	projected := need
+	views := map[[2]string]int{physicalInventorySeries(incoming): 1}
 	s.stateMu.Lock()
 	for _, head := range heads {
-		if head.Key == exclude || s.active[head.Key] > 0 {
+		if head.key == incoming {
 			continue
 		}
-		if head.ActiveGeneration <= 0 && head.StoredBytes <= 0 {
+		projected += head.storedBytes
+		if head.hasGeneration {
+			views[physicalInventorySeries(head.key)]++
+		} else if head.storedBytes <= 0 {
 			continue
 		}
-		when, ok := s.access[head.Key]
+		when, ok := s.access[head.key]
 		if !ok {
-			when = time.UnixMilli(head.LastAccessAt)
+			when = time.UnixMilli(head.lastAccessAt)
 		}
-		candidates = append(candidates, candidate{key: head.Key, when: when})
+		candidates = append(candidates, candidate{head, when})
 	}
 	s.stateMu.Unlock()
-	if len(candidates) == 0 {
-		return episodeInventoryKey{}, false
-	}
 	sort.Slice(candidates, func(i, j int) bool {
 		if !candidates[i].when.Equal(candidates[j].when) {
 			return candidates[i].when.Before(candidates[j].when)
 		}
 		return candidates[i].key.String() < candidates[j].key.String()
 	})
-	return candidates[0].key, true
+
+	// Check active readers after sorting. The caller holds the connection
+	// write lock, so a snapshot that starts after selection reads after commit.
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	var victims []episodeInventoryKey
+	for _, head := range candidates {
+		if projected <= s.maxBytes && len(views) <= s.maxSeries {
+			break
+		}
+		if s.active[head.key] > 0 {
+			continue
+		}
+		victims = append(victims, head.key)
+		projected -= head.storedBytes
+		if head.hasGeneration {
+			series := physicalInventorySeries(head.key)
+			views[series]--
+			if views[series] == 0 {
+				delete(views, series)
+			}
+		}
+	}
+	if projected > s.maxBytes || len(views) > s.maxSeries {
+		return nil, fmt.Errorf("%w: cannot release room for %d bytes", errEpisodeInventoryCapExceeded, projected)
+	}
+	return victims, nil
 }
 
-// evict removes one source's generation and its head. Personal watch rows live in
-// another table and are never touched.
-func (s *episodeInventoryStore) evict(key episodeInventoryKey) error {
-	err := s.db.withWriteTx(func() error {
-		entries := "DELETE FROM episode_inventory_entries" +
-			" WHERE server_id = ? AND series_original_id = ? AND source_view_hash = ?"
-		if err := s.db.execParams(entries, key.ServerID, key.SeriesOriginalID, key.ViewHash); err != nil {
-			return err
-		}
-		head := "DELETE FROM episode_inventory_heads" +
-			" WHERE server_id = ? AND series_original_id = ? AND source_view_hash = ?"
-		return s.db.execParams(head, key.ServerID, key.SeriesOriginalID, key.ViewHash)
-	})
+// evict removes source generations and heads inside the caller's transaction.
+func (s *episodeInventoryStore) evict(keys []episodeInventoryKey) error {
+	entries, err := s.db.prepare(`DELETE FROM episode_inventory_entries
+		WHERE server_id = ? AND series_original_id = ? AND source_view_hash = ?`)
 	if err != nil {
 		return err
 	}
-	s.stateMu.Lock()
-	delete(s.access, key)
-	s.stateMu.Unlock()
+	defer entries.finalize()
+	head, err := s.db.prepare(`DELETE FROM episode_inventory_heads
+		WHERE server_id = ? AND series_original_id = ? AND source_view_hash = ?`)
+	if err != nil {
+		return err
+	}
+	defer head.finalize()
+	for _, key := range keys {
+		if err := entries.exec(key.ServerID, key.SeriesOriginalID, key.ViewHash); err != nil {
+			return err
+		}
+		if err := head.exec(key.ServerID, key.SeriesOriginalID, key.ViewHash); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

@@ -85,6 +85,15 @@ func NewWatchStore(db *sqliteDB, logger *Logger) (*WatchStore, error) {
 		);
 		CREATE INDEX IF NOT EXISTS idx_watch_user ON user_watch_progress(proxy_user_id);
 		CREATE INDEX IF NOT EXISTS idx_watch_user_series ON user_watch_progress(proxy_user_id, series_name);
+		CREATE INDEX IF NOT EXISTS idx_watch_resume_candidates
+			ON user_watch_progress(proxy_user_id, last_played DESC, virtual_item_id)
+			WHERE position_ticks > 0 AND played = 0;
+		CREATE INDEX IF NOT EXISTS idx_watch_favorites
+			ON user_watch_progress(proxy_user_id, last_played DESC)
+			WHERE is_favorite = 1;
+		CREATE INDEX IF NOT EXISTS idx_watch_next_up_series
+			ON user_watch_progress(proxy_user_id, series_virtual_id, parent_index_number DESC, index_number DESC)
+			WHERE item_type = 'Episode';
 	`); err != nil {
 		return nil, fmt.Errorf("watch store schema: %w", err)
 	}

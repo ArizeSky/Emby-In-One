@@ -1,10 +1,43 @@
 package backend
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 )
+
+// Independent upstream chains may overlap, while each chain still processes
+// its batches and parent levels in sequence.
+func forEachMetadataUpstream[K comparable](ctx context.Context, groups map[K][]string, limit int, fetch func(K, []string)) {
+	if len(groups) <= 1 {
+		for key, ids := range groups {
+			if ctx.Err() == nil {
+				fetch(key, ids)
+			}
+		}
+		return
+	}
+	slots := make(chan struct{}, limit)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	for key, ids := range groups {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			defer func() { <-slots }()
+			if ctx.Err() == nil {
+				fetch(key, ids)
+			}
+		}()
+	}
+}
 
 // Fill missing targets, then each level of distinct parent IDs in batches.
 // Detail fallback and concurrent readers share the same memo and budget.
@@ -16,9 +49,10 @@ func (a *App) prefetchParentalTargets(r *http.Request, s *parentalReadSession, t
 			groups[t.client] = append(groups[t.client], t.original)
 		}
 	}
-	for client, ids := range groups {
+	ctx := r.Context()
+	forEachMetadataUpstream(ctx, groups, cap(s.slots), func(client *UpstreamClient, ids []string) {
 		a.prefetchParentalBatch(r, s, client, ids)
-		for depth := 0; depth < maxParentalInheritanceDepth; depth++ {
+		for depth := 0; depth < maxParentalInheritanceDepth && ctx.Err() == nil; depth++ {
 			parents := []string{}
 			for _, id := range ids {
 				record, ok := s.cached(parentalMetadataKey{client, id})
@@ -38,7 +72,7 @@ func (a *App) prefetchParentalTargets(r *http.Request, s *parentalReadSession, t
 			a.prefetchParentalBatch(r, s, client, parents)
 			ids = parents
 		}
-	}
+	})
 }
 
 func (a *App) prefetchParentalBatch(r *http.Request, s *parentalReadSession, client *UpstreamClient, ids []string) {
@@ -51,24 +85,13 @@ func (a *App) prefetchParentalBatch(r *http.Request, s *parentalReadSession, cli
 		}
 	}
 	for start := 0; start < len(unique); start += parentalConfirmBatchSize {
-		end := start + parentalConfirmBatchSize
-		if end > len(unique) {
-			end = len(unique)
-		}
+		end := min(start+parentalConfirmBatchSize, len(unique))
 		batch := unique[start:end]
-		if !s.takeBudget() {
+		if r.Context().Err() != nil || !s.takeBudget() {
 			return
 		}
-		select {
-		case s.slots <- struct{}{}:
-		case <-r.Context().Done():
-			return
-		}
-		payload, err := client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Items", url.Values{
-			"Ids": {strings.Join(batch, ",")}, "UserId": {client.clientUserID()},
-			"Fields": {"OfficialRating,CustomRating,Type,SeriesId,SeasonId,ParentId"},
-		}, nil)
-		<-s.slots
+		rows, err := a.fetchMetadataBatch(r.Context(), requestContextFrom(r.Context()), s, client, batch,
+			"OfficialRating,CustomRating,Type,SeriesId,SeasonId,ParentId")
 		if err != nil {
 			continue // A bounded detail fallback may still confirm the item.
 		}
@@ -76,7 +99,7 @@ func (a *App) prefetchParentalBatch(r *http.Request, s *parentalReadSession, cli
 		for _, id := range batch {
 			requested[id] = true
 		}
-		for _, item := range asItems(payload) {
+		for _, item := range rows {
 			id, _ := item["Id"].(string)
 			if !requested[id] {
 				continue
@@ -88,4 +111,25 @@ func (a *App) prefetchParentalBatch(r *http.Request, s *parentalReadSession, cli
 			s.store(parentalMetadataKey{client, id}, parentalMetadataRecord{item: item, complete: complete})
 		}
 	}
+}
+
+func (a *App) fetchMetadataBatch(ctx context.Context, reqCtx *RequestContext, s *parentalReadSession, client *UpstreamClient, ids []string, fields string) ([]map[string]any, error) {
+	select {
+	case s.slots <- struct{}{}:
+		defer func() { <-s.slots }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	payload, err := client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, "/Items", url.Values{
+		"Ids":    {strings.Join(ids, ",")},
+		"UserId": {client.clientUserID()},
+		"Fields": {fields},
+	}, nil)
+	if err != nil {
+		return nil, err
+	}
+	return asItems(payload), nil
 }

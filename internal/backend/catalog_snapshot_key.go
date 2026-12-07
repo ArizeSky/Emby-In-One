@@ -57,22 +57,30 @@ func catalogSnapshotKey(a *App, reqCtx *RequestContext, c *UpstreamClient, pathT
 		writeCatalogKeyField(&key, "request.headers", catalogSnapshotSecretDigest(string(headers)))
 	}
 	if a != nil && a.ConfigStore != nil {
-		configuration, marshalErr := json.Marshal(a.ConfigStore.Snapshot())
-		if marshalErr != nil {
-			return "", marshalErr
+		digest, err := a.ConfigStore.catalogSnapshotFingerprint()
+		if err != nil {
+			return "", err
 		}
-		writeCatalogKeyField(&key, "configuration", catalogSnapshotSecretDigest(string(configuration)))
+		writeCatalogKeyField(&key, "configuration", digest)
 	}
 	if a != nil && a.UALibrary != nil {
-		profiles, marshalErr := json.Marshal(a.UALibrary.Snapshot().Resident)
-		if marshalErr != nil {
-			return "", marshalErr
+		digest, err := a.UALibrary.catalogSnapshotFingerprint()
+		if err != nil {
+			return "", err
 		}
-		writeCatalogKeyField(&key, "ua.profiles", catalogSnapshotSecretDigest(string(profiles)))
+		writeCatalogKeyField(&key, "ua.profiles", digest)
 	}
 
 	sum := sha256.Sum256([]byte(key.String()))
 	return hex.EncodeToString(sum[:]), nil
+}
+
+func catalogSnapshotJSONFingerprint(value any) (string, error) {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return "", err
+	}
+	return catalogSnapshotSecretDigest(string(encoded)), nil
 }
 
 func writeCatalogKeyField(b *strings.Builder, name, value string) {

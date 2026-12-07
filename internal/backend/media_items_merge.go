@@ -86,22 +86,24 @@ func movieSeriesMatch(a, b dedupFacts) bool {
 	return a.name != "" && a.name == b.name && a.year != "" && a.year == b.year
 }
 
-func episodeSeriesSignature(item map[string]any, serverID string, store *IDStore) (episodeDedupSignature, bool) {
+func episodeSeriesSignature(item map[string]any, serverID string, seriesGroups func(serverID, seriesID string) map[string]struct{}) (episodeDedupSignature, bool) {
 	seriesID, _ := item["SeriesId"].(string)
 	seriesID = strings.TrimSpace(seriesID)
 	season, hasSeason := numericInt(item["ParentIndexNumber"])
 	episode, hasEpisode := numericInt(item["IndexNumber"])
-	if store == nil || serverID == "" || seriesID == "" || !hasSeason || !hasEpisode || season < 0 || episode < 0 {
+	if serverID == "" || seriesID == "" || !hasSeason || !hasEpisode || season < 0 || episode < 0 {
 		return episodeDedupSignature{}, false
 	}
-	seriesVirtualID := store.GetOrCreateVirtualID(seriesID, serverID)
-	aliases := store.AliasVirtualIDs(seriesVirtualID)
-	groups := make(map[string]struct{}, len(aliases)+1)
-	groups[seriesVirtualID] = struct{}{}
+	return episodeDedupSignature{season: season, episode: episode, seriesGroups: seriesGroups(serverID, seriesID)}, true
+}
+
+func (s *IDStore) episodeSeriesGroups(virtualID string) map[string]struct{} {
+	aliases := s.AliasVirtualIDs(virtualID)
+	groups := make(map[string]struct{}, len(aliases))
 	for _, alias := range aliases {
 		groups[alias] = struct{}{}
 	}
-	return episodeDedupSignature{season: season, episode: episode, seriesGroups: groups}, true
+	return groups
 }
 
 func episodeSignaturesMatch(a, b []episodeDedupSignature) bool {
@@ -307,6 +309,23 @@ func (a *App) mergeRoundRobinItemsWithOptions(results []upstreamItemsResult, cli
 	seenName := map[string][]*dedupSeenEntry{}
 	seenEpisode := map[string][]*dedupSeenEntry{}
 	var entries []*dedupSeenEntry
+	seriesIdentities := map[AdditionalInstance]map[string]struct{}{}
+	aliasGeneration := a.IDStore.AliasGeneration()
+	seriesGroups := func(serverID, seriesID string) map[string]struct{} {
+		// A Series association found during the merge can change the alias
+		// family of a later episode, even for a pair we already looked up.
+		if current := a.IDStore.AliasGeneration(); aliasGeneration != current {
+			clear(seriesIdentities)
+			aliasGeneration = current
+		}
+		key := AdditionalInstance{ServerID: serverID, OriginalID: seriesID}
+		groups := seriesIdentities[key]
+		if groups == nil {
+			groups = a.IDStore.episodeSeriesGroups(batch.GetOrCreateVirtualID(seriesID, serverID))
+			seriesIdentities[key] = groups
+		}
+		return groups
+	}
 
 	addEntryIndexes := func(entry *dedupSeenEntry) {
 		for provider, providerID := range entry.facts.providers {
@@ -348,7 +367,7 @@ func (a *App) mergeRoundRobinItemsWithOptions(results []upstreamItemsResult, cli
 
 			facts := dedupFactsOf(item)
 			if facts.typ == "Episode" {
-				if signature, ok := episodeSeriesSignature(item, result.ServerID, a.IDStore); ok {
+				if signature, ok := episodeSeriesSignature(item, result.ServerID, seriesGroups); ok {
 					facts.episodeSignatures = append(facts.episodeSignatures, signature)
 				}
 			}
@@ -423,7 +442,7 @@ func (a *App) mergeRoundRobinItemsWithOptions(results []upstreamItemsResult, cli
 				} else if !baseHasImage && candidateHasImage && !opts.identityOnly {
 					if tag, ok := primaryImageTag(item); ok {
 						copyPrimaryImageFields(base, item)
-						a.IDStore.SetImageSource(entry.virtualID, "Primary", tag, result.ServerID, originalID)
+						batch.SetImageSource(entry.virtualID, "Primary", tag, result.ServerID, originalID)
 					}
 				}
 				// Retain every newly verified provider/signature fact so a later
@@ -455,12 +474,16 @@ func (a *App) mergeRoundRobinItemsWithOptions(results []upstreamItemsResult, cli
 	// that follows a permission filter writes the sources for what is actually
 	// served (review C-14).
 	if !opts.identityOnly {
+		displays := make(map[string]imageSourceEntry, len(entries))
 		for _, entry := range entries {
-			a.IDStore.SetDisplaySource(entry.virtualID, entry.serverID, entry.originalID)
+			if entry.virtualID != "" && entry.serverID != "" && entry.originalID != "" {
+				displays[entry.virtualID] = imageSourceEntry{ServerID: entry.serverID, OriginalID: entry.originalID}
+			}
 			if entry.mergedIndex >= 0 && entry.mergedIndex < len(merged) {
-				recordImageSourceTags(a.IDStore, batch, entry.virtualID, entry.serverID, entry.originalID, merged[entry.mergedIndex])
+				recordImageSourceTags(batch, entry.virtualID, entry.serverID, entry.originalID, merged[entry.mergedIndex])
 			}
 		}
+		a.IDStore.setDisplaySources(displays)
 	}
 
 	return merged
@@ -507,21 +530,14 @@ func copyPrimaryImageFields(dst, src map[string]any) {
 // explicitly by the poster carryover, which knows the exact owning instance, so
 // it is skipped here. Backdrop tags arrive as an array and are recorded
 // individually so an indexed request with a tag still routes to the owner.
-func recordImageSourceTags(store *IDStore, batch *idWriteBatch, virtualID, serverID, originalID string, item map[string]any) {
-	set := func(imageType, tag string) {
-		if batch != nil {
-			batch.SetImageSource(virtualID, imageType, tag, serverID, originalID)
-			return
-		}
-		store.SetImageSource(virtualID, imageType, tag, serverID, originalID)
-	}
+func recordImageSourceTags(batch *idWriteBatch, virtualID, serverID, originalID string, item map[string]any) {
 	if tags, ok := item["ImageTags"].(map[string]any); ok {
 		for imageType, raw := range tags {
 			tag, _ := raw.(string)
 			if imageType == "" || imageType == "Primary" || tag == "" {
 				continue
 			}
-			set(imageType, tag)
+			batch.SetImageSource(virtualID, imageType, tag, serverID, originalID)
 		}
 	}
 	if backdrops, ok := item["BackdropImageTags"].([]any); ok {
@@ -530,7 +546,7 @@ func recordImageSourceTags(store *IDStore, batch *idWriteBatch, virtualID, serve
 			if tag == "" {
 				continue
 			}
-			set("Backdrop", tag)
+			batch.SetImageSource(virtualID, "Backdrop", tag, serverID, originalID)
 		}
 	}
 }

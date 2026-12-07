@@ -11,6 +11,7 @@ package backend
 
 import (
 	"fmt"
+	"maps"
 	"sort"
 	"time"
 )
@@ -18,11 +19,11 @@ import (
 const sqliteInsertImageSource = `INSERT OR REPLACE INTO image_sources
 	(virtual_id, image_type, tag, server_id, original_id, updated_at) VALUES (?, ?, ?, ?, ?, ?)`
 
-// Hint rows are refreshed on every successful merge/negotiation. Virtual ids can
-// be minted indefinitely, so the table needs a bound: rows older than the TTL are
-// dropped by the eviction tick, and the table is capped (oldest first). A dropped
-// hint is not a correctness loss, only a lost cache/validator optimisation.
+// Stable hints are refreshed at most daily by a merge. Virtual IDs can be
+// minted indefinitely, so the eviction tick drops rows past the TTL and caps
+// the table oldest first.
 const (
+	imageSourceRefresh    = 24 * time.Hour
 	imageSourceTTL        = 30 * 24 * time.Hour
 	imageSourceMaxEntries = 200000
 )
@@ -91,6 +92,7 @@ func (s *IDStore) loadImageSources() error {
 		}
 		s.imageSources[imageSourceKey(row.virtualID, row.imageType, row.tag)] = imageSourceEntry{
 			ServerID: row.serverID, OriginalID: row.originalID, UpdatedAt: time.UnixMilli(row.updatedAt),
+			persisted: true,
 		}
 	}
 }
@@ -105,10 +107,27 @@ func imageSourceRowNow(virtualID, imageType, tag, serverID, originalID string, n
 // persistImageSource writes one hint. SetImageSource runs under the store lock so
 // the documented store.mu → db.mu order is preserved.
 func (s *IDStore) persistImageSource(row imageSourceRow) error {
-	if s.db == nil || row.virtualID == "" || row.tag == "" || row.serverID == "" || row.originalID == "" {
+	if s.db == nil {
 		return nil
 	}
 	return s.db.writeParams(sqliteInsertImageSource, row.virtualID, row.imageType, row.tag, row.serverID, row.originalID, row.updatedAt)
+}
+
+func (s *IDStore) writeBatchImageSources(images map[string]imageSourceRow) error {
+	if len(images) == 0 {
+		return nil
+	}
+	stmt, err := s.db.prepare(sqliteInsertImageSource)
+	if err != nil {
+		return err
+	}
+	defer stmt.finalize()
+	for _, row := range images {
+		if err := stmt.exec(row.virtualID, row.imageType, row.tag, row.serverID, row.originalID, row.updatedAt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // deleteImageSourcesForServer drops every durable hint of a removed upstream.
@@ -158,20 +177,16 @@ func (s *IDStore) PruneImageSources(now time.Time, ttl time.Duration, maxEntries
 		return 0, nil
 	}
 	if s.db != nil {
-		staleSet := make(map[string]bool, len(stale))
-		for _, key := range stale {
-			staleSet[key] = true
-		}
-		rows := make([]imageSourceRow, 0, len(stale))
-		for key := range staleSet {
-			virtualID, imageType, tag := splitImageSourceKey(key)
-			rows = append(rows, imageSourceRow{virtualID: virtualID, imageType: imageType, tag: tag})
-		}
 		err := s.db.withWriteTx(func() error {
-			for _, row := range rows {
-				if err := s.db.execParams(`DELETE FROM image_sources WHERE virtual_id = ? AND image_type = ? AND tag = ?`,
-					row.virtualID, row.imageType, row.tag); err != nil {
-					return fmt.Errorf("prune image source %s: %w", row.tag, err)
+			stmt, err := s.db.prepare(`DELETE FROM image_sources WHERE virtual_id = ? AND image_type = ? AND tag = ?`)
+			if err != nil {
+				return err
+			}
+			defer stmt.finalize()
+			for _, key := range stale {
+				virtualID, imageType, tag := splitImageSourceKey(key)
+				if err := stmt.exec(virtualID, imageType, tag); err != nil {
+					return fmt.Errorf("prune image source %s: %w", tag, err)
 				}
 			}
 			return nil
@@ -210,4 +225,147 @@ func splitImageSourceKey(key string) (virtualID, imageType, tag string) {
 		return key[:first], rest, ""
 	}
 	return key[:first], rest[:second], rest[second+1:]
+}
+
+// imageSourceKey identifies one (item, image type, tag) image-source record.
+func imageSourceKey(virtualID, imageType, tag string) string {
+	return virtualID + "|" + imageType + "|" + tag
+}
+
+// SetImageSource records which upstream instance actually owns the image bytes a
+// virtual item advertises. The merged DTO can borrow a sibling's poster tag while
+// keeping its own virtual id (plan §6.4.1), so the image handler needs this to
+// fetch from the server that really has the image instead of the primary that 404s.
+func (s *IDStore) SetImageSource(virtualID, imageType, tag, serverID, originalID string) {
+	if virtualID == "" || tag == "" || serverID == "" || originalID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.imageSources == nil {
+		s.imageSources = map[string]imageSourceEntry{}
+	}
+	now := time.Now()
+	err := s.persistImageSource(imageSourceRowNow(virtualID, imageType, tag, serverID, originalID, now))
+	s.imageSources[imageSourceKey(virtualID, imageType, tag)] = imageSourceEntry{
+		ServerID: serverID, OriginalID: originalID, UpdatedAt: now, persisted: err == nil,
+	}
+	if err != nil && s.logger != nil {
+		s.logger.Warnf("image source hint not persisted: %v", err)
+	}
+}
+
+// SetImageSource updates the in-memory hint immediately and queues a disk write
+// only when the current source needs to be persisted or refreshed.
+func (b *idWriteBatch) SetImageSource(virtualID, imageType, tag, serverID, originalID string) {
+	if virtualID == "" || tag == "" || serverID == "" || originalID == "" {
+		return
+	}
+	s := b.store
+	key := imageSourceKey(virtualID, imageType, tag)
+	s.mu.RLock()
+	entry := s.imageSources[key]
+	fresh := entry.persisted && entry.freshFor(serverID, originalID, time.Now())
+	s.mu.RUnlock()
+	if fresh {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	entry = s.imageSources[key]
+	if entry.freshFor(serverID, originalID, now) {
+		if entry.persisted {
+			return
+		}
+		// Another request may also be committing this hint. Reuse its timestamp
+		// so either batch can persist it, with retries after a failed commit.
+		now = entry.UpdatedAt
+	} else {
+		entry = imageSourceEntry{ServerID: serverID, OriginalID: originalID, UpdatedAt: now, persisted: s.db == nil}
+		if s.imageSources == nil {
+			s.imageSources = map[string]imageSourceEntry{}
+		}
+		s.imageSources[key] = entry
+	}
+	if s.db == nil {
+		return
+	}
+	row := imageSourceRowNow(virtualID, imageType, tag, serverID, originalID, now)
+	b.mu.Lock()
+	if !b.closed {
+		if b.images == nil {
+			b.images = make(map[string]imageSourceRow)
+		}
+		b.images[key] = row
+		b.mu.Unlock()
+		return
+	}
+	b.mu.Unlock()
+	if err := s.persistImageSource(row); err != nil {
+		if s.logger != nil {
+			s.logger.Warnf("image source hint not persisted: %v", err)
+		}
+		return
+	}
+	entry.persisted = true
+	s.imageSources[key] = entry
+}
+
+func (entry imageSourceEntry) freshFor(serverID, originalID string, now time.Time) bool {
+	return entry.ServerID == serverID && entry.OriginalID == originalID && now.Sub(entry.UpdatedAt) < imageSourceRefresh
+}
+
+// ResolveImageSource returns the recorded real source for a virtual item's image.
+func (s *IDStore) ResolveImageSource(virtualID, imageType, tag string) (AdditionalInstance, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entry, ok := s.imageSources[imageSourceKey(virtualID, imageType, tag)]
+	if !ok {
+		return AdditionalInstance{}, false
+	}
+	return AdditionalInstance{OriginalID: entry.OriginalID, ServerID: entry.ServerID}, true
+}
+
+// SetDisplaySource records which real upstream instance supplied the display
+// metadata (and therefore the non-Primary image tags) for a virtual item. The
+// merged DTO can be served from a server other than the IDStore primary instance,
+// so the image handler must route Backdrop/Logo/Thumb to this winner instead of
+// the primary, which does not own those tags (plan §6.4.2). The source is only a
+// server-side fetch hint; it is never a permission grant.
+func (s *IDStore) SetDisplaySource(virtualID, serverID, originalID string) {
+	if virtualID == "" || serverID == "" || originalID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.displaySources == nil {
+		s.displaySources = map[string]imageSourceEntry{}
+	}
+	s.displaySources[virtualID] = imageSourceEntry{ServerID: serverID, OriginalID: originalID}
+}
+
+func (s *IDStore) setDisplaySources(sources map[string]imageSourceEntry) {
+	if len(sources) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.displaySources == nil {
+		s.displaySources = make(map[string]imageSourceEntry, len(sources))
+	}
+	maps.Copy(s.displaySources, sources)
+}
+
+// ResolveDisplaySource returns the recorded display-winning instance for a
+// virtual item, if one has been recorded by a merge.
+func (s *IDStore) ResolveDisplaySource(virtualID string) (AdditionalInstance, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entry, ok := s.displaySources[virtualID]
+	if !ok {
+		return AdditionalInstance{}, false
+	}
+	return AdditionalInstance{OriginalID: entry.OriginalID, ServerID: entry.ServerID}, true
 }

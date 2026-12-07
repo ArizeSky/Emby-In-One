@@ -10,7 +10,9 @@ package backend
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -45,6 +47,13 @@ type privacyItem struct {
 	aliases   []string
 }
 
+func (item privacyItem) recordIDs() []string {
+	if len(item.aliases) == 0 && item.virtualID != "" {
+		return []string{item.virtualID}
+	}
+	return item.aliases
+}
+
 // privacyAliases resolves the record window for an item id: the id itself and
 // every alias the IDStore groups it under. Nil input yields no aliases, so the
 // rebuild writes clean defaults without ever touching the store.
@@ -67,27 +76,44 @@ func (a *App) privacyAliases(virtualID string) []string {
 // when the item has no progress row at all (a hidden, never-played item) and
 // when the database predates the preference table (the row is simply absent).
 func (a *App) localUserState(userID string, item privacyItem) (*WatchProgress, error) {
-	if a.WatchStore == nil {
-		return nil, nil
-	}
-	aliases := item.aliases
-	if len(aliases) == 0 && item.virtualID != "" {
-		aliases = []string{item.virtualID}
-	}
-	rows, err := a.WatchStore.GetProgressBatch(userID, aliases)
+	batch, err := a.readLocalUserStateBatch(userID, item.recordIDs())
 	if err != nil {
 		return nil, err
 	}
-	record := mergeWatchProgress(aliases, rows)
-	preferences, err := a.WatchStore.GetItemPreferences(userID, aliases)
-	if err != nil {
-		return nil, err
+	return batch.record(item), nil
+}
+
+type localUserStateBatch struct {
+	userID      string
+	progress    map[string]WatchProgress
+	preferences map[string]itemPreference
+}
+
+func (a *App) readLocalUserStateBatch(userID string, ids []string) (localUserStateBatch, error) {
+	batch := localUserStateBatch{userID: userID}
+	if a.WatchStore == nil || len(ids) == 0 {
+		return batch, nil
 	}
-	if preference := mergeItemPreferences(aliases, preferences); preference.known() {
+	rows, err := a.WatchStore.GetProgressBatch(userID, ids)
+	if err != nil {
+		return batch, err
+	}
+	preferences, err := a.WatchStore.GetItemPreferences(userID, ids)
+	if err != nil {
+		return batch, err
+	}
+	batch.progress, batch.preferences = rows, preferences
+	return batch, nil
+}
+
+func (batch localUserStateBatch) record(item privacyItem) *WatchProgress {
+	aliases := item.recordIDs()
+	record := mergeWatchProgress(aliases, batch.progress)
+	if preference := mergeItemPreferences(aliases, batch.preferences); preference.known() {
 		if record == nil {
 			// A preference-only record: the alias itself carries the state the
 			// caller asked about, and no progress fields are invented.
-			record = &WatchProgress{ProxyUserID: userID}
+			record = &WatchProgress{ProxyUserID: batch.userID}
 			if item.virtualID != "" {
 				record.VirtualItemID = item.virtualID
 			} else if len(aliases) > 0 {
@@ -97,7 +123,7 @@ func (a *App) localUserState(userID string, item privacyItem) (*WatchProgress, e
 		record.HideFromResume = preference.HideFromResume
 		record.HideRevision = preference.HideRevision
 	}
-	return record, nil
+	return record
 }
 
 // mergeWatchProgress folds the rows of one alias family into the record the overlay
@@ -297,6 +323,12 @@ type privacySanitizer struct {
 	req   *http.Request
 	depth int
 	err   error
+	// List responses queue edits with their resolved identities, then apply
+	// them in walk order after the page's records have been read.
+	collectIDs map[string]struct{}
+	identities map[string]privacyItem
+	edits      []func()
+	stateBatch *localUserStateBatch
 	// episodeCounts caches this request's per-container unplayed answer: one
 	// response can reference the same series in several places (a list page, a
 	// detail body, a nested UserData DTO) and must not recompute it each time.
@@ -376,16 +408,21 @@ func (p *privacySanitizer) sanitizeMap(node map[string]any, item privacyItem) {
 	p.depth--
 }
 
-// resolveRecordItem merges the caller's id hint with any ItemId the UserData
-// block itself carries: both are windows on the same record.
 func (p *privacySanitizer) identity(virtualID string) privacyItem {
-	return privacyItem{virtualID: virtualID, aliases: p.app.privacyAliases(virtualID)}
+	if item, ok := p.identities[virtualID]; ok {
+		return item
+	}
+	item := privacyItem{virtualID: virtualID, aliases: p.app.privacyAliases(virtualID)}
+	if p.identities != nil {
+		p.identities[virtualID] = item
+	}
+	return item
 }
 
 // resolveRecordItem merges the caller's id hint with a block's own ItemId.
 func (p *privacySanitizer) resolveRecordItem(enclosing privacyItem, block map[string]any) privacyItem {
 	primary := enclosing.virtualID
-	aliases := append([]string(nil), enclosing.aliases...)
+	aliases := enclosing.aliases
 	if primary == "" {
 		for _, alias := range aliases {
 			if alias != "" {
@@ -394,24 +431,10 @@ func (p *privacySanitizer) resolveRecordItem(enclosing privacyItem, block map[st
 			}
 		}
 	}
-	if id, ok := block["ItemId"].(string); ok && id != "" {
-		seen := false
-		if id == primary {
-			seen = true
-		}
-		if !seen {
-			for _, alias := range aliases {
-				if alias == id {
-					seen = true
-					break
-				}
-			}
-		}
-		if !seen {
-			aliases = append(aliases, id)
-			if primary == "" {
-				primary = id
-			}
+	if id, _ := block["ItemId"].(string); id != "" && id != primary && !slices.Contains(aliases, id) {
+		aliases = append(slices.Clone(aliases), id)
+		if primary == "" {
+			primary = id
 		}
 	}
 	return privacyItem{virtualID: primary, aliases: aliases}
@@ -420,11 +443,26 @@ func (p *privacySanitizer) resolveRecordItem(enclosing privacyItem, block map[st
 // rebuild rebuilds one UserData block. It sets p.err when the record read must
 // fail so the caller answers 502 instead of writing a body with stale values.
 func (p *privacySanitizer) rebuild(block map[string]any, item privacyItem) {
-	userID := p.app.clientFacingUserIDFor(p.req)
-	record, err := p.app.localUserState(userID, item)
-	if err != nil {
-		p.err = &localWatchReadError{cause: err}
+	if p.collectIDs != nil {
+		for _, id := range item.recordIDs() {
+			p.collectIDs[id] = struct{}{}
+		}
+		p.edits = append(p.edits, func() { p.rebuild(block, item) })
 		return
+	}
+	var record *WatchProgress
+	var userID string
+	if p.stateBatch != nil {
+		userID = p.stateBatch.userID
+		record = p.stateBatch.record(item)
+	} else {
+		userID = p.userID()
+		var err error
+		record, err = p.app.localUserState(userID, item)
+		if err != nil {
+			p.err = &localWatchReadError{cause: err}
+			return
+		}
 	}
 	rebuilt := rebuildUserDataBlock(block, userID, record, item.virtualID)
 	for key := range block {
@@ -461,18 +499,30 @@ func (a *App) sanitizeResponseUserDataItems(r *http.Request, items []map[string]
 		return nil
 	}
 	w := a.privacySanitizer(r)
+	if a.WatchStore != nil {
+		w.identities = make(map[string]privacyItem, len(items))
+		w.collectIDs = make(map[string]struct{}, len(items))
+	}
 	for _, item := range items {
-		if item == nil {
-			continue
+		if w.err != nil {
+			return w.err
 		}
 		id, _ := item["Id"].(string)
-		if id == "" {
-			w.sanitize(item, privacyItem{})
-			continue
-		}
 		w.sanitize(item, w.identity(id))
 	}
-	return w.err
+	if w.err != nil || w.collectIDs == nil {
+		return w.err
+	}
+	batch, err := a.readLocalUserStateBatch(w.userID(), slices.Collect(maps.Keys(w.collectIDs)))
+	if err != nil {
+		return &localWatchReadError{cause: err}
+	}
+	w.collectIDs = nil
+	w.stateBatch = &batch
+	for _, edit := range w.edits {
+		edit()
+	}
+	return nil
 }
 
 // sanitizeResponseUserDataScoped pins the virtual item id for a standalone
@@ -606,6 +656,10 @@ func (p *privacySanitizer) userID() string {
 // removes the fields instead of writing a number, forces Played=false and drops the
 // percentage, because neither can be derived.
 func (p *privacySanitizer) applyContainerUnplayed(item map[string]any, virtualID string, kind episodeCountKind) {
+	if p.collectIDs != nil {
+		p.edits = append(p.edits, func() { p.applyContainerUnplayed(item, virtualID, kind) })
+		return
+	}
 	result := p.containerUnplayed(virtualID, kind)
 	block, hasBlock := item["UserData"].(map[string]any)
 	if result.Known {
@@ -633,6 +687,10 @@ func (p *privacySanitizer) applyContainerUnplayed(item map[string]any, virtualID
 // like the nested case; when it does not, the unprovable count field is deleted
 // rather than guessed (design 6.6).
 func (p *privacySanitizer) applyStandaloneUnplayed(block map[string]any, item privacyItem) {
+	if p.collectIDs != nil {
+		p.edits = append(p.edits, func() { p.applyStandaloneUnplayed(block, item) })
+		return
+	}
 	kind, virtualID, ok := p.resolveContainerIdentity(block, item)
 	if !ok {
 		delete(block, "UnplayedItemCount")

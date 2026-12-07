@@ -117,9 +117,13 @@ func openSQLite(path string) (*sqliteDB, error) {
 	handle := &sqliteDB{ptr: db}
 	// Defense in depth: the write lock above already serializes writers, but a busy
 	// timeout keeps a second connection (or a future one) from failing instantly.
-	if err := handle.exec(`PRAGMA busy_timeout = 5000`); err != nil {
+	if err := handle.exec(`
+		PRAGMA busy_timeout = 5000;
+		PRAGMA temp_store = MEMORY;
+		PRAGMA cache_size = -16000;
+	`); err != nil {
 		_ = closeSQLite(handle)
-		return nil, fmt.Errorf("sqlite busy_timeout: %w", err)
+		return nil, fmt.Errorf("sqlite connection settings: %w", err)
 	}
 	return handle, nil
 }
@@ -397,6 +401,27 @@ func (stmt *sqliteStmt) finalize() {
 		C.sqlite3_finalize(stmt.ptr)
 		stmt.ptr = nil
 	}
+}
+
+func (stmt *sqliteStmt) reset() error {
+	if rc := C.sqlite3_reset(stmt.ptr); rc != 0 {
+		return fmt.Errorf("sqlite reset: %d", int(rc))
+	}
+	if rc := C.sqlite3_clear_bindings(stmt.ptr); rc != 0 {
+		return fmt.Errorf("sqlite clear bindings: %d", int(rc))
+	}
+	return nil
+}
+
+// exec runs one write and leaves the statement ready for the next row.
+func (stmt *sqliteStmt) exec(args ...any) error {
+	if err := stmt.bindAll(args...); err != nil {
+		return err
+	}
+	if _, err := stmt.step(); err != nil {
+		return err
+	}
+	return stmt.reset()
 }
 
 func (stmt *sqliteStmt) bindAll(args ...any) error {
