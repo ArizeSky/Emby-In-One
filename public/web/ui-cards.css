@@ -1,0 +1,309 @@
+/* Emby-in-One Web client — poster rows, grids and cards.
+ * Scoped to .eio-row*, .eio-grid*, .eio-card*, .eio-scroll*; loaded after ui.css.
+ */
+
+/* ---- rows & grids ---- */
+.eio-row-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.eio-row-title {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -.01em;
+}
+
+.eio-row-more {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ac-text);
+  text-decoration: none;
+}
+
+.eio-row-more:hover {
+  text-decoration: underline;
+}
+
+.eio-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: var(--eio-density-gap);
+}
+
+.eio-grid.list {
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+
+.eio-grid.eio-row-scroll {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--eio-density-gap);
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 10px 4px 18px;
+  scroll-behavior: smooth;
+  scroll-snap-type: x proximity;
+  scrollbar-width: none;
+}
+
+.eio-grid.eio-row-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.eio-grid.eio-row-scroll .eio-card,
+.eio-grid.eio-row-scroll .eio-skeleton {
+  flex: 0 0 150px;
+  min-width: 0;
+  scroll-snap-align: start;
+}
+
+@media (min-width: 1280px) {
+  .eio-grid.eio-row-scroll .eio-card,
+  .eio-grid.eio-row-scroll .eio-skeleton {
+    flex-basis: 168px;
+  }
+}
+
+@media (max-width: 767px) {
+  .eio-grid.eio-row-scroll {
+    gap: min(var(--eio-density-gap), 12px);
+  }
+  .eio-grid.eio-row-scroll .eio-card,
+  .eio-grid.eio-row-scroll .eio-skeleton {
+    flex-basis: 112px;
+  }
+  .eio-scroll-nav {
+    display: none;
+  }
+}
+
+.eio-scroll-viewport {
+  position: relative;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.eio-scroll-nav {
+  position: absolute;
+  top: 44%;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: 1px solid var(--line-2);
+  border-radius: 50%;
+  background: var(--surface-menu);
+  color: var(--t1);
+  cursor: pointer;
+  transform: translateY(-50%);
+  box-shadow: var(--shadow-card);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  transition: opacity var(--dur-base) var(--ease), background var(--dur-micro) var(--ease);
+}
+
+.eio-scroll-nav-left { left: 8px; }
+.eio-scroll-nav-right { right: 8px; }
+.eio-scroll-nav:hover:not(:disabled) {
+  background: var(--ac);
+  border-color: transparent;
+  color: var(--ac-on);
+}
+.eio-scroll-nav:disabled {
+  opacity: 0;
+  pointer-events: none;
+}
+
+@container (max-width: 560px) {
+  .eio-grid {
+    grid-template-columns: repeat(auto-fill, minmax(126px, 1fr));
+    gap: 12px;
+  }
+}
+
+/* ---- poster card ---- */
+.eio-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--r-card);
+  background: linear-gradient(180deg, var(--bg-2) 0%, var(--bg-1) 42%, var(--bg-1) 100%);
+  box-shadow: var(--ring-specular), var(--shadow-card);
+  overflow: hidden;
+  transition: transform var(--dur-base) var(--ease), box-shadow var(--dur-base) var(--ease);
+}
+
+.eio-card:hover,
+.eio-card:focus-within {
+  transform: translate3d(0, -4px, 0);
+  box-shadow: var(--ring-specular), var(--shadow-card);
+}
+
+.eio-card-link {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+}
+
+.eio-card-media {
+  position: relative;
+  aspect-ratio: 2 / 3;
+  overflow: hidden;
+  background: var(--bg-2);
+}
+
+.eio-card-media img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: transform var(--dur-slow) var(--ease);
+}
+
+.eio-card:hover .eio-card-media img {
+  transform: scale(1.04);
+}
+
+.eio-card-placeholder {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  font-size: 30px;
+  font-weight: 700;
+  color: var(--t3);
+  background: linear-gradient(145deg, var(--bg-2), var(--bg-3));
+}
+
+.eio-card-played {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: rgba(6, 8, 13, .76);
+  border: 1px solid rgba(255, 255, 255, .18);
+  color: var(--atmos);
+  font-size: 12px;
+  font-weight: 700;
+  pointer-events: none;
+}
+
+.eio-card-play {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 2;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  border: 1px solid rgba(255, 255, 255, .24);
+  background: rgba(12, 16, 26, .74);
+  color: #fff;
+  cursor: pointer;
+  opacity: 0;
+  transform: scale(.88);
+  transition: opacity var(--dur-micro) var(--ease), transform var(--dur-micro) var(--ease),
+    background var(--dur-micro) var(--ease);
+}
+
+.eio-card:hover .eio-card-play,
+.eio-card:focus-within .eio-card-play {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.eio-card-play:hover {
+  background: var(--ac);
+  border-color: transparent;
+}
+
+.eio-card-body {
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.eio-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--t1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.eio-card-sub {
+  font-size: 11px;
+  color: var(--t3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.eio-card-progress {
+  height: 3px;
+  margin-top: 6px;
+  border-radius: var(--r-pill);
+  background: var(--track);
+  overflow: hidden;
+}
+
+.eio-card-progress i {
+  display: block;
+  height: 100%;
+  border-radius: var(--r-pill);
+  background: var(--ac);
+}
+
+.eio-grid.list .eio-card {
+  flex-direction: row;
+  align-items: center;
+  padding: 8px;
+  gap: 14px;
+}
+
+.eio-grid.list .eio-card-media {
+  width: 58px;
+  flex: none;
+  border-radius: calc(var(--r-card) - 4px);
+}
+
+.eio-grid.list .eio-card-body {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+}
+
+.eio-grid.list .eio-card-play {
+  opacity: 1;
+  transform: none;
+  position: static;
+  margin-right: 4px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .eio-card:hover,
+  .eio-card:focus-within {
+    transform: none;
+  }
+  .eio-grid.eio-row-scroll {
+    scroll-behavior: auto;
+  }
+}

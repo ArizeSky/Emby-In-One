@@ -1,0 +1,195 @@
+/* Emby-in-One Web client — home cinema hero.
+ * Scoped to body.eio-web / .eio-hero*; loaded after ui.css, before ui-views.
+ */
+
+/* ---- cinema hero ---- */
+.eio-hero {
+  position: relative;
+  margin: 0 calc(-1 * clamp(14px, 3vw, 32px)) var(--eio-density-gap);
+  min-height: clamp(430px, 66dvh, 660px);
+  display: flex;
+  align-items: flex-end;
+  overflow: hidden;
+  background: var(--bg-1);
+}
+
+.eio-hero-media {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+}
+
+.eio-hero-media img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 22%;
+  display: block;
+  transform: scale(1.02);
+  transition: transform 800ms var(--ease);
+}
+
+.eio-hero-fallback {
+  width: 100%;
+  height: 100%;
+  background: radial-gradient(circle at 70% 30%, var(--ac-soft), var(--bg-1) 68%);
+}
+
+.eio-hero-skeleton .eio-hero-fallback {
+  background: linear-gradient(110deg, var(--bg-1) 30%, var(--bg-2) 50%, var(--bg-1) 70%);
+  background-size: 200% 100%;
+  animation: eio-shimmer 1.4s ease-in-out infinite;
+}
+
+.eio-hero-spacer {
+  height: calc(var(--topbar-h) + 16px);
+}
+
+.eio-hero-shade {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  background:
+    linear-gradient(0deg, var(--bg-0) 0%, rgba(6, 8, 13, .72) 28%, rgba(6, 8, 13, .18) 65%, rgba(6, 8, 13, .45) 100%),
+    linear-gradient(90deg, rgba(6, 8, 13, .88) 0%, rgba(6, 8, 13, .46) 44%, transparent 78%);
+}
+
+.eio-hero-body {
+  position: relative;
+  z-index: 2;
+  max-width: 680px;
+  padding: calc(var(--topbar-h) + 28px) clamp(18px, 4vw, 48px) 38px clamp(56px, 5.5vw, 72px);
+  color: #f8fafc;
+}
+
+.eio-hero-title {
+  font-size: clamp(28px, 4.2vw, 48px);
+  font-weight: 800;
+  line-height: 1.08;
+  letter-spacing: -.025em;
+  color: #fff;
+  text-wrap: balance;
+  margin-bottom: 6px;
+}
+
+.eio-hero-sub {
+  font-size: 14px;
+  color: rgba(241, 245, 249, .78);
+  margin-bottom: 10px;
+}
+
+.eio-hero-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: rgba(241, 245, 249, .86);
+  margin-bottom: 12px;
+}
+
+.eio-hero-overview {
+  font-size: 14px;
+  line-height: 1.6;
+  color: rgba(241, 245, 249, .84);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin-bottom: 20px;
+}
+
+.eio-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.eio-hero-actions .eio-btn {
+  min-height: 44px;
+  padding: 11px 24px;
+}
+
+.eio-hero-body .eio-btn-ghost {
+  background: rgba(255, 255, 255, .14);
+  border-color: rgba(255, 255, 255, .26);
+  color: #fff;
+}
+
+.eio-hero-body .eio-btn-ghost:hover:not(:disabled) {
+  background: rgba(255, 255, 255, .22);
+}
+
+.eio-hero-dots {
+  position: absolute;
+  right: clamp(16px, 3vw, 40px);
+  bottom: 26px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--r-pill);
+  background: rgba(6, 8, 13, .48);
+  border: 1px solid rgba(255, 255, 255, .12);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.eio-hero-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--r-pill);
+  border: none;
+  background: rgba(255, 255, 255, .36);
+  cursor: pointer;
+  padding: 0;
+  transition: width var(--dur-base) var(--ease), background var(--dur-micro) var(--ease);
+}
+
+.eio-hero-dot.active {
+  width: 24px;
+  background: #fff;
+}
+
+.eio-hero-nav {
+  position: absolute;
+  top: 48%;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, .18);
+  background: rgba(6, 8, 13, .44);
+  color: #fff;
+  cursor: pointer;
+  transform: translateY(-50%);
+  opacity: .55;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  transition: opacity var(--dur-base) var(--ease), background var(--dur-micro) var(--ease),
+    transform var(--dur-micro) var(--ease);
+}
+
+.eio-hero-nav-prev { left: 14px; }
+.eio-hero-nav-next { right: 14px; }
+
+.eio-hero:hover .eio-hero-nav,
+.eio-hero:focus-within .eio-hero-nav {
+  opacity: 1;
+}
+
+.eio-hero-nav:hover {
+  background: var(--ac);
+  border-color: transparent;
+}
+
+@media (max-width: 639px) {
+  .eio-hero-body { padding-left: 18px; }
+  .eio-hero-nav { display: none; }
+}
+
