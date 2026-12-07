@@ -76,7 +76,16 @@
       section() { this.resetObservation(); },
       'section.key'() { this.resetObservation(); },
       'section.status'() { this.resetObservation(); },
-      'section.items'() { this.scheduleMeasure(); },
+      // Skeletons are not snap targets in the browser's eyes once removed, so
+      // with scroll-snap the track would re-snap to the trailing "enter
+      // library" card when the first page arrives. Every newly filled row
+      // starts at its first item instead.
+      'section.items'(next, prev) {
+        const had = Array.isArray(prev) && prev.length > 0;
+        const has = Array.isArray(next) && next.length > 0;
+        if (has && !had) this.startPending = true;
+        this.scheduleMeasure();
+      },
     },
     mounted() {
       this.destroyed = false;
@@ -184,13 +193,24 @@
         this.cancelMeasureFrame();
         const raf = typeof window !== 'undefined' ? window.requestAnimationFrame : null;
         if (typeof raf !== 'function') {
+          this.applyPendingStart();
           this.measure();
           return;
         }
         this.measureFrame = raf.call(window, () => {
           this.measureFrame = null;
-          if (!this.destroyed) this.measure();
+          if (this.destroyed) return;
+          this.applyPendingStart();
+          this.measure();
         });
+      },
+      applyPendingStart() {
+        if (!this.startPending) return;
+        this.startPending = false;
+        const el = this.$refs.scroller;
+        if (!el) return;
+        if (typeof el.scrollTo === 'function') el.scrollTo({ left: 0, behavior: 'auto' });
+        else el.scrollLeft = 0;
       },
       cancelMeasureFrame() {
         if (this.measureFrame == null) return;

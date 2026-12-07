@@ -64,6 +64,7 @@ body.eio-web .eio-home-lib-skeletons {
 
 body.eio-web .eio-home-lib-skeleton {
   flex: 0 0 150px;
+  scroll-snap-align: start;
   height: 284px;
 }
 
