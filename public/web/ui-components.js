@@ -23,6 +23,7 @@
       detailHref: { type: String, default: '' },
       showProgress: { type: Boolean, default: false },
       sub: { type: String, default: '' },
+      wide: { type: Boolean, default: false },
     },
     emits: ['play'],
     data() { return { failed: false, loaded: false, pressTimer: null, pressStart: null, suppressClick: false }; },
@@ -92,7 +93,7 @@
       },
     },
     template: `
-      <article class="eio-card"
+      <article class="eio-card" :class="{ 'is-wide': wide }"
                @pointerdown="onPointerDown" @pointermove="onPointerMove"
                @pointerup="cancelPress" @pointercancel="cancelPress" @pointerleave="cancelPress"
                @contextmenu.prevent.stop="onContextMenu" @click.capture="onClickCapture">

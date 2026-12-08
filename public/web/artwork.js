@@ -21,6 +21,31 @@
     return `/Items/${encodeURIComponent(id)}/Images/Logo?tag=${encodeURIComponent(tag)}&maxWidth=${encodeURIComponent(width)}&quality=90&api_key=${apiKey}`;
   }
 
+  // Landscape (16:9) art for Continue-Watching cards: an episode's series parent
+  // art wins, then the item's own thumb/backdrop, then its primary still.
+  function landscapeUrl(item, apiKey, width = 480) {
+    let id = item.Id;
+    let path = 'Primary';
+    let tag = item.ImageTags?.Primary || item.PrimaryImageTag;
+    if (item.ParentThumbItemId && item.ParentThumbImageTag) {
+      id = item.ParentThumbItemId;
+      path = 'Thumb';
+      tag = item.ParentThumbImageTag;
+    } else if (item.ParentBackdropItemId && item.ParentBackdropImageTags?.length) {
+      id = item.ParentBackdropItemId;
+      path = 'Backdrop/0';
+      tag = item.ParentBackdropImageTags[0];
+    } else if (item.ImageTags?.Thumb) {
+      path = 'Thumb';
+      tag = item.ImageTags.Thumb;
+    } else if (item.BackdropImageTags?.length) {
+      path = 'Backdrop/0';
+      tag = item.BackdropImageTags[0];
+    }
+    if (!tag) return '';
+    return `/Items/${encodeURIComponent(id)}/Images/${path}?tag=${encodeURIComponent(tag)}&maxWidth=${encodeURIComponent(width)}&quality=85&api_key=${apiKey}`;
+  }
+
   function linear(channel) {
     const value = channel / 255;
     return value <= 0.04045 ? value / 12.92 : Math.pow((value + 0.055) / 1.055, 2.4);
@@ -100,5 +125,5 @@
     return color;
   }
 
-  window.EIOArtwork = { logoUrl, ambientFromImage };
+  window.EIOArtwork = { logoUrl, landscapeUrl, ambientFromImage };
 })();

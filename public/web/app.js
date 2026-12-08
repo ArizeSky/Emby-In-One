@@ -814,6 +814,7 @@
         if (!tag) return '';
         return `/Items/${encodeURIComponent(item.Id)}/Images/Primary?tag=${encodeURIComponent(tag)}&maxWidth=${encodeURIComponent(width)}&quality=85&api_key=${imageApiKey.value}`;
       }
+      function wideImageUrl(item) { return item ? window.EIOArtwork.landscapeUrl(item, imageApiKey.value) : ''; }
       function backdropUrl(item) {
         const tag = item?.BackdropImageTags?.[0];
         if (!item || !tag) return '';
@@ -1254,7 +1255,7 @@
         isAtmos, audioTrackLabel, genreList, toggleFavorite, favoriteBusyId, isFavorite,
         searchQuery, searchResults, searchLoading, search, recentSearches,
         onSearchInput, submitSearch, useRecent, removeRecent, recordRecent,
-        imageUrl, backdropUrl, heroImageUrl, logoFor, logoFailed, onHeroImageLoad, onBackdropLoad,
+        imageUrl, wideImageUrl, backdropUrl, heroImageUrl, logoFor, logoFailed, onHeroImageLoad, onBackdropLoad,
         playerContainer, playerUI, playerTelemetry, playerAlive, playerMode, playerExperience, playerChapters,
         rateUI, playbackRate: rateUI.playbackRate, ratePending: rateUI.ratePending, rateError: rateUI.rateError, selectPlaybackRate, roomTransportLocked, playAdjacent, playItem, playItemId, playSrc, playingItem, playVersions, playMediaSourceId,
         playAudioIndex, audioTracks, subtitleTracks, versionOptions, audioOptions, subtitleOptions,
