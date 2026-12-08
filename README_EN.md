@@ -48,9 +48,11 @@ Based on Go language, it implements a multi-server Emby aggregation proxy — me
 
 ## Features Overview
 
+> These features describe the current main branch (V1.4.4-rc7, in development); see the [changelog](Update.md) for what a released version ships.
+
 - **Multi-User Management** — Supports creating regular users, each independently configurable with an accessible set of upstream servers; Admins can manage users via Admin panel, REST API, and SSH menu.
-- **Per-User Home Library Hiding** — Admins can pick, per user (including themselves), which media libraries are hidden from the Emby client home screen (grouped by server, whole-server hiding supported); only the home entries are hidden — search, Latest Additions and Continue Watching stay unaffected, and changes take effect on the next refresh.
-- **Independent User Accounts** — Regular users possess independent watch progress, played status, favorites, and "Continue Watching / Next Up", isolated from other users and upstream shared accounts; Admins retain original upstream behavior. (Queries that **filter** lists by "Favorite / Played / Resumable" are answered from those same local records; a few filters such as "Unplayed" are still decided by the upstream account — see [Independent Watch History](#independent-watch-history))
+- **Per-User Home Library Hiding** — Admins can hide home-screen library entries per account (including their own), grouped by server, with the change applied the next time the home libraries are read. Search, Latest Additions and Continue Watching keep their original scope.
+- **Independent User Accounts** — Regular users possess independent watch progress, played status, favorites, and "Continue Watching / Next Up", isolated from other users and upstream shared accounts; Admins retain original upstream behavior. (Favorite, played, unplayed and continue-watching filters are answered from local records — see [Independent Watch History](#independent-watch-history))
 - **Concurrent Playback Limits** — Each upstream server can configure a maximum concurrent playback count (`maxConcurrent`). Playback requests exceeding this limit return 429; Auto-releases based on heartbeat timeout.
   - Slots are counted per user and upstream. Failed negotiation releases only its own reservation; stale stop/progress/start events cannot release or reclaim a newer identified session. An attributable stop still releases locally and saves final progress while the upstream is offline. Insufficient session identity is handled conservatively through heartbeat expiry, not by blindly releasing another playback.
 - **Role-Based Access Control** — Admins have full access to all servers and the management panel; Regular users can only access their assigned servers and cannot access the admin API.
@@ -58,12 +60,12 @@ Based on Go language, it implements a multi-server Emby aggregation proxy — me
 - **Smart Deduplication & Prioritization** — Identical videos are automatically merged with multiple version sources retained; Supports a 4-level metadata priority logic (Designated Tag > Chinese > Length > Order) to smartly pick the best display information.
  - **Client Identity Passthrough** — The proxy talks to upstreams with the identity captured when the admin logs in with a real client (passthrough), and `custom` mode can independently define all 5 Emby client identity headers per upstream. The proxy itself no longer ships any fabricated client identity.
 - **Network Proxy Pool** — Configure dedicated HTTP/HTTPS proxies separately for each upstream server, complete with a built-in one-click connectivity tester.
-- **Dual Playback Modes** — Proxy mode (traffic relayed, hides upstream, supports HLS/segments) or Redirect mode (302 redirects to upstream, saves proxy machine bandwidth; **it exposes the upstream account credential to playback users — see [Playback Mode Explained](#playback-mode-explained)**).
+- **Playback Delivery Modes** — Media streams are relayed through the proxy by default, with HLS and Range requests supported; `redirect` mode answers a 302 that points the client at this site's controlled media route. To hand eligible external links (for example STRM) to the player, enable `directRedirect` (off by default) — see [Playback Mode Explained](#playback-mode-explained).
 - **Token Management & Session Stability** — Proxy tokens never expire (only removed on logout, password change, or manual revocation), preventing frequent 401 errors on long-idle devices; upstream tokens auto-recover via async re-login with 30-second debounce when expired; admin password changes automatically revoke all issued tokens.
  - **Passthrough Delayed Login** — Upstream servers in passthrough mode (password or API key) never log in or send requests before a real client identity has been captured; they authenticate automatically once the admin logs in once with a real client, avoiding phantom device records on upstream Emby.
 - **Full Control & Operations** — Built-in modern SSH CLI menu and Web admin panel; comes with persistent logs and SQLite ID mapping. SSH menu auto-detects Binary/Docker deployment mode, dispatching all operations to systemd or Docker Compose commands accordingly.
 - **Built-in Web Client** — Browse libraries, search, manage favorites and continue watching in your browser without installing a separate client. Supports browsing by season, choosing episodes during playback, multiple source versions and independent watch progress, following the regular user's permissions.
-- **Cinema-style interface** — The home hero and detail pages pick up the artwork's dominant color and show the title Logo when one exists, with an option to always use text titles; Continue Watching uses landscape cards with series or movie wide art; posters fade in and lift on hover, with clearer progress bars and watched marks. Phones get a bottom navigation bar; right-click or long-press a poster to play, open details or toggle favorite; supported browsers animate page transitions (respecting the system reduced-motion setting).
+- **Cinema-style interface** — The home hero and detail pages pick up the artwork's dominant color and show the title Logo when one exists, with an option under Appearance → Title style to switch to a text title (saved in this browser only); Continue Watching uses landscape cards with series or movie wide art; posters fade in and lift on hover, with clearer progress bars and watched marks. Phones get a bottom navigation bar; right-click or long-press a poster to play, open details or toggle favorite; supported browsers animate page transitions (respecting the system reduced-motion setting).
 - **Browser Playback & Subtitles** — Select media versions, audio tracks and text/ASS/PGS subtitles (the detail page shows compact version/audio/subtitle summary rows; long track lists open a language-grouped, searchable picker, and technical details stay collapsed); supports resume, seeking, on-demand playback speeds, keyboard shortcuts, fullscreen and compatibility playback. A failed request shows a copyable fault number that matches the server log entry.
 - **Subtitle Options** — The player subtitle menu supports a −10 s to +10 s timeline offset (0.1 s / 0.5 s steps, positive values show subtitles later), text size/colour/background/vertical position (saved in this browser; ASS/SSA author styling and PGS bitmaps are untouched), and importing local SRT/VTT/ASS/SSA files, which are read in the browser only and never uploaded.
 - **Chapters, Intro & Credits** — Chapter ticks appear on the progress bar and a Chapters menu jumps directly to any chapter (hidden when the item has none). When the upstream provides intro/credits markers, the player offers Skip Intro inside the intro and Skip Credits inside the credits; when an episode ends or credits are skipped and a next episode exists, an 8-second card offers Play Now or Cancel. Switching source, leaving playback or entering a watch-together room cancels the countdown immediately.
@@ -106,7 +108,9 @@ To install or upgrade to that candidate, select it explicitly:
 sudo bash release-install.sh V1.4.4-rc6
 ```
 
-The script initializes `/opt/emby-in-one/{config,data,log}`, generates a random administrator password, and installs a systemd service. Save the initial password shown in the terminal and follow the installation output to access the admin panel. Run `emby-in-one` to open the SSH management menu later.
+The script initializes `/opt/emby-in-one/{config,data,log}`, generates a random administrator password, and installs a systemd service. Save the initial password shown in the terminal and follow the installation output to access the admin panel. Once the management script is installed, open the SSH menu with `sudo emby-in-one`.
+
+On upgrade, the Release installer first confirms the old service stopped, then backs up the effective configuration and data (including the SQLite WAL/SHM files). If the candidate fails its startup check, the installer stops it first and restores the previous version and backup.
 
 > The historical official V1.4.3 binary reports `dev` through `--version`; this does not mean the development branch was installed.
 
@@ -169,9 +173,10 @@ go run ./cmd/emby-in-one
 
 ### Access After Installation
 
+- **Site home:** `/` opens the Web client or the admin panel. Emby clients connect to the site base URL.
 - **Admin panel:** `/admin/`, using an administrator account.
 - **Web client (current release candidate):** `/web/`, using a regular user created by the administrator. Administrator accounts cannot sign in to the Web client.
-- **Web appearance:** light/dark/system modes, dark by default; the player stays dark. Administrators can install, update, enable/disable, set defaults and preview theme packages. Packages allow only restricted colors, radius, density and PNG/JPEG assets, never executable code. Signed-in preferences are saved to the account and read on login/refresh across devices; anonymous preferences stay browser-local. See the [theme package guide](docs/web-theme-format.md).
+- **Web appearance:** light/dark/system modes, dark by default; the player stays dark. Administrators can install, update, enable/disable, set defaults and preview theme packages (a single ZIP upload, up to 1.5 MiB). Packages allow only restricted colors, radius, density and PNG/JPEG assets, never executable code. Signed-in preferences are saved to the account and read on login/refresh across devices; anonymous preferences stay browser-local. See the [theme package guide](docs/web-theme-format.md).
 - **Player theme v2:** configure played, buffered, track and thumb colors while retaining v1 compatibility. See the [v2 format guide](docs/web-theme-format-v2.md) and [complete example](docs/theme-example-v2/).
 - **Experimental large cache:** enable `playback.dualCache` in the admin global settings; disabled by default and limited to eligible MSE on-demand playback. HLS, non-MSE paths and audio-only containers are outside full admission coverage. Media the strict plan cannot yet account for (such as H.264/HEVC in TS, which needs Annex B conversion) automatically replays the same direct stream on ordinary MSE, and the playback information panel shows "not enabled" with the reason. The 300MB budget excludes internal browser SourceBuffer memory; 120 seconds is a ceiling, not a guarantee.
 - **Watch Together (optional):** set `watchParty: true` under `playback` in `config.yaml` to enable it (off by default). Rooms live in memory only and must be recreated after a restart.
@@ -185,7 +190,7 @@ ssh -L 18096:127.0.0.1:8096 user@server-ip
 
 Then open `http://127.0.0.1:18096/admin/`. Binary deployments listen on port `8096` by default and can also be accessed through an SSH tunnel.
 
-For regular use, expose the service through an [HTTPS reverse proxy](#reverse-proxy-nginx). To make Docker listen on another interface directly, explicitly set `--bind` and configure access controls; do not expose the admin panel without protection.
+For regular use, expose the service through an [HTTPS reverse proxy](#reverse-proxy-nginx). A managed Docker install can listen on all IPv4 interfaces with `--bind 0.0.0.0`, with your own access controls; a manual Compose setup can set the host address and port with `EIO_BIND_ADDRESS` and `EIO_HTTP_PORT`. Do not expose the admin panel without protection.
 
 > For legacy Node.js V1.2.1 installation and usage, see the [legacy documentation](README_V1.2.1.md). The repository's `legacy/` directory is reference-only and is not part of Go builds or installation.
 
@@ -197,7 +202,7 @@ This project itself listens on `8096` (HTTP). In production, place it behind Ngi
 
 ### 1. Enable `trustProxy` in the backend first
 
-Behind Nginx, the real client IP can only be obtained from `X-Real-IP` / `X-Forwarded-For`; the server address returned by `/System/Info/Public` depends on `X-Forwarded-Proto` / `X-Forwarded-Host`. **Only when `trustProxy: true` does the backend trust these headers**; otherwise login rate limiting is computed from Nginx's IP (all visitors behind the same IP share the quota), and the external address falls back to the internal Host.
+With `server.trustProxy: true`, login rate limiting prefers `X-Real-IP` and otherwise takes the first entry of `X-Forwarded-For`; `/System/Info/Public` also uses `X-Forwarded-Proto` and `X-Forwarded-Host`. When it is off, rate limiting uses the TCP peer address and the advertised address uses the received `Host` and the backend connection scheme.
 
 `config/config.yaml`:
 
@@ -239,9 +244,9 @@ server {
     ssl_ciphers         HIGH:!aNULL:!MD5;
     ssl_session_cache   shared:SSL:10m;
 
-    # Enable HSTS only once the site is reliably HTTPS; start with a short max-age
-    # while validating, then extend it. Browsers hard-fail while it is set.
-    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    # HSTS only once the site is reliably HTTPS; validate with max-age=300 first.
+    # While set, browsers hard-fail if the domain stops serving valid HTTPS.
+    # add_header Strict-Transport-Security "max-age=300" always;
 
     # Request body: the backend itself limits API requests to 2 MiB; leave headroom so Nginx does not return 413 first
     client_max_body_size 16m;
@@ -252,7 +257,7 @@ server {
     proxy_http_version 1.1;
     proxy_set_header Host              $host;
     proxy_set_header X-Real-IP         $remote_addr;
-    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-For   $remote_addr;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Forwarded-Host  $host;
     # Empty Connection enables upstream keepalive (backend has no WebSocket, no Upgrade needed)
@@ -301,20 +306,21 @@ Then visit `https://media.example.com/web` (Web client) and `https://media.examp
 - **`trustProxy` and rate limiting**: when enabled, login rate limiting is computed from the real client IP; when disabled, all requests through Nginx share a single IP quota.
 - **WebSocket**: the backend currently does not implement WebSocket, so real-time push / remote-control features degrade for Emby clients through this proxy; no extra Upgrade configuration is needed on the Nginx side.
 - **HTTP only (no TLS)**: if you really want no TLS, remove the 80→443 redirect, change the `listen 443 ssl...` server block to `listen 80;` and drop the `ssl_*` directives; but you lose WASM multi-threading (see above).
+- **HSTS**: once the domain and certificate can serve HTTPS long term, uncomment the HSTS directive in the example. Validate with `max-age=300` first.
 
 ---
 
 ## System Requirements
 
 **Release Binary Deployment (Recommended):**
-- Linux (amd64 / arm64 / arm / mips / mipsle / riscv64)
+- Linux with systemd: amd64, arm64, ARMv7, mips, mipsle, riscv64.
 - No Go compilation environment needed, directly run pre-compiled binaries
 
 **Docker Deployment:**
 - Docker 20.10+, Docker Compose v2; published images target linux/amd64 and linux/arm64
 - Pulling needs no Go/C toolchain; local builds need extra CPU/RAM and access to base images/package repositories, separate from runtime requirements
 - Linux: Debian 11/12/13, Ubuntu 22/24 (recommended), other distros need self-verification
-- Windows / macOS can also run (for dev and testing)
+- The managed installers require Linux and root. Windows and macOS can run Compose manually with Docker Desktop for development and testing.
 
 **Go Source Build:**
 - Go 1.23+
@@ -324,20 +330,20 @@ Then visit `https://media.example.com/web` (Web client) and `https://media.examp
 
 ## Configuration Reference
 
-The config file is located at `config/config.yaml` (mounted into the container at `/app/config/config.yaml` when using Docker).
+The config file is usually `config/config.yaml`. The program checks `/app/config/config.yaml`, `config/config.yaml`, `config.yaml`, `../config/config.yaml` and `../config.yaml` in that order and uses the first file that exists.
 
 ```yaml
 # dataDir: "/opt/emby-in-one/data"    # Runtime data directory (top-level key; defaults are in "Data Directory" below)
 
 server:
   port: 8096
-  name: "Emby-In-One"
+  name: "Emby-In-One"        # Example name; the backend uses "Emby In One" when omitted
   # id: Auto-generated on first boot, do not modify manually
   # trustProxy: true        # Set to true when behind a reverse proxy (see below)
 
 admin:
   username: "admin"
-  password: "your-strong-password"    # Automatically encrypted after first boot
+  password: "your-strong-password"    # A plaintext password is hashed with scrypt at startup
 
 playback:
   mode: "proxy"          # "proxy" or "redirect", global default
@@ -371,10 +377,9 @@ upstream:
     apiKey: "your-api-key"
     playbackMode: "redirect"                   # Overrides global playback mode
     spoofClient: "passthrough"                  # passthrough | custom | resident
-    streamingUrls:                               # Streaming lines (optional, ordered; a single one can also be written as streamingUrl: "...")
-      - "https://cdn.example.com"                # 1st entry is the primary line
-      - "https://backup.example.com"             # the rest are fallbacks
-    followRedirects: true                      # Follow upstream 301/302/303/307/308 (default true; when false the redirect is reported as an upstream error instead of being forwarded to the client)
+    streamingUrls: ["https://cdn.example.com", "https://backup.example.com"]   # Streaming lines, ordered; the first is primary. A single line can use streamingUrl.
+    followRedirects: true                      # Follow upstream redirects; on by default
+    directRedirect: false                      # In proxy mode, hand eligible external playback redirects to the client; off by default
     proxyId: null                              # Associate with proxy ID from proxy pool
     priorityMetadata: false                    # Prefer using this server's metadata when merging
     maxConcurrent: 3                           # Max concurrent playbacks, 0 means unlimited (affects regular users only)
@@ -390,7 +395,7 @@ upstream:
     customDeviceId: "your-custom-device-id"
 ```
 
-Settings modified in the admin panel take effect hotly, no service restart required. The one exception is the global default playback mode, which is only the initial value for a new upstream — see Playback Modes.
+Settings saved in the admin panel (server name, playback switches and timeouts) apply immediately without a restart. The global "default playback mode" initializes newly added upstreams — see Playback Modes.
 
 The "Web large cache (in testing)" switch also lives in the admin panel's global settings; saving applies it to new playback sessions immediately (a session already playing keeps its original path until it ends). When off, the default behaviour is more mature but buffers only about 2 seconds, which demands a stronger network; when on, the large cache (300MB / 120 seconds) raises requirements on client-side device performance. The feature is under testing — if you hit problems, turn it back off. Accounting coverage is not fully closed yet.
 
@@ -405,9 +410,8 @@ The strict path now propagates MSE startup/replay failures to the playback call;
 
 > **Important**: If your Emby-In-One instance is behind a reverse proxy (Nginx, Caddy, Cloudflare, etc.), you **must** add `trustProxy: true` under the `server` section in `config.yaml`. Otherwise all client requests will appear to come from the same IP, and after 5 failed login attempts all users will be rate-limited for 15 minutes.
 
-> **Precondition: the reverse proxy must _overwrite_ these headers.** This program prefers `X-Real-IP` and otherwise takes the **first** entry of `X-Forwarded-For`. Nginx's most common form, `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, **appends** — whatever the client sent stays first, so anyone can forge an IP: rotate fake IPs to bypass the login rate limit, or aim one at a victim to lock that IP out for 15 minutes.
+> **Precondition: the last trusted reverse proxy must overwrite these headers.** The backend prefers `X-Real-IP` and otherwise takes the first entry of `X-Forwarded-For`; use the overwrite configuration below.
 >
-> Overwrite instead:
 > ```nginx
 > proxy_set_header X-Real-IP $remote_addr;
 > proxy_set_header X-Forwarded-For $remote_addr;
@@ -427,7 +431,7 @@ The strict path now propagates MSE startup/replay failures to the playback call;
 | Default | `/app/data` when that directory exists (the official Docker image creates it); otherwise `data/` under the process working directory |
 | Contents | `mappings.db` (virtual ID mappings, user data, watch history), `tokens.json` (proxy-layer tokens), `captured-headers.json` (passthrough client headers), `emby-in-one.log` (log file) |
 
-> **This key has nothing to do with the config file itself.** `config.yaml` always lives at `config/config.yaml` (`/app/config/config.yaml` inside the Docker container) and does not move with `dataDir`. See [Data Directory Description](#data-directory-description) for what each file holds.
+> **This key has nothing to do with the config file itself.** `dataDir` only decides where runtime data lives; the actual config file follows the lookup order above. See [Data Directory Description](#data-directory-description) for what each file holds.
 
 **When to change it**:
 
@@ -469,15 +473,15 @@ Because all distributed users share the same upstream Emby account, upstream wat
 | Played Status | Upstream server data | Local independent record |
 | Favorite | Upstream server data | Local independent record |
 | UserData in browsing pages | Direct passthrough from upstream | Overlay local state over it |
-| List filtering (favorites / played / resumable) | Upstream server filtering | Local record filtering |
+| List filtering (favorite / played / unplayed / continue watching) | Upstream server filtering | Local record filtering |
 
 **List filtering (local since V1.4.4):**
 
 - `Filters=IsFavorite`, `IsPlayed` and `IsResumable` use **local records**. Ordinary root, `/Items`, and container queries first resolve the user's matching local IDs, fetch those IDs in bounded batches from authorized upstreams, then merge, sort and page locally. A favorite no longer disappears because it lies beyond the upstream's first 5000 library rows. `ParentId`, `Recursive`, `IncludeItemTypes`, search and other predicates remain upstream constraints combined with `Ids`; this requires the upstream to support their intersection. Parental controls still check which candidates are visible.
-- Sorting: `SortName`, `DateCreated`, `ProductionYear` and `CommunityRating` are sorted locally; any other sort key (e.g. `DatePlayed`) degrades to the local "recently played / favorited" order.
+- Sorting supports `Name`, `SortName`, `DateCreated`, `ProductionYear`, `CommunityRating` and catalog random order. Any other sort key falls back to the local last-activity order.
 - Unrecognized filter values (e.g. `IsFolder`) are forwarded upstream untouched, so the client's intent is never silently dropped.
 
-> **Known limitation**: `Filters=IsUnplayed` is a **complement** ("unwatched = everything minus watched") and the local records only hold items the user has touched, so there is no way to enumerate the full set — it is still decided by the shared upstream account. `IsFavoriteOrLiked` is the same story: the "liked" state is not recorded locally. When such a filter is used, the proxy returns the `X-Emby-In-One-Filter-Notice` response header and writes one WARN log line (at most one per filter per minute) saying so.
+> **Known limitation**: `Filters=IsUnplayed` excludes the items this user has already played locally from the currently visible directory candidates. `Likes`, `Dislikes` and `IsFavoriteOrLiked` still use the shared upstream account's data; the response carries `X-Emby-In-One-Filter-Notice` and at most one WARN line per filter per minute is logged.
 
 **Paging:** the first page of an aggregate list, library, season list or episode list starts a browse round with fixed members and order. Later pages still show the current user's watch progress and favorites. Clients can pass back `EioBrowseId`. Standard clients that send only `StartIndex` use the active round for their login session. A continuation returns 409 when its round expires or the content view changes. Refresh from the first page to continue.
 
@@ -500,7 +504,7 @@ For regular users, series and season unwatched counts come from local watch reco
 Admins can create and manage regular users through the following ways:
 
 1. **Admin Panel** — Visual operations in the "User Management" page
-2. **SSH Menu** — Use the `emby-in-one` command, select "Add Regular User" or "Delete Regular User"
+2. **SSH menu (binary deployments)** — Run `sudo emby-in-one` and select "Add Regular User" or "Delete Regular User".
 3. **REST API** — `POST /admin/api/users` (requires admin Token)
 
 ### Configuring Accessible Servers
@@ -542,22 +546,17 @@ Authentication decision and fault tolerance logic:
 | Mode | Working Principle | Applicable Scenarios |
 |------|-------------------|----------------------|
 | `proxy` | Traffic is forwarded via the proxy server. Fragment URLs in HLS manifests (`.m3u8`) are rewritten as relative proxy paths. Supports Range requests, subtitles, and attachments. | Upstream lacks public IP; Need to hide upstream address from clients; Requires reverse proxy/public domain compatibility |
-| `redirect` | The client receives a `302` redirect, connecting directly to the upstream stream URL. Traffic does not pass via the proxy after redirection. | Clients can directly connect upstream; Saves proxy server bandwidth |
+| `redirect` | The client receives a 302 that points at this site's controlled media route; the media is still relayed by this site. | Emby clients that need a 302 response |
 
 **Priority**: Single server `playbackMode` > Global `playback.mode` > `"proxy"` (default)
 
-> **The global `playback.mode` is only the initial value for a new upstream.** Once an upstream exists its `playbackMode` has already been written with the value of that moment, so changing the global default later does **not** affect any existing upstream (same for the "default playback mode" field at the top of the panel). To change one upstream's mode, use the playback-mode dropdown in that server's edit dialog — it takes effect immediately.
+> **The global `playback.mode` initializes newly added upstreams.** In a hand-written config, an upstream that omits `playbackMode` inherits the global `playback.mode` at startup; the global default is `proxy`. To change an already configured node, pick the playback mode in that node's edit dialog.
 
-> ⚠ **Security warning for `redirect` (direct playback) mode**: direct playback mode writes the upstream account credential (`api_key`) into the `302` redirect link, and **any user who can play can extract it** — including users restricted by `AllowedServers` — then bypass this proxy and reach the upstream directly (equivalent to upstream admin rights). Therefore:
->
-> - Use a **dedicated, restricted account for that upstream** (grant only the media-library playback permissions it needs, no admin rights, and cap concurrency where possible); never reuse the upstream's admin account or a shared one;
-> - Once leaked, the credential can only be revoked by changing the password or revoking the API key on the upstream side;
-> - If that risk is unacceptable, keep the default `proxy` mode.
+> **Playback 302 passthrough (`directRedirect`, off by default)** — In proxy mode, an external media link that the upstream issued for this fetch and that passes validation (for example a STRM netdisk link) can be handed to the player, which then connects to the external target directly. Strict web playback and users under a parental rating cap are still relayed by this site; hops this site must follow stay governed by `followRedirects`.
 
 An upstream can configure **multiple streaming lines** (`streamingUrls`, an ordered list): the first entry is the primary line, the rest are fallbacks. All lines must point to the same Emby server (multiple lines are multiple routes to one server, not mirrored servers — transcoding sessions live on the server itself, so switching lines across mirrors causes 404s).
 
-- **Proxy mode**: on a connect-level failure of the primary line (connection refused / timeout / TLS error) the proxy automatically switches to the next fallback, invisibly to the client. Any HTTP status returned by the upstream (including 404/403) is not treated as a line failure.
-- **Redirect mode**: the line is chosen by liveness — every health-check cycle probes fallback lines at the connect level (any HTTP response counts as alive, including the 403/404 returned by split-tunnel reverse proxies that only forward `/Videos/` and `/Audio/`). A line marked dead is skipped for 60 seconds, then becomes a candidate again. After the 302 the traffic no longer passes through the proxy; a line failure mid-playback is handled naturally when the player re-fetches the manifest.
+- **Streaming line failover**: the proxy tries available lines in configured order and switches to a fallback on a connect-level failure (refused / timeout / TLS error); any HTTP status the upstream returns is not a line failure. With multiple lines, the health check probes the lines that differ from the API address; a failure mark expires after 60 seconds, and when every line is marked failed the proxy returns to the configured order.
 - When left empty the stream base equals `url` (the front-end address), same as a single `streamingUrl`.
 
 ### Client Identity Explained (`spoofClient`)
@@ -574,13 +573,13 @@ An upstream can configure **multiple streaming lines** (`streamingUrls`, an orde
  >
  > **Current behavior**: In `custom` mode, the configured `User-Agent`, `X-Emby-Client`, `X-Emby-Client-Version`, `X-Emby-Device-Name`, and `X-Emby-Device-Id` are applied to upstream login, normal API requests, health checks, image proxying, and stream proxying. After saving in the admin panel, these values are persisted to the config file and correctly restored when editing the upstream again. `customUserAgent` is required — a custom identity without a User-Agent would degrade into a UA-less outbound request, which is exactly the behaviour that was removed.
 
- > **Redirect boundaries**: A login carrying saved upstream credentials cannot replay its body outside the current API origin (scheme, host and effective port). Upstreams requiring cross-origin authentication may therefore fail to log in. This restriction does not disable legitimate media GET/HEAD redirects. External targets in a proxied fetch chain receive only the public UA/transport headers, not private device or upstream authentication headers. An exact media redirect URL explicitly issued by a trusted upstream GET/HEAD response may retain its existing token and signed bytes. This single-hop URL delegation adds no external authentication and excludes local credentials, HTTPS downgrades, images and ordinary APIs. Resource URLs requiring credential edits fail explicitly and require renegotiation when signed material or uncertain parameter ownership prevents safe changes; the proxy does not guess which parameters to remove. Browser-direct redirects leave the UA outside proxy control. This browser-direct boundary applies to native/legacy playback.
+ > **Redirect boundaries**: A login carrying saved upstream credentials cannot replay its body outside the current API origin (scheme, host and effective port). Upstreams requiring cross-origin authentication may therefore fail to log in. This restriction does not disable legitimate media GET/HEAD redirects. External targets in a proxied fetch chain receive only the public UA/transport headers, not private device or upstream authentication headers. An exact media redirect URL explicitly issued by a trusted upstream GET/HEAD response may retain its existing token and signed bytes. This single-hop URL delegation adds no external authentication and excludes local credentials, HTTPS downgrades, images and ordinary APIs. Resource URLs requiring credential edits fail explicitly and require renegotiation when signed material or uncertain parameter ownership prevents safe changes; the proxy does not guess which parameters to remove. Once the player receives an external link it is allowed to open directly, later requests use the player's own client identity.
 
 > **Strict Web playback identity**: `/web` creates a distinct attempt and playback capability for each candidate in every negotiation. Media, derived HLS resources, subtitles and session events share that candidate's immutable identity. Compatible upstream token refresh remains supported; account/identity/configuration incompatibility, revoked access, expiry or a process restart explicitly rejects old requests. The UI stops the old attempt and retries must negotiate again, never downgrade to ordinary-token playback. A playback capability cannot authenticate metadata/legacy APIs. It is bound to its originating local login session and becomes invalid when that session's parent token is revoked.
 >
 > Web follows each upstream's `spoofClient`: passthrough uses the existing capture resolution, custom uses configured values, and resident uses its assigned identity; no Hills version is hardcoded. DeviceProfile independently declares conservative Web playback capabilities, with transcoding dimensions in TranscodingProfile. Playing/Progress report actual playback state, and pause, resume, rate, volume, and track changes send prompt Progress updates. Unknown track indexes are omitted; Stopped uses its separate stop DTO.
 >
-> Strict Web playback always remains proxied, even when native playback is configured as `redirect`, to preserve upstream identity and authorization boundaries; native/legacy modes are unchanged. Registered resources use opaque URLs and retain original signed query bytes. Unknown ownership, or private credentials that cannot be removed without breaking a signature, fails explicitly. Stop and encoding cleanup each require their own upstream confirmation. Beginning cleanup closes admission to new playback operations; failures allow only bounded cleanup retries. Disabling aggregation still permits cleanup with a live server grant. Page unload is best-effort, not guaranteed delivery; bounded server capacity and TTL provide reclamation.
+> Strict Web playback is always relayed by this site, including when the upstream's Emby-client playback mode is `redirect`; native/legacy modes are unchanged. Registered resources use opaque URLs and retain original signed query bytes. Unknown ownership, or private credentials that cannot be removed without breaking a signature, fails explicitly. Stop and encoding cleanup each require their own upstream confirmation. Beginning cleanup closes admission to new playback operations; failures allow only bounded cleanup retries. Disabling aggregation still permits cleanup with a live server grant. Page unload is best-effort, not guaranteed delivery; bounded server capacity and TTL provide reclamation.
 
 > **Emby client versions and subtitles**: Video, subtitles and session events stay bound to the selected physical item, including multiple versions on the same server. Verified historical aliases are folded in Continue Watching / Next Up; season and episode reads retain available results when a copy times out. Conflicting source IDs are rejected. Reopen playback after updating to refresh cached URLs.
 
@@ -667,12 +666,13 @@ Each upstream Item ID is mapped globally to a lone virtual ID — 16 random byte
 - **CLI password reset support**:
 
 ```bash
-emby-in-one --reset-password <new-password|-> [--force]
+cd /opt/emby-in-one
+sudo ./emby-in-one --reset-password '<new-password>'
 # Or use the SSH menu option "Change Admin Password" (the menu stops the service, resets, then starts it again)
 ```
 
-  - A password of `-` is **read from stdin**, so it never shows up in the process list (`ps`) or the shell history — this is the form the install and management scripts use: `printf '%s' "$pass" | emby-in-one --reset-password -`
-  - By default it first probes `127.0.0.1:<port from config.yaml>/System/Info/Public` and **refuses to run while the service is still up**, telling you to `systemctl stop emby-in-one` first (see below for why)
+  - A password argument of `-` is **read from stdin**, so it never shows up in the process list (`ps`) or the shell history — this is the form the install and management scripts use: `printf '%s' "$pass" | ./emby-in-one --reset-password -`
+  - Stop the service first: the command probes `127.0.0.1:<port from config.yaml>/System/Info/Public` and **refuses to run while the service is still up**, telling you to `systemctl stop emby-in-one` first
   - `--force` skips that probe; use it only when you are sure you need it
   - The reset clears `tokens.json` with an **atomic write** (keeping `_proxyUserId`), so a truncated file can no longer stop the service from booting; **every issued proxy token is invalidated** and clients must sign in again
 
@@ -701,16 +701,14 @@ emby-in-one --reset-password <new-password|-> [--force]
 
 | Level | Output | Content |
 |-------|--------|---------|
-| DEBUG | File   | All request details, ID resolution, header info |
+| DEBUG | Admin panel in-memory log; also emitted once the console or file level is set to debug | Redacted requests, routes and diagnostics |
 | INFO  | File + Console | Logins, server status changes, config changes |
 | WARN  | File + Console | 401/403 responses, server disconnections |
 | ERROR | File + Console | Request failures, login failures, exceptions |
 
 ### Log Files
 
-- Path: `data/emby-in-one.log` (Release sets `data/` at `/opt/emby-in-one/data/`)
-- Docker path: `/app/data/emby-in-one.log`
-- Up to 10MB per file, retaining 3 rotated backups (`emby-in-one.log.1` ~ `.3`), auto-rotation
+- The file is `<dataDir>/emby-in-one.log`: Release uses `/opt/emby-in-one/data/`, Docker uses `/app/data/`; rotation defaults to 10 MiB with three backups kept
 - Capable of being downloaded and cleared inside the admin panel (clearing also deletes the backups)
 - Permissions: written `0600` on Unix/Linux (logs can carry parameterized URLs), rotated backups included; Windows keeps its default
 
@@ -723,8 +721,10 @@ When one show instance fails, aggregation retains confirmed seasons/episodes fro
 Default log level is `info`. Enable full debug logging via environment variables when troubleshooting:
 
 ```bash
-LOG_LEVEL=debug FILE_LOG_LEVEL=debug
+export LOG_LEVEL=debug FILE_LOG_LEVEL=debug
 ```
+
+This applies to a process started later in the same shell. A systemd deployment sets the variables in the service environment; a Docker deployment sets them through Compose `environment`.
 
 In Docker Compose:
 
@@ -745,11 +745,11 @@ Access `http://your-ip:8096/admin`, logging in with the admin credentials from t
 | Page | Functions |
 |------|-----------|
 | **System Overview** | Online server count, ID mapping count, storage engine (SQLite) |
-| **Upstream Nodes** | Add / edit / delete / reconnect servers, drag-and-drop ordering; Supports configuring maximum concurrent playback (`maxConcurrent`); each row has an aggregation toggle, shows last activity / qualified watching and the retention-reminder state, and opens its own retention settings dialog |
+| **Upstream Nodes** | Add / edit / delete / reconnect servers, ordered with the up/down buttons in the default view; Supports configuring maximum concurrent playback (`maxConcurrent`); each row has an aggregation toggle, shows last activity / qualified watching and the retention-reminder state, and opens its own retention settings dialog |
 | **Current Playback** | Read-only view of the playback units counted against the concurrency limit: per-server usage / limit, and for each unit the user, state (playing / reserved / switching / no session / external player), item ID, last heartbeat and remaining lifetime; refreshes every 10 seconds (can be turned off) |
-| **User Mgmt** | Create, edit, enable/disable, delete regular users; Visually configure accessible servers |
+| **User Mgmt** | Create, edit, enable/disable, delete regular users, and configure accessible servers, the parental rating cap, blocking unrated items and hidden home libraries |
 | **Network Proxies** | HTTP/HTTPS proxy pool management, supports one-click connectivity testing |
-| **Global Settings** | System name, default playback mode, admin account, timeout & grace period configuration |
+| **Global Settings** | System name, default playback mode, Web large cache, admin account, timeout & grace period configuration; changing the admin username or password requires the current password |
 | **Runtime Logs** | Real-time log viewing, supports level filtering (ERROR/WARN/INFO/DEBUG), keyword search, downloading raw log files, and clearing logs |
 
 > The admin panel sidebar displays the current running version number. For adding/editing `spoofClient: passthrough` upstreams (password or API key), if there is no captured client identity available, the admin API will still save the configuration but return a warning, keeping the upstream as offline until the admin logs in once with a real client and triggers automatic retry; a brand-new deployment can also switch to `custom` mode and define the identity explicitly.
@@ -809,21 +809,17 @@ All APIs require authentication (`X-Emby-Token` header or `api_key` query parame
 
 ## SSH Management Menu
 
-After installation, use:
-
-```bash
-emby-in-one
-```
-
-Available commands:
+After installation, open the SSH menu with `sudo emby-in-one`. The binary (systemd) menu supports:
 
 - Start / restart / stop service
-- Online update (latest version) / download specific version
+- Online update (latest version) / download specific version; the install directory must be `/opt/emby-in-one`
 - View service status, public IP
-- View admin credentials, modify admin username / password
+- View admin credentials (username and whether the password is hashed), modify admin username / password
 - View user list, add regular user, delete regular user
 - View logs
 - Uninstall service (supports preserving config and data)
+
+The Docker menu offers start/stop, status, logs, admin username and password changes, and updates; an image update takes a version tag or digest, a source update takes a verified source directory. Regular-user management, credential viewing and uninstall are not in the Docker menu; uninstall with `eio-docker.sh uninstall`, which keeps config and data.
 
 > New Docker menus identify source/image through `.eio-deployment.json` and read the actual runtime version. `EIO_PROJECT_DIR` selects the project; unknown/custom deployments cannot auto-upgrade. Binary/systemd management remains independent. See [Docker guide](DOCKER_EN.md).
 
@@ -876,14 +872,14 @@ Reason: The admin is the only role that maps directly to the upstream Emby accou
 
 If your passthrough upstream consistently fails to auto-login, please verify:
 1. You have logged into Emby-in-One using a real Emby client (Infuse, Emby iOS, etc.) with the **admin** account
-2. Check the admin panel "Captured Client Info" page to confirm records exist
+2. Check the captured-client card in the sidebar ("已捕获客户端"), or open "UA Management → Recent Captures" to confirm an identity record
 3. To change the captured client identity, log in once with the desired client using the admin account
 
 ### Playback 403 / 401
 
 Possible causes:
 - Upstream token expired → Click "Reconnect" in the admin panel
-- Passthrough server headers incomplete → Check the logs querying `Stream headers for [Server Name]` to confirm proper header capture
+- Passthrough upstream refuses playback → Confirm the captured client identity under "UA Management"; when web playback fails, use the fault number on the error card to look up the server log
 - Media merge switching → MediaSourceId translates precisely and points correctly to the mapped upstream
 
 ### Loading Delay / Incomplete Library Merging
@@ -896,17 +892,11 @@ Possible causes:
 
 ### Admin Password Lost
 
-After first boot, the Admin password automatically hashes (scrypt). Recovery methods:
+The admin password is hashed with scrypt automatically when the service starts. Recovery methods:
 
-**Method 1: File Modifications**
-1. Edit `config/config.yaml`, swapping the hash after `password:` directly to an explicit plaintext entry
-2. Execute an application restart—the system natively identifies and hashes the plaintext properly.
+**Method 1: Edit the effective config file** — Stop the service first, then change `admin.password` to the new plaintext password. After a restart the program stores it as a scrypt hash.
 
-**Method 2: Command Line Menu**
-```bash
-emby-in-one
-# Opt maneuvering toward the "Change Password" toggles directly
-```
+**Method 2: SSH menu** — Run `sudo emby-in-one` and select `8`. The menu restores the service to its previous running state after changing the password.
 
 ### Reverse Proxy Users Rate-Limited (429)
 
