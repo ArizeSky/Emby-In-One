@@ -805,6 +805,8 @@ html[data-eio-theme="light"] .eio-detail-head .eio-hero-logo {
   top: calc(100% + 10px);
   z-index: 90;
   width: 276px;
+  max-height: calc(100dvh - 80px);
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -820,6 +822,7 @@ html[data-eio-theme="light"] .eio-detail-head .eio-hero-logo {
 .eio-appearance.is-mobile .eio-appearance-panel {
   position: static;
   width: auto;
+  max-height: none;
   margin-top: 10px;
   box-shadow: none;
   background: var(--bg-2);

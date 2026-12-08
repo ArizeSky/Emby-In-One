@@ -132,9 +132,9 @@
           </div>
           <div class="eio-hero-shade"></div>
           <div class="eio-hero-body">
-            <h1 class="eio-hero-title" :class="{ 'eio-sr-only': logoFor(hero.item) && !logoErrors[hero.item.Id] }">{{ hero.item.Name }}</h1>
-            <img v-if="logoFor(hero.item) && !logoErrors[hero.item.Id]" class="eio-hero-logo" :src="logoFor(hero.item)" alt="" @error="logoFailed(hero.item.Id)">
-            <div v-if="hero.item.OriginalTitle && hero.item.OriginalTitle!==hero.item.Name && !(logoFor(hero.item) && !logoErrors[hero.item.Id])" class="eio-hero-sub">{{ hero.item.OriginalTitle }}</div>
+            <h1 class="eio-hero-title" :class="{ 'eio-sr-only': logoFor(hero.item) }">{{ hero.item.Name }}</h1>
+            <img v-if="logoFor(hero.item)" class="eio-hero-logo" :src="logoFor(hero.item)" alt="" @error="logoFailed(hero.item.Id)">
+            <div v-if="hero.item.OriginalTitle && hero.item.OriginalTitle!==hero.item.Name && !logoFor(hero.item)" class="eio-hero-sub">{{ hero.item.OriginalTitle }}</div>
             <div class="eio-hero-meta">
               <span v-if="hero.item.ProductionYear">{{ hero.item.ProductionYear }}</span>
               <span v-if="runtimeMin_(hero.item)">{{ runtimeMin_(hero.item) }} 分钟</span>
@@ -318,9 +318,9 @@
                 <button v-if="itemDetail.SeriesId" class="eio-link-more" @click="openItem(itemDetail.SeriesId)">
                   {{ itemDetail.SeriesName }} · S{{ itemDetail.ParentIndexNumber }} E{{ itemDetail.IndexNumber }}
                 </button>
-                <h1 class="eio-detail-title" :class="{ 'eio-sr-only': logoFor(itemDetail) && !logoErrors[itemDetail.Id] }">{{ itemDetail.Name }}</h1>
-                <img v-if="logoFor(itemDetail) && !logoErrors[itemDetail.Id]" class="eio-hero-logo eio-detail-logo" :src="logoFor(itemDetail)" alt="" @error="logoFailed(itemDetail.Id)">
-                <div v-if="itemDetail.OriginalTitle && itemDetail.OriginalTitle!==itemDetail.Name && !(logoFor(itemDetail) && !logoErrors[itemDetail.Id])" class="eio-detail-genres">{{ itemDetail.OriginalTitle }}</div>
+                <h1 class="eio-detail-title" :class="{ 'eio-sr-only': logoFor(itemDetail) }">{{ itemDetail.Name }}</h1>
+                <img v-if="logoFor(itemDetail)" class="eio-hero-logo eio-detail-logo" :src="logoFor(itemDetail)" alt="" @error="logoFailed(itemDetail.Id)">
+                <div v-if="itemDetail.OriginalTitle && itemDetail.OriginalTitle!==itemDetail.Name && !logoFor(itemDetail)" class="eio-detail-genres">{{ itemDetail.OriginalTitle }}</div>
                 <div v-if="genreList.length" class="eio-detail-genres">{{ genreList.join(' · ') }}</div>
                 <eio-overview-text v-if="itemDetail.Overview" :text="itemDetail.Overview"></eio-overview-text>
                 <div class="eio-detail-actions" ref="detailActionsRow">

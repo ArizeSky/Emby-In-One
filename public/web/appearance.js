@@ -13,6 +13,7 @@
     { id: 'light', label: '明亮' },
     { id: 'dark', label: '暗色' },
   ]);
+  const TITLE_STYLE_KEY = 'eio_title_style';
 
   function createTheme(options) {
     if (options.theme) return options.theme;
@@ -28,8 +29,11 @@
     const theme = createTheme(options);
     const initialPreference = theme.getPreference() || { themeId: null, mode: 'dark' };
     const initialResolved = theme.getResolved() || { variant: 'dark', themeId: 'builtin', notice: '' };
+    let storedTitleStyle;
+    try { storedTitleStyle = root.localStorage.getItem(TITLE_STYLE_KEY); } catch { /* Use the default. */ }
     const seed = {
       open: false,
+      titleStyle: storedTitleStyle === 'text' ? 'text' : 'logo',
       themeId: initialPreference.themeId,
       mode: initialPreference.mode,
       resolvedVariant: initialResolved.variant,
@@ -225,6 +229,11 @@
       afterChange();
     }
 
+    function chooseTitleStyle(style) {
+      state.titleStyle = style;
+      try { root.localStorage.setItem(TITLE_STYLE_KEY, style); } catch { /* Keep the in-memory choice. */ }
+    }
+
     function resetBuiltin() {
       if (destroyed) return;
       theme.setPreference({ themeId: 'builtin' });
@@ -294,6 +303,7 @@
       toggle: toggle,
       chooseMode: chooseMode,
       chooseTheme: chooseTheme,
+      chooseTitleStyle: chooseTitleStyle,
       resetBuiltin: resetBuiltin,
       enterSession: enterSession,
       leaveSession: leaveSession,
@@ -328,7 +338,7 @@
         try { identity = source && source.getIdentity ? source.getIdentity() : null; }
         catch (e) { identity = null; }
         if (!identity) return '未登录：仅保存到本机';
-        if (this.controller.state.remoteStatus === 'ok') return '已连接：按账号保存';
+        if (this.controller.state.remoteStatus === 'ok') return '已连接：主题和明暗按账号保存';
         if (this.controller.state.remoteStatus === 'loading') return '正在同步账号外观…';
         return '离线：本次仅保存到本机';
       },
@@ -373,6 +383,19 @@
               </button>
             </div>
             <div class="eio-appearance-resolved">{{ schemeLabel }}</div>
+          </div>
+          <div class="eio-appearance-group">
+            <div class="eio-appearance-label">标题样式</div>
+            <div class="eio-appearance-modes" role="group" aria-label="标题样式">
+              <button type="button" class="eio-appearance-mode"
+                      :class="{ active: controller.state.titleStyle === 'logo' }"
+                      :aria-pressed="controller.state.titleStyle === 'logo' ? 'true' : 'false'"
+                      @click="controller.chooseTitleStyle('logo')">Logo 图片</button>
+              <button type="button" class="eio-appearance-mode"
+                      :class="{ active: controller.state.titleStyle === 'text' }"
+                      :aria-pressed="controller.state.titleStyle === 'text' ? 'true' : 'false'"
+                      @click="controller.chooseTitleStyle('text')">文字标题</button>
+            </div>
           </div>
           <div v-if="controller.state.saving" class="eio-appearance-resolved" role="status">
             正在保存到账号…

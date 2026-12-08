@@ -822,7 +822,10 @@
       // Hero background requires a real backdrop tag; otherwise CSS gradient.
       function heroImageUrl(item) { return item?.BackdropImageTags?.length ? backdropUrl(item) : ''; }
       const logoErrors = reactive({});
-      function logoFor(item) { return item ? window.EIOArtwork.logoUrl(item, imageApiKey.value) : ''; }
+      function logoFor(item) {
+        if (!item || appearance?.state.titleStyle === 'text' || logoErrors[item.Id]) return '';
+        return window.EIOArtwork.logoUrl(item, imageApiKey.value);
+      }
       function logoFailed(id) { logoErrors[id] = true; }
       function setAmbient(img, selector) {
         const host = img.closest(selector);
@@ -1251,7 +1254,7 @@
         isAtmos, audioTrackLabel, genreList, toggleFavorite, favoriteBusyId, isFavorite,
         searchQuery, searchResults, searchLoading, search, recentSearches,
         onSearchInput, submitSearch, useRecent, removeRecent, recordRecent,
-        imageUrl, backdropUrl, heroImageUrl, logoFor, logoFailed, logoErrors, onHeroImageLoad, onBackdropLoad,
+        imageUrl, backdropUrl, heroImageUrl, logoFor, logoFailed, onHeroImageLoad, onBackdropLoad,
         playerContainer, playerUI, playerTelemetry, playerAlive, playerMode, playerExperience, playerChapters,
         rateUI, playbackRate: rateUI.playbackRate, ratePending: rateUI.ratePending, rateError: rateUI.rateError, selectPlaybackRate, roomTransportLocked, playAdjacent, playItem, playItemId, playSrc, playingItem, playVersions, playMediaSourceId,
         playAudioIndex, audioTracks, subtitleTracks, versionOptions, audioOptions, subtitleOptions,
