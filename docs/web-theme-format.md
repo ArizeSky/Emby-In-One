@@ -166,8 +166,7 @@ python3 -c "import zipfile;print([i.filename for i in zipfile.ZipFile('/tmp/eio-
 ```
 
 生成的 ZIP 只应保留在 `/tmp` 等临时位置；**不要将其提交进 Git**，也不要覆盖
-`docs/theme-example/` 中的源 JSON。回归测试
-`internal/backend/theme_example_test.go` 会从 `docs/theme-example/` 读取这两个 JSON，
+`docs/theme-example/` 中的源 JSON。维护者的回归测试会从 `docs/theme-example/` 读取这两个 JSON，
 在内存中组包并执行 `ParseThemePackage`，断言 id、双变体、无图片与稳定 hash，
 用于防止示例腐坏。
 
@@ -348,8 +347,8 @@ python3 -c "import zipfile;print([i.filename for i in zipfile.ZipFile('/tmp/eio-
 ```
 
 Keep the generated ZIP in a temporary location such as `/tmp`; **do not commit it to Git** and
-do not overwrite the source JSON in `docs/theme-example/`. The regression test
-`internal/backend/theme_example_test.go` reads those two JSON files from `docs/theme-example/`,
+do not overwrite the source JSON in `docs/theme-example/`. The maintainers' regression test
+reads those two JSON files from `docs/theme-example/`,
 builds an archive in memory, and runs `ParseThemePackage`, asserting the id, both variants,
 the absence of images and a stable hash so the example cannot rot.
 

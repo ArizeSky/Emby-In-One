@@ -46,7 +46,7 @@ Download the pinned file, replace it here, then check the panel still works in a
 browser. Two things to keep in mind:
 
 - The `Content-Security-Policy` in `internal/backend/middleware.go` and the page
-  markup are asserted by `internal/backend/admin_panel_assets_test.go`. It fails if
+  markup are asserted by the maintainers' regression tests. They fail if
   `admin.html` starts loading anything from another origin, gains an inline
   `<script>`/`<style>`/`style=`/`on*=`, or if a vendored file is served with a MIME
   type `X-Content-Type-Options: nosniff` would reject.
