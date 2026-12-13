@@ -30,6 +30,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runResetPassword(args[1:], stdout, stderr)
 	}
 
+	startPprof(stderr)
 	app, err := backend.NewApp()
 	if err != nil {
 		_, _ = io.WriteString(stderr, err.Error()+"\n")
