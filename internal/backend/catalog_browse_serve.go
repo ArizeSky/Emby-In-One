@@ -109,13 +109,13 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	buildKey := catalogBrowseBuildKey(request)
 	flight, complete, leader, refused := a.catalogBrowse.beginBuild(r.Context(), buildKey)
 	if refused {
-		writeCatalogBrowseBusy(w)
+		a.writeCatalogBrowseBusy(w, "slot-refused")
 		return true
 	}
 	if !leader {
 		roundID, built := a.catalogBrowse.awaitBuild(r.Context(), flight)
 		if !built {
-			writeCatalogBrowseBusy(w)
+			a.writeCatalogBrowseBusy(w, "follower-failed")
 			return true
 		}
 		view, status := a.catalogBrowse.Lookup(roundID, request, start, limit)
@@ -158,7 +158,7 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	if err != nil {
 		complete("")
 		if errors.Is(err, errCatalogBrowseBuildChanged) {
-			writeCatalogBrowseBusy(w)
+			a.writeCatalogBrowseBusy(w, "build-changed")
 			return true
 		}
 		if a.Logger != nil && a.noticeThrottle.allow("catalog-browse-capacity") {

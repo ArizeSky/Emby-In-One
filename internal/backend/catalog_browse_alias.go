@@ -121,3 +121,39 @@ func (w *browseDigestWriter) pairs(entry *idEntry) {
 		w.field(pair.ServerID)
 	}
 }
+
+// browseFamiliesDistinct reports whether no two ids belong to one alias
+// family. A repeated id counts as a collision.
+func (a *App) browseFamiliesDistinct(ids []string) bool {
+	if a.IDStore == nil {
+		return true
+	}
+	store := a.IDStore
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		family := browseAliasFamilyLocked(store, id)
+		for _, alias := range family {
+			if seen[alias] {
+				return false
+			}
+		}
+		for _, alias := range family {
+			seen[alias] = true
+		}
+	}
+	return true
+}
+
+// buildFamiliesStillDistinct accepts a build whose families moved while it
+// ran as long as its frozen members, and separately its related series, are
+// still pairwise distinct families: the moves are then the build's own copy
+// discovery (or an unrelated merge), and the digest read after them already
+// covers the new state.
+func buildFamiliesStillDistinct(req catalogBrowseRequest, members, related []string) bool {
+	return req.FamiliesDistinct != nil && req.FamiliesDistinct(members) && req.FamiliesDistinct(related)
+}

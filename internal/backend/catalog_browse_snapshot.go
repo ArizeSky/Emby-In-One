@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -108,6 +107,11 @@ type catalogBrowseRequest struct {
 	// families of the given ids: it reports whether any of them may have moved
 	// after the generation. Without it any generation step counts as a change.
 	AliasChangedSince func(gen uint64, ids []string) bool
+	// FamiliesDistinct reports that no two of the given ids share an alias
+	// family. A build that itself discovers copies moves the families of its
+	// own members; that is only a stale build when two frozen members (or two
+	// related series) have since become one family.
+	FamiliesDistinct func(ids []string) bool
 	// Captured before collecting the candidates for a new round.
 	BuildAliasGeneration *uint64
 	BuildParentsCurrent  func() bool
@@ -429,11 +433,13 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 	var aliasGen uint64
 	hasAliasGen := false
 	var digestIDs []string
+	memberIDCount := 0
 	if req.Alias != nil {
 		if req.AliasGeneration != nil {
 			aliasGen, hasAliasGen = req.AliasGeneration(), true
 		}
 		digestIDs = browseMemberIDs(kept)
+		memberIDCount = len(digestIDs)
 		if len(related) > 0 {
 			digestIDs = append(digestIDs, related...)
 		}
@@ -443,7 +449,8 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 	// ran. With the per-family check, a move after the digest was read is left
 	// to the lookup path, which recomputes the digest once the generation moved.
 	if req.BuildAliasGeneration != nil && hasAliasGen && req.AliasChangedSince != nil {
-		if req.AliasChangedSince(*req.BuildAliasGeneration, digestIDs) {
+		if req.AliasChangedSince(*req.BuildAliasGeneration, digestIDs) &&
+			!buildFamiliesStillDistinct(req, digestIDs[:memberIDCount], digestIDs[memberIDCount:]) {
 			return nil, errCatalogBrowseBuildChanged
 		}
 	}
@@ -772,13 +779,13 @@ func catalogBrowseImplicitKey(req catalogBrowseRequest) string {
 
 const (
 	// catalogBrowseMaxConcurrentBuilds is the ceiling on listings collected at
-	// a time (design 4.7); the effective limit follows the CPUs Go may use,
-	// between catalogBrowseMinConcurrentBuilds and this ceiling. The rest wait
-	// for a slot with a bounded timeout and otherwise receive a retryable
+	// a time (design 4.7). Each build already fans out to every upstream and
+	// holds its decoded candidates, so a cold home screen on a 4-core host
+	// peaked at two busy cores and doubled its heap with four builds. The rest
+	// wait for a slot with a bounded timeout and otherwise receive a retryable
 	// refusal, so a burst of first pages cannot multiply the upstream cost or
 	// drive the round store to evict every other reader's round.
-	catalogBrowseMaxConcurrentBuilds = 4
-	catalogBrowseMinConcurrentBuilds = 2
+	catalogBrowseMaxConcurrentBuilds = 2
 	// catalogBrowseBuildWait bounds both waits one first page may spend: waiting
 	// for a build slot, and waiting for an equivalent in-flight build it merged
 	// into. A request never blocks on another user's build indefinitely.
@@ -824,7 +831,7 @@ func (c *catalogBrowseBuildCoordinator) defaultsLocked() {
 	if c.slots == nil {
 		limit := c.maxBuilds
 		if limit <= 0 {
-			limit = min(max(runtime.GOMAXPROCS(0), catalogBrowseMinConcurrentBuilds), catalogBrowseMaxConcurrentBuilds)
+			limit = catalogBrowseMaxConcurrentBuilds
 		}
 		c.slots = make(chan struct{}, limit)
 	}

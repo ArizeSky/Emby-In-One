@@ -232,13 +232,13 @@ func (a *App) serveLocalMediaContainerItems(w http.ResponseWriter, r *http.Reque
 	buildKey := catalogBrowseBuildKey(request)
 	flight, complete, leader, refused := a.catalogBrowse.beginBuild(r.Context(), buildKey)
 	if refused {
-		writeCatalogBrowseBusy(w)
+		a.writeCatalogBrowseBusy(w, "slot-refused")
 		return
 	}
 	if !leader {
 		position, built := a.catalogBrowse.awaitBuild(r.Context(), flight)
 		if !built {
-			writeCatalogBrowseBusy(w)
+			a.writeCatalogBrowseBusy(w, "follower-failed")
 			return
 		}
 		view, status := a.catalogBrowse.Lookup(position, request, start, limit)
@@ -266,7 +266,7 @@ func (a *App) serveLocalMediaContainerItems(w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		complete("")
 		if err == errCatalogBrowseBuildChanged {
-			writeCatalogBrowseBusy(w)
+			a.writeCatalogBrowseBusy(w, "build-changed")
 			return
 		}
 		if a.Logger != nil && a.noticeThrottle.allow("local-list-browse-capacity") {

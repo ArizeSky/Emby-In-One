@@ -168,6 +168,7 @@ func (a *App) catalogBrowseRequest(reqCtx *RequestContext, path string, query ur
 		// A method value on a nil store is valid; AliasGeneration reports 0.
 		AliasGeneration:   a.IDStore.AliasGeneration,
 		AliasChangedSince: a.IDStore.AliasFamiliesChangedSince,
+		FamiliesDistinct:  a.browseFamiliesDistinct,
 	}
 }
 
@@ -261,10 +262,18 @@ func incompleteResultsMarked(w http.ResponseWriter) bool {
 // temporary capacity condition: the client should retry the same first-page
 // request, and the retry may well merge into the build that was still running
 // (review C-03).
-func writeCatalogBrowseBusy(w http.ResponseWriter) {
+//
+// reason names the internal stage (slot-refused, follower-failed,
+// build-changed) and is logged, throttled per reason, so a busy refusal can be
+// told apart in production logs.
+func (a *App) writeCatalogBrowseBusy(w http.ResponseWriter, reason string) {
+	if a.Logger != nil && a.noticeThrottle.allow("catalog-browse-busy:"+reason) {
+		a.Logger.Warnf("catalog-browse-busy: reason=%s; the client will retry", reason)
+	}
 	w.Header().Set("Retry-After", "1")
 	writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 		"kind":            "catalog-browse-busy",
+		"reason":          reason,
 		"message":         "列表正在建立中，请稍后重试",
 		"retryable":       true,
 		"restartRequired": false,
