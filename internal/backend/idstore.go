@@ -191,7 +191,9 @@ func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore
 		// In WAL mode NORMAL syncs only at checkpoints: a process crash loses
 		// nothing, a power loss may lose the last commits but never corrupts the
 		// database. Outside WAL the default FULL stays.
-		if err := db.exec(`PRAGMA synchronous = NORMAL`); err != nil {
+		// A checkpoint resets the WAL but leaves the file at its high-water mark;
+		// the limit truncates it back after a burst (for example an upstream scan).
+		if err := db.exec(`PRAGMA synchronous = NORMAL; PRAGMA journal_size_limit = 67108864`); err != nil {
 			_ = closeSQLite(db)
 			return nil, fmt.Errorf("sqlite synchronous: %w", err)
 		}
