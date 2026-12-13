@@ -140,7 +140,29 @@ func (a *App) addLocalContainerCoverTags(r *http.Request, dto map[string]any, co
 	return item
 }
 
-func (a *App) handleMergedItemDetail(w http.ResponseWriter, r *http.Request, instances []seriesInstance) {
+func (a *App) logDetailStage(r *http.Request, stage string, started time.Time) {
+	if a.Logger != nil {
+		a.Logger.Debugf("item_detail trace=%s stage=%s elapsed_ms=%d", playbackTraceID(r), stage, time.Since(started).Milliseconds())
+	}
+}
+
+const waitAllSourcesParam = "EioWaitAllSources"
+
+func itemDetailQuery(r *http.Request, client *UpstreamClient) url.Values {
+	query := r.URL.Query()
+	deleteQueryValues(query, waitAllSourcesParam)
+	setQueryValue(query, "UserId", client.clientUserID())
+	return query
+}
+
+type fetchedItemDetail struct {
+	serverID, originalID string
+	data                 map[string]any
+	incomplete           bool
+}
+
+func (a *App) handleMergedItemDetail(w http.ResponseWriter, r *http.Request, instances []seriesInstance, primary *fetchedItemDetail) {
+	defer a.logDetailStage(r, "merge", time.Now())
 	// A local container never reaches the merged path (its route is intercepted
 	// before resolution); keep the guard so the invariant survives future route
 	// changes instead of trying to merge a proxy-local container as an item.
@@ -158,7 +180,6 @@ func (a *App) handleMergedItemDetail(w http.ResponseWriter, r *http.Request, ins
 		globalTimeout = 15 * time.Second
 	}
 	bgCtx, bgCancel := context.WithTimeout(r.Context(), globalTimeout)
-	defer bgCancel()
 
 	type instanceResult struct {
 		index        int
@@ -186,17 +207,17 @@ func (a *App) handleMergedItemDetail(w http.ResponseWriter, r *http.Request, ins
 				resultCh <- &instanceResult{serverID: si.ServerID, allowed: false, confirmed: confirmed}
 				return
 			}
-			query := cloneValues(r.URL.Query())
-			query.Set("UserId", si.Client.clientUserID())
-			payload, err := si.Client.RequestJSON(bgCtx, requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Users/"+si.Client.clientUserID()+"/Items/"+si.OriginalID, query, nil)
-			if err != nil {
-				resultCh <- nil
-				return
-			}
-			data, ok := payload.(map[string]any)
-			if !ok {
-				resultCh <- nil
-				return
+			var data map[string]any
+			if primary != nil && primary.serverID == si.ServerID && primary.originalID == si.OriginalID {
+				data = primary.data
+			} else {
+				payload, err := si.Client.RequestJSON(bgCtx, requestContextFrom(r.Context()), a.Identity, http.MethodGet,
+					"/Users/"+si.Client.clientUserID()+"/Items/"+si.OriginalID, itemDetailQuery(r, si.Client), nil)
+				data, _ = payload.(map[string]any)
+				if err != nil || data == nil {
+					resultCh <- nil
+					return
+				}
 			}
 			registerResponseRelations(data, si.ServerID, a.IDStore, nil)
 			var mediaSources []map[string]any
@@ -225,7 +246,11 @@ func (a *App) handleMergedItemDetail(w http.ResponseWriter, r *http.Request, ins
 	denied := 0
 	unconfirmed := 0
 
-	for received < len(instances) {
+	var grace *time.Timer
+	var graceC <-chan time.Time
+	waitAll := queryValue(r.URL.Query(), waitAllSourcesParam) == "1"
+	limit := len(instances)
+	for received < limit {
 		select {
 		case res := <-resultCh:
 			received++
@@ -242,11 +267,22 @@ func (a *App) handleMergedItemDetail(w http.ResponseWriter, r *http.Request, ins
 				continue
 			}
 			ordered[res.index] = res
+			if grace == nil && !waitAll && cfg.Timeouts.SearchGracePeriod > 0 && len(res.mediaSources) > 0 {
+				grace = time.NewTimer(time.Duration(cfg.Timeouts.SearchGracePeriod) * time.Millisecond)
+				graceC = grace.C
+			}
+		case <-graceC:
+			// If results were already queued when the timer fired, retain them.
+			limit = received + len(resultCh)
+			graceC = nil
 		case <-bgCtx.Done():
 			goto metadataDone
 		}
 	}
 metadataDone:
+	if grace != nil {
+		grace.Stop()
+	}
 	bgCancel()
 	// Keep version order stable across varying response times, including two
 	// copies on the same server. Track indices always belong to their version.
@@ -290,7 +326,7 @@ metadataDone:
 	// this proxy: they still pass the public-profile response decision, so only a
 	// clean public http(s) address on a non-private origin survives.
 	a.sanitizeClientPublicProfileLinks(r, a.Upstream.ClientByID(baseServerID), base)
-	base["EioIncompleteSources"] = received < len(instances) || failed > 0 || unconfirmed > 0
+	base["EioIncompleteSources"] = (primary != nil && primary.incomplete) || received < len(instances) || failed > 0 || unconfirmed > 0
 	// 与其他出口一致的严格契约：本地读取失败必须 502，不得退回共享态。
 	if !a.strictSanitizedUserData(w, r, r.PathValue("itemId"), base) {
 		return

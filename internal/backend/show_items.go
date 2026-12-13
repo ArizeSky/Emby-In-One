@@ -8,66 +8,82 @@ import (
 	"strconv"
 )
 
-func (a *App) fetchShowPages(ctx context.Context, reqCtx *RequestContext, inst seriesInstance, path string, query url.Values, budget *catalogRequestBudget, page func([]map[string]any)) ([]map[string]any, error) {
+// A short page without a total still ends browsing for compatibility, but
+// cannot prove completeness for the persistent inventory (servers may cap
+// page size below our requested limit). Only an empty end or a consistent
+// count covering every distinct row proves that fact.
+func (a *App) fetchShowPages(ctx context.Context, reqCtx *RequestContext, inst seriesInstance, path string, query url.Values, budget *catalogRequestBudget, page func([]map[string]any)) ([]map[string]any, bool, error) {
 	query = cloneValues(query)
 	takeCatalogBrowseID(query)
 	setQueryValue(query, "Limit", "200")
 	setQueryValue(query, "EnableTotalRecordCount", "true")
-	query.Del("StartIndex")
+	expected := -1
 	items := []map[string]any{}
 	seen := map[string]bool{}
 	for offset := 0; ; {
 		if err := ctx.Err(); err != nil {
-			return items, err
+			return items, false, err
 		}
 		setQueryValue(query, "StartIndex", strconv.Itoa(offset))
 		if !budget.tryAcquire() {
-			return items, errParentalBudgetExhausted
+			return items, false, errParentalBudgetExhausted
 		}
 		payload, err := inst.Client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, path, query, nil)
 		if err != nil {
-			return items, err
+			return items, false, err
 		}
 		batch := asItems(payload)
-		if len(batch) == 0 {
-			if block, ok := payload.(map[string]any); ok {
-				if total, ok := numericInt(block["TotalRecordCount"]); ok && offset < total {
-					return items, fmt.Errorf("upstream show page is incomplete")
-				}
+		raw := payload
+		block, wrapped := payload.(map[string]any)
+		if wrapped {
+			raw = block["Items"]
+			if raw == nil {
+				raw = block["items"]
 			}
-			return items, nil
 		}
-		added := 0
+		rows, valid := raw.([]any)
 		accepted := []map[string]any{}
 		for _, item := range batch {
 			id, _ := item["Id"].(string)
 			if id == "" {
-				return items, fmt.Errorf("upstream show item has no id")
+				return items, false, fmt.Errorf("upstream show item has no id")
 			}
-			if id != "" && seen[id] {
+			if seen[id] {
 				continue
 			}
 			seen[id] = true
 			items = append(items, item)
 			accepted = append(accepted, item)
-			added++
 		}
 		if page != nil && len(accepted) > 0 {
 			page(accepted)
 		}
+		// A repeated page can reach the advertised total by raw offset
+		// while still missing episodes. Keep the confirmed prefix only.
+		if !valid || len(rows) != len(accepted) || payloadMarksIncomplete(block) {
+			return items, false, fmt.Errorf("invalid or incomplete upstream show page")
+		}
+		if block["StartIndex"] != nil {
+			if start, ok := numericInt(block["StartIndex"]); !ok || start != offset {
+				return items, false, fmt.Errorf("unexpected upstream show page offset")
+			}
+		}
+		if block["TotalRecordCount"] != nil {
+			total, ok := numericInt(block["TotalRecordCount"])
+			if !ok || total < 0 || expected >= 0 && total != expected {
+				return items, false, fmt.Errorf("inconsistent upstream show total")
+			}
+			expected = total
+		}
 		offset += len(batch)
-		if block, ok := payload.(map[string]any); ok {
-			if total, ok := numericInt(block["TotalRecordCount"]); ok && offset >= total {
-				return items, nil
-			}
+		if expected < 0 && len(batch) < 200 {
+			return items, len(batch) == 0, nil
 		}
-		if len(batch) < 200 {
-			if block, ok := payload.(map[string]any); !ok || block["TotalRecordCount"] == nil {
-				return items, nil
-			}
+		if offset == expected {
+			return items, true, nil
 		}
-		if added == 0 {
-			return items, fmt.Errorf("upstream show pagination did not advance")
+		if len(batch) == 0 || expected >= 0 && offset > expected {
+			return items, false, fmt.Errorf("upstream show page is incomplete")
 		}
 	}
 }

@@ -67,7 +67,7 @@ func (a *App) collectShowPages(r *http.Request, instances []seriesInstance, suff
 				inst := instances[index]
 				query, skip, err := a.showInstanceQuery(ctx, reqCtx, inst, instances, base, budget)
 				if err == nil && !skip {
-					rows, fetchErr := a.fetchShowPages(ctx, reqCtx, inst, "/Shows/"+inst.OriginalID+"/"+suffix, query, budget, func(page []map[string]any) {
+					rows, complete, fetchErr := a.fetchShowPages(ctx, reqCtx, inst, "/Shows/"+inst.OriginalID+"/"+suffix, query, budget, func(page []map[string]any) {
 						events <- showPageEvent{index: index, rows: page}
 					})
 					err = fetchErr
@@ -76,7 +76,10 @@ func (a *App) collectShowPages(r *http.Request, instances []seriesInstance, suff
 					// inventory is published here without a second read (design 6.3).
 					if suffix == "Episodes" {
 						outcome := showEpisodeSourceAvailability{ServerID: inst.ServerID, SeriesOriginalID: inst.OriginalID}
-						if err == nil {
+						if complete && err == nil && ctx.Err() == nil {
+							// fetchShowPages independently scans from zero to the end.
+							// Remove only the client window, preserving all filters.
+							deleteQueryValues(query, "Limit", "StartIndex")
 							outcome.Published, outcome.Reason = a.publishScannedEpisodeInventory(inst, query, rows)
 						} else {
 							outcome.Reason = "scan-incomplete"

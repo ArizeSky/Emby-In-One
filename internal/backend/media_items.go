@@ -399,6 +399,7 @@ func pageItemsArray(items []map[string]any, query url.Values) []any {
 }
 
 func (a *App) handleUserItemByID(w http.ResponseWriter, r *http.Request) {
+	defer a.logDetailStage(r, "total", time.Now())
 	// Local containers are answered before the physical route lookup: their ID is
 	// owned by this proxy and has no upstream mapping.
 	if container, ok := a.localMediaContainer(r.PathValue("itemId")); ok {
@@ -416,22 +417,32 @@ func (a *App) handleUserItemByID(w http.ResponseWriter, r *http.Request) {
 	}
 	instances := a.collectAllowedInstances(reqCtx, resolved)
 	if len(instances) <= 1 {
-		query := cloneValues(r.URL.Query())
-		setQueryValue(query, "UserId", resolved.Client.clientUserID())
-		payload, err := resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Users/"+resolved.Client.clientUserID()+"/Items/"+resolved.OriginalID, query, nil)
+		query := itemDetailQuery(r, resolved.Client)
+		started := time.Now()
+		payload, err := resolved.Client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet,
+			"/Users/"+resolved.Client.clientUserID()+"/Items/"+resolved.OriginalID, query, nil)
+		a.logDetailStage(r, "primary", started)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream request failed", "kind": "upstream-unavailable"})
 			return
 		}
 		if item, ok := payload.(map[string]any); ok {
-			a.discoverItemCopies(r, r.PathValue("itemId"), item)
+			discoveryIncomplete := a.discoverItemCopies(r, resolved, item)
 			refreshed, refreshStatus := a.resolveRouteForRequest(reqCtx, r.PathValue("itemId"))
 			if refreshStatus == 0 {
 				instances = a.collectAllowedInstances(reqCtx, refreshed)
 			}
 			if len(instances) > 1 {
-				a.handleMergedItemDetail(w, r, instances)
+				a.handleMergedItemDetail(w, r, instances, &fetchedItemDetail{
+					serverID:   resolved.ServerID,
+					originalID: resolved.OriginalID,
+					data:       item,
+					incomplete: discoveryIncomplete,
+				})
 				return
+			}
+			if discoveryIncomplete {
+				item["EioIncompleteSources"] = true
 			}
 		}
 		cfg := a.ConfigStore.Snapshot()
@@ -454,7 +465,7 @@ func (a *App) handleUserItemByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.handleMergedItemDetail(w, r, instances)
+	a.handleMergedItemDetail(w, r, instances, nil)
 }
 
 func (a *App) handleItemByID(w http.ResponseWriter, r *http.Request) {
@@ -470,7 +481,9 @@ func (a *App) handleItemByID(w http.ResponseWriter, r *http.Request) {
 	if !a.requireServerAccess(w, r, resolved) {
 		return
 	}
-	payload, err := resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Items/"+resolved.OriginalID, cloneValues(r.URL.Query()), nil)
+	query := cloneValues(r.URL.Query())
+	deleteQueryValues(query, waitAllSourcesParam)
+	payload, err := resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Items/"+resolved.OriginalID, query, nil)
 	if err != nil {
 		a.writeUpstreamReadFailure(w, r, err)
 		return
