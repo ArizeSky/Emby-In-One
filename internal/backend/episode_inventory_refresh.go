@@ -342,8 +342,14 @@ func (a *App) buildEpisodeInventoryEntries(serverID, seriesOriginalID string, ro
 		}
 		seasonID, _ := item["SeasonId"].(string)
 		virtualID := batch.GetOrCreateVirtualID(originalID, serverID)
-		// Also persist any existing additional-instance association the entry relies on.
-		batch.enqueue(idBatchRow{virtualID: virtualID})
+		// The inventory publishes the whole identity, including associations
+		// that another open batch may have registered but not committed.
+		a.IDStore.mu.RLock()
+		mapped := a.IDStore.virtualToOriginal[virtualID]
+		if mapped != nil && (!mapped.persisted || (a.IDStore.db != nil && len(mapped.durableOthers) < len(mapped.OtherInstances))) {
+			batch.enqueue(idBatchRow{virtualID: virtualID})
+		}
+		a.IDStore.mu.RUnlock()
 		entries = append(entries, episodeInventoryEntry{
 			EpisodeOriginalID: originalID,
 			SeasonOriginalID:  strings.TrimSpace(seasonID),
@@ -393,17 +399,7 @@ func (s *IDStore) inventoryIDsDurableLocked(serverID string, entries []episodeIn
 			return false
 		}
 		physical := AdditionalInstance{OriginalID: entry.EpisodeOriginalID, ServerID: serverID}
-		if mapped.OriginalID == physical.OriginalID && mapped.ServerID == physical.ServerID {
-			continue
-		}
-		found := false
-		for _, instance := range mapped.OtherInstances {
-			if instance == physical {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !s.pairDurableLocked(mapped, physical) {
 			return false
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -29,6 +30,7 @@ type IDStoreStats struct {
 }
 
 type idEntry struct {
+	durableOthers  map[AdditionalInstance]struct{} // committed id_additional_instances rows, guarded by IDStore.mu
 	OriginalID     string
 	ServerID       string
 	OtherInstances []AdditionalInstance
@@ -278,7 +280,9 @@ func (s *IDStore) load() error {
 		originalID := addStmt.columnText(1)
 		serverID := addStmt.columnText(2)
 		if entry, ok := s.virtualToOriginal[virtualID]; ok {
-			entry.OtherInstances = appendIfMissing(entry.OtherInstances, AdditionalInstance{OriginalID: originalID, ServerID: serverID})
+			pair := AdditionalInstance{OriginalID: originalID, ServerID: serverID}
+			entry.OtherInstances = appendIfMissing(entry.OtherInstances, pair)
+			entry.markAdditionalDurable(pair)
 			s.originalToVirtual[compositeKey(originalID, serverID)] = virtualID
 		}
 	}
@@ -462,6 +466,9 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 			primaryRows = append(primaryRows, row)
 		}
 		for _, instance := range entry.OtherInstances {
+			if s.db == nil || entry.additionalDurable(instance) {
+				continue
+			}
 			additionalRows = append(additionalRows, idBatchRow{additional: true, virtualID: virtualID, originalID: instance.OriginalID, serverID: instance.ServerID})
 		}
 	}
@@ -522,6 +529,9 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 		entry := s.virtualToOriginal[row.virtualID]
 		entry.persisted = true
 		entry.lastSeenPersisted = row.lastSeen
+	}
+	for _, row := range additionalRows {
+		s.virtualToOriginal[row.virtualID].markAdditionalDurable(AdditionalInstance{OriginalID: row.originalID, ServerID: row.serverID})
 	}
 	for _, relation := range liveRelations {
 		s.markRelationDurableLocked(resourceRelationKey{relation.kind, relation.serverID, relation.resourceID}, relation.parentID)
@@ -630,11 +640,12 @@ func (s *IDStore) getOrCreateVirtualID(originalID, serverID, kind string, batch 
 	if originalID == "" {
 		return originalID
 	}
+	pair := AdditionalInstance{OriginalID: originalID, ServerID: serverID}
 	key := compositeKey(originalID, serverID)
 	s.mu.RLock()
 	existing := s.originalToVirtual[key]
 	if entry := s.virtualToOriginal[existing]; entry != nil && entry.persisted && entry.Kind != idKindSession &&
-		entry.OriginalID == originalID && entry.ServerID == serverID {
+		s.pairDurableLocked(entry, pair) {
 		s.mu.RUnlock()
 		return existing
 	}
@@ -655,6 +666,9 @@ func (s *IDStore) getOrCreateVirtualID(originalID, serverID, kind string, batch 
 		// untouched would let this caller's response carry an ID that exists only in
 		// this process, so the caller persists it too.
 		s.persistEntryLocked(existing, batch)
+		if entry != nil && !s.pairDurableLocked(entry, pair) && slices.Contains(entry.OtherInstances, pair) {
+			s.persistAdditionalLocked(existing, entry, pair, batch)
+		}
 		return existing
 	}
 	virtualID := randomHex(16)
@@ -716,60 +730,6 @@ func (s *IDStore) persistEntryLocked(virtualID string, batch *idWriteBatch) {
 	}
 	entry.persisted = true
 	entry.lastSeenPersisted = row.lastSeen
-}
-
-func (s *IDStore) AssociateAdditionalInstance(virtualID, originalID, serverID string) {
-	s.associateAdditionalInstance(virtualID, originalID, serverID, nil)
-}
-
-func (s *IDStore) associateAdditionalInstance(virtualID, originalID, serverID string, batch *idWriteBatch) {
-	if virtualID == "" || originalID == "" {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	entry, ok := s.virtualToOriginal[virtualID]
-	if !ok {
-		return
-	}
-	// An additional row only means something while the primary row exists: load
-	// drops additional instances whose virtual ID has no primary mapping. So the
-	// entry's own primary row goes out with the same batch (or before this returns).
-	s.persistEntryLocked(virtualID, batch)
-	if entry.OriginalID == originalID && entry.ServerID == serverID {
-		return
-	}
-	// Persist first, for the same reason as GetOrCreateVirtualID: the durable store is
-	// updated before any in-memory map, so a failure cannot leave memory ahead of it.
-	// A batch defers the row to its commit.
-	if s.db != nil {
-		row := idBatchRow{additional: true, virtualID: virtualID, originalID: originalID, serverID: serverID}
-		if batch == nil || !batch.enqueue(row) {
-			if err := s.db.writeParams(sqliteInsertAdditionalInstance, virtualID, originalID, serverID); err != nil {
-				s.logPersistFailure(row, err)
-			}
-		}
-	}
-	before := len(entry.OtherInstances)
-	entry.OtherInstances = appendIfMissing(entry.OtherInstances, AdditionalInstance{OriginalID: originalID, ServerID: serverID})
-	changed := len(entry.OtherInstances) != before
-	s.originalToVirtual[compositeKey(originalID, serverID)] = virtualID
-	if !containsString(s.originalIDToVirtual[originalID], virtualID) {
-		s.originalIDToVirtual[originalID] = append(s.originalIDToVirtual[originalID], virtualID)
-		changed = true
-	}
-	if changed {
-		s.bumpAliasGenerationLocked()
-	}
-}
-
-func appendIfMissing(instances []AdditionalInstance, candidate AdditionalInstance) []AdditionalInstance {
-	for _, instance := range instances {
-		if instance.OriginalID == candidate.OriginalID && instance.ServerID == candidate.ServerID {
-			return instances
-		}
-	}
-	return append(instances, candidate)
 }
 
 // ContainsVirtualID reports whether value is a virtual resource ID issued by this
@@ -993,6 +953,11 @@ func (s *IDStore) RemoveByServerID(serverID string) error {
 					virtualID: virtualID,
 					route:     AdditionalInstance{OriginalID: entry.OriginalID, ServerID: entry.ServerID},
 				})
+			}
+		}
+		for _, pair := range next.OtherInstances {
+			if entry.additionalDurable(pair) {
+				next.markAdditionalDurable(pair)
 			}
 		}
 		nextEntries[virtualID] = next
