@@ -234,7 +234,11 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 		if !seriesResolution.ParentFactsComplete {
 			incomplete = true
 		}
-		merged := a.mergedItemsPayload(collected, a.clientFacingUserIDFor(r))
+		// Keep the restricted pre-pass mappings deferred through the visible
+		// merge. The listing writer persists the page after sorting and filtering.
+		merged := a.mergedItemsPayloadWithOptions(collected, a.clientFacingUserIDFor(r), mergeOptions{
+			deferPersist: a.parentalSessionFor(r).restricted(),
+		})
 		items := asItems(merged)
 		if !a.parentalResponseReady(w, r, merged) {
 			return nil, false, false

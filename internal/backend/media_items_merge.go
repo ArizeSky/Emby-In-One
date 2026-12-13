@@ -296,7 +296,7 @@ func (a *App) mergeRoundRobinItems(results []upstreamItemsResult, clientUserID s
 // permission filter must use it so a denied copy never becomes the global display
 // route of a virtual id.
 func (a *App) mergeRoundRobinIdentityFacts(results []upstreamItemsResult, clientUserID string) []map[string]any {
-	return a.mergeRoundRobinItemsWithOptions(results, clientUserID, mergeOptions{identityOnly: true})
+	return a.mergeRoundRobinItemsWithOptions(results, clientUserID, mergeOptions{identityOnly: true, deferPersist: true})
 }
 
 // mergeRoundRobinItemsWithOptions interleaves results while deduplicating only on
