@@ -2,7 +2,7 @@
 
 [返回 README](README.md) · [English](DOCKER_EN.md) · [维护者发布规范](RELEASING.md)
 
-本文区分源码功能、Release 与镜像。**V1.4.4-rc6 于 2026-11-29 发布，其多架构索引 digest 为 `sha256:33ac6b1c6cb4af1841963fd4e1b0cba8fa8ee3219e7bdcfa24b9e736a659b634`，下方示例固定到该摘要。**有 GitHub Release 不代表同版本 GHCR 镜像已发布；升级前需另行核对目标版本、平台和 digest。年龄分级仍需大库性能、上游限频与客户端兼容验证，详见[更新日志](Update.md)。
+本文区分源码功能、Release 与镜像。**V1.4.4-rc6 于 2026-11-29 发布，其多架构索引 digest 为 `sha256:33ac6b1c6cb4af1841963fd4e1b0cba8fa8ee3219e7bdcfa24b9e736a659b634`，下方示例固定到该摘要**。有 GitHub Release 不代表同版本 GHCR 镜像已发布；升级前需另行核对目标版本、平台和 digest。年龄分级仍需大库性能、上游限频与客户端兼容验证，详见[更新日志](Update.md)。
 
 ## 1. 先选一条路线，不要混用
 

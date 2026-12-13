@@ -90,7 +90,7 @@
 | **方式三：Docker 源码构建** | 修改源码或自行构建镜像 | 是 |
 | **方式四：Go 源码运行** | 开发与调试 | 是 |
 
-> **版本选择：**当前稳定版为 **V1.4.4**。二进制安装默认选择最新稳定 Release，其他版本需显式指定。年龄分级限制见[更新日志](Update.md)。
+> **版本选择**：当前稳定版为 **V1.4.4**。二进制安装默认选择最新稳定 Release，其他版本需显式指定。年龄分级限制见[更新日志](Update.md)。
 
 ### 方式一：Release 二进制一键安装（首推）
 
@@ -166,20 +166,19 @@ sudo bash install.sh --mode source
 ```bash
 mkdir -p config data
 # 按下方「配置文件说明」创建 config/config.yaml
-go test ./...
 go run ./cmd/emby-in-one
 ```
 
 ### 安装后的访问方式
 
-- **站点首页：**访问 `/` 可打开 Web 客户端或管理面板。Emby 客户端使用站点基址连接。
-- **管理面板：**`/admin/`，使用管理员账号。
-- **Web 客户端：**`/web/`，使用管理员创建的普通用户；管理员账号不能登录 Web 客户端。
-- **Web 外观：**支持明亮/暗色/跟随系统，默认暗色；播放器保持深色。管理员可安装、更新、启停、设置默认及预览主题包（上传单一 ZIP，上限 1.5 MiB）；包内只允许受限配色、圆角、密度及 PNG/JPEG，不执行代码。登录用户的偏好保存在账号中，登录/刷新时跨设备读取；匿名偏好仅本机缓存。见[主题包指南](docs/web-theme-format.md)。
-- **播放器主题 v2：**支持已播、缓冲、底轨和滑块配色，兼容 v1 包。见[v2 格式说明](docs/web-theme-format-v2.md)和[完整示例](docs/theme-example-v2/)。
-- **实验性大缓存：**在管理面板全局设置开启 `playback.dualCache`，默认关闭，仅适用于符合条件的 MSE 点播；HLS、非 MSE 与纯音频容器不在完整准入覆盖范围内。严格计划暂不支持的媒体（如 H.264/HEVC 的 TS，需要 Annex B 转换）会自动改用普通 MSE 播放同一直连流，播放信息面板显示「未启用」及原因。300MB 预算不含浏览器内部 SourceBuffer 内存，120 秒是上限而非保证。
-- **一起看（可选）：**在 `config.yaml` 的 `playback` 下设置 `watchParty: true` 后启用，默认关闭；房间只保存在内存中，重启后需要重新创建。
-- **Emby 客户端：**填写实际对外提供服务的地址。
+- **站点首页**：访问 `/` 可打开 Web 客户端或管理面板。Emby 客户端使用站点基址连接。
+- **管理面板**：`/admin/`，使用管理员账号。
+- **Web 客户端**：`/web/`，使用管理员创建的普通用户；管理员账号不能登录 Web 客户端。
+- **Web 外观**：支持明亮/暗色/跟随系统，默认暗色；播放器保持深色。管理员可安装、更新、启停、设置默认及预览主题包（上传单一 ZIP，上限 1.5 MiB）；包内只允许受限配色、圆角、密度及 PNG/JPEG，不执行代码。登录用户的偏好保存在账号中，登录/刷新时跨设备读取；匿名偏好仅本机缓存。见[主题包指南](docs/web-theme-format.md)。
+- **播放器主题 v2**：支持已播、缓冲、底轨和滑块配色，兼容 v1 包。见[v2 格式说明](docs/web-theme-format-v2.md)和[完整示例](docs/theme-example-v2/)。
+- **实验性大缓存**：在管理面板全局设置开启 `playback.dualCache`，默认关闭，仅适用于符合条件的 MSE 点播；HLS、非 MSE 与纯音频容器不在完整准入覆盖范围内。严格计划暂不支持的媒体（如 H.264/HEVC 的 TS，需要 Annex B 转换）会自动改用普通 MSE 播放同一直连流，播放信息面板显示「未启用」及原因。300MB 预算不含浏览器内部 SourceBuffer 内存，120 秒是上限而非保证。
+- **一起看（可选）**：在 `config.yaml` 的 `playback` 下设置 `watchParty: true` 后启用，默认关闭；房间只保存在内存中，重启后需要重新创建。
+- **Emby 客户端**：填写实际对外提供服务的地址。
 
 Docker 托管安装默认仅监听本机。远程初次访问可建立 SSH 隧道，在自己的电脑执行：
 
@@ -932,8 +931,8 @@ Passthrough 模式下，代理需要捕获真实客户端的 UA / Device 等 Emb
 
 ```text
 Emby-In-One/
-├── cmd/emby-in-one/         Go 程序入口与入口测试
-├── internal/backend/       聚合、授权、虚拟 ID、播放代理、用户数据、管理 API 及 Go 测试
+├── cmd/emby-in-one/         Go 程序入口
+├── internal/backend/       聚合、授权、虚拟 ID、播放代理、用户数据与管理 API
 ├── public/
 │   ├── embed.go            将管理面板、Web 客户端与依赖嵌入 Go 二进制
 │   ├── admin.html          管理面板页面
@@ -944,15 +943,13 @@ Emby-In-One/
 │   └── vendor/            本地静态资源，含 web/libmedia/ 播放器及其 Worker/WASM
 ├── web-src/                播放器共享模块维护源，与 vendor 接线同步；不直接发布为静态目录
 ├── assets/                 管理面板与 Web 共用的 Tailwind CSS 构建输入
-├── tests/                  前端行为测试、浏览器 fixture 与合成测试工具
-├── tools/                  双缓存浏览器验收 fixture
 ├── third_party/sqlite/     SQLite amalgamation，供 CGO 构建使用
 ├── scripts/                Docker 部署、镜像验证与发布策略辅助工具
-├── .github/workflows/      Go/前端 CI、Release 与 Docker 工作流
+├── .github/workflows/      构建校验、Release 与 Docker 工作流
 ├── docs/                   主题格式与主题包示例
 ├── legacy/                 V1.2.1 Node.js 参考实现，不参与当前 Go 构建
 ├── go.mod                  Go 模块与 Go 版本要求
-├── package.json            面板 CSS 构建与前端测试命令
+├── package.json            面板 CSS 构建命令
 ├── tailwind.config.js      Tailwind 扫描与样式构建配置
 ├── Dockerfile              Go 程序及内置静态资源的容器构建
 ├── docker-compose.yml      Docker 源码构建部署

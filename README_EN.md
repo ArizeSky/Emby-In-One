@@ -166,7 +166,6 @@ Requires Go 1.23+ and a C toolchain for SQLite's CGO support (on Debian/Ubuntu, 
 ```bash
 mkdir -p config data
 # Create config/config.yaml using the Configuration Reference below
-go test ./...
 go run ./cmd/emby-in-one
 ```
 
@@ -924,8 +923,8 @@ The main source and engineering entry points are shown below; individual files a
 
 ```text
 Emby-In-One/
-├── cmd/emby-in-one/         Go entry point and entry-point tests
-├── internal/backend/       Aggregation, authorization, virtual IDs, playback, user data, admin APIs and Go tests
+├── cmd/emby-in-one/         Go entry point
+├── internal/backend/       Aggregation, authorization, virtual IDs, playback, user data and admin APIs
 ├── public/
 │   ├── embed.go            Embeds the admin panel, Web client and dependencies into the Go binary
 │   ├── admin.html          Admin panel page
@@ -936,15 +935,13 @@ Emby-In-One/
 │   └── vendor/            Local static assets, including the maintained web/libmedia/ player and Worker/WASM files
 ├── web-src/                Maintained player shared-module sources, synchronized with vendor; not served directly
 ├── assets/                 Shared admin/Web Tailwind CSS build inputs
-├── tests/                  Frontend behavior tests, browser fixtures and synthetic-test tooling
-├── tools/                  Dual-cache browser acceptance fixture
 ├── third_party/sqlite/     SQLite amalgamation used by the CGO build
 ├── scripts/                Docker deployment, image verification and release-policy helpers
-├── .github/workflows/      Go/frontend CI, Release and Docker workflows
+├── .github/workflows/      Build checks, Release and Docker workflows
 ├── docs/                   Theme formats and example packages
 ├── legacy/                 V1.2.1 Node.js reference; excluded from the current Go build
 ├── go.mod                  Go module and required Go version
-├── package.json            Panel CSS build and frontend test commands
+├── package.json            Panel CSS build command
 ├── tailwind.config.js      Tailwind scanning and stylesheet build configuration
 ├── Dockerfile              Container build for Go and embedded static assets
 ├── docker-compose.yml      Docker deployment built from source
