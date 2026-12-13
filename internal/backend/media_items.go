@@ -335,7 +335,7 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 		setQueryValue(query, "ParentId", resolved.OriginalID)
 		setQueryValue(query, "UserId", resolved.Client.clientUserID())
 		setQueryValue(query, "StartIndex", "0")
-		setQueryValue(query, "Limit", strconv.Itoa(mergedItemsScanLimit))
+		setQueryValue(query, "Limit", strconv.Itoa(a.latestCandidateLimit(r)))
 		prepareUpstreamCatalogRandom(query)
 		payload, err := resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Users/"+resolved.Client.clientUserID()+"/Items/Latest", query, nil)
 		if requestAbandoned(r.Context()) {
@@ -346,16 +346,28 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		items := a.parentalFilterServerItems(r, resolved.Client, asItems(payload))
-		a.rewriteItems(items, resolved.ServerID, a.clientFacingUserIDFor(r))
+		randomOrder := catalogHasRandomSort(r.URL.Query())
+		if randomOrder {
+			// Random order is keyed on virtual IDs, which must exist before sorting.
+			a.rewriteItems(items, resolved.ServerID, a.clientFacingUserIDFor(r))
+		}
+		// Order and page on upstream data first: only the emitted page is
+		// rewritten (registering virtual IDs) and overlaid with local state, so a
+		// home-screen row no longer maps and sanitizes the whole candidate scan.
 		if err := sortLatestItems(items, r.URL.Query()); err != nil {
 			writeCatalogSortError(w, err)
 			return
 		}
-		if !a.strictSanitizedUserDataItems(w, r, items) || !a.parentalResponseReady(w, r, nil) {
+		paged := pageItemsArray(items, r.URL.Query())
+		pageItems := asItems(paged)
+		if !randomOrder {
+			a.rewriteItems(pageItems, resolved.ServerID, a.clientFacingUserIDFor(r))
+		}
+		if !a.strictSanitizedUserDataItems(w, r, pageItems) || !a.parentalResponseReady(w, r, nil) {
 			return
 		}
-		a.sanitizeRestrictedItemMedia(r, items)
-		writeJSON(w, http.StatusOK, pageItemsArray(items, r.URL.Query()))
+		a.sanitizeRestrictedItemMedia(r, pageItems)
+		writeJSON(w, http.StatusOK, paged)
 		return
 	}
 	requestMergedCandidateSet(query)
@@ -391,6 +403,37 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = a.IDStore.persistEmitted(paged)
 	writeJSON(w, http.StatusOK, paged)
+}
+
+// latestCandidateLimit bounds the single-library Latest scan. Upstream Latest is
+// already newest-first, so with the default order and no local filtering the
+// requested page plus headroom is enough; a custom or random order, or parental
+// filtering, still needs the full scan. The cross-upstream branch keeps the
+// shared snapshot window: its key ignores Limit and Latest cannot be resumed.
+func (a *App) latestCandidateLimit(r *http.Request) int {
+	query := r.URL.Query()
+	if !latestDefaultOrder(query) || a.parentalSessionFor(r).restricted() {
+		return mergedItemsScanLimit
+	}
+	start, limit := 0, 20
+	if v, err := strconv.Atoi(queryValue(query, "StartIndex")); err == nil && v > 0 {
+		start = v
+	}
+	if v, err := strconv.Atoi(queryValue(query, "Limit")); err == nil && v > 0 {
+		limit = v
+	}
+	return min(max((start+limit)*2, latestMinCandidates), mergedItemsScanLimit)
+}
+
+const latestMinCandidates = 100
+
+func latestDefaultOrder(query url.Values) bool {
+	sortBy := strings.TrimSpace(firstQueryValue(query, "SortBy", "sortBy"))
+	if sortBy == "" {
+		return true
+	}
+	order := strings.TrimSpace(firstQueryValue(query, "SortOrder", "sortOrder"))
+	return strings.EqualFold(sortBy, "DateCreated") && strings.EqualFold(order, "Descending")
 }
 
 func sortLatestItems(items []map[string]any, query url.Values) error {
