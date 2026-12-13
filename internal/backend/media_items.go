@@ -317,6 +317,7 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 		writeCatalogSortError(w, err)
 		return
 	}
+	ensureCatalogSortFields(query)
 	parentID := firstQueryValue(query, "ParentId", "parentId", "parentid")
 	if parentID != "" {
 		resolved, routeStatus := a.resolveRouteForRequest(requestContextFrom(r.Context()), parentID)
@@ -347,11 +348,6 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, pageItemsArray(items, r.URL.Query()))
 		return
 	}
-	if err := validateCatalogSort(query); err != nil {
-		writeCatalogSortError(w, err)
-		return
-	}
-	ensureCatalogSortFields(query)
 	requestMergedCandidateSet(query)
 	latestGrace := time.Duration(a.ConfigStore.Snapshot().Timeouts.LatestGracePeriod) * time.Millisecond
 	results, incomplete := a.fetchItemsAcrossUpstreamsWithGrace(r.Context(), requestContextFrom(r.Context()), "/Users/%s/Items/Latest", query, nil, &latestGrace)

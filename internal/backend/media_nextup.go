@@ -23,6 +23,7 @@ func (a *App) handleShowsNextUp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	query := cloneValues(r.URL.Query())
+	ensureCatalogSortFields(query)
 	seriesID := query.Get("SeriesId")
 	if seriesID != "" {
 		resolved, routeStatus := a.resolveRouteForRequest(reqCtx, seriesID)

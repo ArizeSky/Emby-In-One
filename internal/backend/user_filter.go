@@ -358,33 +358,73 @@ func (a *App) excludePlayedItems(proxyUserID string, items []map[string]any, rec
 	return kept, recency, nil
 }
 
-// localItemSort re-orders a locally filtered page. The metadata batch that feeds it
-// comes back in no meaningful order, so the client's SortBy has to be applied here.
-// Only a few keys exist in the local records; any other key degrades to the user's
-// own last-played order, which is also the tiebreaker for the keys that are known.
+// A local list defaults to recent activity. Keep that order for ties and
+// for unsupported local sorts, without consulting shared upstream UserData.
 func localItemSort(items []map[string]any, query url.Values, recency map[string]int64) {
 	if catalogHasRandomSort(query) {
-		// Random is a catalog order, not a fallback to per-user recency.
 		_ = sortCatalogItems(items, query)
 		return
 	}
 	order := strings.TrimSpace(queryValue(query, "SortOrder"))
-	// Absent SortOrder means most-recently-touched first, the only sensible default
-	// for a list the user asked to see by their own state.
-	ascending := strings.EqualFold(order, "Ascending")
-	sortItemsByRecency(items, recency, ascending)
-
-	primary := ""
-	if keys := splitQueryList(queryValue(query, "SortBy")); len(keys) > 0 {
-		primary = keys[0]
-	}
-	less, supported := localItemLess(primary, strings.EqualFold(order, "Descending"))
-	if !supported {
+	sortItemsByRecency(items, recency, strings.EqualFold(order, "Ascending"))
+	fields := localSortFieldPrefix(query)
+	if len(fields) == 0 {
 		return
 	}
-	// A stable second pass over the recency order gives the primary key with recency
-	// as its tiebreaker.
-	sort.SliceStable(items, func(x, y int) bool { return less(items[x], items[y]) })
+	sort.SliceStable(items, func(i, j int) bool {
+		for _, field := range fields {
+			var cmp int
+			// Preserve the local list's case-sensitive name ordering.
+			switch field.name {
+			case "name":
+				cmp = strings.Compare(itemText(items[i], "Name"), itemText(items[j], "Name"))
+			case "sortname":
+				cmp = strings.Compare(itemSortName(items[i]), itemSortName(items[j]))
+			default:
+				cmp = compareCatalogField(items[i], items[j], field.name)
+			}
+			if cmp != 0 {
+				if field.descending {
+					return cmp > 0
+				}
+				return cmp < 0
+			}
+		}
+		return false
+	})
+}
+
+// localSortFieldPrefix keeps the leading SortBy keys the catalog comparator
+// supports. A local list is the user's own state, so an unsupported later key
+// (e.g. SortName,DatePlayed) still sorts by its supported primary key with
+// recency as the tiebreaker instead of discarding the whole client order.
+func localSortFieldPrefix(query url.Values) []catalogSortField {
+	if fields, err := catalogSortFields(query); err == nil {
+		return fields
+	}
+	sortByKey := queryKey(query, "SortBy")
+	if sortByKey == "" {
+		return nil
+	}
+	keys := splitQueryList(strings.Join(query[sortByKey], ","))
+	orderKey := queryKey(query, "SortOrder")
+	var orders []string
+	if orderKey != "" {
+		orders = splitQueryList(strings.Join(query[orderKey], ","))
+	}
+	var fields []catalogSortField
+	for i := range keys {
+		single := url.Values{"SortBy": {keys[i]}}
+		if len(orders) > 0 {
+			single.Set("SortOrder", orders[min(i, len(orders)-1)])
+		}
+		field, err := catalogSortFields(single)
+		if err != nil || len(field) != 1 {
+			break
+		}
+		fields = append(fields, field[0])
+	}
+	return fields
 }
 
 func sortItemsByRecency(items []map[string]any, recency map[string]int64, ascending bool) {
@@ -401,54 +441,6 @@ func sortItemsByRecency(items []map[string]any, recency map[string]int64, ascend
 	})
 }
 
-// localItemLess returns a comparator for a SortBy key, or false when the key is one
-// the local records cannot sort by.
-func localItemLess(key string, descending bool) (func(a, b map[string]any) bool, bool) {
-	switch strings.ToLower(strings.TrimSpace(key)) {
-	case "sortname":
-		return textLess(itemSortName, descending), true
-	case "name":
-		return textLess(func(m map[string]any) string { return itemText(m, "Name") }, descending), true
-	case "datecreated":
-		return textLess(func(m map[string]any) string { return itemText(m, "DateCreated") }, descending), true
-	case "productionyear":
-		return numberLess(func(m map[string]any) float64 { return itemNumber(m, "ProductionYear") }, descending), true
-	case "communityrating":
-		return numberLess(func(m map[string]any) float64 { return itemNumber(m, "CommunityRating") }, descending), true
-	default:
-		return nil, false
-	}
-}
-
-// textLess compares by byte order, which for the ASCII sort names Emby stores is the
-// same order the upstream would produce. Items whose field is missing group together
-// in their previous (recency) order.
-func textLess(value func(map[string]any) string, descending bool) func(a, b map[string]any) bool {
-	return func(a, b map[string]any) bool {
-		left, right := value(a), value(b)
-		if left == right {
-			return false
-		}
-		if descending {
-			return left > right
-		}
-		return left < right
-	}
-}
-
-func numberLess(value func(map[string]any) float64, descending bool) func(a, b map[string]any) bool {
-	return func(a, b map[string]any) bool {
-		left, right := value(a), value(b)
-		if left == right {
-			return false
-		}
-		if descending {
-			return left > right
-		}
-		return left < right
-	}
-}
-
 // ensureSortFields asks the upstream for the fields the local sort reads, on top of
 // whatever the client already requested.
 func ensureSortFields(values url.Values) {
@@ -456,7 +448,7 @@ func ensureSortFields(values url.Values) {
 	if key == "" {
 		key = "Fields"
 	}
-	existing := splitQueryList(values.Get(key))
+	existing := splitQueryList(strings.Join(values[key], ","))
 	seen := make(map[string]bool, len(existing))
 	for _, field := range existing {
 		seen[strings.ToLower(field)] = true
@@ -467,6 +459,7 @@ func ensureSortFields(values url.Values) {
 		}
 	}
 	values.Set(key, strings.Join(existing, ","))
+	ensureCatalogSortFields(values)
 }
 
 // queryKey returns the spelling a parameter actually uses, or "" when absent.

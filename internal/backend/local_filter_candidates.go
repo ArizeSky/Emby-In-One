@@ -94,20 +94,18 @@ func (a *App) fetchLocalFilterCandidates(r *http.Request, query url.Values, path
 	if globalTimeout <= 0 {
 		globalTimeout = 15 * time.Second
 	}
-	// The catalog budget is shared with the parental metadata session when one
-	// exists; every ID batch attempt draws one token from it.
-	budget := newCatalogRequestBudget()
-	if reqCtx.Parental != nil {
-		budget = reqCtx.Parental.catalog
-	}
-
+	// The aggregator can drain late results in the background. Detail
+	// fallback must stop when the requesting client leaves.
+	ctx, cancel := context.WithTimeout(r.Context(), globalTimeout)
+	defer cancel()
+	session := a.parentalSessionFor(r)
 	tasks := make([]upstreamTask, 0, len(targets))
 	for i, target := range targets {
 		task := target
 		tasks = append(tasks, upstreamTask{
 			index: i,
-			fn: func(ctx context.Context) upstreamItemsResult {
-				return a.fetchLocalFilterTarget(ctx, reqCtx, task, pathTemplate, base, budget)
+			fn: func(context.Context) upstreamItemsResult {
+				return a.fetchLocalFilterTarget(ctx, reqCtx, task, pathTemplate, base, session)
 			},
 		})
 	}
@@ -380,7 +378,7 @@ func localFilterIDBatches(ids []string) [][]string {
 // fetchLocalFilterTarget issues the ID batches for one upstream. A confirmed
 // prefix survives a later batch failure; the result is then incomplete instead
 // of claiming that the unqueried IDs are absent.
-func (a *App) fetchLocalFilterTarget(ctx context.Context, reqCtx *RequestContext, target localFilterTarget, pathTemplate string, base url.Values, budget *catalogRequestBudget) upstreamItemsResult {
+func (a *App) fetchLocalFilterTarget(ctx context.Context, reqCtx *RequestContext, target localFilterTarget, pathTemplate string, base url.Values, session *parentalReadSession) upstreamItemsResult {
 	result := upstreamItemsResult{
 		ServerID: target.client.ID,
 		Items:    make([]map[string]any, 0, len(target.ids)),
@@ -393,7 +391,13 @@ func (a *App) fetchLocalFilterTarget(ctx context.Context, reqCtx *RequestContext
 		return result
 	}
 	path := strings.Replace(pathTemplate, "%s", target.client.clientUserID(), 1)
+	lookup := metadataLookup{app: a, reqCtx: reqCtx, client: target.client, session: session, takeBudget: session.catalog.tryAcquire}
 	for _, batch := range localFilterIDBatches(target.ids) {
+		if ctx.Err() != nil {
+			result.Complete = false
+			result.Truncated = true
+			return result
+		}
 		pageQuery := cloneValues(serverQuery)
 		pageQuery.Set("Ids", strings.Join(batch, ","))
 		setQueryValue(pageQuery, "StartIndex", "0")
@@ -403,25 +407,15 @@ func (a *App) fetchLocalFilterTarget(ctx context.Context, reqCtx *RequestContext
 			result.Truncated = true
 			continue
 		}
-		if !budget.tryAcquire() {
-			result.Complete = false
-			result.Truncated = true
-			return result
-		}
-		payload, err := target.client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, path, pageQuery, nil)
-		if err != nil {
-			if len(result.Items) > 0 {
-				result.Complete = false
-				result.Truncated = true
-				return result
-			}
-			return upstreamItemsResult{ServerID: target.client.ID, Err: err}
-		}
+		payload, partial := lookup.items(ctx, path, pageQuery, batch)
 		items, suspicious, short := validateLocalFilterBatch(payload, batch)
 		result.Items = append(result.Items, items...)
-		if suspicious || short {
+		if partial || suspicious || short {
 			result.Complete = false
 			result.Truncated = true
+			if partial && payload == nil {
+				return result
+			}
 		}
 	}
 	return result

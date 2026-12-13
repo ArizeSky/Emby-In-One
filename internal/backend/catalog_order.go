@@ -59,7 +59,8 @@ func catalogSortFields(query url.Values) ([]catalogSortField, error) {
 	for i, key := range keys {
 		normalized := strings.ToLower(strings.TrimSpace(key))
 		switch normalized {
-		case "name", "sortname", "productionyear", "year", "datecreated", "communityrating", "seriessortname", "random":
+		case "name", "sortname", "productionyear", "year", "datecreated", "communityrating", "seriessortname", "random",
+			"datelastcontentadded", "datelastmediaadded", "premieredate", "runtime", "criticrating":
 		default:
 			return nil, unsupportedCatalogSortKeyError{key: key}
 		}
@@ -144,6 +145,18 @@ func compareCatalogField(left, right map[string]any, key string) int {
 		return compareCatalogNumber(catalogYear(left), catalogYear(right))
 	case "communityrating":
 		return compareCatalogNumber(itemNumber(left, "CommunityRating"), itemNumber(right, "CommunityRating"))
+	case "runtime":
+		return compareCatalogNumber(itemNumber(left, "RunTimeTicks"), itemNumber(right, "RunTimeTicks"))
+	case "criticrating":
+		return compareCatalogNumber(itemNumber(left, "CriticRating"), itemNumber(right, "CriticRating"))
+	case "premieredate":
+		return compareCatalogDates(itemText(left, "PremiereDate"), itemText(right, "PremiereDate"))
+	case "datelastcontentadded", "datelastmediaadded":
+		field := "DateLastContentAdded"
+		if key == "datelastmediaadded" {
+			field = "DateLastMediaAdded"
+		}
+		return compareCatalogDates(catalogAddedDate(left, field), catalogAddedDate(right, field))
 	case "datecreated":
 		return compareCatalogDates(itemText(left, "DateCreated"), itemText(right, "DateCreated"))
 	case "random":
@@ -151,6 +164,13 @@ func compareCatalogField(left, right map[string]any, key string) int {
 	default:
 		return 0
 	}
+}
+
+func catalogAddedDate(item map[string]any, field string) string {
+	if date := strings.TrimSpace(itemText(item, field)); date != "" {
+		return date
+	}
+	return itemText(item, "DateCreated")
 }
 
 func catalogYear(item map[string]any) float64 {
@@ -208,7 +228,13 @@ func parseCatalogDate(value string) (time.Time, bool) {
 }
 
 func ensureCatalogSortFields(values url.Values) {
-	fields, err := catalogSortFields(values)
+	addCatalogSortFields(values, values)
+}
+
+// Resume and NextUp build their own metadata requests. The client's final
+// sort can differ from the order used to collect those candidates.
+func addCatalogSortFields(values, requestedOrder url.Values) {
+	fields, err := catalogSortFields(requestedOrder)
 	if err != nil || len(fields) == 0 {
 		return
 	}
@@ -232,8 +258,16 @@ func ensureCatalogSortFields(values url.Values) {
 			requested = "SeriesSortName"
 		case "productionyear", "year":
 			requested = "ProductionYear"
-		case "datecreated":
+		case "datecreated", "datelastcontentadded", "datelastmediaadded":
+			// Neither last-added date is an Emby ItemFields option. Use it
+			// when supplied by the server and always ask for the fallback.
 			requested = "DateCreated"
+		case "premieredate":
+			requested = "PremiereDate"
+		case "runtime":
+			requested = "RunTimeTicks"
+		case "criticrating":
+			requested = "CriticRating"
 		case "communityrating":
 			requested = "CommunityRating"
 		}

@@ -2,9 +2,8 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"net/http"
-	"net/url"
-	"strings"
 	"sync"
 )
 
@@ -84,22 +83,28 @@ func (a *App) prefetchParentalBatch(r *http.Request, s *parentalReadSession, cli
 			seen[id] = true
 		}
 	}
+	lookup := metadataLookup{app: a, reqCtx: requestContextFrom(r.Context()), client: client, session: s, takeBudget: s.takeBudget}
 	for start := 0; start < len(unique); start += parentalConfirmBatchSize {
 		end := min(start+parentalConfirmBatchSize, len(unique))
 		batch := unique[start:end]
-		if r.Context().Err() != nil || !s.takeBudget() {
+		if r.Context().Err() != nil {
 			return
 		}
-		rows, err := a.fetchMetadataBatch(r.Context(), requestContextFrom(r.Context()), s, client, batch,
-			"OfficialRating,CustomRating,Type,SeriesId,SeasonId,ParentId")
+		query := metadataQuery(client, batch, "OfficialRating,CustomRating,Type,SeriesId,SeasonId,ParentId")
+		payload, err := lookup.batch(r.Context(), "/Items", query)
 		if err != nil {
-			continue // A bounded detail fallback may still confirm the item.
+			if errors.Is(err, errMetadataBudget) {
+				return
+			}
+			// The decision stage uses loadParentalMetadata for these IDs,
+			// sharing memoized details (including failures) with inheritance.
+			continue
 		}
 		requested := map[string]bool{}
 		for _, id := range batch {
 			requested[id] = true
 		}
-		for _, item := range rows {
+		for _, item := range asItems(payload) {
 			id, _ := item["Id"].(string)
 			if !requested[id] {
 				continue
@@ -111,25 +116,4 @@ func (a *App) prefetchParentalBatch(r *http.Request, s *parentalReadSession, cli
 			s.store(parentalMetadataKey{client, id}, parentalMetadataRecord{item: item, complete: complete})
 		}
 	}
-}
-
-func (a *App) fetchMetadataBatch(ctx context.Context, reqCtx *RequestContext, s *parentalReadSession, client *UpstreamClient, ids []string, fields string) ([]map[string]any, error) {
-	select {
-	case s.slots <- struct{}{}:
-		defer func() { <-s.slots }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	payload, err := client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, "/Items", url.Values{
-		"Ids":    {strings.Join(ids, ",")},
-		"UserId": {client.clientUserID()},
-		"Fields": {fields},
-	}, nil)
-	if err != nil {
-		return nil, err
-	}
-	return asItems(payload), nil
 }

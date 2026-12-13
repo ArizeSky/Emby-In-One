@@ -44,6 +44,7 @@ func (a *App) fetchNextEpisodeAcrossCopies(r *http.Request, reqCtx *RequestConte
 		"Fields": {"BasicSyncInfo,PrimaryImageAspectRatio,Overview,MediaSources,SortName,OfficialRating,CustomRating,Type,SeriesId,SeasonId,ParentId,ProviderIds"},
 		"Season": {strconv.Itoa(progress.ParentIndexNumber)}, "SortBy": {"SortName"}, "SortOrder": {"Ascending"},
 	}
+	addCatalogSortFields(q, r.URL.Query())
 	pages, state := a.collectShowPages(r, instances, "Episodes", q)
 	item, server := a.chooseNextEpisode(r, pages, progress)
 	if item == nil && progress.Played && !state.incomplete {

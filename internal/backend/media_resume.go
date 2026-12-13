@@ -31,6 +31,7 @@ func (a *App) handleUserItemsResume(w http.ResponseWriter, r *http.Request) {
 		writeCatalogSortError(w, err)
 		return
 	}
+	ensureCatalogSortFields(query)
 	parentID := firstQueryValue(query, "ParentId", "parentId", "parentid")
 	if parentID != "" && parentID != "0" && !strings.EqualFold(parentID, "root") {
 		scope := a.newResumeContainerScope(r, reqCtx, parentID)
@@ -101,6 +102,13 @@ func (a *App) handleUserItemsResume(w http.ResponseWriter, r *http.Request) {
 // handleLocalResume serves bounded WatchStore candidate pages with enriched metadata.
 // Container scope and client pagination are applied before writing the response.
 func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *RequestContext) {
+	timeout := time.Duration(a.ConfigStore.Snapshot().Timeouts.Global) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	r = r.WithContext(ctx)
 	query := cloneValues(r.URL.Query())
 	parentID := firstQueryValue(query, "ParentId", "parentId", "parentid")
 	var scope *resumeContainerScope
@@ -198,7 +206,8 @@ func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *
 		for _, candidate := range candidates {
 			recordedCopies[candidate.VirtualItemID] = watchMetadataKey{candidate.ServerID, candidate.OriginalItemID}
 		}
-		batchItems := a.enrichWatchItems(r, reqCtx, candidates)
+		batchItems, partial := a.enrichWatchItems(r, reqCtx, candidates)
+		incomplete = incomplete || partial
 		progressByID := make(map[string]WatchProgress, len(candidates))
 		for _, candidate := range candidates {
 			progressByID[candidate.VirtualItemID] = candidate
@@ -350,7 +359,7 @@ func (a *App) localResumePageState(userID string, rows []WatchProgress) ([]priva
 // The overlay only serves ordering inside the handler; the response is rebuilt
 // by sanitizeLocalResumeItems before it is written.
 // When a recorded server is offline, items are remapped to an online OtherInstance via IDStore.
-func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []WatchProgress) []map[string]any {
+func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []WatchProgress) ([]map[string]any, bool) {
 	cfg := a.ConfigStore.Snapshot()
 
 	// Group by server ID, remapping offline servers to online alternatives
@@ -365,7 +374,7 @@ func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []
 		groups[serverID] = append(groups[serverID], originalID)
 	}
 
-	fetched := a.fetchWatchMetadata(r, reqCtx, groups)
+	fetched, incomplete := a.fetchWatchMetadata(r, reqCtx, groups)
 
 	// Build result in original order, overlay local UserData
 	var result []map[string]any
@@ -393,7 +402,7 @@ func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []
 	// Commit before the caller can send this page: the IDs in it stay durable
 	// even though the rows were written once for the whole list.
 	batch.commit()
-	return result
+	return result, incomplete
 }
 
 // resolveWatchItemServer returns the serverID and originalItemID to use for

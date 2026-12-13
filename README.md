@@ -484,7 +484,8 @@ V1.4 新增多用户支持，允许管理员创建多个普通用户，每个用
 **列表筛选（V1.4.4 起本地化）：**
 
 - `Filters=IsFavorite`、`IsPlayed`、`IsResumable` 由**本地记录**筛选。普通根目录、`/Items` 和容器查询先取该用户的本地匹配 ID，再按授权上游分批查询这些条目，随后合并、排序、分页；收藏不再受上游库中前 5000 条的位置限制。`ParentId`、`Recursive`、`IncludeItemTypes`、搜索等约束仍交给上游与 `Ids` 共同执行；需要上游支持这些条件取交集。家长控制仍会校验候选条目的可见性。
-- 排序支持 `Name`、`SortName`、`DateCreated`、`ProductionYear`、`CommunityRating` 和目录随机排序。其余排序键回退到本地记录的最近活动时间。
+- 上游批量查询失败时，继续观看和收藏会尝试按用户查询，必要时在请求限额内逐条获取详情。无法确认筛选条件的条目会暂时略过，结果标记为不完整。
+- 聚合目录和本地筛选支持按最近添加内容（`DateLastContentAdded`、`DateLastMediaAdded`）排序，缺少对应日期时使用 `DateCreated`。也可按名称、年份、首映日期、片长、社区评分、影评人评分或随机顺序排列。
 - 无法识别的筛选值（如 `IsFolder`）原样转发上游，客户端意图不会被静默丢弃。
 
 > **已知限制**：`Filters=IsUnplayed` 从当前可见的目录候选中排除该用户在本地已看过的条目。`Likes`、`Dislikes` 和 `IsFavoriteOrLiked` 仍使用上游共享账号的数据，响应包含 `X-Emby-In-One-Filter-Notice`，同一组筛选每分钟最多记录一条 WARN。

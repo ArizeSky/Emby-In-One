@@ -476,7 +476,8 @@ Because all distributed users share the same upstream Emby account, upstream wat
 **List filtering (local since V1.4.4):**
 
 - `Filters=IsFavorite`, `IsPlayed` and `IsResumable` use **local records**. Ordinary root, `/Items`, and container queries first resolve the user's matching local IDs, fetch those IDs in bounded batches from authorized upstreams, then merge, sort and page locally. A favorite no longer disappears because it lies beyond the upstream's first 5000 library rows. `ParentId`, `Recursive`, `IncludeItemTypes`, search and other predicates remain upstream constraints combined with `Ids`; this requires the upstream to support their intersection. Parental controls still check which candidates are visible.
-- Sorting supports `Name`, `SortName`, `DateCreated`, `ProductionYear`, `CommunityRating` and catalog random order. Any other sort key falls back to the local last-activity order.
+- If a batch lookup fails, Continue Watching and Favorites try the user-specific endpoint and can fetch individual items within the request limit. Items whose filters cannot be verified are skipped and the results are marked incomplete.
+- Catalogs and locally filtered lists support `DateLastContentAdded` and `DateLastMediaAdded` sorting, using `DateCreated` when the requested date is missing. You can also sort by name, year, premiere date, runtime, community rating or critic rating, or choose random order.
 - Unrecognized filter values (e.g. `IsFolder`) are forwarded upstream untouched, so the client's intent is never silently dropped.
 
 > **Known limitation**: `Filters=IsUnplayed` excludes the items this user has already played locally from the currently visible directory candidates. `Likes`, `Dislikes` and `IsFavoriteOrLiked` still use the shared upstream account's data; the response carries `X-Emby-In-One-Filter-Notice` and at most one WARN line per filter per minute is logged.
