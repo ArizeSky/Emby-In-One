@@ -64,7 +64,6 @@
     if (!roomSeamFactory || typeof roomSeamFactory.create !== 'function') {
       throw new Error('播放房间接缝模块不可用，已拒绝启动播放器');
     }
-    const roomSeam = roomSeamFactory.create({ ref, computed, toasts });
 
     // Seek queue module (serialized engine seeks + seek watchdog + scrub
     // debounce). It lives in public/web/playback-seek-queue.js (loaded before
@@ -97,10 +96,13 @@
     const playerMessage = ref('');
     const playVersions = ref([]);
     const playAudioIndex = ref(-1);
-    const episodeQueue = ref([]);
-    const episodeQueueLoading = ref(false);
-    const episodeQueuePartial = ref(false);
-    const queueError = ref('');
+    const episodes = window.EIOPlaybackPrefetch.create({
+      ref, computed, api, allItems, episodeOrder, createEpisodeQueue, playingItem,
+      storageGet, roomLocked: () => roomSeam.roomTransportBlocked(), DETAIL_FIELDS,
+    });
+    const roomSeam = roomSeamFactory.create({ ref, computed, toasts, onLock: () => episodes.cancelPrefetch() });
+    const { episodeQueue, episodeQueueLoading, episodeQueuePartial, queueError,
+      previousEpisode, nextEpisode, loadEpisodeQueue } = episodes;
     const trackBusy = ref(false);
     const subtitleBusy = ref(false);
     const playerVolume = ref(1);
@@ -108,14 +110,6 @@
     const seekPreview = ref(null);
     let lastSubtitleIndex = -1;
 
-    const previousEpisode = computed(() => {
-      const i = episodeQueue.value.findIndex(e => e.Id === playingItem.value?.Id);
-      return i > 0 ? episodeQueue.value[i - 1] : null;
-    });
-    const nextEpisode = computed(() => {
-      const i = episodeQueue.value.findIndex(e => e.Id === playingItem.value?.Id);
-      return i >= 0 ? episodeQueue.value[i + 1] || null : null;
-    });
     const audioTracks = computed(() => playSrc.value?.MediaStreams?.filter(s => s.Type === 'Audio') || []);
     const subtitleTracks = computed(() => playSrc.value?.MediaStreams?.filter(s => s.Type === 'Subtitle') || []);
 
@@ -213,6 +207,7 @@
     const playerExperience = window.EIOPlayerExperience.create({
       reactive, getArtwork: deps.getArtwork, roomLocked: roomSeam.roomTransportBlocked, subtitleSettings,
       seekBy, seekTo: commitScrubValue, playAdjacent, exit: exitPlayer,
+      onCountdown: episodes.prefetch, onCancelCountdown: episodes.cancelPrefetch,
       getAdjacent: direction => trackBusy.value || episodeQueueLoading.value ? null : (direction < 0 ? previousEpisode : nextEpisode).value,
       onPiPError: () => toasts.push({ message: '无法切换画中画', kind: 'error' }),
     });
@@ -441,6 +436,7 @@
       const busy = error?.status === 429;
       const summary = safeError(error);
       const traceId = failureTraceId(error);
+      episodes.cancelPrefetch();
       stopPlayer();
       playerUI.fail(busy ? 'busy' : 'failed',
         busy ? '服务器并发已满' : (summary ? '无法加载播放内容：' + summary : '无法加载播放内容'),
@@ -459,7 +455,7 @@
         //
         // No route generation begins in this branch, so a room waiting for the
         // startup result must be rejected here instead of waiting forever.
-        stopPlayer();
+        stopPlayer('route-leave');
         playerUI.fail('failed',
           !id
             ? '播放地址缺少条目 ID，请从详情页重新选择要播放的内容'
@@ -482,6 +478,7 @@
       // can attach to this generation (and a previous in-flight one is
       // rejected as superseded).
       const startup = roomSeam.beginStartup(generation);
+      playerExperience.trace.begin(generation);
       playbackRequest = new AbortController();
       const signal = playbackRequest.signal;
       // Consume the router handoff immediately: a failure, a route switch or
@@ -494,12 +491,16 @@
       playerUI.attach();
       seekPreview.value = null;
       let item = playingItem.value && playingItem.value.Id === id ? playingItem.value : null;
+      const exact = !!(options.requireExactSource || sourceId);
+      episodes.prepare(id, item, exact, signal);
       try {
-        if (!item?.MediaSources?.length) {
-          item = await api(`/Users/${storageGet('eio_user_id')}/Items/${id}?Fields=${DETAIL_FIELDS}`, { signal });
+        if (!item?.MediaSources?.length || (exact && item.EioIncompleteSources)) {
+          item = await playerExperience.trace.stage('detail', () => episodes.detail(id, signal, exact));
           if (generation !== playbackGeneration) return;
+          if (!episodes.active()) throw new Error('登录状态已变化，请重新播放');
           playingItem.value = item;
         }
+        episodes.bind(item);
         playItemId.value = id;
         playVersions.value = item.MediaSources || [];
         await nextTick(); // the player container only exists once navPage renders
@@ -528,42 +529,6 @@
       } finally {
         if (generation === playbackGeneration) pendingSelection.clear();
       }
-    }
-
-    // The queue reports its own loading/partial/error state; start() in the
-    // orchestrator never rejects, so a slow or failing series list cannot
-    // block or fail the video.
-    let queueSeriesId;
-    let queueRequest;
-    const episodeQueueLoader = createEpisodeQueue({
-      load: (item, signal) => allItems(api, `/Shows/${item.SeriesId}/Episodes`, {
-        UserId: storageGet('eio_user_id'), Fields: 'SeriesId,RunTimeTicks,UserData' }, { signal }),
-      succeed: (episodes, meta) => {
-        episodeQueue.value = episodes.slice().sort(episodeOrder);
-        episodeQueuePartial.value = !meta.complete;
-        episodeQueueLoading.value = false;
-        queueError.value = meta.complete ? '' : '相邻剧集列表可能不完整，请手动选择要播放的集';
-      },
-      fail: () => {
-        episodeQueue.value = [];
-        episodeQueuePartial.value = true;
-        episodeQueueLoading.value = false;
-        queueError.value = '相邻剧集加载失败，可重试';
-      },
-      abort: () => { episodeQueueLoading.value = false; },
-    });
-
-    function loadEpisodeQueue(retry = false) {
-      const item = playingItem.value;
-      const generation = playbackGeneration;
-      const signal = playbackRequest?.signal;
-      if (!item?.SeriesId || !signal || signal.aborted) return;
-      if (queueSeriesId === item.SeriesId && (episodeQueueLoading.value || !retry)) return queueRequest;
-      queueSeriesId = item.SeriesId;
-      queueError.value = '';
-      episodeQueuePartial.value = false;
-      episodeQueueLoading.value = true;
-      return queueRequest = episodeQueueLoader.start(item, signal, () => generation === playbackGeneration);
     }
 
     function retryEpisodeQueue() { return loadEpisodeQueue(true); }
@@ -657,6 +622,7 @@
         if (state.subtitleError) handleSubtitleError(instance, generation, state.subtitleError);
         playerUI.acceptState(state);
         playerExperience.update(instance, state);
+        if (playbackStarted && state.playing) episodes.started();
       };
       instance.onProgress = (ticks) => {
         if (player !== instance || generation !== playbackGeneration || !playbackStarted) return;
@@ -696,7 +662,6 @@
 
     async function startPlayback(item, mediaSourceId, generation, signal, options = {}) {
       const identity = protocol();
-      playerExperience.trace.begin(generation); // Startup trace: negotiation → confirmed.
       const negotiation = requestPlaybackInfo(item, mediaSourceId, signal, options);
       // The same-session feature probe can run during negotiation and cleanup.
       let featureTimer;
@@ -832,6 +797,7 @@
         { PositionTicks: instance.positionTicks, IsPaused: !instance.playing }, { signal });
       if (player === instance && generation === playbackGeneration) {
         playbackStarted = true;
+        if (instance.playing) episodes.started();
         instance.eioReporting.start();
         playerUI.end();
         playerUI.acceptState({ playing: instance.playing, loading: false });
@@ -868,12 +834,7 @@
       subtitleAttempt = null;
       subtitleBusy.value = false;
       trackBusy.value = false;
-      episodeQueueLoader.invalidate();
-      queueSeriesId = queueRequest = null;
-      episodeQueue.value = [];
-      episodeQueueLoading.value = false;
-      episodeQueuePartial.value = false;
-      queueError.value = '';
+      episodes.stop(endReason !== 'stop');
       playbackRequest?.abort(); playbackRequest = null;
       // A seek belongs to this generation: drop its debounce timer, watchdog
       // and queue, and settle every external waiter (watch party scheduled

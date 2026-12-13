@@ -2,7 +2,7 @@
  * EIO player startup trace (UMD).
  *
  * One record per playback route generation. `playback-session.js` calls
- * `begin(generation)` before negotiation and wraps the negotiation and the
+ * `begin(generation)` before detail and wraps detail, negotiation and the
  * previous-engine cleanup in `stage(name, work)`; `player-libmedia.js` reports
  * its own load / play / first-frame / fallback facts. Every record entry is a
  * name from the closed vocabulary below, an integer millisecond count and a
@@ -30,7 +30,7 @@
   function () {
     'use strict';
 
-    var STAGES = Object.freeze(['negotiate', 'cleanup', 'load', 'play', 'firstFrame', 'confirmed', 'fallback']);
+    var STAGES = Object.freeze(['detail', 'negotiate', 'cleanup', 'load', 'play', 'firstFrame', 'confirmed', 'fallback']);
     var MAX_ENTRIES = 8;
     var MAX_MS = 600000;
 

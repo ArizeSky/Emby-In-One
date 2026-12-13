@@ -191,6 +191,7 @@
           // committed to the engine afterwards; the session clears its own seek
           // state on top of this flag change.
           lockNoticeAt = 0;
+          if (typeof deps.onLock === 'function') deps.onLock();
         }
         return next;
       }

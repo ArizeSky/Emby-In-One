@@ -37,7 +37,7 @@
  *    "active"; a page configuration that explicitly disabled it is "disabled";
  *    a requested feature whose interface is missing or whose empty answer cannot
  *    be explained stays "unknown". The full snapshot is never polled;
- *  - the start-up trace row is a closed stage vocabulary (negotiate / cleanup /
+ *  - the start-up trace row is a closed stage vocabulary (detail / negotiate / cleanup /
  *    load / play / firstFrame / confirmed / fallback) plus integer milliseconds
  *    from `EIOPlayerStartupTrace`; URLs, item ids and error text never enter it;
  *  - every generation gate lives here too: a sample from an older engine
@@ -72,14 +72,14 @@
     var MAX_DIMENSION = 20000;
     var MAX_STARTUP_MS = 600000;
     var MAX_STARTUP_ENTRIES = 8;
-    var MAX_STARTUP_ITEMS = 6;
+    var MAX_STARTUP_ITEMS = 7;
 
     var TRANSPORTS = Object.freeze(['unknown', 'original', 'compatibility']);
     var ENGINES = Object.freeze(['unknown', 'native', 'libmedia-mse', 'libmedia-decoder']);
     var REASONS = Object.freeze(['unknown', 'user-request', 'engine-start-failed', 'engine-runtime-failed']);
     var DUAL_CACHE = Object.freeze(['unknown', 'active', 'disabled', 'not-applicable']);
     var STARTUP_STAGES = Object.freeze({
-      negotiate: '协商', cleanup: '释放', load: '加载', play: '起播',
+      detail: '详情', negotiate: '协商', cleanup: '释放', load: '加载', play: '起播',
       firstFrame: '首帧', confirmed: '确认', fallback: '回退',
     });
     var UPSTREAM_REASONS = Object.freeze([

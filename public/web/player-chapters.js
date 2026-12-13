@@ -34,7 +34,7 @@
       : minutes + ':' + pad(total % 60);
   }
 
-  function create({ reactive, seekTo, playAdjacent, getAdjacent, roomLocked, exit }) {
+  function create({ reactive, seekTo, playAdjacent, getAdjacent, roomLocked, exit, onCountdown, onCancelCountdown }) {
     const view = reactive({
       chapters: [],
       menuOpen: false,
@@ -123,8 +123,7 @@
       view.creditsVisible = !!next && !creditsDismissed && creditsStart >= 0
         && time >= creditsStart && (duration <= 0 || time < duration - 0.5);
       if (view.countdownVisible && (isLocked || (countdownFrom > 0 && time < countdownFrom - 5))) {
-        autoNextBlocked = true;
-        clearCountdown();
+        cancelCountdown();
       }
     }
 
@@ -146,6 +145,7 @@
       autoNextBlocked = false;
       creditsDismissed = true;
       pendingNext = next;
+      onCountdown?.();
       countdownFrom = time;
       view.countdownTitle = next.Name || next.SeriesName || '下一集';
       view.countdownSeconds = COUNTDOWN_SECONDS;
@@ -155,7 +155,7 @@
       const token = countdownToken;
       countdownTimer = setInterval(() => {
         if (token !== countdownToken || !view.countdownVisible) return;
-        if (locked()) { autoNextBlocked = true; clearCountdown(); return; }
+        if (locked()) { cancelCountdown(); return; }
         view.countdownSeconds -= 1;
         view.countdownPercent = (COUNTDOWN_SECONDS - view.countdownSeconds) * 100 / COUNTDOWN_SECONDS;
         if (view.countdownSeconds <= 0) playNextNow();
@@ -173,6 +173,7 @@
 
     function cancelCountdown() {
       if (!view.countdownVisible) return;
+      onCancelCountdown?.();
       autoNextBlocked = true;
       creditsDismissed = true;
       view.creditsVisible = false;

@@ -69,6 +69,7 @@ Based on Go language, it implements a multi-server Emby aggregation proxy — me
 
 - **Browsing and interface** — Browse libraries, search, favorite and resume in the browser; the cinema-style interface tints pages from the artwork, uses Logo titles (switchable to text titles) and landscape Continue Watching cards; light/dark themes and theme packages, a bottom tab bar on phones, and installation as a desktop app (PWA).
 - **Playback** — Source versions, audio tracks and text / ASS / PGS subtitles; subtitle timing offset, styling and local import; chapters, skip intro/credits and a next-episode countdown; playback speed, picture-in-picture and a playback info panel.
+- **Episode switching** — The player reuses the episode list within a series. Outside watch rooms, it briefly caches details for the next episode when the list is complete and the next episode is clear. Video loading starts only when you switch. If the details page reports missing versions, choose Retry to wait for slower sources.
 - **External players** — Create a short-lived single-file link, or open IINA, Infuse, VLC, PotPlayer, MPV and other local players in one click.
 - **Watch together and playlists** — Optional synchronized watch rooms; personal playlists mixing items from several upstreams, plus shared collections.
 

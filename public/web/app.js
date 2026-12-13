@@ -133,7 +133,7 @@
     // request authenticates with X-Emby-Token only. The web client sends no
     // client identity: on passthrough upstreams those headers would win the
     // identity resolution over the captured real-client identity.
-    const { anonymous, ...requestOptions } = opts;
+    const { anonymous, prefetch, ...requestOptions } = opts;
     const headers = { 'Content-Type': 'application/json', ...(requestOptions.headers || {}) };
     if (token && !anonymous) headers['X-Emby-Token'] = token;
     const res = await fetch(`${API}${path}`, { ...requestOptions, headers });
@@ -165,13 +165,14 @@
       // can show and copy the exact request that failed.
       const traceId = responseTraceId(res);
       if (traceId) error.traceId = traceId;
+      // Speculative next-episode reads have no UI or session side effects.
       // A 401 while browsing means the token is no longer accepted: end the
       // session once with an explicit reason instead of failing every page
       // with "加载失败：401" and retrying forever (W-3). A response for a token
       // that is no longer current (switched account/logged out in the
       // meantime) cannot end the newer session. The error is still thrown so
       // the caller's own state stays truthful; non-401 errors are untouched.
-      if (res.status === 401 && token && !anonymous && !path.startsWith(AUTHENTICATE_PATH)
+      if (res.status === 401 && token && !anonymous && !prefetch && !path.startsWith(AUTHENTICATE_PATH)
           && storageGet('eio_token') === token
           && typeof notifySessionExpired === 'function') {
         try { notifySessionExpired(); } catch (e) { /* the login view still wins */ }
@@ -184,14 +185,14 @@
     // as a complete list (review 06/F-01).
     const headerIncomplete = res.headers.get('X-EIO-Results-Incomplete') === 'true';
     if (res.status === 204) {
-      if (headerIncomplete && typeof notifyPartialResults === 'function') notifyPartialResults();
+      if (!prefetch && headerIncomplete && typeof notifyPartialResults === 'function') notifyPartialResults();
       return null;
     }
     const data = await res.json();
     const bodyIncomplete = !!(data && typeof data === 'object' && data.EioIncompleteResults);
     // A partial merged candidate set is still usable; surface it lightly rather
     // than rendering the failure as an empty library (plan §8.9).
-    if ((bodyIncomplete || headerIncomplete) && typeof notifyPartialResults === 'function') {
+    if (!prefetch && (bodyIncomplete || headerIncomplete) && typeof notifyPartialResults === 'function') {
       notifyPartialResults();
     }
     return data;
@@ -589,7 +590,7 @@
 
       const DETAIL_FIELDS = 'MediaSources,ProviderIds,Overview,Genres,GenreItems,ProductionYear,RunTimeTicks,OfficialRating,CommunityRating,BackdropImageTags,SeriesId,SeasonId,UserData,OriginalTitle,SeriesName,IndexNumber,ParentIndexNumber,Chapters';
 
-      async function loadItem(id) {
+      async function loadItem(id, waitAll = false) {
         itemRequest?.abort();
         const request = itemRequest = new AbortController();
         itemError.value = ''; seasonErrors.value = {}; seriesError.value = '';
@@ -598,7 +599,8 @@
         detailView.reset();
         navPage.value = 'item'; itemDetailLoading.value = true; itemDetail.value = null;
         try {
-          const detail = await api(`/Users/${storageGet('eio_user_id')}/Items/${id}?Fields=${DETAIL_FIELDS}`, { signal: request.signal });
+          const query = '?Fields=' + DETAIL_FIELDS + (waitAll ? '&EioWaitAllSources=1' : '');
+          const detail = await api(`/Users/${storageGet('eio_user_id')}/Items/${id}${query}`, { signal: request.signal });
           if (itemRequest !== request || request.signal.aborted) return;
           itemDetail.value = detail;
           chooseDetailSource(detail.MediaSources?.[0]?.Id || null);
@@ -694,7 +696,7 @@
         detailSubtitleIndex.value = defaultSubtitle(source);
       }
 
-      function retryItem() { return loadItem(routeParam.value); }
+      function retryItem() { return loadItem(routeParam.value, itemDetail.value?.EioIncompleteSources === true); }
 
       function playDetail(sourceId = currentMediaSourceId.value) {
         if (sourceId !== currentMediaSourceId.value) chooseDetailSource(sourceId);
@@ -867,7 +869,7 @@
         pendingSelection,
       } = EIOPlaybackSession.create({
         ref, computed, reactive, nextTick,
-        api, safeError,
+        api, safeError, storageGet,
         allItems, episodeOrder, defaultAudio, audioTrackLabel, fmtTicks,
         isPartialResults, createPendingSelection, createEpisodeQueue,
         compatibleStream, createCleanupGate,
