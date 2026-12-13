@@ -6,14 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 )
 
 // catalogSnapshotKeyVersion is part of the hash material. Bump it whenever the
 // key composition or fill semantics change so old entries cannot be reused.
-const catalogSnapshotKeyVersion = "catalog-snapshot-key-v1"
+const catalogSnapshotKeyVersion = "catalog-snapshot-key-v2"
 
 // catalogSnapshotKey hashes everything that can change one upstream's raw
 // candidate set. It deliberately returns only a hex digest: callers may log or
@@ -22,10 +21,15 @@ const catalogSnapshotKeyVersion = "catalog-snapshot-key-v1"
 // The key includes:
 //   - the full configured and runtime upstream identity/config, including a
 //     consistent UserID/AccessToken pair read under the client lock;
-//   - the requesting proxy user, role, live grants, auth token and parental /
-//     hidden-library policy;
 //   - path, body, and the canonical full query with the proxy-owned
 //     StartIndex/Limit removed.
+//
+// The requesting proxy user is deliberately not part of it: the entry is what
+// one upstream account answered for one query, and every per-user rule
+// (parental filtering, grants, local UserData, virtual IDs) is applied by the
+// caller on each request. A user's hidden libraries reach the upstream as a
+// ParentId scope, which is part of the query. Proxy users sharing an upstream
+// account therefore share its scans.
 //
 // Fields, filters, sort order, RandomSeed, ParentId and every other client
 // parameter therefore stay distinct. A query prepared with an internal
@@ -48,14 +52,6 @@ func catalogSnapshotKey(a *App, reqCtx *RequestContext, c *UpstreamClient, pathT
 	writeCatalogKeyField(&key, "body", bodyCanonical)
 	writeCatalogKeyField(&key, "query", catalogSnapshotCanonicalQuery(query))
 	writeCatalogUpstreamKeyFields(&key, &upstream)
-	writeCatalogProxyIdentityKeyFields(&key, a, reqCtx)
-	if reqCtx != nil {
-		headers, marshalErr := json.Marshal(reqCtx.Headers)
-		if marshalErr != nil {
-			return "", marshalErr
-		}
-		writeCatalogKeyField(&key, "request.headers", catalogSnapshotSecretDigest(string(headers)))
-	}
 	if a != nil && a.ConfigStore != nil {
 		digest, err := a.ConfigStore.catalogSnapshotFingerprint()
 		if err != nil {
@@ -143,61 +139,6 @@ func writeCatalogUpstreamKeyFields(b *strings.Builder, c *UpstreamClient) {
 	writeCatalogKeyInt(b, "config.maxConcurrent", cfg.MaxConcurrent)
 	writeCatalogKeyBool(b, "config.pagedScan", cfg.PagedScan)
 	writeCatalogKeyBool(b, "config.directRedirect", cfg.DirectRedirect)
-}
-
-func writeCatalogProxyIdentityKeyFields(b *strings.Builder, a *App, reqCtx *RequestContext) {
-	if reqCtx == nil {
-		writeCatalogKeyField(b, "proxy.user", "")
-		return
-	}
-	if user := reqCtx.ProxyUser; user != nil {
-		writeCatalogKeyField(b, "proxy.userID", user.UserID)
-		writeCatalogKeyField(b, "proxy.username", user.Username)
-		writeCatalogKeyField(b, "proxy.role", user.Role)
-		writeCatalogKeyField(b, "proxy.token", catalogSnapshotSecretDigest(reqCtx.ProxyToken))
-		allowed := append([]string(nil), user.AllowedServers...)
-		sort.Strings(allowed)
-		for i, serverID := range allowed {
-			writeCatalogKeyField(b, "proxy.allowed."+strconv.Itoa(i), serverID)
-		}
-	}
-	if reqCtx.Parental != nil {
-		writeCatalogKeyInt(b, "policy.maxRating", reqCtx.Parental.maxRating)
-		writeCatalogKeyBool(b, "policy.blockUnrated", reqCtx.Parental.blockUnrated)
-	}
-	if a == nil {
-		return
-	}
-	// The live user record is the authoritative policy source. Reading it here
-	// makes a parental/grants change invalidate snapshots even before a new
-	// token is issued.
-	if a.UserStore != nil && reqCtx.ProxyUser != nil {
-		if live := a.UserStore.Get(reqCtx.ProxyUser.UserID); live != nil {
-			writeCatalogKeyInt(b, "policy.live.maxRating", live.MaxParentalRating)
-			writeCatalogKeyBool(b, "policy.live.blockUnrated", live.BlockUnratedItems)
-			writeCatalogKeyBool(b, "policy.live.enabled", live.Enabled)
-			allowed := append([]string(nil), live.AllowedServers...)
-			sort.Strings(allowed)
-			for i, serverID := range allowed {
-				writeCatalogKeyField(b, "policy.live.allowed."+strconv.Itoa(i), serverID)
-			}
-		}
-	}
-	if a.HiddenLibraries != nil && reqCtx.ProxyUser != nil {
-		hidden := a.HiddenLibraries.UserHiddenJSON(visibilityUserID(reqCtx.ProxyUser))
-		servers := make([]string, 0, len(hidden))
-		for serverID := range hidden {
-			servers = append(servers, serverID)
-		}
-		sort.Strings(servers)
-		for _, serverID := range servers {
-			ids := append([]string(nil), hidden[serverID]...)
-			sort.Strings(ids)
-			for i, libraryID := range ids {
-				writeCatalogKeyField(b, "policy.hidden."+serverID+"."+strconv.Itoa(i), libraryID)
-			}
-		}
-	}
 }
 
 // catalogSnapshotSecretDigest keeps raw credentials out of intermediate key
