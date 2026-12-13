@@ -4,12 +4,12 @@
 
 本文说明维护者如何校验发行身份、发布镜像与提升稳定标签。源码合并、工作流验证、镜像发布和实例部署是不同操作；只有实际发布并核验的镜像引用才能提供给用户。
 
-## V1.4.4-rc7 发布约定
+## V1.4.4 发布约定
 
-- rc7 尚未发布，发布日待定；确定后同步更新 `Update.md`、README 与本节的日期，发布 tag 必须指向包含这些文档的受审提交。
-- rc7 的准确源码提交在打 tag 时确定（tag 解析到的 commit 即发布身份）。
-- 发布 tag 为 `V1.4.4-rc7`，程序和镜像版本为 `v1.4.4-rc7`；标记为 Pre-release，稳定 Latest 保持 V1.4.3，Docker 不提升 `latest`。
-- 镜像 `ghcr.io/arizesky/emby-in-one:v1.4.4-rc7` 发布并核验后，才记录实际多架构 digest 并更新 README、`DOCKER.md`/`DOCKER_EN.md` 的安装示例；在此之前文档示例继续使用已发布的 rc6。
+- V1.4.4 是 rc7 开发线转正后的正式稳定版，不再发布 rc7；发布日确定后同步更新 `Update.md`、README 与本节的日期，发布 tag 必须指向包含这些文档的受审提交。
+- 准确源码提交在打 tag 时确定（tag 解析到的 commit 即发布身份）。
+- 发布 tag 为 `V1.4.4`，程序和镜像版本为 `v1.4.4`；Release 作为稳定版标记为 Latest。Docker 是否提升 `latest` 需在发布时单独明确确认。
+- 镜像 `ghcr.io/arizesky/emby-in-one:v1.4.4` 发布并核验后，记录实际多架构 digest 并更新 `DOCKER.md`/`DOCKER_EN.md` 的固定摘要示例；在此之前这两份文档的摘要示例继续使用已发布的 rc6。
 
 ## V1.4.4-rc6 发布约定（已发布）
 
@@ -34,8 +34,8 @@ Release tag 含 `-` 被视为预发布。重跑现有 Release 可能覆盖资产
 
 | 身份 | 示例 |
 | --- | --- |
-| Git tag | `V1.4.4`、`V1.4.4-rc7`；工作流也接受合规小写 v |
-| 程序 / 镜像版本标签 | `v1.4.4`、`v1.4.4-rc7` |
+| Git tag | `V1.4.4`、`V1.4.5-rc1`；工作流也接受合规小写 v |
+| 程序 / 镜像版本标签 | `v1.4.4`、`v1.4.5-rc1` |
 | 源码提交 | 完整 40 位 commit SHA；annotated tag 必须解析到 commit |
 | 构建配方 | 工作流所在受审提交；旧 tag 的应用源码可用新版受审 Dockerfile 构建，二者须分别记录 |
 | 镜像 | 多架构 index digest、各平台 manifest digest、本地 image ID 是不同身份 |
@@ -67,7 +67,7 @@ Release tag 含 `-` 被视为预发布。重跑现有 Release 可能覆盖资产
 ```bash
 # 工作流定义来自受审默认分支，应用源码来自 release_tag 指定的准确 tag。
 gh workflow run docker.yml --repo ArizeSky/Emby-In-One --ref main \
-  -f mode=validate -f release_tag=V1.4.4-rc7 \
+  -f mode=validate -f release_tag=V1.4.4 \
   -f expected_sha=REPLACE_WITH_VERIFIED_FULL_COMMIT_SHA
 ```
 

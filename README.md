@@ -1,6 +1,6 @@
 # Emby-In-One
 
-> **开发中：V1.4.4-rc7（未发布） · 当前候选版：V1.4.4-rc6（2026-11-29） · 当前稳定版：V1.4.3**
+> **当前稳定版：V1.4.4**
 
 [![License: GPL v3](https://img.shields.io/github/license/ArizeSky/Emby-In-One?color=blue)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.23+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
@@ -48,7 +48,7 @@
 
 ## 功能概览
 
-> 按当前主分支（V1.4.4-rc7 开发版）说明，已发布版本见[更新日志](Update.md)。
+> 按 V1.4.4 说明，各版本改动见[更新日志](Update.md)。
 
 **聚合与代理**
 
@@ -90,7 +90,7 @@
 | **方式三：Docker 源码构建** | 修改源码或自行构建镜像 | 是 |
 | **方式四：Go 源码运行** | 开发与调试 | 是 |
 
-> **版本选择：**稳定版为 **V1.4.3**；候选版 **V1.4.4-rc6** 于 2026-11-29 发布；源码主分支已是开发中的 V1.4.4-rc7，尚无对应 Release 与镜像，下方安装示例仍使用 rc6。二进制安装默认选择最新稳定 Release，候选版需显式指定。年龄分级限制见[更新日志](Update.md)。
+> **版本选择：**当前稳定版为 **V1.4.4**。二进制安装默认选择最新稳定 Release，其他版本需显式指定。年龄分级限制见[更新日志](Update.md)。
 
 ### 方式一：Release 二进制一键安装（首推）
 
@@ -101,21 +101,21 @@ curl -fsSL -o release-install.sh https://raw.githubusercontent.com/ArizeSky/Emby
 sudo bash release-install.sh
 ```
 
-安装或升级到该候选版请显式指定：
+安装或升级到指定版本：
 
 ```bash
-sudo bash release-install.sh V1.4.4-rc6
+sudo bash release-install.sh V1.4.4
 ```
 
 安装脚本会初始化 `/opt/emby-in-one/{config,data,log}`、生成随机管理员密码，并安装 systemd 服务。安装完成后，按终端提示保存初始密码并访问管理面板；成功安装管理脚本后，可用 `sudo emby-in-one` 打开 SSH 管理菜单。
 
-升级时，Release 安装器会先确认旧服务停止，并备份实际生效的配置与数据（含 SQLite 的 WAL/SHM）；候选版本未通过启动检查时，安装器会先停止它，再恢复旧版本与备份。
+升级时，Release 安装器会先确认旧服务停止，并备份实际生效的配置与数据（含 SQLite 的 WAL/SHM）；新版本未通过启动检查时，安装器会先停止它，再恢复旧版本与备份。
 
 > 历史 V1.4.3 官方二进制的 `--version` 显示为 `dev`，不代表安装了开发分支。
 
 ### 方式二：Docker 预构建镜像（无需本机编译）
 
-**`ghcr.io/arizesky/emby-in-one:v1.4.4-rc6`** 随 2026-11-29 的 Release 一同发布，支持 **linux/amd64、linux/arm64**，Docker 会自动选择对应架构。该版本多架构索引 digest 为 `sha256:33ac6b1c6cb4af1841963fd4e1b0cba8fa8ee3219e7bdcfa24b9e736a659b634`，已匿名拉取核验（见 [Docker 文档](DOCKER.md)）。
+**`ghcr.io/arizesky/emby-in-one:v1.4.4`** 随 V1.4.4 Release 一同发布，支持 **linux/amd64、linux/arm64**，Docker 会自动选择对应架构。固定 digest 与核验方法见 [Docker 文档](DOCKER.md)。
 
 获取当前仓库中的安装工具，然后明确选择镜像安装模式：
 
@@ -125,7 +125,7 @@ cd Emby-In-One
 
 sudo bash install.sh \
   --mode image \
-  --image ghcr.io/arizesky/emby-in-one:v1.4.4-rc6
+  --image ghcr.io/arizesky/emby-in-one:v1.4.4
 ```
 
 此方式只拉取预构建镜像，**不会编译项目源码**；安装器会将所选镜像解析并锁定为 digest，后续更新也保持镜像部署路线。
@@ -174,7 +174,7 @@ go run ./cmd/emby-in-one
 
 - **站点首页：**访问 `/` 可打开 Web 客户端或管理面板。Emby 客户端使用站点基址连接。
 - **管理面板：**`/admin/`，使用管理员账号。
-- **Web 客户端（当前候选版）：**`/web/`，使用管理员创建的普通用户；管理员账号不能登录 Web 客户端。
+- **Web 客户端：**`/web/`，使用管理员创建的普通用户；管理员账号不能登录 Web 客户端。
 - **Web 外观：**支持明亮/暗色/跟随系统，默认暗色；播放器保持深色。管理员可安装、更新、启停、设置默认及预览主题包（上传单一 ZIP，上限 1.5 MiB）；包内只允许受限配色、圆角、密度及 PNG/JPEG，不执行代码。登录用户的偏好保存在账号中，登录/刷新时跨设备读取；匿名偏好仅本机缓存。见[主题包指南](docs/web-theme-format.md)。
 - **播放器主题 v2：**支持已播、缓冲、底轨和滑块配色，兼容 v1 包。见[v2 格式说明](docs/web-theme-format-v2.md)和[完整示例](docs/theme-example-v2/)。
 - **实验性大缓存：**在管理面板全局设置开启 `playback.dualCache`，默认关闭，仅适用于符合条件的 MSE 点播；HLS、非 MSE 与纯音频容器不在完整准入覆盖范围内。严格计划暂不支持的媒体（如 H.264/HEVC 的 TS，需要 Annex B 转换）会自动改用普通 MSE 播放同一直连流，播放信息面板显示「未启用」及原因。300MB 预算不含浏览器内部 SourceBuffer 内存，120 秒是上限而非保证。

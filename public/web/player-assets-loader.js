@@ -50,7 +50,7 @@
     },
     ass() {
       if (typeof root.JASSUB === 'function') return Promise.resolve();
-      return loadScript('jassub.umd.js?v=v1.4.4-rc7', () => typeof root.JASSUB === 'function');
+      return loadScript('jassub.umd.js?v=v1.4.4', () => typeof root.JASSUB === 'function');
     },
   };
 })(window);

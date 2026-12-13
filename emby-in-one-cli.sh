@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 
 # ╔══════════════════════════════════════╗
-# ║   Emby In One 管理菜单 V1.4.4-rc7    ║
+# ║   Emby In One 管理菜单 V1.4.4        ║
 # ╚══════════════════════════════════════╝
 
 PROJECT_DIR="${EIO_PROJECT_DIR:-/opt/emby-in-one}"
-VERSION="1.4.4-rc7"
+VERSION="1.4.4"
 SERVICE_NAME="emby-in-one"
 GITHUB_REPO="ArizeSky/Emby-In-One"
 
@@ -349,7 +349,7 @@ do_update_custom() {
   echo -e "${CYAN}▶ 安装指定版本（Release 二进制）${NC}"
   echo ""
   echo -e "  当前版本: ${CYAN}$(running_version_tag)${NC}"
-  echo -e "  ${DIM}输入 Release 版本号，例如 1.4.3 或 V1.4.4-rc7${NC}"
+  echo -e "  ${DIM}输入 Release 版本号，例如 1.4.3 或 V1.4.4${NC}"
   echo ""
   read -e -rp "  请输入版本号: " ver_input
   if [[ -z "$ver_input" ]]; then
@@ -358,7 +358,7 @@ do_update_custom() {
   fi
   # 版本号会拼进下载地址，只接受 Release tag 的形状
   if [[ ! "$ver_input" =~ ^[Vv]?[0-9]+(\.[0-9]+){1,2}(-[0-9A-Za-z.]+)?$ ]]; then
-    echo -e "${RED}版本号格式不正确，例如 1.4.3 或 V1.4.4-rc7${NC}"
+    echo -e "${RED}版本号格式不正确，例如 1.4.3 或 V1.4.4${NC}"
     return
   fi
   local target="V${ver_input#[Vv]}"

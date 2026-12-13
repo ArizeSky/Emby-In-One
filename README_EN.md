@@ -1,6 +1,6 @@
 # Emby-In-One
 
-> **In development: V1.4.4-rc7 (unreleased) · Current candidate: V1.4.4-rc6 (2026-11-29) · Stable: V1.4.3**
+> **Current stable: V1.4.4**
 
 [![License: GPL v3](https://img.shields.io/github/license/ArizeSky/Emby-In-One?color=blue)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.23+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
@@ -48,7 +48,7 @@ Based on Go language, it implements a multi-server Emby aggregation proxy — me
 
 ## Features Overview
 
-> Describes the current main branch (V1.4.4-rc7, in development); see the [changelog](Update.md) for released versions.
+> Describes V1.4.4; see the [changelog](Update.md) for per-version changes.
 
 **Aggregation and proxying**
 
@@ -90,7 +90,7 @@ Choose one route. For an existing deployment, check its directory and ports firs
 | **Method 3: Docker source build** | Code changes or custom image builds | Yes |
 | **Method 4: Run Go source** | Development and debugging | Yes |
 
-> **Version selection:** Stable: **V1.4.3**; the candidate **V1.4.4-rc6** ships on 2026-11-29; the main branch is already the in-development V1.4.4-rc7, which has no Release or image yet, so the install examples below still use rc6. The binary installer defaults to the latest stable Release; select prereleases explicitly. See the [changelog](Update.md) for parental-control limitations.
+> **Version selection:** The current stable release is **V1.4.4**. The binary installer defaults to the latest stable Release; select other versions explicitly. See the [changelog](Update.md) for parental-control limitations.
 
 ### Method 1: Release Binary One-Click Install (Primary Recommendation)
 
@@ -101,21 +101,21 @@ curl -fsSL -o release-install.sh https://raw.githubusercontent.com/ArizeSky/Emby
 sudo bash release-install.sh
 ```
 
-To install or upgrade to that candidate, select it explicitly:
+To install or upgrade to a specific version:
 
 ```bash
-sudo bash release-install.sh V1.4.4-rc6
+sudo bash release-install.sh V1.4.4
 ```
 
 The script initializes `/opt/emby-in-one/{config,data,log}`, generates a random administrator password, and installs a systemd service. Save the initial password shown in the terminal and follow the installation output to access the admin panel. Once the management script is installed, open the SSH menu with `sudo emby-in-one`.
 
-On upgrade, the Release installer first confirms the old service stopped, then backs up the effective configuration and data (including the SQLite WAL/SHM files). If the candidate fails its startup check, the installer stops it first and restores the previous version and backup.
+On upgrade, the Release installer first confirms the old service stopped, then backs up the effective configuration and data (including the SQLite WAL/SHM files). If the new version fails its startup check, the installer stops it first and restores the previous version and backup.
 
 > The historical official V1.4.3 binary reports `dev` through `--version`; this does not mean the development branch was installed.
 
 ### Method 2: Prebuilt Docker Image (No Local Compilation)
 
-**`ghcr.io/arizesky/emby-in-one:v1.4.4-rc6`** ships with the 2026-11-29 Release for **linux/amd64 and linux/arm64**; Docker selects the matching architecture automatically. The multi-platform index digest is `sha256:33ac6b1c6cb4af1841963fd4e1b0cba8fa8ee3219e7bdcfa24b9e736a659b634`, verified by an anonymous pull (see the [Docker guide](DOCKER_EN.md)).
+**`ghcr.io/arizesky/emby-in-one:v1.4.4`** ships with the V1.4.4 Release for **linux/amd64 and linux/arm64**; Docker selects the matching architecture automatically. See the [Docker guide](DOCKER_EN.md) for the pinned digest and how to verify it.
 
 Get the current repository's installation tools and explicitly select image mode:
 
@@ -125,7 +125,7 @@ cd Emby-In-One
 
 sudo bash install.sh \
   --mode image \
-  --image ghcr.io/arizesky/emby-in-one:v1.4.4-rc6
+  --image ghcr.io/arizesky/emby-in-one:v1.4.4
 ```
 
 This route only pulls the prebuilt image and **does not compile the project source**. The installer resolves and pins the image digest; subsequent updates stay on the image route.
@@ -174,7 +174,7 @@ go run ./cmd/emby-in-one
 
 - **Site home:** `/` opens the Web client or the admin panel. Emby clients connect to the site base URL.
 - **Admin panel:** `/admin/`, using an administrator account.
-- **Web client (current release candidate):** `/web/`, using a regular user created by the administrator. Administrator accounts cannot sign in to the Web client.
+- **Web client:** `/web/`, using a regular user created by the administrator. Administrator accounts cannot sign in to the Web client.
 - **Web appearance:** light/dark/system modes, dark by default; the player stays dark. Administrators can install, update, enable/disable, set defaults and preview theme packages (a single ZIP upload, up to 1.5 MiB). Packages allow only restricted colors, radius, density and PNG/JPEG assets, never executable code. Signed-in preferences are saved to the account and read on login/refresh across devices; anonymous preferences stay browser-local. See the [theme package guide](docs/web-theme-format.md).
 - **Player theme v2:** configure played, buffered, track and thumb colors while retaining v1 compatibility. See the [v2 format guide](docs/web-theme-format-v2.md) and [complete example](docs/theme-example-v2/).
 - **Experimental large cache:** enable `playback.dualCache` in the admin global settings; disabled by default and limited to eligible MSE on-demand playback. HLS, non-MSE paths and audio-only containers are outside full admission coverage. Media the strict plan cannot yet account for (such as H.264/HEVC in TS, which needs Annex B conversion) automatically replays the same direct stream on ordinary MSE, and the playback information panel shows "not enabled" with the reason. The 300MB budget excludes internal browser SourceBuffer memory; 120 seconds is a ceiling, not a guarantee.
