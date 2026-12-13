@@ -477,23 +477,28 @@ func groupSeriesMembers(members []*seriesIdentityMember) [][]*seriesIdentityMemb
 		}
 		return index
 	}
+	// Each root keeps its members' indices in ascending order, so a cluster is
+	// read without rescanning every member (which made grouping quadratic).
+	rootIndices := make([][]int, len(members))
+	for i := range rootIndices {
+		rootIndices[i] = []int{i}
+	}
 	union := func(left, right int) {
 		leftRoot, rightRoot := find(left), find(right)
 		if leftRoot == rightRoot {
 			return
 		}
-		if leftRoot < rightRoot {
-			parent[rightRoot] = leftRoot
-			return
+		if rightRoot < leftRoot {
+			leftRoot, rightRoot = rightRoot, leftRoot
 		}
-		parent[leftRoot] = rightRoot
+		parent[rightRoot] = leftRoot
+		rootIndices[leftRoot] = mergeSortedIndices(rootIndices[leftRoot], rootIndices[rightRoot])
+		rootIndices[rightRoot] = nil
 	}
 	clusterMembers := func(root int) []*seriesIdentityMember {
-		out := make([]*seriesIdentityMember, 0, 2)
-		for index := range members {
-			if find(index) == root {
-				out = append(out, members[index])
-			}
+		out := make([]*seriesIdentityMember, 0, len(rootIndices[root]))
+		for _, index := range rootIndices[root] {
+			out = append(out, members[index])
 		}
 		return out
 	}
@@ -565,6 +570,19 @@ func groupSeriesMembers(members []*seriesIdentityMember) [][]*seriesIdentityMemb
 		clusters = append(clusters, membersOfRoot)
 	}
 	return clusters
+}
+
+func mergeSortedIndices(left, right []int) []int {
+	out := make([]int, 0, len(left)+len(right))
+	for len(left) > 0 && len(right) > 0 {
+		if left[0] < right[0] {
+			out, left = append(out, left[0]), left[1:]
+		} else {
+			out, right = append(out, right[0]), right[1:]
+		}
+	}
+	out = append(out, left...)
+	return append(out, right...)
 }
 
 // seriesClustersCompatible rejects a union that would put two copies of the
