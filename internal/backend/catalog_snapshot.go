@@ -22,8 +22,11 @@ import (
 // deep clone so merge/parental code can mutate its copy without poisoning the
 // cache.
 const (
-	catalogSnapshotMaxEntries            = 16
-	catalogSnapshotMaxBytes        int64 = 32 << 20
+	// One entry is one upstream's raw answer for one query and proxy identity,
+	// so a single multi-upstream listing needs one entry per upstream. The byte
+	// ceiling, not the entry count, bounds memory.
+	catalogSnapshotMaxEntries            = 128
+	catalogSnapshotMaxBytes        int64 = 64 << 20
 	catalogSnapshotMaxCandidates         = 50000
 	catalogSnapshotRoundCandidates       = 5000
 	catalogSnapshotTTL                   = 60 * time.Second

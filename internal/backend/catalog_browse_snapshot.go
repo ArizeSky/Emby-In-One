@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -23,8 +24,10 @@ import (
 // A round never holds personal state. Items are stored with UserData removed;
 // the caller re-applies the requesting user's overlay on every page.
 const (
-	catalogBrowseMaxEntries = 16
-	catalogBrowseMaxBytes   = 32 << 20
+	// Rounds are per owner and query; several users paging at once each hold
+	// their own. The byte ceiling bounds memory.
+	catalogBrowseMaxEntries = 64
+	catalogBrowseMaxBytes   = 64 << 20
 	catalogBrowseMaxItems   = 50000
 	catalogBrowseTTL        = 5 * time.Minute
 	// Implicit rounds serve clients that page with StartIndex only. They are
@@ -768,12 +771,14 @@ func catalogBrowseImplicitKey(req catalogBrowseRequest) string {
 // ---------------------------------------------------------------------------
 
 const (
-	// catalogBrowseMaxConcurrentBuilds is the design ceiling (design 4.7): at
-	// most two listings are collected at a time. The rest wait for a slot with a
-	// bounded timeout and otherwise receive a retryable refusal, so a burst of
-	// first pages cannot multiply the upstream cost or drive the round store to
-	// evict every other reader's round.
-	catalogBrowseMaxConcurrentBuilds = 2
+	// catalogBrowseMaxConcurrentBuilds is the ceiling on listings collected at
+	// a time (design 4.7); the effective limit follows the CPUs Go may use,
+	// between catalogBrowseMinConcurrentBuilds and this ceiling. The rest wait
+	// for a slot with a bounded timeout and otherwise receive a retryable
+	// refusal, so a burst of first pages cannot multiply the upstream cost or
+	// drive the round store to evict every other reader's round.
+	catalogBrowseMaxConcurrentBuilds = 4
+	catalogBrowseMinConcurrentBuilds = 2
 	// catalogBrowseBuildWait bounds both waits one first page may spend: waiting
 	// for a build slot, and waiting for an equivalent in-flight build it merged
 	// into. A request never blocks on another user's build indefinitely.
@@ -819,7 +824,7 @@ func (c *catalogBrowseBuildCoordinator) defaultsLocked() {
 	if c.slots == nil {
 		limit := c.maxBuilds
 		if limit <= 0 {
-			limit = catalogBrowseMaxConcurrentBuilds
+			limit = min(max(runtime.GOMAXPROCS(0), catalogBrowseMinConcurrentBuilds), catalogBrowseMaxConcurrentBuilds)
 		}
 		c.slots = make(chan struct{}, limit)
 	}
