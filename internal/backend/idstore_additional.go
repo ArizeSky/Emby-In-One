@@ -81,7 +81,7 @@ func (s *IDStore) associateAdditionalInstance(virtualID, originalID, serverID st
 		changed = true
 	}
 	if changed {
-		s.bumpAliasGenerationLocked()
+		s.bumpAliasFamiliesLocked(s.pairHoldersLocked([]string{virtualID}, originalID))
 	}
 }
 

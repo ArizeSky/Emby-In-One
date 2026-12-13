@@ -166,7 +166,8 @@ func (a *App) catalogBrowseRequest(reqCtx *RequestContext, path string, query ur
 		View:            a.browseContentViewDigest(servers),
 		Alias:           a.browseAliasFamilyDigest,
 		// A method value on a nil store is valid; AliasGeneration reports 0.
-		AliasGeneration: a.IDStore.AliasGeneration,
+		AliasGeneration:   a.IDStore.AliasGeneration,
+		AliasChangedSince: a.IDStore.AliasFamiliesChangedSince,
 	}
 }
 

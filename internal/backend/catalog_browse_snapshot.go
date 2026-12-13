@@ -101,6 +101,10 @@ type catalogBrowseRequest struct {
 	// than the digest saw; while it is unchanged the digest cannot have moved
 	// and recomputing it is skipped. Without it every page recomputes.
 	AliasGeneration func() uint64
+	// AliasChangedSince, when set, narrows a generation comparison to the alias
+	// families of the given ids: it reports whether any of them may have moved
+	// after the generation. Without it any generation step counts as a change.
+	AliasChangedSince func(gen uint64, ids []string) bool
 	// Captured before collecting the candidates for a new round.
 	BuildAliasGeneration *uint64
 	BuildParentsCurrent  func() bool
@@ -421,15 +425,24 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 	alias := ""
 	var aliasGen uint64
 	hasAliasGen := false
+	var digestIDs []string
 	if req.Alias != nil {
 		if req.AliasGeneration != nil {
 			aliasGen, hasAliasGen = req.AliasGeneration(), true
 		}
-		digestIDs := browseMemberIDs(kept)
+		digestIDs = browseMemberIDs(kept)
 		if len(related) > 0 {
 			digestIDs = append(digestIDs, related...)
 		}
 		alias = req.Alias(digestIDs)
+	}
+	// A build only has to be repeated when a family it merged moved while it
+	// ran. With the per-family check, a move after the digest was read is left
+	// to the lookup path, which recomputes the digest once the generation moved.
+	if req.BuildAliasGeneration != nil && hasAliasGen && req.AliasChangedSince != nil {
+		if req.AliasChangedSince(*req.BuildAliasGeneration, digestIDs) {
+			return nil, errCatalogBrowseBuildChanged
+		}
 	}
 	// Explicit parent listings can discover new child copies during normal
 	// collection. Check the pre-collection parent families outside the store
@@ -441,10 +454,12 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 	defer s.mu.Unlock()
 	s.ensureLocked()
 	now := s.nowTime()
-	if req.BuildAliasGeneration != nil &&
+	if req.AliasChangedSince == nil && req.BuildAliasGeneration != nil &&
 		(*req.BuildAliasGeneration != aliasGen || req.AliasGeneration() != aliasGen) {
 		return nil, errCatalogBrowseBuildChanged
 	}
+	// The parent families were checked before the digest; only the short window
+	// up to this lock is left, and the parents are not among the digest ids.
 	if req.BuildParentsCurrent != nil && hasAliasGen && req.AliasGeneration() != aliasGen {
 		return nil, errCatalogBrowseBuildChanged
 	}

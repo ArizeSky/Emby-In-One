@@ -101,6 +101,11 @@ type IDStore struct {
 	// existing family and leaves it alone. It is bumped under the write lock and
 	// read without it; see AliasGeneration.
 	aliasGen atomic.Uint64
+	// aliasChanges is the bounded log of recent generation steps, oldest first;
+	// aliasChangeFloor is the newest generation no longer covered by it. Both
+	// are guarded by mu.
+	aliasChanges     []aliasChange
+	aliasChangeFloor uint64
 }
 
 func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore, error) {
@@ -669,7 +674,7 @@ func (s *IDStore) getOrCreateVirtualID(originalID, serverID, kind string, batch 
 	s.originalToVirtual[key] = virtualID
 	s.originalIDToVirtual[originalID] = append(s.originalIDToVirtual[originalID], virtualID)
 	if joinsFamily {
-		s.bumpAliasGenerationLocked()
+		s.bumpAliasFamiliesLocked(s.pairHoldersLocked([]string{virtualID}, originalID))
 	}
 	return virtualID
 }
