@@ -219,12 +219,15 @@ func (a *App) handleMergedItemDetail(w http.ResponseWriter, r *http.Request, ins
 					return
 				}
 			}
-			registerResponseRelations(data, si.ServerID, a.IDStore, nil)
+			// One commit for this copy's relations and source IDs, before they are
+			// handed to the response.
+			batch := a.IDStore.beginWriteBatch()
+			registerResponseRelations(data, si.ServerID, a.IDStore, batch)
 			var mediaSources []map[string]any
 			for _, raw := range asItems(map[string]any{"Items": data["MediaSources"]}) {
 				ms := cloneCatalogRawMap(raw)
 				if originalID, _ := ms["Id"].(string); originalID != "" {
-					virtualSource := a.IDStore.GetOrCreateVirtualID(originalID, si.ServerID)
+					virtualSource := batch.GetOrCreateVirtualID(originalID, si.ServerID)
 					ms["Id"] = virtualSource
 					token := ""
 					if rc := requestContextFrom(r.Context()); rc != nil {
@@ -237,6 +240,7 @@ func (a *App) handleMergedItemDetail(w http.ResponseWriter, r *http.Request, ins
 				}
 				mediaSources = append(mediaSources, ms)
 			}
+			_ = batch.commit()
 			resultCh <- &instanceResult{index: index, serverID: si.ServerID, data: data, mediaSources: mediaSources, allowed: true, confirmed: true}
 		}(index, inst)
 	}

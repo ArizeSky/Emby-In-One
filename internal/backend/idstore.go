@@ -158,7 +158,9 @@ func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore
             kind TEXT NOT NULL DEFAULT 'resource',
             last_seen INTEGER NOT NULL DEFAULT 0
         );
-        CREATE INDEX IF NOT EXISTS idx_original ON id_mappings(original_id, server_id);
+        -- Lookups by original id are answered from memory; the index only cost
+        -- a second B-tree write per mapping.
+        DROP INDEX IF EXISTS idx_original;
         CREATE TABLE IF NOT EXISTS id_additional_instances (
             virtual_id TEXT NOT NULL,
             original_id TEXT NOT NULL,

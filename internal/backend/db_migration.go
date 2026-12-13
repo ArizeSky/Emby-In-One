@@ -1037,7 +1037,6 @@ func rewriteLegacyServerIndexTables(db *sqliteDB, inventory legacyInventory, pro
 		`, kind, lastSeen), `
 			DROP TABLE id_mappings;
 			ALTER TABLE id_mappings_new RENAME TO id_mappings;
-			CREATE INDEX IF NOT EXISTS idx_original ON id_mappings(original_id, server_id);
 		`); err != nil {
 			return err
 		}
