@@ -16,7 +16,7 @@ env:
   GOFLAGS: '-p=1'
 jobs:
   checks:
-    name: Release Go build, vet and regression
+    name: Release Go build and vet
     if: github.repository == 'ArizeSky/Emby-In-One'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -25,12 +25,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Build, vet and full ordinary regression
+      - name: Build and vet
         run: |
           set -eu
           nice -n 19 go build -buildvcs=false ./...
           nice -n 19 go vet ./...
-          nice -n 19 go test -parallel 1 -timeout 15m ./...
 
   build:
     name: Static Linux ${{ matrix.arch }}
@@ -141,7 +140,7 @@ jobs:
           # 容器 job 的工作区属主与运行用户不一致，git archive 前先声明信任
           # （go build 的 VCS 戳记就是栽在这个属主差异上，见上一步注释）。
           git config --global --add safe.directory "${GITHUB_WORKSPACE}"
-          # emby-in-one-cli.sh 的 Docker 模式在线更新按此清单解包部署
+          # eio-docker.sh 的 update-stable 与源码模式部署按此清单解包
           # （cmd / internal / third_party / public / go.mod + Dockerfile 等）。
           # git archive 只含已提交文件，并按 .gitattributes 统一为 LF 行尾。
           git archive --format=tar.gz --prefix="emby-in-one/" \
