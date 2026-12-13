@@ -315,6 +315,9 @@ func (a *App) resolveTaxonomyDetailByName(w http.ResponseWriter, r *http.Request
 		}
 	}
 	results, report := a.aggregateUpstreamsWithReport(r.Context(), aggregationConfig{globalTimeout: globalTimeout}, tasks)
+	if requestAbandoned(r.Context()) {
+		return nil, false
+	}
 	failed := report.Failed + report.TimedOut
 	candidates := make([]*taxonomyDetailCandidate, 0, len(results))
 	for _, result := range results {

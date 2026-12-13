@@ -370,6 +370,9 @@ func (a *App) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 		return &upstreamItemsResult{ServerID: c.ID, Items: items}
 	})
 
+	if requestAbandoned(r.Context()) {
+		return
+	}
 	collected := make([]upstreamItemsResult, 0, len(perClient))
 	for _, result := range perClient {
 		if result != nil {

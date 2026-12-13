@@ -271,8 +271,8 @@ func (a *App) taxonomyWorksBuild(w http.ResponseWriter, r *http.Request, kind ta
 	appendTaxonomyWorksFields(scanQuery)
 	build := func() ([]map[string]any, bool, bool) {
 		results, incomplete := a.fetchCatalogCountCandidates(r.Context(), reqCtx, clients, scanQuery)
-		merged, items, incompleteOut := a.finalizeCatalogRootCandidates(r, results, incomplete, false)
-		if !a.parentalResponseReady(w, r, merged) {
+		merged, items, incompleteOut, ok := a.finalizeCatalogRootCandidates(r, results, incomplete, false)
+		if !ok || !a.parentalResponseReady(w, r, merged) {
 			return nil, false, false
 		}
 		incompleteOut = incompleteOut || missing > 0 || incompleteResultsMarked(w) || payloadMarksIncomplete(merged)

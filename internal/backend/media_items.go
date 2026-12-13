@@ -223,6 +223,9 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 		default:
 			collected, incomplete = a.fetchItemsAcrossUpstreams(r.Context(), reqCtx, "/Items", query, nil)
 		}
+		if requestAbandoned(r.Context()) {
+			return nil, false, false
+		}
 		collected = a.parentalVisibleResults(r, collected)
 		// Series identity completion has to happen before any episode signature is
 		// computed (design §3.1/§3.4); without it a direct episode search sees the
@@ -331,6 +334,9 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 		setQueryValue(query, "Limit", strconv.Itoa(mergedItemsScanLimit))
 		prepareUpstreamCatalogRandom(query)
 		payload, err := resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Users/"+resolved.Client.clientUserID()+"/Items/Latest", query, nil)
+		if requestAbandoned(r.Context()) {
+			return
+		}
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream request failed", "kind": "upstream-unavailable"})
 			return
@@ -351,6 +357,9 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 	requestMergedCandidateSet(query)
 	latestGrace := time.Duration(a.ConfigStore.Snapshot().Timeouts.LatestGracePeriod) * time.Millisecond
 	results, incomplete := a.fetchItemsAcrossUpstreamsWithGrace(r.Context(), requestContextFrom(r.Context()), "/Users/%s/Items/Latest", query, nil, &latestGrace)
+	if requestAbandoned(r.Context()) {
+		return
+	}
 	results = a.parentalVisibleResults(r, results)
 	for i := range results {
 		results[i].Items = a.parentalFilterServerItems(r, a.Upstream.ClientByID(results[i].ServerID), results[i].Items)
@@ -681,5 +690,8 @@ func (a *App) runCatalogFetchTasks(ctx context.Context, reqCtx *RequestContext, 
 		gracePeriod:   grace,
 		globalTimeout: globalTimeout,
 	}, tasks)
+	if requestAbandoned(ctx) {
+		return nil, true
+	}
 	return results, report.Incomplete
 }

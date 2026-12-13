@@ -8,6 +8,9 @@ import (
 )
 
 func (a *App) writeMergedParentalResponse(w http.ResponseWriter, r *http.Request, results []upstreamItemsResult, incomplete bool) {
+	if requestAbandoned(r.Context()) {
+		return
+	}
 	results = a.parentalVisibleResults(r, results)
 	items := a.mergeRoundRobinItemsWithOptions(results, a.clientFacingUserIDFor(r), mergeOptions{deferPersist: true})
 	if err := validateCatalogSort(r.URL.Query()); err != nil {

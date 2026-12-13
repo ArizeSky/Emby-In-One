@@ -80,6 +80,9 @@ func (a *App) handleUserItemsResume(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		results, report := a.aggregateUpstreamsWithReport(r.Context(), aggregationConfig{gracePeriod: grace, globalTimeout: globalTimeout}, tasks)
+		if requestAbandoned(r.Context()) {
+			return
+		}
 		incomplete := report.Incomplete
 		// Resume is another merged list exit: without the parent-series facts an
 		// already-alias-merged family would not dedupe its episodes here even
@@ -92,6 +95,9 @@ func (a *App) handleUserItemsResume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	results, incomplete := a.fetchItemsAcrossUpstreams(r.Context(), reqCtx, "/Users/%s/Items/Resume", query, nil)
+	if requestAbandoned(r.Context()) {
+		return
+	}
 	seriesResolution := a.ensureEpisodeSeriesIdentities(r.Context(), reqCtx, results, requestCatalogBudget(reqCtx))
 	if !seriesResolution.ParentFactsComplete {
 		incomplete = true

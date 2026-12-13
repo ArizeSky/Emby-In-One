@@ -115,6 +115,9 @@ func (a *App) fetchLocalFilterCandidates(r *http.Request, query url.Values, path
 	results, report := a.aggregateUpstreamsWithReport(r.Context(), aggregationConfig{
 		globalTimeout: globalTimeout,
 	}, tasks)
+	if requestAbandoned(r.Context()) {
+		return nil, true
+	}
 	return results, unresolved || report.Incomplete
 }
 

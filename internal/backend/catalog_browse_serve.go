@@ -134,6 +134,9 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	var snapshot *catalogBrowseSnapshot
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
+		if requestAbandoned(r.Context()) {
+			return true
+		}
 		if len(listing.RelatedIDs) == 0 {
 			request.recordBuildAliasGeneration()
 		} else {
@@ -141,7 +144,7 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 			request.BuildParentsCurrent = func() bool { return a.browseAliasFamilyDigest(listing.RelatedIDs) == parents }
 		}
 		items, incomplete, ok := listing.Build()
-		if !ok {
+		if !ok || requestAbandoned(r.Context()) {
 			return true
 		}
 		snapshot, err = a.catalogBrowse.Put(request, freezeBrowseItems(items, stripPersonal), incomplete, "")
@@ -212,8 +215,11 @@ func (a *App) serveItemsListing(w http.ResponseWriter, r *http.Request, listing 
 		writeCatalogBrowseError(w, catalogBrowseRequired)
 		return
 	}
+	if requestAbandoned(r.Context()) {
+		return
+	}
 	items, incomplete, ok := listing.Build()
-	if !ok {
+	if !ok || requestAbandoned(r.Context()) {
 		return
 	}
 	if !a.strictSanitizedUserDataItems(w, r, items) {

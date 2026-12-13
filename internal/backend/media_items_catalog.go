@@ -222,8 +222,8 @@ func (a *App) buildItemsContainerBrowse(w http.ResponseWriter, r *http.Request, 
 			results, incomplete = a.runCatalogFetchTasks(r.Context(), reqCtx, clients, tasks, nil)
 		}
 
-		merged, items, incompleteOut := a.finalizeCatalogRootCandidates(r, results, incomplete, false)
-		if !a.parentalResponseReady(w, r, merged) {
+		merged, items, incompleteOut, ok := a.finalizeCatalogRootCandidates(r, results, incomplete, false)
+		if !ok || !a.parentalResponseReady(w, r, merged) {
 			return nil, false, false
 		}
 		incompleteOut = incompleteOut || incompleteResultsMarked(w) || payloadMarksIncomplete(merged)

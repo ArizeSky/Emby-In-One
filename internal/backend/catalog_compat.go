@@ -156,6 +156,9 @@ func (a *App) serveCatalogRootListing(w http.ResponseWriter, r *http.Request, li
 			// server with hidden libraries through its visible libraries only.
 			results, incomplete = a.fetchRootListingCandidates(r.Context(), reqCtx, query)
 		}
+		if requestAbandoned(r.Context()) {
+			return nil, false, false
+		}
 		// The collectors can only ask the online clients, but an authorized
 		// server that is currently unavailable still owns media in this root
 		// scope. Its absence makes the candidate set a lower bound, so a new
@@ -176,8 +179,8 @@ func (a *App) serveCatalogRootListing(w http.ResponseWriter, r *http.Request, li
 		if hidden := a.hiddenLibrariesFor(reqCtx); len(hidden) > 0 {
 			dropHiddenLibraryViews(results, hidden)
 		}
-		merged, items, incompleteOut := a.finalizeCatalogRootCandidates(r, results, incomplete, false)
-		if !a.parentalResponseReady(w, r, merged) {
+		merged, items, incompleteOut, ok := a.finalizeCatalogRootCandidates(r, results, incomplete, false)
+		if !ok || !a.parentalResponseReady(w, r, merged) {
 			return nil, false, false
 		}
 		incompleteOut = incompleteOut || incompleteResultsMarked(w) || payloadMarksIncomplete(merged)
@@ -242,7 +245,10 @@ func (a *App) catalogUnavailableScopeServers(reqCtx *RequestContext) int {
 // deduplication and the virtual-ID rewrite. It never writes a response; callers
 // map the returned incompleteness (a listing promotes unconfirmed items
 // through parentalResponseReady, counts turns them into an incomplete error).
-func (a *App) finalizeCatalogRootCandidates(r *http.Request, results []upstreamItemsResult, incomplete bool, dropNavigation bool) (map[string]any, []map[string]any, bool) {
+func (a *App) finalizeCatalogRootCandidates(r *http.Request, results []upstreamItemsResult, incomplete bool, dropNavigation bool) (map[string]any, []map[string]any, bool, bool) {
+	if requestAbandoned(r.Context()) {
+		return nil, nil, true, false
+	}
 	reqCtx := requestContextFrom(r.Context())
 	results = a.parentalVisibleResults(r, results)
 	// The series identity resolution has to finish before any episode signature
@@ -256,7 +262,7 @@ func (a *App) finalizeCatalogRootCandidates(r *http.Request, results []upstreamI
 	if dropNavigation {
 		items = dropCatalogRootNavigationItems(items)
 	}
-	return merged, items, incomplete
+	return merged, items, incomplete, true
 }
 
 // dropCatalogRootNavigationItems removes the library root nodes from a count
@@ -366,11 +372,17 @@ func (a *App) handleCatalogItemsCounts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	results, incomplete := a.fetchCatalogCountCandidates(r.Context(), reqCtx, clients, query)
+	if requestAbandoned(r.Context()) {
+		return
+	}
 	if incomplete {
 		writeCatalogCountsIncomplete(w, "candidate-set-partial")
 		return
 	}
-	merged, items, incomplete := a.finalizeCatalogRootCandidates(r, results, incomplete, true)
+	merged, items, incomplete, ok := a.finalizeCatalogRootCandidates(r, results, incomplete, true)
+	if !ok {
+		return
+	}
 	if payloadMarksIncomplete(merged) {
 		incomplete = true
 	}
@@ -436,6 +448,9 @@ func (a *App) fetchCatalogCountCandidates(ctx context.Context, reqCtx *RequestCo
 		}
 	}
 	results, report := a.aggregateUpstreamsWithReport(ctx, aggregationConfig{globalTimeout: globalTimeout}, tasks)
+	if requestAbandoned(ctx) {
+		return nil, true
+	}
 	return results, report.Incomplete
 }
 

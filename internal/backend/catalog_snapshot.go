@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/url"
 	"strings"
 	"sync"
@@ -11,7 +12,7 @@ import (
 
 // The catalog snapshot store keeps a bounded, resumable prefix of one
 // upstream's raw candidate set. It is deliberately app-local: the zero value is
-// usable, there is no package-global cache and no background goroutine. A
+// usable, there is no package-global cache or persistent worker. A
 // scanner integration therefore owns one store per App and calls Fill for each
 // equivalent upstream query.
 //
@@ -135,9 +136,17 @@ type catalogSnapshotEntry struct {
 	fill            *catalogSnapshotFill
 }
 
+// Aggregation supplies its hard scan deadline separately from a waiter's
+// deadline. An individual caller timing out must not terminate a shared scan.
+type catalogFillDeadlineKey struct{}
+
 type catalogSnapshotFill struct {
-	entry *catalogSnapshotEntry
-	done  chan struct{}
+	entry    *catalogSnapshotEntry
+	previous *catalogSnapshotEntry // committed prefix before a continuation
+	done     chan struct{}
+	waiters  int
+	cancel   context.CancelFunc
+	err      error // leader's fetch error, published by closing done
 
 	endOffset       int
 	effectiveWindow int
@@ -205,20 +214,44 @@ func (s *catalogSnapshotStore) Fill(ctx context.Context, key string, spec catalo
 	}
 	spec = spec.normalized()
 
-	s.mu.Lock()
-	s.ensureLocked()
-	claim, err := s.claimLocked(key, spec, s.nowTime())
-	s.mu.Unlock()
-	if err != nil {
-		return catalogSnapshotView{}, err
-	}
-	switch {
-	case claim.reuse:
-		return s.viewForEntry(claim.entry), nil
-	case claim.leader:
-		return s.runFill(ctx, claim.entry, claim.fill, spec, fetch)
-	default:
-		return s.waitFill(ctx, claim.fill)
+	for {
+		if err := ctx.Err(); err != nil {
+			return catalogSnapshotView{PartialReason: catalogSnapshotPartialCancelled}, err
+		}
+		s.mu.Lock()
+		s.ensureLocked()
+		claim, err := s.claimLocked(key, spec, s.nowTime())
+		if err != nil || claim.reuse {
+			s.mu.Unlock()
+			if err != nil {
+				return catalogSnapshotView{}, err
+			}
+			return s.viewForEntry(claim.entry), nil
+		}
+		fill := claim.fill
+		if !claim.leader && fill.waiters == 0 {
+			// The last caller has cancelled this fill. Let it unwind before
+			// claiming a fresh entry for the same key.
+			s.mu.Unlock()
+			select {
+			case <-fill.done:
+				continue
+			case <-ctx.Done():
+				return catalogSnapshotView{}, ctx.Err()
+			}
+		}
+		fill.waiters++
+		if claim.leader {
+			var fillCtx context.Context
+			if deadline, ok := ctx.Value(catalogFillDeadlineKey{}).(time.Time); ok {
+				fillCtx, fill.cancel = context.WithDeadline(context.Background(), deadline)
+			} else {
+				fillCtx, fill.cancel = context.WithCancel(context.Background())
+			}
+			go s.runFill(fillCtx, claim.entry, fill, spec, fetch)
+		}
+		s.mu.Unlock()
+		return s.waitFill(ctx, fill, claim.leader)
 	}
 }
 
@@ -235,10 +268,16 @@ func (s *catalogSnapshotStore) claimLocked(key string, spec catalogSnapshotSpec,
 			if e.complete {
 				return catalogSnapshotClaim{entry: e, reuse: true}, nil
 			}
-			fill := &catalogSnapshotFill{entry: e, done: make(chan struct{})}
-			e.partialReason = ""
-			e.fill = fill
-			return catalogSnapshotClaim{entry: e, fill: fill, leader: true}, nil
+			// Keep the published prefix intact until this continuation settles.
+			// Rows are append-only; only the slice tail and fingerprints may change.
+			next := *e
+			next.items = e.items[:len(e.items):len(e.items)]
+			next.seenPages = maps.Clone(e.seenPages)
+			fill := &catalogSnapshotFill{entry: &next, previous: e, done: make(chan struct{})}
+			next.partialReason = ""
+			next.fill = fill
+			s.entries[key] = &next
+			return catalogSnapshotClaim{entry: &next, fill: fill, leader: true}, nil
 		}
 		s.removeEntryLocked(e)
 	}
@@ -264,16 +303,36 @@ func (s *catalogSnapshotStore) claimLocked(key string, spec catalogSnapshotSpec,
 	return catalogSnapshotClaim{entry: e, fill: fill, leader: true}, nil
 }
 
-func (s *catalogSnapshotStore) waitFill(ctx context.Context, fill *catalogSnapshotFill) (catalogSnapshotView, error) {
+func (s *catalogSnapshotStore) waitFill(ctx context.Context, fill *catalogSnapshotFill, leader bool) (catalogSnapshotView, error) {
 	select {
 	case <-fill.done:
-		return s.viewForFill(fill), nil
 	case <-ctx.Done():
-		return catalogSnapshotView{}, ctx.Err()
+		s.mu.Lock()
+		if fill.entry.fill == fill {
+			fill.waiters--
+			last := fill.waiters == 0
+			if last {
+				fill.cancel()
+			}
+			s.mu.Unlock()
+			if last {
+				// Finish cleanup before releasing the last caller.
+				<-fill.done
+				if leader {
+					return s.viewForFill(fill), ctx.Err()
+				}
+			}
+			return catalogSnapshotView{PartialReason: catalogSnapshotPartialCancelled}, ctx.Err()
+		}
+		s.mu.Unlock()
 	}
+	if leader {
+		return s.viewForFill(fill), fill.err
+	}
+	return s.viewForFill(fill), nil
 }
 
-func (s *catalogSnapshotStore) runFill(ctx context.Context, e *catalogSnapshotEntry, fill *catalogSnapshotFill, spec catalogSnapshotSpec, fetch catalogSnapshotFetchFunc) (catalogSnapshotView, error) {
+func (s *catalogSnapshotStore) runFill(ctx context.Context, e *catalogSnapshotEntry, fill *catalogSnapshotFill, spec catalogSnapshotSpec, fetch catalogSnapshotFetchFunc) {
 	var fillErr error
 	roundAdded := 0
 	fallbackTried := false
@@ -385,8 +444,7 @@ func (s *catalogSnapshotStore) runFill(ctx context.Context, e *catalogSnapshotEn
 			break
 		}
 	}
-	s.finishFill(e, fill)
-	return s.viewForFill(fill), fillErr
+	s.finishFill(ctx, e, fill, fillErr)
 }
 
 // nextPageRequest snapshots the fields the fill loop needs without holding the
@@ -477,11 +535,16 @@ func (s *catalogSnapshotStore) markComplete(e *catalogSnapshotEntry) {
 	e.partialReason = ""
 }
 
-func (s *catalogSnapshotStore) finishFill(e *catalogSnapshotEntry, fill *catalogSnapshotFill) {
+func (s *catalogSnapshotStore) finishFill(ctx context.Context, e *catalogSnapshotEntry, fill *catalogSnapshotFill, err error) {
 	s.mu.Lock()
 	if e.fill == fill {
 		now := s.nowTime()
-		if !now.Before(e.expiresAt) {
+		fill.err = err
+		if ctx.Err() != nil {
+			e.complete = false
+			e.partialReason = catalogSnapshotPartialCancelled
+			fill.err = ctx.Err()
+		} else if !now.Before(e.expiresAt) {
 			e.complete = false
 			e.partialReason = catalogSnapshotPartialExpired
 		}
@@ -491,12 +554,17 @@ func (s *catalogSnapshotStore) finishFill(e *catalogSnapshotEntry, fill *catalog
 		fill.partialReason = e.partialReason
 		fill.expiresAt = e.expiresAt
 		e.fill = nil
-		if !now.Before(e.expiresAt) {
+		if e.partialReason == catalogSnapshotPartialCancelled || !now.Before(e.expiresAt) {
 			s.removeEntryLocked(e)
+			if previous := fill.previous; previous != nil && now.Before(previous.expiresAt) {
+				s.entries[e.key] = previous
+				s.bytes += previous.bytes
+			}
 		}
 	}
-	s.mu.Unlock()
+	fill.cancel()
 	close(fill.done)
+	s.mu.Unlock()
 }
 
 func (s *catalogSnapshotStore) viewForFill(fill *catalogSnapshotFill) catalogSnapshotView {

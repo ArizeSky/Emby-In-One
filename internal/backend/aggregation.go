@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"sync"
 	"time"
@@ -58,6 +59,8 @@ func (a *App) aggregateUpstreamsWithReport(parentCtx context.Context, cfg aggreg
 	}
 	bgCtx, bgCancel := context.WithTimeout(context.Background(), bgTimeout)
 
+	deadline, _ := bgCtx.Deadline()
+	bgCtx = context.WithValue(bgCtx, catalogFillDeadlineKey{}, deadline)
 	resultCh := make(chan indexedResult, len(tasks))
 
 	for _, task := range tasks {
@@ -72,6 +75,7 @@ func (a *App) aggregateUpstreamsWithReport(parentCtx context.Context, cfg aggreg
 	collected := make([]indexedResult, 0, len(tasks))
 	received := 0
 
+collect:
 	for received < len(tasks) {
 		select {
 		case res := <-resultCh:
@@ -94,29 +98,27 @@ func (a *App) aggregateUpstreamsWithReport(parentCtx context.Context, cfg aggreg
 				graceTimer = time.After(cfg.gracePeriod)
 			}
 		case <-graceTimer:
-			if a.Logger != nil && received < len(tasks) {
-				a.Logger.Debugf("Aggregation grace period expired: %d/%d servers responded", received, len(tasks))
+			if parentCtx.Err() == nil {
+				report.GraceExpired = true
+				if a.Logger != nil {
+					a.Logger.Debugf("Aggregation grace period expired: %d/%d servers responded", received, len(tasks))
+				}
 			}
-			report.GraceExpired = true
-			report.TimedOut = len(tasks) - received
-			report.Incomplete = true
-			a.drainBackgroundResults(bgCtx, bgCancel, resultCh, len(tasks)-received)
-			return orderedAggregationResults(collected), report
+			break collect
 		case <-bgCtx.Done():
-			report.TimedOut = len(tasks) - received
-			report.Incomplete = true
-			a.drainBackgroundResults(bgCtx, bgCancel, resultCh, len(tasks)-received)
-			return orderedAggregationResults(collected), report
+			break collect
 		case <-parentCtx.Done():
-			report.TimedOut = len(tasks) - received
-			report.Incomplete = true
-			a.drainBackgroundResults(bgCtx, bgCancel, resultCh, len(tasks)-received)
-			return orderedAggregationResults(collected), report
+			break collect
 		}
 	}
 
-	// All tasks completed within grace period
-	bgCancel()
+	report.TimedOut = len(tasks) - received
+	report.Incomplete = report.Incomplete || report.TimedOut > 0
+	if report.TimedOut == 0 || requestAbandoned(parentCtx) {
+		bgCancel()
+	} else {
+		a.drainBackgroundResults(bgCtx, bgCancel, resultCh, report.TimedOut)
+	}
 	return orderedAggregationResults(collected), report
 }
 
@@ -138,8 +140,8 @@ func (a *App) drainBackgroundResults(bgCtx context.Context, bgCancel context.Can
 		bgCancel()
 		return
 	}
-	// The drain writes ID mappings to the shared SQLite connection after the
-	// handler that started it is gone: it is app-owned work, so Close cancels
+	// The drain registers identities after the request ends and may write
+	// relation/image metadata. It is app-owned work, so Close cancels
 	// it and waits for it before removing the handle (S8). Its own lifetime
 	// stays bounded by the aggregation deadline.
 	if a.bgWorkCancel != nil {
@@ -186,10 +188,9 @@ func (a *App) drainBackgroundResults(bgCtx context.Context, bgCancel context.Can
 // This ensures that the next search/detail request can find these items.
 func (a *App) registerBackgroundIDs(result upstreamItemsResult) {
 	cfg := a.ConfigStore.Snapshot()
-	// A late result is registered as one unit: the drain runs after the request
-	// that started it is gone, so nothing waits for these IDs, and one commit for
-	// the whole batch keeps the writer from fsyncing once per item.
+	// A later response that emits these identities makes their mappings durable.
 	batch := a.IDStore.beginWriteBatch()
+	batch.deferred = true
 	defer batch.commit()
 	for _, item := range result.Items {
 		if originalID, ok := item["Id"].(string); ok && originalID != "" {
@@ -228,4 +229,11 @@ func flattenItems(groups [][]map[string]any) []map[string]any {
 		out = append(out, group...)
 	}
 	return out
+}
+
+// requestAbandoned reports whether the caller went away (client disconnect or
+// an explicit cancel). A passed deadline is not abandonment: the handler still
+// answers with the partial results it already holds.
+func requestAbandoned(ctx context.Context) bool {
+	return errors.Is(ctx.Err(), context.Canceled)
 }
