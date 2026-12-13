@@ -149,7 +149,7 @@ jobs:
             release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
             current=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
             export RELEASE_JSON
-            RELEASE_JSON=$(jq --arg current "$current" '. + {isCurrentStable: (.tag_name == $current)}' <<< "$release")
+            RELEASE_JSON=$(jq --arg current "$current" '{tag_name, draft, prerelease} + {isCurrentStable: (.tag_name == $current)}' <<< "$release")
             node scripts/docker-release-policy.cjs latest
           fi
       - uses: docker/setup-buildx-action@v3
@@ -191,7 +191,7 @@ jobs:
             tag="$RELEASE_TAG"
             export RELEASE_JSON RELEASE_VERSION="$VERSION"
             current=$(GH_TOKEN="$REGISTRY_PASSWORD" gh api "repos/$GITHUB_REPOSITORY/releases/latest")
-            RELEASE_JSON=$(jq --arg tag "$tag" '. + {isCurrentStable: (.tag_name == $tag)}' <<< "$current")
+            RELEASE_JSON=$(jq --arg tag "$tag" '{tag_name, draft, prerelease} + {isCurrentStable: (.tag_name == $tag)}' <<< "$current")
             node scripts/docker-release-policy.cjs latest
             docker buildx imagetools create --tag "$repo:latest" "$repo@$digest"
             test "$(node scripts/docker-release-policy.cjs inspect "$repo:latest")" = "$digest"
