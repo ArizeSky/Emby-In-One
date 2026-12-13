@@ -142,7 +142,7 @@ sudo cat /opt/emby-in-one/.eio-initial-password
 sudo bash /opt/emby-in-one/eio-docker.sh status
 ```
 
-> Use the installation tools from the current main branch; the old rc3 Release source assets do not include the new Docker installer and manager changes. No `latest` tag is currently provided; select a version explicitly. See [Docker deployment and operations](DOCKER_EN.md) for manual Compose, digest pinning, updates and recovery.
+> Use the installation tools from the current main branch; the old rc3 Release source assets do not include the new Docker installer and manager changes. `latest` points to the current stable release; pin a version or digest when deploying. See [Docker deployment and operations](DOCKER_EN.md) for manual Compose, digest pinning, updates and recovery.
 
 ### Method 3: Docker Source Build (For Developers)
 

@@ -142,7 +142,7 @@ sudo cat /opt/emby-in-one/.eio-initial-password
 sudo bash /opt/emby-in-one/eio-docker.sh status
 ```
 
-> 请使用当前主分支的安装工具；旧 rc3 Release 源码附件不包含新版 Docker 安装与管理改动。当前没有提供 `latest` 标签，请明确指定版本。手动 Compose、固定 digest、更新与恢复操作见 [Docker 部署与运维](DOCKER.md)。
+> 请使用当前主分支的安装工具；旧 rc3 Release 源码附件不包含新版 Docker 安装与管理改动。`latest` 指向当前稳定版，部署时建议明确指定版本或固定 digest。手动 Compose、固定 digest、更新与恢复操作见 [Docker 部署与运维](DOCKER.md)。
 
 ### 方式三：Docker 源码构建（适合开发者）
 

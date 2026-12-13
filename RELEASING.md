@@ -8,8 +8,8 @@
 
 - V1.4.4 是 rc7 开发线转正后的正式稳定版，不再发布 rc7；发布日为 2026-12-13，`Update.md` 与本节的日期保持一致，发布 tag 必须指向包含这些文档的受审提交。
 - 准确源码提交在打 tag 时确定（tag 解析到的 commit 即发布身份）。
-- 发布 tag 为 `V1.4.4`，程序和镜像版本为 `v1.4.4`；Release 作为稳定版标记为 Latest。Docker 是否提升 `latest` 需在发布时单独明确确认。
-- 镜像 `ghcr.io/arizesky/emby-in-one:v1.4.4` 发布并核验后，记录实际多架构 digest 并更新 `DOCKER.md`/`DOCKER_EN.md` 的固定摘要示例；在此之前这两份文档的摘要示例继续使用已发布的 rc6。
+- 发布 tag 为 `V1.4.4`，程序和镜像版本为 `v1.4.4`；Release 作为稳定版标记为 Latest；经明确确认，Docker `latest` 已提升到 V1.4.4。
+- 镜像 `ghcr.io/arizesky/emby-in-one:v1.4.4` 与 `latest` 的多架构 digest 为 `sha256:6463b960fa27b0f407b1a626a0bf81121324cafb4be0a324f15e4ff135e30dd1`（amd64、arm64，已匿名拉取核验），已记录到本节与 `DOCKER.md`/`DOCKER_EN.md`；rc6 的旧 digest 为 `sha256:33ac6b1c6cb4af1841963fd4e1b0cba8fa8ee3219e7bdcfa24b9e736a659b634`。
 
 ## V1.4.4-rc6 发布约定（已发布）
 
