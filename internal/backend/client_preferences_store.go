@@ -15,7 +15,7 @@ package backend
 // an update timestamp for diagnostics. Writes go through the shared SQLite
 // connection's read/write locks exactly like the other stores.
 //
-// 锁顺序约定（sqlite_cgo.go）：withWriteTx 持有共享连接的写锁，期间绝不能回调
+// 锁顺序约定（sqlite_conn.go）：withWriteTx 持有共享连接的写锁，期间绝不能回调
 // 别的存储。历史实现把 Partial 的合并/规范化放在 withWriteTx 内，而 UserSettings
 // 的 HomeSections 校验会调用 IDStore.ResolveVirtualID / PhysicalInstances：IDStore
 // 创建映射时先拿自己的 mutex、再写同一个 SQLite，于是形成

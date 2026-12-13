@@ -167,7 +167,7 @@ const sqliteStaleSessionMappings = `SELECT virtual_id, last_seen, original_id, s
 //
 // The whole prepare/step/finalize sequence runs under the connection read lock:
 // this is a runtime read on the shared handle, so it must not interleave with
-// another store's open transaction (see sqlite_cgo.go withReadLock).
+// another store's open transaction (see sqlite_conn.go withReadLock).
 func (s *IDStore) staleSessionMappings(cutoff int64) ([]idMappingCandidate, error) {
 	var candidates []idMappingCandidate
 	err := s.db.withReadLock(func() error {
