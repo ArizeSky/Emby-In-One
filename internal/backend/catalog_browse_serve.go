@@ -191,6 +191,7 @@ func (a *App) writeCatalogBrowseView(w http.ResponseWriter, r *http.Request, vie
 	// a restricted viewer must not receive an upstream Path/DirectStreamUrl that a
 	// dedicated handler would have removed (review F-03).
 	a.sanitizeRestrictedItemMedia(r, view.Items)
+	_ = a.IDStore.persistEmitted(view.Items)
 	writeJSON(w, http.StatusOK, payload)
 }
 
@@ -223,5 +224,6 @@ func (a *App) serveItemsListing(w http.ResponseWriter, r *http.Request, listing 
 	if incomplete {
 		markIncompleteResults(w, payload)
 	}
+	_ = a.IDStore.persistEmitted(payload)
 	writeJSON(w, http.StatusOK, payload)
 }

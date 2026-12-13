@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -329,22 +328,13 @@ type idBatchRow struct {
 // idWriteBatch defers the durable half of GetOrCreateVirtualID and
 // AssociateAdditionalInstance for the duration of one operation.
 //
-// Only the row insert moves to commit: the in-memory maps are still updated when
-// the ID is minted, so resolution (including the "this triple already has an ID"
-// check) behaves exactly as before. Callers own one batch for one operation and
-// commit it before the response is sent, so durability stays synchronous — once
-// per operation instead of once per row. A batch belongs to one operation. Finish
-// populating it, including any upstream goroutines, before committing.
-//
-// The queued rows are not replayed verbatim: they record which virtual IDs this
-// operation touched, and commit serializes each of those identities from the live
-// in-memory entry (see commitBatch). That way a row cannot outlive the mapping it
-// describes, and a caller that resolves an ID another open batch has not committed
-// yet contributes that ID to its own commit. While an entry is unpersisted every
-// caller that returns its ID does exactly that, so no response carries an ID whose
-// durability depends on another request.
+// Memory indexes are updated immediately. Ordinary batches queue touched IDs
+// and commit their live rows before returning. Deferred candidate merges queue
+// only ownership edges and image hints. Their response writer calls persistEmitted
+// after pagination. Finish populating a batch before committing it.
 type idWriteBatch struct {
-	store *IDStore
+	store    *IDStore
+	deferred bool
 
 	mu      sync.Mutex
 	pending []idBatchRow
@@ -628,14 +618,8 @@ func (s *IDStore) GetOrCreateVirtualID(originalID, serverID string) string {
 	return s.getOrCreateVirtualID(originalID, serverID, idKindResource, nil)
 }
 
-// getOrCreateVirtualID mints and registers a mapping. A nil batch writes the row
-// immediately; otherwise the row is queued for the batch commit and the ID is
-// returned right away, so the caller never waits for the fsync of a single row.
-//
-// Either way the ID is durable before the response that carries it is sent: a
-// batch commits before its caller responds, and an entry that is still waiting for
-// another request's commit is pushed through this caller's batch (or written
-// synchronously when this caller has none).
+// getOrCreateVirtualID writes synchronously without a batch. A regular batch
+// commits at the end of the operation. Deferred merges persist at page emission.
 func (s *IDStore) getOrCreateVirtualID(originalID, serverID, kind string, batch *idWriteBatch) string {
 	if originalID == "" {
 		return originalID
@@ -644,8 +628,8 @@ func (s *IDStore) getOrCreateVirtualID(originalID, serverID, kind string, batch 
 	key := compositeKey(originalID, serverID)
 	s.mu.RLock()
 	existing := s.originalToVirtual[key]
-	if entry := s.virtualToOriginal[existing]; entry != nil && entry.persisted && entry.Kind != idKindSession &&
-		s.pairDurableLocked(entry, pair) {
+	if entry := s.virtualToOriginal[existing]; entry != nil && entry.Kind != idKindSession &&
+		s.canReusePairLocked(entry, pair, batch) && (batch.defersMappings() || !s.hasPendingInstancesLocked(entry)) {
 		s.mu.RUnlock()
 		return existing
 	}
@@ -666,8 +650,8 @@ func (s *IDStore) getOrCreateVirtualID(originalID, serverID, kind string, batch 
 		// untouched would let this caller's response carry an ID that exists only in
 		// this process, so the caller persists it too.
 		s.persistEntryLocked(existing, batch)
-		if entry != nil && !s.pairDurableLocked(entry, pair) && slices.Contains(entry.OtherInstances, pair) {
-			s.persistAdditionalLocked(existing, entry, pair, batch)
+		if entry != nil {
+			s.persistPendingInstancesLocked(existing, entry, batch)
 		}
 		return existing
 	}
@@ -676,23 +660,7 @@ func (s *IDStore) getOrCreateVirtualID(originalID, serverID, kind string, batch 
 	if kind == idKindSession {
 		entry.lastSeen.Store(time.Now().Unix())
 	}
-	row := idBatchRow{virtualID: virtualID, originalID: originalID, serverID: serverID, kind: entry.Kind, lastSeen: entry.lastSeen.Load()}
-	// Persist first: a mapping that only ever lives in memory turns every client-held
-	// virtual ID for this item into a 404 after a restart. Without a batch the row is
-	// written before the in-memory maps are touched, so the durable store is updated
-	// first and a failure is handled deliberately instead of leaving memory
-	// permanently ahead of the database. With a batch the durable write happens at
-	// commit — still before the response that carries this ID is sent.
-	if s.db == nil {
-		entry.persisted = true
-	} else if batch != nil && batch.enqueue(row) {
-		// commitBatch writes the row from the live entry and marks it persisted.
-	} else if err := s.db.writeParams(sqliteInsertIDMapping, virtualID, originalID, serverID, row.kind, row.lastSeen); err != nil {
-		s.logPersistFailure(row, err)
-	} else {
-		entry.persisted = true
-		entry.lastSeenPersisted = row.lastSeen
-	}
+	s.persistNewEntryLocked(virtualID, entry, batch)
 	// The index answered "no mapping" for this pair, so normally no entry holds
 	// it and the new entry starts its own family. Should an entry hold it anyway
 	// (an index out of step), the new entry joins that family: mark the change.
@@ -713,7 +681,7 @@ func (s *IDStore) getOrCreateVirtualID(originalID, serverID, kind string, batch 
 // survive a restart on its own.
 func (s *IDStore) persistEntryLocked(virtualID string, batch *idWriteBatch) {
 	entry, ok := s.virtualToOriginal[virtualID]
-	if !ok || entry.persisted {
+	if !ok || entry.persisted || batch.defersMappings() {
 		return
 	}
 	if s.db == nil {

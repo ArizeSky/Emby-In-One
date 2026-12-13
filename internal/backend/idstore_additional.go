@@ -26,7 +26,7 @@ func (s *IDStore) pairDurableLocked(entry *idEntry, pair AdditionalInstance) boo
 }
 
 func (s *IDStore) persistAdditionalLocked(virtualID string, entry *idEntry, pair AdditionalInstance, batch *idWriteBatch) {
-	if s.db == nil || entry.additionalDurable(pair) {
+	if batch.defersMappings() || s.db == nil || entry.additionalDurable(pair) {
 		return
 	}
 	row := idBatchRow{additional: true, virtualID: virtualID, originalID: pair.OriginalID, serverID: pair.ServerID}
@@ -52,7 +52,7 @@ func (s *IDStore) associateAdditionalInstance(virtualID, originalID, serverID st
 	key := compositeKey(originalID, serverID)
 	s.mu.RLock()
 	entry := s.virtualToOriginal[virtualID]
-	known := entry != nil && entry.persisted && s.pairDurableLocked(entry, pair) &&
+	known := entry != nil && s.canReusePairLocked(entry, pair, batch) &&
 		s.originalToVirtual[key] == virtualID && containsString(s.originalIDToVirtual[originalID], virtualID)
 	s.mu.RUnlock()
 	if known {

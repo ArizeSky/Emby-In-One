@@ -251,7 +251,7 @@ func (a *App) finalizeCatalogRootCandidates(r *http.Request, results []upstreamI
 	if !seriesResolution.ParentFactsComplete {
 		incomplete = true
 	}
-	merged := a.mergedItemsPayload(results, a.clientFacingUserIDFor(r))
+	merged := a.mergedItemsPayloadWithOptions(results, a.clientFacingUserIDFor(r), mergeOptions{deferPersist: true})
 	items := asItems(merged)
 	if dropNavigation {
 		items = dropCatalogRootNavigationItems(items)

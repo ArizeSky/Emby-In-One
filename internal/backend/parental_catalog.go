@@ -9,7 +9,7 @@ import (
 
 func (a *App) writeMergedParentalResponse(w http.ResponseWriter, r *http.Request, results []upstreamItemsResult, incomplete bool) {
 	results = a.parentalVisibleResults(r, results)
-	items := a.mergeRoundRobinItems(results, a.clientFacingUserIDFor(r))
+	items := a.mergeRoundRobinItemsWithOptions(results, a.clientFacingUserIDFor(r), mergeOptions{deferPersist: true})
 	if err := validateCatalogSort(r.URL.Query()); err != nil {
 		writeCatalogSortError(w, err)
 		return
@@ -30,6 +30,7 @@ func (a *App) writeMergedParentalResponse(w http.ResponseWriter, r *http.Request
 		return
 	}
 	a.sanitizeRestrictedItemMedia(r, asItems(payload))
+	_ = a.IDStore.persistEmitted(payload)
 	a.writeParentalItemsResponse(w, r, payload)
 }
 

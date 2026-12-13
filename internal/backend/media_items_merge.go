@@ -254,7 +254,11 @@ func hasPrimaryImage(item map[string]any) bool {
 }
 
 func (a *App) mergedItemsPayload(results []upstreamItemsResult, clientUserID string) map[string]any {
-	merged := a.mergeRoundRobinItems(results, clientUserID)
+	return a.mergedItemsPayloadWithOptions(results, clientUserID, mergeOptions{})
+}
+
+func (a *App) mergedItemsPayloadWithOptions(results []upstreamItemsResult, clientUserID string, opts mergeOptions) map[string]any {
+	merged := a.mergeRoundRobinItemsWithOptions(results, clientUserID, opts)
 	return map[string]any{
 		"Items":            toAnySlice(merged),
 		"TotalRecordCount": len(merged),
@@ -276,6 +280,7 @@ type mergeOptions struct {
 	// facts of the rewrite, not a display/image route; they are what the second,
 	// visible merge and the image handler resolve against.
 	identityOnly bool
+	deferPersist bool // only the emitted page needs durable mappings
 }
 
 // mergeRoundRobinItems interleaves results while deduplicating only on
@@ -303,6 +308,7 @@ func (a *App) mergeRoundRobinItemsWithOptions(results []upstreamItemsResult, cli
 	// them one item at a time. Collect them in one batch so a page costs one
 	// commit instead of one per item (and one per ID inside it).
 	batch := a.IDStore.beginWriteBatch()
+	batch.deferred = opts.deferPersist
 	defer batch.commit()
 	merged := make([]map[string]any, 0)
 	seenProviders := map[string][]*dedupSeenEntry{}

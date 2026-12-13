@@ -303,6 +303,7 @@ func (a *App) writeLocalContainerPage(w http.ResponseWriter, r *http.Request, li
 	if hydrateIncomplete && !view.Incomplete {
 		markIncompleteResults(w, payload)
 	}
+	_ = a.IDStore.persistEmitted(items)
 	writeJSON(w, http.StatusOK, payload)
 }
 

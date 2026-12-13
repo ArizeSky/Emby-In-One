@@ -360,7 +360,7 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 	if !seriesResolution.ParentFactsComplete {
 		incomplete = true
 	}
-	allItems := a.mergeRoundRobinItems(results, a.clientFacingUserIDFor(r))
+	allItems := a.mergeRoundRobinItemsWithOptions(results, a.clientFacingUserIDFor(r), mergeOptions{deferPersist: true})
 	if err := sortLatestItems(allItems, r.URL.Query()); err != nil {
 		writeCatalogSortError(w, err)
 		return
@@ -376,6 +376,7 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 	if incomplete || w.Header().Get("X-EIO-Results-Incomplete") == "true" {
 		markIncompleteResultsHeader(w)
 	}
+	_ = a.IDStore.persistEmitted(paged)
 	writeJSON(w, http.StatusOK, paged)
 }
 
