@@ -187,6 +187,14 @@ func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore
 		if logger != nil {
 			logger.Warnf("SQLite journal_mode is %q, not WAL; continuing with the mode the filesystem accepted", mode)
 		}
+	default:
+		// In WAL mode NORMAL syncs only at checkpoints: a process crash loses
+		// nothing, a power loss may lose the last commits but never corrupts the
+		// database. Outside WAL the default FULL stays.
+		if err := db.exec(`PRAGMA synchronous = NORMAL`); err != nil {
+			_ = closeSQLite(db)
+			return nil, fmt.Errorf("sqlite synchronous: %w", err)
+		}
 	}
 	// CREATE TABLE IF NOT EXISTS leaves an existing table alone, so a database
 	// written before the mapping life cycle existed still needs the two columns.
