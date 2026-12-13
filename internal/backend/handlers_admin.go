@@ -481,7 +481,7 @@ func (a *App) handleAdminUpstreamDelete(w http.ResponseWriter, r *http.Request) 
 	// that promotes identity mappings; deleting watch rows first would lose state.
 	if serverID != "" {
 		if a.IDStore != nil {
-			if err := a.IDStore.RemoveByServerID(serverID); err != nil {
+			if err := a.IDStore.removeServer(serverID, a.EpisodeInventory); err != nil {
 				if a.Logger != nil {
 					a.Logger.Errorf("delete upstream %s: remove IDs and rehome watch data: %v", serverID, err)
 				}

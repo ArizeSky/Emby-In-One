@@ -596,7 +596,9 @@ func (s *episodeInventoryStore) endUse(key episodeInventoryKey) {
 	if s.active[key] == 0 {
 		delete(s.active, key)
 	}
-	s.touchLocked(key)
+	if _, found := s.access[key]; found {
+		s.touchLocked(key)
+	}
 	s.stateMu.Unlock()
 }
 
@@ -947,31 +949,9 @@ func (s *episodeInventoryStore) refreshTotals() (int64, int) {
 	var total int64
 	var series int
 	err := s.db.withReadLock(func() error {
-		stmt, err := s.db.prepare("SELECT COALESCE(SUM(stored_bytes), 0) FROM episode_inventory_heads")
-		if err != nil {
-			return err
-		}
-		hasRow, stepErr := stmt.step()
-		if stepErr == nil && hasRow {
-			total = stmt.columnInt64(0)
-		}
-		stmt.finalize()
-		if stepErr != nil {
-			return stepErr
-		}
-		countQuery := `SELECT COUNT(*) FROM (` +
-			"SELECT DISTINCT server_id, series_original_id" +
-			" FROM episode_inventory_heads WHERE active_generation > 0)"
-		countStmt, err := s.db.prepare(countQuery)
-		if err != nil {
-			return err
-		}
-		defer countStmt.finalize()
-		hasRow, stepErr = countStmt.step()
-		if stepErr == nil && hasRow {
-			series = countStmt.columnInt(0)
-		}
-		return stepErr
+		var err error
+		total, series, err = s.readTotals()
+		return err
 	})
 	if err != nil {
 		s.stateMu.Lock()
@@ -983,6 +963,38 @@ func (s *episodeInventoryStore) refreshTotals() (int64, int) {
 	s.totalBytes, s.seriesCount = total, series
 	s.stateMu.Unlock()
 	return total, series
+}
+
+// readTotals runs under the connection lock, including inside server deletion.
+func (s *episodeInventoryStore) readTotals() (int64, int, error) {
+	stmt, err := s.db.prepare(`SELECT COALESCE(SUM(bytes), 0), COALESCE(SUM(active), 0) FROM (
+		SELECT SUM(stored_bytes) AS bytes, MAX(active_generation > 0) AS active
+		FROM episode_inventory_heads GROUP BY server_id, series_original_id)`)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer stmt.finalize()
+	if _, err := stmt.step(); err != nil {
+		return 0, 0, err
+	}
+	return stmt.columnInt64(0), stmt.columnInt(1), nil
+}
+
+// Caller holds publishMu and the matching deletion transaction has committed.
+func (s *episodeInventoryStore) forgetServer(serverID string, bytes int64, series int) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	for key := range s.access {
+		if key.ServerID == serverID {
+			delete(s.access, key)
+		}
+	}
+	for key := range s.active {
+		if key.ServerID == serverID {
+			delete(s.active, key)
+		}
+	}
+	s.totalBytes, s.seriesCount = bytes, series
 }
 
 // hasSeriesSource reports whether any view of this physical series is stored. It

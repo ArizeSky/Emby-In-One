@@ -318,6 +318,34 @@ func episodeInventoryCoordinate(item map[string]any, key string) int {
 	return -1
 }
 
+// lockInventorySource guards a local write against administrative removal.
+// Reload removes the client before the deletion transaction. Holding the pool
+// read lock through the write orders it before Reload, or rejects it afterward.
+func (a *App) lockInventorySource(serverID string) (unlock func(), ok bool) {
+	if a.Upstream == nil {
+		// Standalone IDStore users have no managed upstream pool.
+		return func() {}, true
+	}
+	pool := a.Upstream
+	pool.mu.RLock()
+	for _, client := range pool.clients {
+		if client != nil && client.ID == serverID {
+			return pool.mu.RUnlock, true
+		}
+	}
+	pool.mu.RUnlock()
+	return nil, false
+}
+
+func (a *App) recordInventoryFailure(key episodeInventoryKey, class string, now time.Time) error {
+	unlock, ok := a.lockInventorySource(key.ServerID)
+	if !ok {
+		return errEpisodeInventorySourceOffline
+	}
+	defer unlock()
+	return a.EpisodeInventory.recordFailure(key, class, now)
+}
+
 // buildEpisodeInventoryEntries converts the scanned rows of one physical series
 // into inventory entries. Every minted episode ID is committed before the caller
 // publishes, so a published entry never points at an ID that another request has
@@ -326,6 +354,11 @@ func (a *App) buildEpisodeInventoryEntries(serverID, seriesOriginalID string, ro
 	if a.IDStore == nil {
 		return nil, errEpisodeInventoryUnavailable
 	}
+	unlock, ok := a.lockInventorySource(serverID)
+	if !ok {
+		return nil, errEpisodeInventorySourceOffline
+	}
+	defer unlock()
 	batch := a.IDStore.beginWriteBatch()
 	entries := make([]episodeInventoryEntry, 0, len(rows))
 	for _, item := range rows {
@@ -381,6 +414,11 @@ func episodeInventoryBuildFailure(err error) string {
 // publishEpisodeInventory protects the referenced IDs against concurrent removal
 // or rehoming until the inventory transaction finishes.
 func (a *App) publishEpisodeInventory(pub episodeInventoryPublish) (episodeInventoryHead, error) {
+	unlock, ok := a.lockInventorySource(pub.Key.ServerID)
+	if !ok {
+		return episodeInventoryHead{}, errEpisodeInventorySourceOffline
+	}
+	defer unlock()
 	store := a.IDStore
 	store.mu.RLock()
 	defer store.mu.RUnlock()
@@ -447,7 +485,7 @@ func (a *App) publishScannedEpisodeInventory(inst seriesInstance, query url.Valu
 		if errors.Is(err, errEpisodeInventoryCapExceeded) {
 			class = episodeInventoryFailureBudget
 		}
-		_ = a.EpisodeInventory.recordFailure(key, class, a.EpisodeInventory.clock())
+		_ = a.recordInventoryFailure(key, class, a.EpisodeInventory.clock())
 		return false, class
 	}
 	return true, ""
@@ -654,12 +692,12 @@ func (r *episodeInventoryRefresher) run(task *episodeInventoryRefreshTask) {
 	}
 	client := app.upstreamClientFor(key.ServerID)
 	if client == nil || !client.IsOnline() {
-		_ = store.recordFailure(key, episodeInventoryFailureOffline, r.clock())
+		_ = app.recordInventoryFailure(key, episodeInventoryFailureOffline, r.clock())
 		return
 	}
 	viewHash, err := episodeInventoryViewHash(client)
 	if err != nil || viewHash != key.ViewHash {
-		_ = store.recordFailure(key, episodeInventoryFailureView, r.clock())
+		_ = app.recordInventoryFailure(key, episodeInventoryFailureView, r.clock())
 		return
 	}
 	epoch, err := store.refreshEpoch(key)
@@ -670,16 +708,16 @@ func (r *episodeInventoryRefresher) run(task *episodeInventoryRefreshTask) {
 	rows, class, scanErr := app.scanPhysicalSeriesEpisodes(scanCtx, client, key.SeriesOriginalID)
 	cancel()
 	if current, hashErr := episodeInventoryViewHash(client); hashErr != nil || current != key.ViewHash {
-		_ = store.recordFailure(key, episodeInventoryFailureView, r.clock())
+		_ = app.recordInventoryFailure(key, episodeInventoryFailureView, r.clock())
 		return
 	}
 	if scanErr != nil {
-		_ = store.recordFailure(key, class, r.clock())
+		_ = app.recordInventoryFailure(key, class, r.clock())
 		return
 	}
 	entries, buildErr := app.buildEpisodeInventoryEntries(key.ServerID, key.SeriesOriginalID, rows)
 	if buildErr != nil {
-		_ = store.recordFailure(key, episodeInventoryBuildFailure(buildErr), r.clock())
+		_ = app.recordInventoryFailure(key, episodeInventoryBuildFailure(buildErr), r.clock())
 		return
 	}
 	// One bounded ancestor read proves the library attribution of this generation.
@@ -701,7 +739,7 @@ func (r *episodeInventoryRefresher) run(task *episodeInventoryRefreshTask) {
 		if errors.Is(publishErr, errEpisodeInventoryCapExceeded) {
 			class = episodeInventoryFailureBudget
 		}
-		_ = store.recordFailure(key, class, r.clock())
+		_ = app.recordInventoryFailure(key, class, r.clock())
 	}
 }
 
