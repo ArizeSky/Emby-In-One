@@ -401,7 +401,9 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 	if incomplete || w.Header().Get("X-EIO-Results-Incomplete") == "true" {
 		markIncompleteResultsHeader(w)
 	}
-	_ = a.IDStore.persistEmitted(paged)
+	if !a.persistPageOrUnavailable(w, paged) {
+		return
+	}
 	writeJSON(w, http.StatusOK, paged)
 }
 

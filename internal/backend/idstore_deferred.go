@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"net/http"
 	"reflect"
 	"slices"
 )
@@ -95,4 +96,13 @@ func visitPayloadStrings(v reflect.Value, visit func(string)) {
 			visitPayloadStrings(v.Index(i), visit)
 		}
 	}
+}
+
+func (a *App) persistPageOrUnavailable(w http.ResponseWriter, page any) bool {
+	if err := a.IDStore.persistEmitted(page); err != nil {
+		w.Header().Del("X-EIO-Results-Incomplete")
+		a.writeCatalogBrowseBusy(w, "page-mapping-persistence")
+		return false
+	}
+	return true
 }

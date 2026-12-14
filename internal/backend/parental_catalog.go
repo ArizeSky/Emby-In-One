@@ -33,8 +33,13 @@ func (a *App) writeMergedParentalResponse(w http.ResponseWriter, r *http.Request
 		return
 	}
 	a.sanitizeRestrictedItemMedia(r, asItems(payload))
-	_ = a.IDStore.persistEmitted(payload)
-	a.writeParentalItemsResponse(w, r, payload)
+	if !a.parentalResponseReady(w, r, payload) || !a.persistPageOrUnavailable(w, payload) {
+		return
+	}
+	if incompleteResultsMarked(w) {
+		markIncompleteResults(w, payload)
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 // containerClients resolves the readable instances of one container. A container

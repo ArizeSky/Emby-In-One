@@ -298,12 +298,14 @@ func (a *App) writeLocalContainerPage(w http.ResponseWriter, r *http.Request, li
 		return
 	}
 	a.sanitizeRestrictedItemMedia(r, items)
+	if !a.persistPageOrUnavailable(w, items) {
+		return
+	}
 	view.Items = items
 	payload := writeCatalogBrowsePage(w, view)
 	if hydrateIncomplete && !view.Incomplete {
 		markIncompleteResults(w, payload)
 	}
-	_ = a.IDStore.persistEmitted(items)
 	writeJSON(w, http.StatusOK, payload)
 }
 

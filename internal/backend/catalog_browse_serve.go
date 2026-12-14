@@ -186,7 +186,6 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 // user's personal state. The overlay is the only personal stage left: the round
 // itself holds no UserData.
 func (a *App) writeCatalogBrowseView(w http.ResponseWriter, r *http.Request, view catalogBrowseView) {
-	payload := writeCatalogBrowsePage(w, view)
 	if !a.strictSanitizedUserDataItems(w, r, view.Items) {
 		return
 	}
@@ -194,8 +193,10 @@ func (a *App) writeCatalogBrowseView(w http.ResponseWriter, r *http.Request, vie
 	// a restricted viewer must not receive an upstream Path/DirectStreamUrl that a
 	// dedicated handler would have removed (review F-03).
 	a.sanitizeRestrictedItemMedia(r, view.Items)
-	_ = a.IDStore.persistEmitted(view.Items)
-	writeJSON(w, http.StatusOK, payload)
+	if !a.persistPageOrUnavailable(w, view.Items) {
+		return
+	}
+	writeJSON(w, http.StatusOK, writeCatalogBrowsePage(w, view))
 }
 
 // serveItemsListing answers one listing request from a frozen browse round when
@@ -230,6 +231,8 @@ func (a *App) serveItemsListing(w http.ResponseWriter, r *http.Request, listing 
 	if incomplete {
 		markIncompleteResults(w, payload)
 	}
-	_ = a.IDStore.persistEmitted(payload)
+	if !a.persistPageOrUnavailable(w, payload) {
+		return
+	}
 	writeJSON(w, http.StatusOK, payload)
 }
