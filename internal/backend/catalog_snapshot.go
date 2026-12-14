@@ -488,10 +488,9 @@ func (s *catalogSnapshotStore) lowerWindow(e *catalogSnapshotEntry, window int) 
 // appendPage measures and clones the already windowed page before taking the
 // store lock. Only the fill leader can append to e.
 func (s *catalogSnapshotStore) appendPage(e *catalogSnapshotEntry, items []map[string]any, fingerprint string, spec catalogSnapshotSpec) (int, bool, string) {
-	pageBytes := catalogSnapshotPayloadBytes(items)
-	var cloned []map[string]any
-	if pageBytes <= s.maxBytes {
-		cloned = cloneCatalogRawItems(items)
+	cloned, pageBytes := cloneCatalogRawItemsMeasured(items)
+	if pageBytes > s.maxBytes {
+		cloned = nil
 	}
 
 	s.mu.Lock()
