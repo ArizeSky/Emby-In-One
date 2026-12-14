@@ -169,6 +169,15 @@ func (s *IDStore) sessionForSource(publicSession, virtualItem, originalItem stri
 	return publicSession, true // Legacy clients may echo an upstream session.
 }
 
+// existingVirtualID returns the virtual id already mapped to this physical
+// copy, or "" when none exists. Unlike GetOrCreateVirtualID it never mints a
+// mapping or touches a write batch.
+func (s *IDStore) existingVirtualID(originalID, serverID string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.originalToVirtual[compositeKey(originalID, serverID)]
+}
+
 // PhysicalInstances includes verified historical aliases, preserving the
 // requested ID's preferred copy. Original IDs alone are never alias evidence.
 func (s *IDStore) PhysicalInstances(virtualID string) []AdditionalInstance {

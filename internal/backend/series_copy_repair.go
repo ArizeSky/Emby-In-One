@@ -99,9 +99,7 @@ func (a *App) seasonParentFamily(seasons map[AdditionalInstance][]string) []Addi
 			continue
 		}
 		family = append(family, parent)
-		a.IDStore.mu.RLock()
-		id := a.IDStore.originalToVirtual[compositeKey(parent.OriginalID, parent.ServerID)]
-		a.IDStore.mu.RUnlock()
+		id := a.IDStore.existingVirtualID(parent.OriginalID, parent.ServerID)
 		if id != "" {
 			for _, pair := range a.IDStore.PhysicalInstances(id) {
 				family = appendIfMissing(family, pair)
