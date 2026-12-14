@@ -47,12 +47,17 @@ type playbackFanout struct {
 // fetchPlaybackCandidates asks every allowed copy for PlaybackInfo at once.
 // Once the first usable copy answers, slower copies get SearchGracePeriod more
 // before they are cancelled, the same rule merged item detail uses; waitAll or
-// a zero grace waits for every copy. A copy named by required (an explicit
-// MediaSourceId selection) is always waited for. A preparation error stops the
-// collection: it is fatal for the response, as it was before the fan-out.
+// a zero grace waits for every copy. The copy at index required (an explicit
+// MediaSourceId selection, -1 for none) is always waited for, and its parental
+// denial ends the wait at once because it decides the response. Under strict
+// negotiation a preparation error stops the collection: it fails the response
+// there. An ordinary request skips such a copy, so it must not cancel the
+// others.
 // Every worker has exited when this returns, so no reservation can appear
 // after the caller has handed the pending set to the negotiation.
-func (a *App) fetchPlaybackCandidates(r *http.Request, instances []seriesInstance, restricted bool, query url.Values, body map[string]any, required string, waitAll bool) playbackFanout {
+func (a *App) fetchPlaybackCandidates(r *http.Request, instances []seriesInstance, restricted bool, query url.Values, body map[string]any, required int, waitAll bool) playbackFanout {
+	reqCtx := requestContextFrom(r.Context())
+	strict := reqCtx != nil && reqCtx.PlaybackNegotiation != nil
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	fr := r.WithContext(ctx)
@@ -98,7 +103,7 @@ func (a *App) fetchPlaybackCandidates(r *http.Request, instances []seriesInstanc
 	var timerC <-chan time.Time
 	start := time.Now()
 	var firstUsable time.Duration
-	requiredDone := required == ""
+	requiredDone := required < 0
 	expired, fatal := false, false
 	received := 0
 collect:
@@ -107,10 +112,13 @@ collect:
 		case res := <-results:
 			received++
 			fan.results[res.index] = res.candidate
-			if instances[res.index].ServerID == required {
+			if res.index == required {
 				requiredDone = true
+				if !res.candidate.allowed {
+					break collect
+				}
 			}
-			if _, ok := asPreparationError(res.candidate.err); ok {
+			if _, ok := asPreparationError(res.candidate.err); ok && strict {
 				fatal = true
 				break collect
 			}
@@ -151,7 +159,11 @@ collect:
 	}
 	for res := range results {
 		reserved[res.index] = res.candidate.binding
-		if !errors.Is(res.candidate.err, context.Canceled) {
+		// After the grace deadline any failure of a copy still in flight is
+		// treated as the stop's doing, whatever error the cancelled transport
+		// surfaced.
+		dropped := errors.Is(res.candidate.err, context.Canceled) || (expired && res.candidate.err != nil)
+		if !dropped {
 			fan.results[res.index] = res.candidate
 			continue
 		}

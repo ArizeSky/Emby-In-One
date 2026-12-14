@@ -94,11 +94,18 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	// others (playback_fanout.go). Everything below runs serially in copy order.
 	waitAll := queryValue(query, waitAllSourcesParam) == "1"
 	query.Del(waitAllSourcesParam)
-	requiredServer := ""
+	// The explicitly selected copy is pinned by server and original ID: one
+	// server may hold two copies of the same item.
+	requiredIndex := -1
 	if explicitSelected {
-		requiredServer = selectedServerID
+		for index, inst := range instances {
+			if inst.ServerID == selectedServerID && inst.OriginalID == resolved.OriginalID {
+				requiredIndex = index
+				break
+			}
+		}
 	}
-	fan := a.fetchPlaybackCandidates(r, instances, restricted, query, body, requiredServer, waitAll)
+	fan := a.fetchPlaybackCandidates(r, instances, restricted, query, body, requiredIndex, waitAll)
 	if reqCtx != nil && reqCtx.PlaybackNegotiation != nil {
 		reqCtx.PlaybackNegotiation.pending = append(reqCtx.PlaybackNegotiation.pending, fan.bindings...)
 	}
@@ -124,7 +131,7 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		// unconfirmable rating fails closed with 502, and otherwise denied
 		// instances are simply dropped from the returned MediaSources.
 		if restricted && !candidate.allowed {
-			if explicitSelected && inst.ServerID == selectedServerID {
+			if index == requiredIndex {
 				releaseSlot()
 				if !candidate.confirmed {
 					writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Cannot verify content rating"})
