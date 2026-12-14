@@ -294,6 +294,7 @@ func NewApp() (*App, error) {
 	// Initialize per-server activity scopes from the current configuration. A
 	// failure is logged inside and never blocks startup or playback.
 	app.ensureUpstreamActivityScopes()
+	app.recoverUpstreamDeletions()
 	// Converge local list member references that outlived their ID mappings (a
 	// crash between a permanent upstream removal and its cleanup). A temporary
 	// offline server keeps its mappings and is never pruned.
@@ -491,6 +492,7 @@ func (a *App) Run() error {
 					a.PlaybackLimiter.Cleanup()
 				}
 				a.reclaimPlaybackHandoffs()
+				a.retryUpstreamDeletions()
 				// Image-owner hints are an optimisation table; keep it bounded so a
 				// long-lived deployment with many ephemeral virtual ids does not grow
 				// it without limit (review 08/P3-03).

@@ -151,6 +151,11 @@ func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore
 	}
 	if err := db.exec(`
         PRAGMA journal_mode = WAL;
+        CREATE TABLE IF NOT EXISTS pending_upstream_deletions (
+            server_id TEXT PRIMARY KEY NOT NULL,
+            operation_id TEXT NOT NULL UNIQUE,
+            request_key TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS id_mappings (
             virtual_id TEXT PRIMARY KEY,
             original_id TEXT NOT NULL,

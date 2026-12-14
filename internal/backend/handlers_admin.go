@@ -458,63 +458,6 @@ func (a *App) handleAdminUpstreamReorder(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
-func (a *App) handleAdminUpstreamDelete(w http.ResponseWriter, r *http.Request) {
-	cfg := a.ConfigStore.Snapshot()
-	index, existing, ok := parsePathUpstream(r, &cfg)
-	if !ok {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Server not found"})
-		return
-	}
-	serverID := existing.ID
-
-	nextCfg := cfg
-	nextCfg.Upstream = make([]UpstreamConfig, 0, len(cfg.Upstream)-1)
-	nextCfg.Upstream = append(nextCfg.Upstream, cfg.Upstream[:index]...)
-	nextCfg.Upstream = append(nextCfg.Upstream, cfg.Upstream[index+1:]...)
-
-	if err := a.commitConfigSettingsOnly(nextCfg); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-		return
-	}
-
-	// RemoveByServerID now rehomes surviving watch history in the same transaction
-	// that promotes identity mappings; deleting watch rows first would lose state.
-	if serverID != "" {
-		if a.IDStore != nil {
-			if err := a.IDStore.removeServer(serverID, a.EpisodeInventory); err != nil {
-				if a.Logger != nil {
-					a.Logger.Errorf("delete upstream %s: remove IDs and rehome watch data: %v", serverID, err)
-				}
-			} else if err := a.reconcileLocalMediaListReferences(); err != nil && a.Logger != nil {
-				// The IDStore change committed; a list-reference cleanup failure is
-				// retried at the next startup, and an offline server is never pruned
-				// because its mappings survive.
-				a.Logger.Errorf("delete upstream %s: reconcile local media list members: %v", serverID, err)
-			}
-		} else if a.WatchStore != nil {
-			if err := a.WatchStore.DeleteServerData(serverID); err != nil && a.Logger != nil {
-				a.Logger.Errorf("delete upstream %s: delete watch progress: %v", serverID, err)
-			}
-		}
-		if a.UserStore != nil {
-			if err := a.UserStore.RemoveServerGrants(serverID); err != nil && a.Logger != nil {
-				a.Logger.Errorf("delete upstream %s: remove user server grants: %v", serverID, err)
-			}
-		}
-		if a.HiddenLibraries != nil {
-			if err := a.HiddenLibraries.RemoveServer(serverID); err != nil && a.Logger != nil {
-				a.Logger.Errorf("delete upstream %s: remove hidden libraries: %v", serverID, err)
-			}
-		}
-		// Remove the node's viewing summary/policy and every in-memory session,
-		// so a deleted node cannot keep accumulating or expose stale statistics.
-		a.purgeUpstreamActivityServer(serverID)
-	}
-	a.invalidateUpstreamLibraryCache(serverID)
-
-	writeJSON(w, http.StatusOK, map[string]any{"success": true})
-}
-
 func (a *App) handleAdminUpstreamReconnect(w http.ResponseWriter, r *http.Request) {
 	cfg := a.ConfigStore.Snapshot()
 	index, existing, ok := parsePathUpstream(r, &cfg)

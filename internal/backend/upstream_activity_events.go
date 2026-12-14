@@ -540,12 +540,14 @@ func (a *App) ensureUpstreamActivityScopes() {
 // in-memory trace of it. The config commit already removed the server, so an
 // old request confirming its scope afterwards is rejected by the current-config
 // check; this function makes sure the deleted server cannot keep accumulating.
-func (a *App) purgeUpstreamActivityServer(serverID string) {
+func (a *App) purgeUpstreamActivityServer(serverID string) error {
 	if a == nil || strings.TrimSpace(serverID) == "" {
-		return
+		return nil
 	}
+	var deleteErr error
 	if a.UpstreamActivity != nil {
 		if err := a.UpstreamActivity.Delete(serverID); err != nil {
+			deleteErr = err
 			a.activityHealth.markFailed(serverID, upstreamActivityHealthSummary, err)
 			a.logUpstreamActivityProblem("delete", serverID, err)
 		} else {
@@ -559,6 +561,7 @@ func (a *App) purgeUpstreamActivityServer(serverID string) {
 	}
 	a.activityScopes.forget(serverID)
 	a.activityPolicies.invalidate(serverID)
+	return deleteErr
 }
 
 // logUpstreamActivityProblem emits a throttled, redacted diagnostic. Logging
