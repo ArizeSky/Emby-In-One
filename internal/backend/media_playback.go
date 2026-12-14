@@ -90,6 +90,13 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 			a.PlaybackLimiter.ReleaseReservation(reservation)
 		}
 	}
+	// Every source/session binding and media-source ID of this response joins one
+	// transaction instead of one commit each. The batch only queues rows, so no
+	// database lock is held across the upstream requests below. An early return
+	// still persists what it registered; the success path commits before the
+	// response and fails closed, like the unbatched writes did.
+	batch := a.IDStore.beginWriteBatch()
+	defer func() { _ = batch.commit() }()
 	for _, inst := range instances {
 		// Per-instance parental check (plan §8.4): an explicit selection of a
 		// denied instance is a hard 403 (not masked by an allowed sibling), an
@@ -145,7 +152,7 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 			baseServerID = inst.ServerID
 		}
 		if session, _ := data["PlaySessionId"].(string); session != "" {
-			a.IDStore.RegisterResourceParent("session", inst.ServerID, session, inst.OriginalID)
+			a.IDStore.registerResourceParent("session", inst.ServerID, session, inst.OriginalID, batch)
 		}
 		for _, raw := range asItems(map[string]any{"Items": data["MediaSources"]}) {
 			mediaSource := cloneCatalogRawMap(raw)
@@ -156,14 +163,14 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			originalMSID, _ := mediaSource["Id"].(string)
-			a.IDStore.RegisterResourceParent("source", inst.ServerID, originalMSID, inst.OriginalID)
+			a.IDStore.registerResourceParent("source", inst.ServerID, originalMSID, inst.OriginalID, batch)
 			if session, _ := data["PlaySessionId"].(string); session != "" && originalMSID != "" {
 				sourceSessions = append(sourceSessions, nativeSourceSession{inst.ServerID, originalMSID, session})
-				a.IDStore.RegisterResourceParent("session-source", inst.ServerID, session, originalMSID)
+				a.IDStore.registerResourceParent("session-source", inst.ServerID, session, originalMSID, batch)
 			}
 			virtualMSID := originalMSID
 			if originalMSID != "" {
-				virtualMSID = a.IDStore.GetOrCreateVirtualID(originalMSID, inst.ServerID)
+				virtualMSID = batch.GetOrCreateVirtualID(originalMSID, inst.ServerID)
 				mediaSource["Id"] = virtualMSID
 			}
 			if directURL, ok := mediaSource["DirectStreamUrl"].(string); ok && directURL != "" {
@@ -281,11 +288,19 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	cfg := a.ConfigStore.Snapshot()
 	// Rewrite top-level fields (excluding MediaSources which were already virtualised per-server above)
 	delete(base, "MediaSources")
-	rewriteResponseIDs(base, baseServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
+	rewriteResponseIDsInto(base, baseServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r), batch)
 	if session, _ := base["PlaySessionId"].(string); session != "" {
 		for _, source := range sourceSessions {
-			a.IDStore.RegisterResourceParent("source-session", source.serverID, session+"|"+source.sourceID, source.sessionID)
+			a.IDStore.registerResourceParent("source-session", source.serverID, session+"|"+source.sourceID, source.sessionID, batch)
 		}
+	}
+	if err := batch.commit(); err != nil {
+		releaseSlot()
+		if a.Logger != nil {
+			a.Logger.Warnf("PlaybackInfo: itemId=%s identity bindings not persisted: %v", r.PathValue("itemId"), err)
+		}
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"message": "Playback identity could not be saved", "retryable": true})
+		return
 	}
 	// Bind the unit to the PlaySessionId this response hands to the client, so
 	// only that playback attempt can claim it. Late Started/segment events of the
