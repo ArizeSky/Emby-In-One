@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -707,10 +708,17 @@ func (r *seriesIdentityResolver) discoverSeriesFamily(target *seriesIdentityMemb
 	if len(pending) == 0 {
 		return false
 	}
-	facts, complete := r.discoveryFamilyFacts(target, family)
+	facts, anchor, complete := r.discoveryFamilyFacts(target, family)
 	if !complete {
 		r.discoveryIncomplete = true
 	}
+	if anchor == nil {
+		if r.reason() == seriesResolutionReasonOK {
+			r.noteDiscoveryIncomplete(seriesResolutionReasonUpstream)
+		}
+		return false
+	}
+	target = anchor
 	terms := discoveryProviderTerms(facts)
 	if len(terms) == 0 {
 		r.noteDiscoveryIncomplete(seriesResolutionReasonNoProviders)
@@ -805,6 +813,11 @@ func (r *seriesIdentityResolver) registerDiscoveredCopies(target *seriesIdentity
 			conflict = conflict || seriesProviderConflict(known, facts)
 		}
 		if !matched || conflict {
+			continue
+		}
+		pair := AdditionalInstance{OriginalID: id, ServerID: peer.ID}
+		if r.app.replicaDemotions.demoted(pair, r.now) && slices.Contains(r.app.IDStore.PhysicalInstances(target.virtualID), pair) {
+			// The stale id a rescan replaced is not a new copy of anything.
 			continue
 		}
 		if copyID != "" && copyID != id {

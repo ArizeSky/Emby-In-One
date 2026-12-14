@@ -35,6 +35,8 @@ func (a *App) collectShowPages(r *http.Request, instances []seriesInstance, suff
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 	reqCtx := requestContextFrom(r.Context())
+	allInstances := instances
+	instances = a.supersededShowCopies(instances)
 	budget := newCatalogRequestBudget()
 	slots := make(chan struct{}, showConcurrentRequests)
 	if reqCtx != nil && reqCtx.Parental != nil {
@@ -65,12 +67,13 @@ func (a *App) collectShowPages(r *http.Request, instances []seriesInstance, suff
 					continue
 				}
 				inst := instances[index]
-				query, skip, err := a.showInstanceQuery(ctx, reqCtx, inst, instances, base, budget)
+				query, skip, err := a.showInstanceQuery(ctx, reqCtx, inst, allInstances, base, budget)
 				if err == nil && !skip {
 					rows, complete, fetchErr := a.fetchShowPages(ctx, reqCtx, inst, "/Shows/"+inst.OriginalID+"/"+suffix, query, budget, func(page []map[string]any) {
 						events <- showPageEvent{index: index, rows: page}
 					})
 					err = fetchErr
+					a.noteShowListResult(inst, suffix, query, len(rows), err)
 					// An episode scan that reached the upstream's end signal is the one
 					// place this request already holds the whole series, so the shared
 					// inventory is published here without a second read (design 6.3).
@@ -202,6 +205,15 @@ func (a *App) showInstanceQuery(ctx context.Context, reqCtx *RequestContext, ins
 		} else {
 			return nil, false, fmt.Errorf("season parent could not be confirmed")
 		}
+	}
+	// The season is only mapped under a stale id of this series: find it again
+	// under the copy that replaced it (docs/stale-series-copy-repair.md).
+	if a.staleSeasonOwner(inst, candidates) {
+		if recovered := a.recoverStaleSeason(ctx, reqCtx, inst, instances, season, budget); recovered != "" {
+			setQueryValue(query, "SeasonId", recovered)
+			return query, false, nil
+		}
+		return nil, false, fmt.Errorf("replacement season could not be confirmed")
 	}
 	return nil, true, nil
 }

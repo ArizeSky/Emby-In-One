@@ -188,11 +188,9 @@ func (a *App) episodeInventorySources(reqCtx *RequestContext, targetVirtualID st
 		return nil, unknownEpisodeUnplayed("no-physical-instance", nil)
 	}
 	var sources []episodeInventorySource
+	now := time.Now()
 	if kind == episodeCountSeries {
-		for _, instance := range instances {
-			if !a.episodeInventoryServerUsable(reqCtx, instance.ServerID) {
-				continue
-			}
+		for _, instance := range a.seriesScopeCopies(reqCtx, instances, now) {
 			source, failure := a.episodeInventorySourceFor(instance.ServerID, instance.OriginalID)
 			if source == nil {
 				return nil, failure
@@ -200,7 +198,7 @@ func (a *App) episodeInventorySources(reqCtx *RequestContext, targetVirtualID st
 			sources = append(sources, *source)
 		}
 	} else {
-		grouped := map[string]*episodeInventorySource{}
+		seasons := map[AdditionalInstance][]string{}
 		for _, instance := range instances {
 			if !a.episodeInventoryServerUsable(reqCtx, instance.ServerID) {
 				continue
@@ -209,19 +207,21 @@ func (a *App) episodeInventorySources(reqCtx *RequestContext, targetVirtualID st
 			if len(owners) != 1 {
 				return nil, unknownEpisodeUnplayed("season-parent-unconfirmed", nil)
 			}
-			groupID := instance.ServerID + "\x00" + owners[0]
-			source := grouped[groupID]
-			if source == nil {
-				built, failure := a.episodeInventorySourceFor(instance.ServerID, owners[0])
-				if built == nil {
-					return nil, failure
-				}
-				source = built
-				grouped[groupID] = source
-			}
-			source.seasonIDs[instance.OriginalID] = struct{}{}
+			parent := AdditionalInstance{OriginalID: owners[0], ServerID: instance.ServerID}
+			seasons[parent] = append(seasons[parent], instance.OriginalID)
 		}
-		for _, source := range grouped {
+		for _, parent := range a.seriesScopeCopies(reqCtx, a.seasonParentFamily(seasons), now) {
+			ids := seasons[parent]
+			if len(ids) == 0 {
+				return nil, unknownEpisodeUnplayed("season-parent-unconfirmed", nil)
+			}
+			source, failure := a.episodeInventorySourceFor(parent.ServerID, parent.OriginalID)
+			if source == nil {
+				return nil, failure
+			}
+			for _, id := range ids {
+				source.seasonIDs[id] = struct{}{}
+			}
 			sources = append(sources, *source)
 		}
 	}

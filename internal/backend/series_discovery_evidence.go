@@ -111,37 +111,29 @@ func seriesIdentityViewDigest(app *App, client *UpstreamClient) string {
 }
 
 // discoveryFamily summarizes the known copies one search must cover, keeping
-// only servers this request may query. The unplayed count derives its inventory
-// sources from the same authorization/aggregation predicate, so a scope never
-// includes a server that cannot be part of the count's source range.
+// only online servers this request may query. When all family copies are online
+// this matches episodeInventorySources's seriesScopeCopies scope, so both sides
+// compute the same family digest without letting an offline sibling poison
+// discovery with an empty view digest.
 func (r *seriesIdentityResolver) discoveryFamily(target *seriesIdentityMember) ([]seriesDiscoveryFamilyMember, []string) {
-	members := make([]seriesDiscoveryFamilyMember, 0, 2)
-	servers := make([]string, 0, 2)
-	foundTarget := false
-	for _, instance := range r.app.IDStore.PhysicalInstances(target.virtualID) {
-		client := r.clients[instance.ServerID]
-		if client == nil {
-			continue
+	copies := appendIfMissing(r.app.IDStore.PhysicalInstances(target.virtualID), AdditionalInstance{OriginalID: target.key.originalID, ServerID: target.key.serverID})
+	eligible := make([]AdditionalInstance, 0, len(copies))
+	for _, pair := range copies {
+		if r.clients[pair.ServerID] != nil {
+			eligible = append(eligible, pair)
 		}
-		if instance.ServerID == target.key.serverID && instance.OriginalID == target.key.originalID {
-			foundTarget = true
-		}
-		members = append(members, seriesDiscoveryFamilyMember{
-			serverID:   instance.ServerID,
-			originalID: instance.OriginalID,
-			viewDigest: r.viewDigest(client),
-		})
-		servers = append(servers, instance.ServerID)
 	}
-	if !foundTarget {
-		// The requested copy always belongs to its own scope, even when the
-		// instance list did not report it.
+	if len(eligible) == 0 && r.app.episodeInventoryServerUsable(r.reqCtx, target.key.serverID) {
+		eligible = append(eligible, AdditionalInstance{OriginalID: target.key.originalID, ServerID: target.key.serverID})
+	}
+	scoped := r.app.selectHealthyCopies(eligible, r.now)
+	members := make([]seriesDiscoveryFamilyMember, 0, len(scoped))
+	servers := make([]string, 0, len(scoped))
+	for _, pair := range scoped {
 		members = append(members, seriesDiscoveryFamilyMember{
-			serverID:   target.key.serverID,
-			originalID: target.key.originalID,
-			viewDigest: r.targetViewDigest(target.key.serverID),
+			serverID: pair.ServerID, originalID: pair.OriginalID, viewDigest: r.targetViewDigest(pair.ServerID),
 		})
-		servers = append(servers, target.key.serverID)
+		servers = append(servers, pair.ServerID)
 	}
 	return members, servers
 }
@@ -163,14 +155,24 @@ func (r *seriesIdentityResolver) discoveryPeers(familyServers []string) []*Upstr
 	return peers
 }
 
-// discoveryFamilyFacts returns the identity facts of every known copy,
-// resolving the copies this request has not verified yet. A search built from
-// one copy alone can miss a peer that only carries another copy's provider id,
-// so the whole family has to be covered before a search can be conclusive.
-func (r *seriesIdentityResolver) discoveryFamilyFacts(target *seriesIdentityMember, family []seriesDiscoveryFamilyMember) ([]dedupFacts, bool) {
-	facts := []dedupFacts{target.facts}
+// discoveryFamilyFacts returns the identity facts of every known copy in the
+// active scope together with one in-scope anchor member (preferring target when
+// it is in scope) for linking newly discovered copies. Resolving all missing
+// members in one batch avoids extra round-trips and lets discovery proceed when
+// target was demoted even if the first remaining sibling cannot be fetched.
+func (r *seriesIdentityResolver) discoveryFamilyFacts(target *seriesIdentityMember, family []seriesDiscoveryFamilyMember) ([]dedupFacts, *seriesIdentityMember, bool) {
+	var facts []dedupFacts
+	var anchor *seriesIdentityMember
 	missing := make([]seriesIdentityKey, 0, len(family))
-	seen := map[seriesIdentityKey]bool{target.key: true}
+	seen := make(map[seriesIdentityKey]bool, len(family))
+	for _, member := range family {
+		if member.serverID == target.key.serverID && member.originalID == target.key.originalID {
+			facts = append(facts, target.facts)
+			seen[target.key] = true
+			anchor = target
+			break
+		}
+	}
 	for _, member := range family {
 		key := seriesIdentityKey{serverID: member.serverID, originalID: member.originalID}
 		if seen[key] {
@@ -179,21 +181,27 @@ func (r *seriesIdentityResolver) discoveryFamilyFacts(target *seriesIdentityMemb
 		seen[key] = true
 		if known, ok := r.knownFacts[key]; ok {
 			facts = append(facts, known)
+			if anchor == nil {
+				anchor = &seriesIdentityMember{key: key, virtualID: target.virtualID, facts: known}
+			}
 			continue
 		}
 		missing = append(missing, key)
 	}
 	if len(missing) == 0 {
-		return facts, true
+		return facts, anchor, anchor != nil
 	}
 	resolved, complete := r.resolveParentFacts(missing, nil)
 	for _, key := range missing {
 		if value, ok := resolved[key]; ok {
 			facts = append(facts, value)
 			r.knownFacts[key] = value
+			if anchor == nil {
+				anchor = &seriesIdentityMember{key: key, virtualID: target.virtualID, facts: value}
+			}
 		}
 	}
-	return facts, complete
+	return facts, anchor, complete && anchor != nil
 }
 
 // discoveryProviderTerms unions the provider terms of every family member.
