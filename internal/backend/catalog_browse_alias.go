@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"hash"
+	"slices"
 	"sort"
 )
 
@@ -122,38 +123,44 @@ func (w *browseDigestWriter) pairs(entry *idEntry) {
 	}
 }
 
-// browseFamiliesDistinct reports whether no two ids belong to one alias
-// family. A repeated id counts as a collision.
-func (a *App) browseFamiliesDistinct(ids []string) bool {
+// browseFamilyDuplicates returns the positions of ids whose alias family
+// already appeared earlier in ids (a repeated id counts too), in order. No
+// result means the ids are pairwise distinct families.
+func (a *App) browseFamilyDuplicates(ids []string) []int {
 	if a.IDStore == nil {
-		return true
+		return nil
 	}
 	store := a.IDStore
 	store.mu.RLock()
 	defer store.mu.RUnlock()
+	var duplicates []int
 	seen := make(map[string]bool, len(ids))
-	for _, id := range ids {
+	for index, id := range ids {
 		if id == "" {
 			continue
 		}
 		family := browseAliasFamilyLocked(store, id)
-		for _, alias := range family {
-			if seen[alias] {
-				return false
-			}
+		if slices.ContainsFunc(family, func(alias string) bool { return seen[alias] }) {
+			duplicates = append(duplicates, index)
+			continue
 		}
 		for _, alias := range family {
 			seen[alias] = true
 		}
 	}
-	return true
+	return duplicates
 }
 
-// buildFamiliesStillDistinct accepts a build whose families moved while it
-// ran as long as its frozen members, and separately its related series, are
-// still pairwise distinct families: the moves are then the build's own copy
-// discovery (or an unrelated merge), and the digest read after them already
-// covers the new state.
-func buildFamiliesStillDistinct(req catalogBrowseRequest, members, related []string) bool {
-	return req.FamiliesDistinct != nil && req.FamiliesDistinct(members) && req.FamiliesDistinct(related)
+// dropBrowseMembers removes the members at the given ascending positions.
+func dropBrowseMembers(members []catalogBrowseMember, positions []int) []catalogBrowseMember {
+	out := make([]catalogBrowseMember, 0, len(members)-len(positions))
+	next := 0
+	for index, member := range members {
+		if next < len(positions) && positions[next] == index {
+			next++
+			continue
+		}
+		out = append(out, member)
+	}
+	return out
 }

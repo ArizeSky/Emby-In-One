@@ -48,6 +48,8 @@ const (
 const (
 	catalogBrowsePartialByteLimit = "browse-byte-limit"
 	catalogBrowsePartialItemLimit = "browse-item-limit"
+	// Two frozen members became one alias family while the round was built.
+	catalogBrowsePartialFamilyMerged = "browse-family-merged"
 )
 
 var errCatalogBrowseCapacity = errors.New("catalog browse round cannot be stored")
@@ -107,11 +109,13 @@ type catalogBrowseRequest struct {
 	// families of the given ids: it reports whether any of them may have moved
 	// after the generation. Without it any generation step counts as a change.
 	AliasChangedSince func(gen uint64, ids []string) bool
-	// FamiliesDistinct reports that no two of the given ids share an alias
-	// family. A build that itself discovers copies moves the families of its
-	// own members; that is only a stale build when two frozen members (or two
-	// related series) have since become one family.
-	FamiliesDistinct func(ids []string) bool
+	// FamilyDuplicates returns the positions of ids whose alias family already
+	// appeared earlier in the list. A build that itself discovers copies moves
+	// the families of its own members; that alone is not a stale build. When
+	// two frozen members have since become one family, the later ones are
+	// dropped and the round is published as incomplete; two related series
+	// becoming one still refuses the build.
+	FamilyDuplicates func(ids []string) []int
 	// Captured before collecting the candidates for a new round.
 	BuildAliasGeneration *uint64
 	BuildParentsCurrent  func() bool
@@ -449,9 +453,24 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 	// ran. With the per-family check, a move after the digest was read is left
 	// to the lookup path, which recomputes the digest once the generation moved.
 	if req.BuildAliasGeneration != nil && hasAliasGen && req.AliasChangedSince != nil {
-		if req.AliasChangedSince(*req.BuildAliasGeneration, digestIDs) &&
-			!buildFamiliesStillDistinct(req, digestIDs[:memberIDCount], digestIDs[memberIDCount:]) {
-			return nil, errCatalogBrowseBuildChanged
+		if req.AliasChangedSince(*req.BuildAliasGeneration, digestIDs) {
+			if req.FamilyDuplicates == nil || len(req.FamilyDuplicates(digestIDs[memberIDCount:])) > 0 {
+				return nil, errCatalogBrowseBuildChanged
+			}
+			if duplicates := req.FamilyDuplicates(digestIDs[:memberIDCount]); len(duplicates) > 0 {
+				// Keep the first member of each merged family instead of
+				// discarding the whole build: no duplicate is frozen, and the
+				// round never claims to be exact. Byte accounting keeps the
+				// dropped members, which only overstates the round's size.
+				kept = dropBrowseMembers(kept, duplicates)
+				incomplete = true
+				if reason == "" {
+					reason = catalogBrowsePartialFamilyMerged
+				}
+				digestIDs = append(browseMemberIDs(kept), digestIDs[memberIDCount:]...)
+				memberIDCount = len(kept)
+				alias = req.Alias(digestIDs)
+			}
 		}
 	}
 	// Explicit parent listings can discover new child copies during normal

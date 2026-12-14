@@ -168,7 +168,7 @@ func (a *App) catalogBrowseRequest(reqCtx *RequestContext, path string, query ur
 		// A method value on a nil store is valid; AliasGeneration reports 0.
 		AliasGeneration:   a.IDStore.AliasGeneration,
 		AliasChangedSince: a.IDStore.AliasFamiliesChangedSince,
-		FamiliesDistinct:  a.browseFamiliesDistinct,
+		FamilyDuplicates:  a.browseFamilyDuplicates,
 	}
 }
 
