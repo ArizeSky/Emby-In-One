@@ -20,7 +20,7 @@ import (
 // absolute: a hit does not extend it, so a render can never keep a stale
 // inventory alive forever.
 const (
-	episodeInventoryFreshWindow  = 10 * time.Minute
+	episodeInventoryFreshWindow  = 60 * time.Minute
 	episodeInventoryRetention    = 30 * 24 * time.Hour
 	episodeInventoryMaxBytes     = 64 << 20
 	episodeInventoryMaxSeries    = 2000
