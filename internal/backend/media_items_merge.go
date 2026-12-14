@@ -536,14 +536,26 @@ func copyPrimaryImageFields(dst, src map[string]any) {
 // explicitly by the poster carryover, which knows the exact owning instance, so
 // it is skipped here. Backdrop tags arrive as an array and are recorded
 // individually so an indexed request with a tag still routes to the owner.
+//
+// A virtual item whose only physical copy is the displayed one needs no hint:
+// the image handler derives that sole copy as the owner of every tag. Writing
+// one anyway rewrote tens of thousands of rows on each cold root build, so such
+// tags are skipped unless an existing hint names a different owner.
 func recordImageSourceTags(batch *idWriteBatch, virtualID, serverID, originalID string, item map[string]any) {
+	sole := batch.store.isSolePhysicalCopy(virtualID, serverID, originalID)
+	record := func(imageType, tag string) {
+		if sole && !batch.store.imageHintConflicts(virtualID, imageType, tag, serverID, originalID) {
+			return
+		}
+		batch.SetImageSource(virtualID, imageType, tag, serverID, originalID)
+	}
 	if tags, ok := item["ImageTags"].(map[string]any); ok {
 		for imageType, raw := range tags {
 			tag, _ := raw.(string)
 			if imageType == "" || imageType == "Primary" || tag == "" {
 				continue
 			}
-			batch.SetImageSource(virtualID, imageType, tag, serverID, originalID)
+			record(imageType, tag)
 		}
 	}
 	if backdrops, ok := item["BackdropImageTags"].([]any); ok {
@@ -552,7 +564,7 @@ func recordImageSourceTags(batch *idWriteBatch, virtualID, serverID, originalID 
 			if tag == "" {
 				continue
 			}
-			batch.SetImageSource(virtualID, "Backdrop", tag, serverID, originalID)
+			record("Backdrop", tag)
 		}
 	}
 }

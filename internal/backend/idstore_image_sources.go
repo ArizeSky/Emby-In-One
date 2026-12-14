@@ -11,6 +11,7 @@ package backend
 
 import (
 	"fmt"
+	"hash/fnv"
 	"maps"
 	"sort"
 	"time"
@@ -19,13 +20,18 @@ import (
 const sqliteInsertImageSource = `INSERT OR REPLACE INTO image_sources
 	(virtual_id, image_type, tag, server_id, original_id, updated_at) VALUES (?, ?, ?, ?, ?, ?)`
 
-// Stable hints are refreshed at most daily by a merge. Virtual IDs can be
-// minted indefinitely, so the eviction tick drops rows past the TTL and caps
-// the table oldest first.
+// An unchanged hint is re-persisted by a merge only after its refresh window,
+// which is spread per key over [imageSourceRefresh-imageSourceRefreshSpread,
+// imageSourceRefresh) so hints written by one cold build do not all come due
+// on the same later request. The window stays well inside the TTL, so a hint
+// that is still observed is never pruned. Virtual IDs can be minted
+// indefinitely, so the eviction tick drops rows past the TTL and caps the
+// table oldest first.
 const (
-	imageSourceRefresh    = 24 * time.Hour
-	imageSourceTTL        = 30 * 24 * time.Hour
-	imageSourceMaxEntries = 200000
+	imageSourceRefresh       = 7 * 24 * time.Hour
+	imageSourceRefreshSpread = 2 * 24 * time.Hour
+	imageSourceTTL           = 30 * 24 * time.Hour
+	imageSourceMaxEntries    = 200000
 )
 
 // imageSourceRow is one persisted ownership hint; the in-memory map is keyed by
@@ -265,7 +271,7 @@ func (b *idWriteBatch) SetImageSource(virtualID, imageType, tag, serverID, origi
 	key := imageSourceKey(virtualID, imageType, tag)
 	s.mu.RLock()
 	entry := s.imageSources[key]
-	fresh := entry.persisted && entry.freshFor(serverID, originalID, time.Now())
+	fresh := entry.persisted && entry.freshFor(key, serverID, originalID, time.Now())
 	s.mu.RUnlock()
 	if fresh {
 		return
@@ -275,7 +281,7 @@ func (b *idWriteBatch) SetImageSource(virtualID, imageType, tag, serverID, origi
 	defer s.mu.Unlock()
 	now := time.Now()
 	entry = s.imageSources[key]
-	if entry.freshFor(serverID, originalID, now) {
+	if entry.freshFor(key, serverID, originalID, now) {
 		if entry.persisted {
 			return
 		}
@@ -313,8 +319,34 @@ func (b *idWriteBatch) SetImageSource(virtualID, imageType, tag, serverID, origi
 	s.imageSources[key] = entry
 }
 
-func (entry imageSourceEntry) freshFor(serverID, originalID string, now time.Time) bool {
-	return entry.ServerID == serverID && entry.OriginalID == originalID && now.Sub(entry.UpdatedAt) < imageSourceRefresh
+func (entry imageSourceEntry) freshFor(key, serverID, originalID string, now time.Time) bool {
+	return entry.ServerID == serverID && entry.OriginalID == originalID && now.Sub(entry.UpdatedAt) < imageSourceRefreshWindow(key)
+}
+
+// imageSourceRefreshWindow is the key's stable refresh window.
+func imageSourceRefreshWindow(key string) time.Duration {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	return imageSourceRefresh - time.Duration(h.Sum32()%uint32(imageSourceRefreshSpread/time.Minute))*time.Minute
+}
+
+// isSolePhysicalCopy reports whether the (serverID, originalID) copy is the
+// primary of virtualID and it has no other physical instance: the image handler
+// then treats that copy as the owner of every advertised tag without a hint.
+func (s *IDStore) isSolePhysicalCopy(virtualID, serverID, originalID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entry, ok := s.virtualToOriginal[virtualID]
+	return ok && len(entry.OtherInstances) == 0 && entry.ServerID == serverID && entry.OriginalID == originalID
+}
+
+// imageHintConflicts reports whether a recorded hint for the tag names an owner
+// other than (serverID, originalID), so it must be overwritten.
+func (s *IDStore) imageHintConflicts(virtualID, imageType, tag, serverID, originalID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entry, ok := s.imageSources[imageSourceKey(virtualID, imageType, tag)]
+	return ok && (entry.ServerID != serverID || entry.OriginalID != originalID)
 }
 
 // ResolveImageSource returns the recorded real source for a virtual item's image.
