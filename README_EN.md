@@ -354,7 +354,7 @@ timeouts:
   login: 30000           # Upstream login timeout (ms) — applies to login and API-key validation; exceeding it fails the login
   healthCheck: 30000     # Health check timeout (ms) — applies to reconnect probes of offline servers
   healthInterval: 60000  # Health check interval (ms)
-  searchGracePeriod: 3000     # Search aggregation grace period — wait for other servers after first result (ms), 0 disables it
+  searchGracePeriod: 3000     # Grace period for search, multi-version detail and PlaybackInfo aggregation — wait for other servers after the first usable result (ms), 0 disables it
   metadataGracePeriod: 3000   # Metadata fetch grace period (ms), 0 disables it
   latestGracePeriod: 0        # "Latest Added" grace period — 0 means wait for all servers (ms)
   streamIdle: 0               # Idle bound for one upstream media read (ms); 0 disables it and slow reads are unaffected

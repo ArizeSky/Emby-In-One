@@ -80,27 +80,45 @@ func (a *App) reservePlaybackCandidate(reqCtx *RequestContext, client *UpstreamC
 	})
 }
 
-func (a *App) requestPlaybackCandidate(r *http.Request, client *UpstreamClient, originalID string, query url.Values, body map[string]any) (any, error) {
+// fetchPlaybackCandidate requests one copy's PlaybackInfo. It runs concurrently
+// with its siblings, so it never touches the negotiation itself: under strict
+// negotiation it reserves the attempt the request is bound to and returns that
+// binding even when the request fails, and the caller adds it to the pending
+// set so a dropped or failed copy is released with the rest.
+func (a *App) fetchPlaybackCandidate(r *http.Request, client *UpstreamClient, originalID string, query url.Values, body map[string]any) (any, *playbackIdentityBinding, error) {
 	req := requestContextFrom(r.Context())
 	if req == nil || req.PlaybackNegotiation == nil {
-		return client.RequestJSON(r.Context(), req, a.Identity, r.Method, "/Items/"+originalID+"/PlaybackInfo", query, body)
+		payload, err := client.RequestJSON(r.Context(), req, a.Identity, r.Method, "/Items/"+originalID+"/PlaybackInfo", query, body)
+		return payload, nil, err
 	}
 	n := req.PlaybackNegotiation
 	binding, err := a.reservePlaybackCandidate(req, client, n.owner, r.PathValue("itemId"), originalID, "")
 	if err != nil {
-		return nil, strictPlaybackPreparationError(err)
+		return nil, nil, strictPlaybackPreparationError(err)
 	}
-	n.pending = append(n.pending, binding)
 	boundCtx := *req
 	boundCtx.Playback = &binding
 	payload, err := client.RequestJSON(r.Context(), &boundCtx, a.Identity, r.Method, "/Items/"+originalID+"/PlaybackInfo", query, body)
 	if err != nil {
-		return nil, err
+		return nil, &binding, err
 	}
-	data, ok := payload.(map[string]any)
-	if !ok {
-		return nil, hopQueryError("playback-invalid-response")
+	if _, ok := payload.(map[string]any); !ok {
+		return nil, &binding, hopQueryError("playback-invalid-response")
 	}
+	return payload, &binding, nil
+}
+
+// bindPlaybackCandidate gives every media source of a kept copy its own
+// attempt, alias and capability. It runs serially after the fan-out, only for
+// copies that will be considered for the response.
+func (a *App) bindPlaybackCandidate(r *http.Request, client *UpstreamClient, originalID string, first *playbackIdentityBinding, data map[string]any) error {
+	req := requestContextFrom(r.Context())
+	if req == nil || req.PlaybackNegotiation == nil || first == nil {
+		return nil
+	}
+	n := req.PlaybackNegotiation
+	binding := *first
+	var err error
 	session := playbackStringField(data, "PlaySessionId")
 	for index, source := range asItems(map[string]any{"Items": data["MediaSources"]}) {
 		candidate := binding
@@ -108,23 +126,23 @@ func (a *App) requestPlaybackCandidate(r *http.Request, client *UpstreamClient, 
 		if index > 0 {
 			candidate, err = a.PlaybackIdentities.reserve(playbackAttemptRequest{Owner: n.owner, ServerID: client.ID, VirtualItemID: r.PathValue("itemId"), OriginalItemID: originalID, SourceID: sourceID, Identity: binding.Identity, Principal: binding.Auth.Principal, ConfigRevision: binding.Auth.ConfigRevision})
 			if err != nil {
-				return nil, strictPlaybackPreparationError(err)
+				return strictPlaybackPreparationError(err)
 			}
 			n.pending = append(n.pending, candidate)
 		} else if err = a.PlaybackIdentities.setPendingSource(candidate.AttemptID, n.owner, sourceID); err != nil {
-			return nil, strictPlaybackPreparationError(err)
+			return strictPlaybackPreparationError(err)
 		}
 		if err = a.PlaybackIdentities.setPendingReservation(candidate.AttemptID, n.owner, n.reservation); err != nil {
-			return nil, strictPlaybackPreparationError(err)
+			return strictPlaybackPreparationError(err)
 		}
 		if session != "" {
 			if _, err = a.PlaybackIdentities.bindAlias(candidate.AttemptID, n.owner, session); err != nil {
-				return nil, strictPlaybackPreparationError(err)
+				return strictPlaybackPreparationError(err)
 			}
 		}
 		capability := a.issuePlaybackCapability(candidate.AttemptID, req.ProxyToken)
 		if capability == "" {
-			return nil, hopQueryError("playback-capacity")
+			return hopQueryError("playback-capacity")
 		}
 		delete(source, "EioFallbackUrl")
 		delete(source, playbackDirectStreamUnavailableKey)
@@ -132,7 +150,7 @@ func (a *App) requestPlaybackCandidate(r *http.Request, client *UpstreamClient, 
 		source["EioPlaybackToken"] = capability
 		source["EioPlaySessionId"] = session
 	}
-	return payload, nil
+	return nil
 }
 
 func strictPlaybackURL(raw, attempt, capability string) (string, error) {
@@ -217,7 +235,12 @@ func (a *App) commitPlaybackNegotiation(r *http.Request, sources []map[string]an
 	}
 	for _, binding := range n.pending {
 		if !used[binding.AttemptID] {
+			// A copy dropped at the grace deadline, failed, or simply not
+			// published: retire its capability and resources now rather than at
+			// the next admission's reclaim.
 			_ = a.PlaybackIdentities.fail(binding.AttemptID, n.owner)
+			a.StreamResources.removeAttempt(binding.AttemptID)
+			a.PlaybackCapabilities.revokeByAttempt(binding.AttemptID)
 			continue
 		}
 		if _, err := a.PlaybackIdentities.resolve(binding.AttemptID, n.owner); err != nil {

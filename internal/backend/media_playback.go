@@ -90,6 +90,23 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 			a.PlaybackLimiter.ReleaseReservation(reservation)
 		}
 	}
+	// Copies are asked concurrently; a slow copy no longer holds back the
+	// others (playback_fanout.go). Everything below runs serially in copy order.
+	waitAll := queryValue(query, waitAllSourcesParam) == "1"
+	query.Del(waitAllSourcesParam)
+	requiredServer := ""
+	if explicitSelected {
+		requiredServer = selectedServerID
+	}
+	fan := a.fetchPlaybackCandidates(r, instances, restricted, query, body, requiredServer, waitAll)
+	if reqCtx != nil && reqCtx.PlaybackNegotiation != nil {
+		reqCtx.PlaybackNegotiation.pending = append(reqCtx.PlaybackNegotiation.pending, fan.bindings...)
+	}
+	if r.Context().Err() != nil {
+		// The client left: nothing is persisted and its unit is returned.
+		releaseSlot()
+		return
+	}
 	// Every source/session binding and media-source ID of this response joins one
 	// transaction instead of one commit each. The batch only queues rows, so no
 	// database lock is held across the upstream requests below. An early return
@@ -97,40 +114,39 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	// response and fails closed, like the unbatched writes did.
 	batch := a.IDStore.beginWriteBatch()
 	defer func() { _ = batch.commit() }()
-	for _, inst := range instances {
+	for index, inst := range instances {
+		candidate := fan.results[index]
+		if candidate == nil {
+			continue
+		}
 		// Per-instance parental check (plan §8.4): an explicit selection of a
 		// denied instance is a hard 403 (not masked by an allowed sibling), an
 		// unconfirmable rating fails closed with 502, and otherwise denied
 		// instances are simply dropped from the returned MediaSources.
-		if restricted {
-			allowed, confirmed := a.checkInstanceParentalAccess(r, inst.Client, inst.OriginalID)
-			if !allowed {
-				if explicitSelected && inst.ServerID == selectedServerID {
-					releaseSlot()
-					if !confirmed {
-						writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Cannot verify content rating"})
-					} else {
-						writeJSON(w, http.StatusForbidden, map[string]any{"message": "Content restricted by parental rating"})
-					}
-					return
-				}
-				if confirmed {
-					anyDenied = true
+		if restricted && !candidate.allowed {
+			if explicitSelected && inst.ServerID == selectedServerID {
+				releaseSlot()
+				if !candidate.confirmed {
+					writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Cannot verify content rating"})
 				} else {
-					anyUnconfirmed = true
+					writeJSON(w, http.StatusForbidden, map[string]any{"message": "Content restricted by parental rating"})
 				}
-				continue
+				return
+			}
+			if candidate.confirmed {
+				anyDenied = true
+			} else {
+				anyUnconfirmed = true
+			}
+			continue
+		}
+		payload, err := candidate.payload, candidate.err
+		if err == nil {
+			data, _ := payload.(map[string]any)
+			if err = a.bindPlaybackCandidate(r, inst.Client, inst.OriginalID, candidate.binding, data); err != nil {
+				payload = nil
 			}
 		}
-		// The client only ever holds EIO's virtual user ID, and Emby prefers a UserId in the
-		// query or body over the one the request was authenticated as. Forwarding the virtual
-		// ID made the upstream look up a user that does not exist there and answer 500
-		// (NullReferenceException), which surfaced as a 502 to the client.
-		instQuery := cloneValues(query)
-		setQueryValue(instQuery, "UserId", inst.Client.clientUserID())
-		instBody := cloneCatalogRawMap(body)
-		instBody["UserId"] = inst.Client.clientUserID()
-		payload, err := a.requestPlaybackCandidate(r, inst.Client, inst.OriginalID, instQuery, instBody)
 		if err != nil {
 			if reqCtx != nil && reqCtx.PlaybackNegotiation != nil {
 				if writePreparationError(w, err) {
@@ -324,6 +340,12 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"kind": "playback-negotiation-failed"})
 		}
 		return
+	}
+	if fan.truncated {
+		// Slow copies were dropped at the grace deadline; EioWaitAllSources=1
+		// waits for every copy.
+		base["EioIncompleteSources"] = true
+		w.Header().Set("X-EIO-Results-Incomplete", "true")
 	}
 	base["MediaSources"] = make([]any, 0, len(allMediaSources))
 	for _, mediaSource := range allMediaSources {
