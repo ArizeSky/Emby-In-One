@@ -213,6 +213,7 @@ func (a *App) handleMergedItemDetail(w http.ResponseWriter, r *http.Request, ins
 			} else {
 				payload, err := si.Client.RequestJSON(bgCtx, requestContextFrom(r.Context()), a.Identity, http.MethodGet,
 					"/Users/"+si.Client.clientUserID()+"/Items/"+si.OriginalID, itemDetailQuery(r, si.Client), nil)
+				a.noteItemDetailResult(si.ServerID, si.OriginalID, err)
 				data, _ = payload.(map[string]any)
 				if err != nil || data == nil {
 					resultCh <- nil

@@ -7,6 +7,7 @@ import (
 // resolveRouteForRequest chooses the first online item instance usable by this
 // request. The IDStore remains a global mapping: this only creates a request-
 // scoped routeResolution and never changes the virtual ID's primary server.
+// Copies that recently answered an item-detail 404 are tried last.
 func (a *App) resolveRouteForRequest(reqCtx *RequestContext, id string) (*routeResolution, int) {
 	resolved := a.IDStore.ResolveVirtualID(id)
 	if resolved == nil {
@@ -16,7 +17,8 @@ func (a *App) resolveRouteForRequest(reqCtx *RequestContext, id string) (*routeR
 	candidates := a.IDStore.PhysicalInstances(id)
 
 	hasAuthorizedReplica := false
-	for index, current := range candidates {
+	for _, index := range a.routeOrder(candidates) {
+		current := candidates[index]
 		if !a.canUseAggregatedServer(reqCtx, current.ServerID) {
 			continue
 		}

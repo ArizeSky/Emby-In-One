@@ -481,6 +481,7 @@ func (a *App) handleUserItemByID(w http.ResponseWriter, r *http.Request) {
 		payload, err := resolved.Client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet,
 			"/Users/"+resolved.Client.clientUserID()+"/Items/"+resolved.OriginalID, query, nil)
 		a.logDetailStage(r, "primary", started)
+		a.noteItemDetailResult(resolved.ServerID, resolved.OriginalID, err)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream request failed", "kind": "upstream-unavailable"})
 			return
@@ -543,6 +544,7 @@ func (a *App) handleItemByID(w http.ResponseWriter, r *http.Request) {
 	query := cloneValues(r.URL.Query())
 	deleteQueryValues(query, waitAllSourcesParam)
 	payload, err := resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Items/"+resolved.OriginalID, query, nil)
+	a.noteItemDetailResult(resolved.ServerID, resolved.OriginalID, err)
 	if err != nil {
 		a.writeUpstreamReadFailure(w, r, err)
 		return

@@ -46,10 +46,13 @@ type App struct {
 	LocalMediaLists *localMediaListsStore
 	// activityTracker owns the bounded in-memory session accumulation, and the
 	// scope/policy/health helpers are safe on their zero value.
-	activityTracker      *upstreamActivityTracker
-	activityScopes       upstreamActivityScopeGuard
-	activityPolicies     upstreamActivityPolicyCache
-	activityHealth       upstreamActivityHealth
+	activityTracker  *upstreamActivityTracker
+	activityScopes   upstreamActivityScopeGuard
+	activityPolicies upstreamActivityPolicyCache
+	activityHealth   upstreamActivityHealth
+	// replicaDemotions moves copies that recently answered item-detail 404
+	// behind their healthy siblings (memory-only; zero value ready).
+	replicaDemotions     replicaDemotions
 	libraryCache         *upstreamLibraryCache
 	PlaybackLimiter      *PlaybackLimiter
 	StreamResources      *streamResourceStore
