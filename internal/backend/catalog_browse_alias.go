@@ -38,7 +38,7 @@ func (a *App) browseAliasFamilyDigest(memberIDs []string) string {
 		for _, alias := range family {
 			seen[alias] = true
 			w.field(alias)
-			w.pairs(store.virtualToOriginal[alias])
+			w.pairs(store, store.virtualToOriginal[alias])
 		}
 	}
 	return hex.EncodeToString(w.sum())
@@ -97,7 +97,7 @@ func (w *browseDigestWriter) sum() []byte {
 
 // pairs writes an entry's physical copies in a stable order; an unknown alias
 // writes none. Order among additional instances is not meaningful.
-func (w *browseDigestWriter) pairs(entry *idEntry) {
+func (w *browseDigestWriter) pairs(store *IDStore, entry *idEntry) {
 	if entry == nil {
 		w.count(0)
 		return
@@ -105,11 +105,11 @@ func (w *browseDigestWriter) pairs(entry *idEntry) {
 	w.count(1 + len(entry.OtherInstances))
 	if len(entry.OtherInstances) == 0 {
 		w.field(entry.OriginalID)
-		w.field(entry.ServerID)
+		w.field(store.serverIDLocked(entry.server))
 		return
 	}
 	pairs := make([]AdditionalInstance, 0, 1+len(entry.OtherInstances))
-	pairs = append(pairs, AdditionalInstance{OriginalID: entry.OriginalID, ServerID: entry.ServerID})
+	pairs = append(pairs, AdditionalInstance{OriginalID: entry.OriginalID, ServerID: store.serverIDLocked(entry.server)})
 	pairs = append(pairs, entry.OtherInstances...)
 	sort.Slice(pairs, func(i, j int) bool {
 		if pairs[i].OriginalID != pairs[j].OriginalID {

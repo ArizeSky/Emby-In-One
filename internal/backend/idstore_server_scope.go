@@ -24,7 +24,7 @@ func (s *IDStore) KnownOriginalIDOnServer(originalID, serverID string) bool {
 		if entry == nil {
 			continue
 		}
-		if entry.OriginalID == originalID && entry.ServerID == serverID {
+		if entry.OriginalID == originalID && s.serverIDLocked(entry.server) == serverID {
 			return true
 		}
 		for _, instance := range entry.OtherInstances {

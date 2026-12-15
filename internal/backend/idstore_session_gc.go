@@ -85,14 +85,14 @@ func ensureIDMappingLifecycleSchema(db *sqliteDB) error {
 // on disk too. The reverse is ignored — a session reference must never make an
 // item mapping collectable.
 func (s *IDStore) observeEntryKindLocked(entry *idEntry, kind string) {
-	if entry.Kind != idKindSession {
+	if entry.kind != sessionMapping {
 		return
 	}
 	if kind == idKindSession {
-		entry.lastSeen.Store(time.Now().Unix())
+		entry.times.lastSeen.Store(time.Now().Unix())
 		return
 	}
-	entry.Kind = idKindResource
+	entry.kind = resourceMapping
 	entry.persisted = false
 }
 
@@ -218,25 +218,25 @@ func (s *IDStore) collectSessionMappings(candidates []idMappingCandidate, ttl ti
 			expired = append(expired, candidate)
 			continue
 		}
-		if entry.Kind != idKindSession {
+		if entry.kind != sessionMapping {
 			// Promoted to a resource mapping while the row still says "session".
 			// Rewrite the row instead of leaving a collectable candidate in the
 			// table for every later round to trip over.
 			promoted = append(promoted, candidate)
 			continue
 		}
-		live := entry.lastSeen.Load()
+		live := entry.times.lastSeen.Load()
 		if live >= cutoff {
 			// Still in use. Record the use so the next process start does not treat
 			// the row as idle, at most once per stale window.
-			if live > entry.lastSeenPersisted {
+			if live > entry.times.lastSeenPersisted {
 				refresh = append(refresh, idMappingCandidate{virtualID: candidate.virtualID, lastSeen: live})
-				entry.lastSeenPersisted = live
+				entry.times.lastSeenPersisted = live
 			}
 			continue
 		}
 		candidate.originalID = entry.OriginalID
-		candidate.serverID = entry.ServerID
+		candidate.serverID = s.serverIDLocked(entry.server)
 		expired = append(expired, candidate)
 	}
 	if len(expired) == 0 && len(refresh) == 0 && len(promoted) == 0 {
@@ -277,7 +277,7 @@ func (s *IDStore) collectSessionMappings(candidates []idMappingCandidate, ttl ti
 	}); err != nil {
 		for _, candidate := range refresh {
 			if entry, ok := s.virtualToOriginal[candidate.virtualID]; ok {
-				entry.lastSeenPersisted = 0
+				entry.times.lastSeenPersisted = 0
 			}
 		}
 		return 0, err
@@ -307,8 +307,8 @@ func (s *IDStore) dropMappingLocked(virtualID string) {
 		touched = s.pairHoldersLocked(touched, other.OriginalID)
 	}
 	s.bumpAliasFamiliesLocked(touched)
-	if s.originalToVirtual[compositeKey(entry.OriginalID, entry.ServerID)] == virtualID {
-		delete(s.originalToVirtual, compositeKey(entry.OriginalID, entry.ServerID))
+	if s.originalToVirtual[compositeKey(entry.OriginalID, s.serverIDLocked(entry.server))] == virtualID {
+		delete(s.originalToVirtual, compositeKey(entry.OriginalID, s.serverIDLocked(entry.server)))
 	}
 	for _, other := range entry.OtherInstances {
 		if s.originalToVirtual[compositeKey(other.OriginalID, other.ServerID)] == virtualID {

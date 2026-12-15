@@ -16,7 +16,7 @@ func (entry *idEntry) additionalDurable(pair AdditionalInstance) bool {
 
 // Callers check primary durability separately, including after a session promotion.
 func (s *IDStore) pairDurableLocked(entry *idEntry, pair AdditionalInstance) bool {
-	if entry.OriginalID == pair.OriginalID && entry.ServerID == pair.ServerID {
+	if entry.OriginalID == pair.OriginalID && s.serverIDLocked(entry.server) == pair.ServerID {
 		return true
 	}
 	if s.db == nil {
@@ -68,9 +68,10 @@ func (s *IDStore) associateAdditionalInstance(virtualID, originalID, serverID st
 	// drops additional instances whose virtual ID has no primary mapping. So the
 	// entry's own primary row goes out with the same batch (or before this returns).
 	s.persistEntryLocked(virtualID, batch)
-	if entry.OriginalID == originalID && entry.ServerID == serverID {
+	if entry.OriginalID == originalID && s.serverIDLocked(entry.server) == serverID {
 		return
 	}
+	pair.ServerID = s.serverIDLocked(s.internServerLocked(serverID))
 	s.persistAdditionalLocked(virtualID, entry, pair, batch)
 	before := len(entry.OtherInstances)
 	entry.OtherInstances = appendIfMissing(entry.OtherInstances, pair)

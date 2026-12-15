@@ -18,7 +18,7 @@ func (s *IDStore) persistNewEntryLocked(id string, entry *idEntry, batch *idWrit
 		entry.persisted = true
 		return
 	}
-	row := idBatchRow{virtualID: id, originalID: entry.OriginalID, serverID: entry.ServerID, kind: entry.Kind, lastSeen: entry.lastSeen.Load()}
+	row := s.primaryRowLocked(id, entry)
 	if batch != nil && batch.enqueue(row) {
 		return
 	}
@@ -26,13 +26,12 @@ func (s *IDStore) persistNewEntryLocked(id string, entry *idEntry, batch *idWrit
 		s.logPersistFailure(row, err)
 		return
 	}
-	entry.persisted = true
-	entry.lastSeenPersisted = row.lastSeen
+	entry.markPersisted(row.lastSeen)
 }
 
 func (s *IDStore) canReusePairLocked(entry *idEntry, pair AdditionalInstance, batch *idWriteBatch) bool {
 	if batch.defersMappings() {
-		return (entry.OriginalID == pair.OriginalID && entry.ServerID == pair.ServerID) ||
+		return (entry.OriginalID == pair.OriginalID && s.serverIDLocked(entry.server) == pair.ServerID) ||
 			slices.Contains(entry.OtherInstances, pair)
 	}
 	return entry.persisted && s.pairDurableLocked(entry, pair)

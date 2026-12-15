@@ -28,36 +28,6 @@ type IDStoreStats struct {
 	Persistent   bool `json:"persistent"`
 }
 
-type idEntry struct {
-	durableOthers  map[AdditionalInstance]struct{} // committed id_additional_instances rows, guarded by IDStore.mu
-	OriginalID     string
-	ServerID       string
-	OtherInstances []AdditionalInstance
-	// persisted reports whether id_mappings is known to hold this entry's current
-	// primary mapping. A mapping minted through a write batch starts unpersisted:
-	// its row only lands at commit, and until then a caller that hands this ID to a
-	// client has to write it itself (or carry it in its own batch). Guarded by
-	// IDStore.mu like every other field of the entry.
-	persisted bool
-	// Kind separates the two identity classes. Resource mappings (items,
-	// containers, users) are IDs a client keeps and may present after any restart,
-	// so they are never reclaimed. Session mappings are the SessionId/PlaySessionId
-	// values a play attempt mints: clients mint a new one per attempt and forget
-	// them, so without a life cycle they are the rows that grow without bound.
-	// Guarded by IDStore.mu. A resource reference always wins over a session one,
-	// because the same upstream string must never lose durability once an item ID
-	// points at it.
-	Kind string
-	// lastSeen is the Unix second this entry last resolved, kept for session
-	// entries only. ResolveVirtualID takes just the read lock and runs on every
-	// request, so this value is atomic instead of lock-guarded.
-	lastSeen atomic.Int64
-	// lastSeenPersisted is the last_seen value id_mappings currently holds. The
-	// collector refreshes a stale row at most once per stale window instead of
-	// rewriting it on every resolve. Guarded by IDStore.mu.
-	lastSeenPersisted int64
-}
-
 type activeStreamEntry struct {
 	OriginalID string
 	ServerID   string
@@ -82,6 +52,8 @@ type IDStore struct {
 	persistent bool
 	logger     *Logger
 
+	serverNumbers       map[string]serverNumber
+	serverIDs           []string
 	virtualToOriginal   map[string]*idEntry
 	originalToVirtual   map[string]string
 	originalIDToVirtual map[string][]string           // originalID → virtual IDs known for it
@@ -292,15 +264,9 @@ func (s *IDStore) load() error {
 		originalID := stmt.columnText(1)
 		serverID := stmt.columnText(2)
 		// Everything read back from id_mappings is durable by definition.
-		entry := &idEntry{
-			OriginalID:        originalID,
-			ServerID:          serverID,
-			OtherInstances:    []AdditionalInstance{},
-			Kind:              normaliseIDKind(stmt.columnText(3)),
-			lastSeenPersisted: stmt.columnInt64(4),
-			persisted:         true,
-		}
-		entry.lastSeen.Store(entry.lastSeenPersisted)
+		seen := stmt.columnInt64(4)
+		entry := s.newEntryLocked(originalID, serverID, stmt.columnText(3), seen)
+		entry.markPersisted(seen)
 		s.virtualToOriginal[virtualID] = entry
 		s.originalToVirtual[compositeKey(originalID, serverID)] = virtualID
 	}
@@ -322,6 +288,7 @@ func (s *IDStore) load() error {
 		originalID := addStmt.columnText(1)
 		serverID := addStmt.columnText(2)
 		if entry, ok := s.virtualToOriginal[virtualID]; ok {
+			serverID = s.serverIDLocked(s.internServerLocked(serverID))
 			pair := AdditionalInstance{OriginalID: originalID, ServerID: serverID}
 			entry.OtherInstances = appendIfMissing(entry.OtherInstances, pair)
 			entry.markAdditionalDurable(pair)
@@ -495,7 +462,7 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 			continue
 		}
 		if !entry.persisted {
-			row := idBatchRow{virtualID: virtualID, originalID: entry.OriginalID, serverID: entry.ServerID, kind: entry.Kind, lastSeen: entry.lastSeen.Load()}
+			row := s.primaryRowLocked(virtualID, entry)
 			primaryRows = append(primaryRows, row)
 		}
 		for _, instance := range entry.OtherInstances {
@@ -550,8 +517,7 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 	}
 	for _, row := range primaryRows {
 		entry := s.virtualToOriginal[row.virtualID]
-		entry.persisted = true
-		entry.lastSeenPersisted = row.lastSeen
+		entry.markPersisted(row.lastSeen)
 	}
 	for _, row := range additionalRows {
 		s.virtualToOriginal[row.virtualID].markAdditionalDurable(AdditionalInstance{OriginalID: row.originalID, ServerID: row.serverID})
@@ -661,7 +627,7 @@ func (s *IDStore) getOrCreateVirtualID(originalID, serverID, kind string, batch 
 	key := compositeKey(originalID, serverID)
 	s.mu.RLock()
 	existing := s.originalToVirtual[key]
-	if entry := s.virtualToOriginal[existing]; entry != nil && entry.Kind != idKindSession &&
+	if entry := s.virtualToOriginal[existing]; entry != nil && entry.kind != sessionMapping &&
 		s.canReusePairLocked(entry, pair, batch) && (batch.defersMappings() || !s.hasPendingInstancesLocked(entry)) {
 		s.mu.RUnlock()
 		return existing
@@ -689,10 +655,11 @@ func (s *IDStore) getOrCreateVirtualID(originalID, serverID, kind string, batch 
 		return existing
 	}
 	virtualID := randomHex(16)
-	entry := &idEntry{OriginalID: originalID, ServerID: serverID, OtherInstances: []AdditionalInstance{}, Kind: kind}
+	var seen int64
 	if kind == idKindSession {
-		entry.lastSeen.Store(time.Now().Unix())
+		seen = time.Now().Unix()
 	}
+	entry := s.newEntryLocked(originalID, serverID, kind, seen)
 	s.persistNewEntryLocked(virtualID, entry, batch)
 	// The index answered "no mapping" for this pair, so normally no entry holds
 	// it and the new entry starts its own family. Should an entry hold it anyway
@@ -721,7 +688,7 @@ func (s *IDStore) persistEntryLocked(virtualID string, batch *idWriteBatch) {
 		entry.persisted = true
 		return
 	}
-	row := idBatchRow{virtualID: virtualID, originalID: entry.OriginalID, serverID: entry.ServerID, kind: entry.Kind, lastSeen: entry.lastSeen.Load()}
+	row := s.primaryRowLocked(virtualID, entry)
 	if batch != nil && batch.enqueue(row) {
 		return
 	}
@@ -729,8 +696,7 @@ func (s *IDStore) persistEntryLocked(virtualID string, batch *idWriteBatch) {
 		s.logPersistFailure(row, err)
 		return
 	}
-	entry.persisted = true
-	entry.lastSeenPersisted = row.lastSeen
+	entry.markPersisted(row.lastSeen)
 }
 
 // ContainsVirtualID reports whether value is a virtual resource ID issued by this
@@ -767,12 +733,12 @@ func (s *IDStore) ResolveVirtualID(virtualID string) *ResolvedID {
 	// the only place that observes use: an active play attempt keeps resolving its
 	// SessionId/PlaySessionId while the row would otherwise age out. The write is
 	// atomic, so the read lock is enough.
-	if entry.Kind == idKindSession {
-		entry.lastSeen.Store(time.Now().Unix())
+	if entry.kind == sessionMapping {
+		entry.times.lastSeen.Store(time.Now().Unix())
 	}
 	return &ResolvedID{
 		OriginalID:     entry.OriginalID,
-		ServerID:       entry.ServerID,
+		ServerID:       s.serverIDLocked(entry.server),
 		OtherInstances: append([]AdditionalInstance(nil), entry.OtherInstances...),
 	}
 }
@@ -793,7 +759,7 @@ func (s *IDStore) ResolveByOriginalID(originalID string) *ResolvedID {
 		}
 		return &ResolvedID{
 			OriginalID:     entry.OriginalID,
-			ServerID:       entry.ServerID,
+			ServerID:       s.serverIDLocked(entry.server),
 			OtherInstances: append([]AdditionalInstance(nil), entry.OtherInstances...),
 		}
 	}
@@ -817,7 +783,7 @@ func (s *IDStore) aliasVirtualIDsLocked(virtualID string) []string {
 		if entry == nil {
 			continue
 		}
-		pairs := append([]AdditionalInstance{{OriginalID: entry.OriginalID, ServerID: entry.ServerID}}, entry.OtherInstances...)
+		pairs := append([]AdditionalInstance{{OriginalID: entry.OriginalID, ServerID: s.serverIDLocked(entry.server)}}, entry.OtherInstances...)
 		for _, pair := range pairs {
 			for _, candidate := range s.originalIDToVirtual[pair.OriginalID] {
 				if seen[candidate] {
@@ -827,7 +793,7 @@ func (s *IDStore) aliasVirtualIDsLocked(virtualID string) []string {
 				if other == nil {
 					continue
 				}
-				shared := other.OriginalID == pair.OriginalID && other.ServerID == pair.ServerID
+				shared := other.OriginalID == pair.OriginalID && s.serverIDLocked(other.server) == pair.ServerID
 				for _, instance := range other.OtherInstances {
 					shared = shared || instance == pair
 				}
@@ -881,7 +847,7 @@ func (s *IDStore) rebuildIndexesLocked() {
 	byOriginal := make(map[string][]string, len(s.originalIDToVirtual))
 	for _, virtualID := range virtualIDs {
 		entry := s.virtualToOriginal[virtualID]
-		primaryKey := compositeKey(entry.OriginalID, entry.ServerID)
+		primaryKey := compositeKey(entry.OriginalID, s.serverIDLocked(entry.server))
 		if _, exists := rebuilt[primaryKey]; !exists {
 			rebuilt[primaryKey] = virtualID
 		}

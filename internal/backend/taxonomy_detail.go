@@ -573,7 +573,7 @@ func (s *IDStore) taxonomyDetailInstancesProvenSame(left, right AdditionalInstan
 		if entry == nil {
 			continue
 		}
-		if !taxonomyDetailEntryOwnsLocked(entry, left) {
+		if !s.taxonomyDetailEntryOwnsLocked(entry, left) {
 			continue
 		}
 		for _, alias := range s.aliasVirtualIDsLocked(virtualID) {
@@ -581,7 +581,7 @@ func (s *IDStore) taxonomyDetailInstancesProvenSame(left, right AdditionalInstan
 			if other == nil {
 				continue
 			}
-			if taxonomyDetailEntryOwnsLocked(other, right) {
+			if s.taxonomyDetailEntryOwnsLocked(other, right) {
 				return true
 			}
 		}
@@ -589,8 +589,8 @@ func (s *IDStore) taxonomyDetailInstancesProvenSame(left, right AdditionalInstan
 	return false
 }
 
-func taxonomyDetailEntryOwnsLocked(entry *idEntry, instance AdditionalInstance) bool {
-	if entry.OriginalID == instance.OriginalID && entry.ServerID == instance.ServerID {
+func (s *IDStore) taxonomyDetailEntryOwnsLocked(entry *idEntry, instance AdditionalInstance) bool {
+	if entry.OriginalID == instance.OriginalID && s.serverIDLocked(entry.server) == instance.ServerID {
 		return true
 	}
 	for _, other := range entry.OtherInstances {
