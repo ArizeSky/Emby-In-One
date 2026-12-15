@@ -65,8 +65,11 @@ for cmd in curl grep sed sha256sum tar awk; do
 done
 
 # ── 版本比较：$1 ≤ $2 ──
-# 忽略 V/v 前缀与 -rc1 等预发布后缀，按点分段数值比较（最多三段，缺段按 0）
+# 忽略 V/v 前缀与 -rc1 等预发布后缀，按点分段数值比较（最多三段，缺段按 0）。
+# 大于返回 1，无法比较返回 2，避免非法输入在算术阶段报错或误入免校验窗口。
 version_lte() {
+  local pattern='^[Vv]?[0-9]{1,18}(\.[0-9]{1,18}){0,2}(-[0-9A-Za-z][0-9A-Za-z.-]*)?$'
+  [[ "$1" =~ $pattern && "$2" =~ $pattern ]] || return 2
   local a="${1#[Vv]}" b="${2#[Vv]}"
   a="${a%%-*}"; b="${b%%-*}"
   local A B i x y
@@ -150,19 +153,12 @@ else
 fi
 
 # ── 处理大小写差异（GitHub Tag 为 V，文件名 为 v） ──
-# 确保 URL 的 Tag 总是大写 V 开头
-RELEASE_TAG="$VERSION_TAG"
-if [[ "$RELEASE_TAG" =~ ^v(.*) ]]; then
-  RELEASE_TAG="V${BASH_REMATCH[1]}"
-elif [[ ! "$RELEASE_TAG" =~ ^[Vv] ]]; then
-  RELEASE_TAG="V${RELEASE_TAG}"
+# 非法或过长的数字段不能进入算术比较，以免误入旧版免校验窗口。
+if [[ ! "$VERSION_TAG" =~ ^[Vv]?[0-9]{1,18}(\.[0-9]{1,18}){1,2}(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
+  error "Release 版本号格式不正确"
 fi
-
-# 确保文件名的版本总是小写 v 开头
-FILE_VERSION="$RELEASE_TAG"
-if [[ "$FILE_VERSION" =~ ^V(.*) ]]; then
-  FILE_VERSION="v${BASH_REMATCH[1]}"
-fi
+RELEASE_TAG="V${VERSION_TAG#[Vv]}"
+FILE_VERSION="v${VERSION_TAG#[Vv]}"
 
 # 根据 build 目录里的命名规范构建二进制文件名
 BINARY_NAME="Emby-In-One-linux-${ARCH}-${FILE_VERSION}"

@@ -118,38 +118,38 @@ get_admin_token() {
   ' "$token_file"
 }
 
-# ── 当前运行版本对应的 Release Tag ──
-# 用于按 tag 拉取脚本（不再跟随 main 分支）。
+# GitHub Release 标签统一使用一个大写 V，空输入仍表示未获取到版本。
+normalize_release_tag() {
+  [[ -n "$1" ]] || return 1
+  printf 'V%s\n' "${1#[Vv]}"
+}
+
 running_version_tag() {
   local v=""
   if [[ -x "${PROJECT_DIR}/emby-in-one" ]]; then
-    v=$("${PROJECT_DIR}/emby-in-one" --version 2>/dev/null | head -1 | tr -d '[:space:]')
+    v=$("${PROJECT_DIR}/emby-in-one" --version 2>/dev/null | head -1 | tr -d '\r')
   fi
   if [[ -z "$v" || "$v" == "dev" ]]; then
+    # 菜单展示可回退到脚本版本，自动更新必须确认实际运行版本。
+    [[ "${1:-}" != --require-binary ]] || return 1
     v="${VERSION}"
   fi
-  # GitHub Release 的 tag 惯例为大写 V 开头（见 release-install.sh 的大小写处理）。
-  # 两步前缀处理同时兼容 v1.4.4 / V1.4.4 / 1.4.4 三种输入，避免拼出 VV 前缀。
-  v="V${v#v}"; v="V${v#V}"
-  echo "${v}"
+  normalize_release_tag "$v"
 }
 
-# ── 最新稳定版本的 Release Tag ──
-# 与 release-install.sh 的"获取最新稳定版本"逻辑一致，用于 Docker 模式的在线更新。
 latest_release_tag() {
   local tag=""
   tag=$(curl -sL --max-time 15 "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" 2>/dev/null \
     | grep -o '"tag_name" *: *"[^"]*"' | head -1 | sed 's/.*: *"//;s/"$//')
-  if [[ -n "${tag}" ]]; then
-    tag="V${tag#v}"; tag="V${tag#V}"
-  fi
-  echo "${tag}"
+  normalize_release_tag "$tag"
 }
 
 # ── 版本比较：$1 < $2 ──
 # 忽略 V/v 前缀与 -rc1 等预发布后缀，按点分段数值比较（最多三段，缺段按 0）。
-# 相等返回 1（非小于）；用于更新前拦截"把更高的运行版本降级成更低的稳定版"。
+# 非小于返回 1，无法比较返回 2。先校验所有段，最多 18 位以免有符号整数溢出。
 version_lt() {
+  local pattern='^[Vv]?[0-9]{1,18}(\.[0-9]{1,18}){0,2}(-[0-9A-Za-z][0-9A-Za-z.-]*)?$'
+  [[ "$1" =~ $pattern && "$2" =~ $pattern ]] || return 2
   local a="${1#[Vv]}" b="${2#[Vv]}"
   a="${a%%-*}"; b="${b%%-*}"
   local A B i x y
@@ -164,10 +164,16 @@ version_lt() {
 }
 
 # ── 版本比较：$1 ≤ $2 ──
-# 与 version_lt 同样的归一化规则；相等返回 0。用于校验和兼容窗口判断。
+# 与 version_lt 同样的归一化规则；相等返回 0，大于返回 1，无法比较返回 2。
+# 用于校验和兼容窗口判断（返回 2 时不进入免校验分支）。
 version_le() {
-  if [[ "$1" == "$2" ]]; then return 0; fi
-  version_lt "$1" "$2"
+  local rc=0
+  version_lt "$2" "$1" || rc=$?
+  case "$rc" in
+    1) return 0 ;;
+    0) return 1 ;;
+    *) return 2 ;;
+  esac
 }
 
 reset_password_via_cli() {
@@ -327,19 +333,28 @@ do_update() {
   # 目标始终是"最新稳定版"（GitHub releases/latest 不含预发布）。
   # 更新前先做版本比较：禁止把更高的运行版本（如 rc1 预发布）降级成更低的稳定版。
   local current target
-  current=$(running_version_tag)
-  target=$(latest_release_tag)
-  if [[ -z "${target}" ]]; then
+  if ! current=$(running_version_tag --require-binary); then
+    echo -e "${RED}✘ 无法确认当前运行版本，已取消更新${NC}"
+    return 1
+  fi
+  if ! target=$(latest_release_tag) || [[ -z "$target" ]]; then
     echo -e "${RED}✘ 无法获取最新 Release 版本号，请检查网络（或改用菜单选项 [15] 指定版本）${NC}"
     return 1
   fi
-  if [[ -n "${current}" && "${target}" == "${current}" ]]; then
+  if [[ ! "$target" =~ ^V[0-9]{1,18}\.[0-9]{1,18}\.[0-9]{1,18}$ ]]; then
+    echo -e "${RED}✘ 最新稳定版本号格式不正确，已取消更新${NC}"
+    return 1
+  fi
+  if [[ "${target}" == "${current}" ]]; then
     echo -e "${GREEN}✔ 已是最新版本 ${target}，无需更新${NC}"
     return 0
   fi
-  if [[ -n "${current}" ]] && version_lt "${target}" "${current}"; then
+  if version_lt "${target}" "${current}"; then
     echo -e "${YELLOW}⚠ 当前运行版本 ${current} 已高于最新稳定版 ${target}，已取消更新（不降级）${NC}"
     echo -e "${DIM}  预发布版本不会出现在最新稳定版里；如需安装其他版本请用菜单选项 [15]${NC}"
+    return 1
+  elif [[ $? -ne 1 ]]; then
+    echo -e "${RED}✘ 无法比较版本号，已取消更新${NC}"
     return 1
   fi
   run_release_installer "${target}"
@@ -356,12 +371,13 @@ do_update_custom() {
     echo -e "${YELLOW}版本号不能为空，操作取消${NC}"
     return
   fi
-  # 版本号会拼进下载地址，只接受 Release tag 的形状
-  if [[ ! "$ver_input" =~ ^[Vv]?[0-9]+(\.[0-9]+){1,2}(-[0-9A-Za-z.]+)?$ ]]; then
+  # 版本号会拼进下载地址，只接受 Release tag 的形状（与 release-install.sh 一致）
+  if [[ ! "$ver_input" =~ ^[Vv]?[0-9]{1,18}(\.[0-9]{1,18}){1,2}(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
     echo -e "${RED}版本号格式不正确，例如 1.4.3 或 V1.4.4${NC}"
     return
   fi
-  local target="V${ver_input#[Vv]}"
+  local target
+  target=$(normalize_release_tag "$ver_input") || return 1
 
   echo ""
   echo -e "  将安装版本: ${GREEN}${target}${NC}"
