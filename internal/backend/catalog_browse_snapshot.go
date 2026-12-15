@@ -2,10 +2,8 @@ package backend
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 )
@@ -128,15 +126,6 @@ func (req *catalogBrowseRequest) recordBuildAliasGeneration() {
 	}
 }
 
-// catalogBrowseMember is one frozen member: its id and its encoded JSON. The
-// bytes are never modified after Put, which is what isolates a round from every
-// caller; raw is nil only when the item could not be encoded, and decodes back
-// to a nil item exactly as a failed JSON clone did.
-type catalogBrowseMember struct {
-	id  string
-	raw []byte
-}
-
 // browseMemberIDs lists the frozen member ids a round would recompute a digest
 // from. It is the same set at freeze time (the kept members) and at lookup time
 // (the stored members), which is what makes the comparison meaningful.
@@ -228,6 +217,7 @@ type catalogBrowseStore struct {
 	maxEntries       int
 	maxBytes         int64
 	maxItems         int
+	compressBlocks   bool // immutable after App construction
 	ttl              time.Duration
 	// builds coordinates new-round creation: equivalent concurrent creations
 	// share one build and build concurrency has a hard ceiling (review C-03).
@@ -315,35 +305,6 @@ func (s *catalogBrowseStore) evictLocked(now time.Time, needBytes int64, needEnt
 	return len(s.entries)+needEntries <= s.maxEntries && s.bytes+needBytes <= s.maxBytes
 }
 
-// decodeBrowseMembers produces the independent copy a response gets to mutate.
-// It is the same JSON round trip a clone used to perform, so value types and
-// fields are unchanged.
-func decodeBrowseMembers(members []catalogBrowseMember) []map[string]any {
-	if len(members) == 0 {
-		return nil
-	}
-	out := make([]map[string]any, len(members))
-	for i, member := range members {
-		var decoded map[string]any
-		if member.raw != nil {
-			_ = json.Unmarshal(member.raw, &decoded)
-		}
-		out[i] = decoded
-	}
-	return out
-}
-
-// encodeBrowseMember encodes one item once and measures it the way the budget
-// counts it: the encoded size plus a small per-item overhead. An item that
-// cannot be encoded keeps the historical size estimate and freezes as nil.
-func encodeBrowseMember(item map[string]any) (catalogBrowseMember, int64) {
-	raw, err := json.Marshal(item)
-	if err != nil {
-		return catalogBrowseMember{}, int64(len(item)*32) + 64
-	}
-	return catalogBrowseMember{id: itemID(item), raw: raw}, int64(len(raw)) + 64
-}
-
 // browseLimits reads the budget under the lock so encoding can run outside it.
 func (s *catalogBrowseStore) browseLimits() (maxItems int, maxBytes int64) {
 	s.mu.Lock()
@@ -369,9 +330,9 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 	}
 	limitItems, limitBytes := s.browseLimits()
 
-	kept := make([]catalogBrowseMember, 0, min(len(items), limitItems))
-	var bytes int64
-	truncated := false
+	prefix := freezeBrowsePrefix(items, limitItems, limitBytes, req.Alias != nil, s.compressBlocks)
+	kept, bytes := prefix.members, prefix.bytes
+	truncated := len(kept) < len(items)
 	// A member's own alias family is not the only identity it depends on: an
 	// episode is deduplicated through its parent series family, and two series
 	// copies can merge while the frozen episode bytes stay identical. The round
@@ -383,37 +344,7 @@ func (s *catalogBrowseStore) Put(req catalogBrowseRequest, items []map[string]an
 	// Related ids are collected from the kept members only, never from items the
 	// byte/item budget dropped: the digest is recomputed over the same frozen
 	// member set, so both sides must be the same.
-	var related []string
-	relatedPartial := false
-	relatedSeen := map[string]bool{}
-	for _, item := range items {
-		if len(kept) >= limitItems {
-			truncated = true
-			break
-		}
-		member, size := encodeBrowseMember(item)
-		seriesID, _ := item["SeriesId"].(string)
-		seriesID = strings.TrimSpace(seriesID)
-		newRelated := req.Alias != nil && seriesID != "" && !relatedSeen[seriesID]
-		if newRelated && len(related) < catalogBrowseMaxAliasRelated {
-			size += int64(len(seriesID)) + 16
-		}
-		if bytes+size > limitBytes {
-			truncated = true
-			break
-		}
-		kept = append(kept, member)
-		bytes += size
-		if !newRelated {
-			continue
-		}
-		if len(related) >= catalogBrowseMaxAliasRelated {
-			relatedPartial = true
-			continue
-		}
-		relatedSeen[seriesID] = true
-		related = append(related, seriesID)
-	}
+	related, relatedPartial := prefix.related, prefix.relatedPartial
 	// An empty member set is a legitimate listing (an empty library, a filter
 	// that matches nothing). It is published as an empty round; only a set that
 	// exists but does not fit the byte budget is a capacity problem.
@@ -608,18 +539,25 @@ func (s *catalogBrowseStore) pageOfLocked(snap *catalogBrowseSnapshot, start, li
 
 // decodedPage finishes a page outside the lock.
 func decodedPage(view catalogBrowseView, members []catalogBrowseMember) (catalogBrowseView, catalogBrowseStatus) {
-	view.Items = decodeBrowseMembers(members)
+	items, err := decodeBrowseMembers(members)
+	if err != nil {
+		return catalogBrowseView{}, catalogBrowseExpired
+	}
+	view.Items = items
 	return view, catalogBrowseOK
 }
 
 // Lookup resolves an explicit round id and returns the requested page.
 func (s *catalogBrowseStore) Lookup(id string, req catalogBrowseRequest, start, limit int) (catalogBrowseView, catalogBrowseStatus) {
 	view, members, status := s.lookupWindow(id, req, start, limit)
+	if status == catalogBrowseOK {
+		view, status = decodedPage(view, members)
+	}
 	s.noteLookup(status == catalogBrowseOK)
 	if status != catalogBrowseOK {
 		return catalogBrowseView{}, status
 	}
-	return decodedPage(view, members)
+	return view, catalogBrowseOK
 }
 
 func (s *catalogBrowseStore) lookupWindow(id string, req catalogBrowseRequest, start, limit int) (catalogBrowseView, []catalogBrowseMember, catalogBrowseStatus) {
@@ -695,11 +633,14 @@ func (s *catalogBrowseStore) resolveWindow(req catalogBrowseRequest, start, limi
 // page with StartIndex only.
 func (s *catalogBrowseStore) LookupImplicit(req catalogBrowseRequest, start, limit int) (catalogBrowseView, catalogBrowseStatus) {
 	view, members, status := s.lookupImplicitWindow(req, start, limit)
+	if status == catalogBrowseOK {
+		view, status = decodedPage(view, members)
+	}
 	s.noteLookup(status == catalogBrowseOK)
 	if status != catalogBrowseOK {
 		return catalogBrowseView{}, status
 	}
-	return decodedPage(view, members)
+	return view, catalogBrowseOK
 }
 
 func (s *catalogBrowseStore) lookupImplicitWindow(req catalogBrowseRequest, start, limit int) (catalogBrowseView, []catalogBrowseMember, catalogBrowseStatus) {
