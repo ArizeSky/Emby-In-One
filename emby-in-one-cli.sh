@@ -335,6 +335,7 @@ do_update() {
   local current target
   if ! current=$(running_version_tag --require-binary); then
     echo -e "${RED}✘ 无法确认当前运行版本，已取消更新${NC}"
+    echo -e "${DIM}  旧版本或本地编译的程序可能无法报告版本号；如需安装正式版请用菜单选项 [15] 指定版本${NC}"
     return 1
   fi
   if ! target=$(latest_release_tag) || [[ -z "$target" ]]; then
@@ -361,9 +362,11 @@ do_update() {
 }
 
 do_update_custom() {
+  local current
+  current=$(running_version_tag --require-binary) || current="未知（程序未报告版本）"
   echo -e "${CYAN}▶ 安装指定版本（Release 二进制）${NC}"
   echo ""
-  echo -e "  当前版本: ${CYAN}$(running_version_tag)${NC}"
+  echo -e "  当前版本: ${CYAN}${current}${NC}"
   echo -e "  ${DIM}输入 Release 版本号，例如 1.4.3 或 V1.4.4${NC}"
   echo ""
   read -e -rp "  请输入版本号: " ver_input
