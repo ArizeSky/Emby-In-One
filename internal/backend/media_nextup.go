@@ -50,12 +50,16 @@ func (a *App) handleShowsNextUp(w http.ResponseWriter, r *http.Request) {
 			instQuery := cloneValues(query)
 			setQueryValue(instQuery, "SeriesId", inst.OriginalID)
 			setQueryValue(instQuery, "StartIndex", "0")
-			setQueryValue(instQuery, "Limit", strconv.Itoa(mergedItemsScanLimit))
+			setQueryValue(instQuery, "Limit", strconv.Itoa(a.limits().scan))
 			payload, err := inst.Client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Shows/NextUp", instQuery, nil)
 			if err != nil {
 				continue
 			}
-			filtered := filterSeriesItems(asItems(payload), originalIDs)
+			raw := asItems(payload)
+			if a.scanCapped(payload, len(raw), a.limits().scan) {
+				markIncompleteResultsHeader(w)
+			}
+			filtered := filterSeriesItems(raw, originalIDs)
 			filtered = a.parentalFilterServerItems(r, inst.Client, filtered)
 			if len(filtered) > 0 {
 				a.rewriteItems(filtered, inst.ServerID, a.clientFacingUserIDFor(r))

@@ -93,6 +93,7 @@ type IDStore struct {
 	// older generation in O(1) without per-entry list nodes. Both maps are guarded
 	// by mu and hold disjoint keys.
 	displaySourcesPrev map[string]AdditionalInstance
+	imageOrder         *imageSourceOrder
 	displayLimit       int // configured before use; zero selects displaySourceMaxEntries
 	resourceParents    map[resourceRelationKey]map[string]bool
 	// resourceParentsDurable records which of those edges id_resource_parents actually
@@ -115,6 +116,10 @@ type IDStore struct {
 }
 
 func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore, error) {
+	return newIDStoreWithProfile(dataDir, logger, profileFor(standardProfile), upstreamIDs...)
+}
+
+func newIDStoreWithProfile(dataDir string, logger *Logger, p resourceProfile, upstreamIDs ...string) (*IDStore, error) {
 	if dataDir == "" {
 		dataDir = defaultDataDir()
 	}
@@ -135,6 +140,10 @@ func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore
 		displaySources:      map[string]AdditionalInstance{},
 	}
 
+	store.displayLimit = p.display
+	if p.images < imageSourceMaxEntries {
+		store.imageOrder = newImageSourceOrder(p.images)
+	}
 	dbPath := filepath.Join(dataDir, "mappings.db")
 	// Pre-create the database (and its journal siblings) with owner-only mode so a
 	// permissive umask cannot leave a readable window before openSQLite runs.
@@ -147,6 +156,12 @@ func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore
 			logger.Errorf("SQLite unavailable (%v): persistent storage is disabled for this process; ID mappings, watch history and client preferences will not survive a restart", err)
 		}
 		return store, nil
+	}
+	if p.sqlitePragmas != "" {
+		if err := db.exec(p.sqlitePragmas); err != nil {
+			_ = closeSQLite(db)
+			return nil, fmt.Errorf("SQLite resource profile: %w", err)
+		}
 	}
 	if err := migrateDatabaseToServerID(db, dbPath, upstreamIDs, logger); err != nil {
 		if logger != nil {

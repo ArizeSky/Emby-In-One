@@ -14,7 +14,7 @@ function emptyStats() {
 }
 function emptySettings() {
   return {
-    serverName: '', playbackMode: 'proxy', dualCache: false,
+    serverName: '', resourceProfile: 'standard', playbackMode: 'proxy', dualCache: false,
     adminUsername: '', adminPassword: '', currentPassword: '',
     timeouts: { api: 30000, global: 15000, login: 10000, healthCheck: 10000, healthInterval: 60000, searchGracePeriod: 3000, metadataGracePeriod: 3000, latestGracePeriod: 0 }
   };
@@ -326,6 +326,7 @@ createApp({
     settingsPayload() {
       const payload = {
         serverName: this.settings.serverName,
+        resourceProfile: this.settings.resourceProfile,
         playbackMode: this.settings.playbackMode,
         dualCache: this.settings.dualCache === true,
         adminUsername: this.settings.adminUsername,

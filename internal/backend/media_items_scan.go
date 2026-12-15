@@ -33,7 +33,7 @@ const fallbackUpstreamPageLimit = 100
 // method only adapts the existing upstream request (query preparation, shared
 // budget, HTTP and response decoding) into a page fetcher, then hands the store
 // the resulting raw prefix. The first Fill of an equivalent query collects at
-// most the 5000-candidate round; a later equivalent query continues from the
+// most the configured round; a later equivalent query continues from the
 // retained offset. An upstream marked pagedScan is walked in 200-row windows
 // (100 after a 400 fallback), and every incomplete prefix stays marked
 // incomplete for the caller.
@@ -102,7 +102,11 @@ func (a *App) fetchMergedItemsFromUpstream(ctx context.Context, reqCtx *RequestC
 	if keyErr != nil {
 		return nil, false, true, keyErr
 	}
-	view, fillErr := a.catalogSnapshots.Fill(ctx, key, catalogSnapshotSpec{Paged: paged}, fetchPage)
+	spec := catalogSnapshotSpec{Paged: paged, RoundCandidates: a.limits().scan}
+	if !paged {
+		spec.InitialWindow = spec.RoundCandidates
+	}
+	view, fillErr := a.catalogSnapshots.Fill(ctx, key, spec, fetchPage)
 	return view.Items, view.Complete, !view.Complete, fillErr
 }
 
@@ -113,9 +117,9 @@ func (a *App) fetchMergedItemsFromUpstream(ctx context.Context, reqCtx *RequestC
 // size rather than the library size, telling the client there is no page 2. The value
 // is only a default for the shared query: fetchMergedItemsFromUpstream decides the
 // per-request window itself, per upstream.
-func requestMergedCandidateSet(query url.Values) {
+func (a *App) requestMergedCandidateSet(query url.Values) {
 	setQueryValue(query, "StartIndex", "0")
-	setQueryValue(query, "Limit", strconv.Itoa(mergedItemsScanLimit))
+	setQueryValue(query, "Limit", strconv.Itoa(a.limits().scan))
 }
 
 // warnTruncatedMerge reports a partial candidate set, whose total is a lower
@@ -194,4 +198,14 @@ func (a *App) translateTaxonomyIDs(raw, serverID string) (string, bool) {
 		return "", false
 	}
 	return strings.Join(out, ","), true
+}
+
+// Standalone Latest and series NextUp do not go through Fill. Only flag
+// truncation due to a reduced profile window, not Latest's normal headroom.
+func (a *App) scanCapped(payload any, rows, window int) bool {
+	if window != a.limits().scan || window >= mergedItemsScanLimit {
+		return false
+	}
+	total, known := totalRecordCount(payload)
+	return (known && total > rows) || (!known && rows >= window)
 }

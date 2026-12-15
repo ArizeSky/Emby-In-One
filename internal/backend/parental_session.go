@@ -36,12 +36,20 @@ type parentalReadSession struct {
 }
 
 func newParentalReadSession(maxRating int, blockUnrated bool) *parentalReadSession {
+	return parentalSessionWithSlots(maxRating, blockUnrated, showConcurrentRequests)
+}
+
+func (a *App) newParentalReadSession(maxRating int, blockUnrated bool) *parentalReadSession {
+	return parentalSessionWithSlots(maxRating, blockUnrated, a.limits().shows)
+}
+
+func parentalSessionWithSlots(maxRating int, blockUnrated bool, slots int) *parentalReadSession {
 	return &parentalReadSession{
 		maxRating: maxRating, blockUnrated: blockUnrated,
 		budget: parentalConfirmRequestBudget, catalog: newCatalogRequestBudget(),
 		metadata: map[parentalMetadataKey]parentalMetadataRecord{},
 		loading:  map[parentalMetadataKey]chan struct{}{}, slots: make(chan struct{}, 4),
-		showSlots: make(chan struct{}, showConcurrentRequests),
+		showSlots: make(chan struct{}, slots),
 	}
 }
 
@@ -52,7 +60,7 @@ func (a *App) parentalSessionFor(r *http.Request) *parentalReadSession {
 		return rc.Parental
 	}
 	maxR, block := a.parentalPolicyFor(r)
-	return newParentalReadSession(maxR, block)
+	return a.newParentalReadSession(maxR, block)
 }
 
 func (s *parentalReadSession) takeBudget() bool {

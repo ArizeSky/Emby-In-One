@@ -56,6 +56,7 @@ type adminIdentityBinding struct {
 }
 
 type adminSettingsInput struct {
+	ResourceProfile *string                    `json:"resourceProfile"`
 	ServerName      *string                    `json:"serverName"`
 	PlaybackMode    *string                    `json:"playbackMode"`
 	DualCache       *bool                      `json:"dualCache"`
@@ -614,11 +615,12 @@ func (a *App) handleAdminProxyTest(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 	cfg := a.ConfigStore.Snapshot()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"serverName":    cfg.Server.Name,
-		"port":          cfg.Server.Port,
-		"playbackMode":  cfg.Playback.Mode,
-		"dualCache":     cfg.Playback.DualCacheEnabled,
-		"adminUsername": cfg.Admin.Username,
+		"serverName":      cfg.Server.Name,
+		"resourceProfile": cfg.Server.ResourceProfile,
+		"port":            cfg.Server.Port,
+		"playbackMode":    cfg.Playback.Mode,
+		"dualCache":       cfg.Playback.DualCacheEnabled,
+		"adminUsername":   cfg.Admin.Username,
 		"timeouts": map[string]any{
 			"api":                 cfg.Timeouts.API,
 			"global":              cfg.Timeouts.Global,
@@ -641,6 +643,13 @@ func (a *App) handleAdminSettingsUpdate(w http.ResponseWriter, r *http.Request) 
 	cfg := a.ConfigStore.Snapshot()
 	nextCfg := cfg
 
+	if body.ResourceProfile != nil {
+		if *body.ResourceProfile != standardProfile && *body.ResourceProfile != lowProfile {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "resourceProfile must be standard or low"})
+			return
+		}
+		nextCfg.Server.ResourceProfile = *body.ResourceProfile
+	}
 	if body.ServerName != nil {
 		name := strings.TrimSpace(*body.ServerName)
 		if err := validateRequiredLength("serverName", name, 1, 100); err != nil {

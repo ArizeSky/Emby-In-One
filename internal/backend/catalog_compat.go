@@ -133,7 +133,7 @@ func (a *App) serveCatalogRootListing(w http.ResponseWriter, r *http.Request, li
 			return
 		}
 		ensureCatalogSortFields(query)
-		requestMergedCandidateSet(query)
+		a.requestMergedCandidateSet(query)
 	}
 	// Root-level listings include the library views themselves; some clients
 	// browse the root through this endpoint instead of /Users/{id}/Views, so

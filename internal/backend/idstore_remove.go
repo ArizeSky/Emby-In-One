@@ -126,7 +126,7 @@ func (s *IDStore) removeServer(serverID string, inventory *episodeInventoryStore
 	for key, source := range s.imageSources {
 		virtualID, _, _ := strings.Cut(key, "|")
 		if source.ServerID == serverID || removedVirtualIDs[virtualID] {
-			delete(s.imageSources, key)
+			s.removeImageLocked(key)
 		}
 	}
 	s.deleteDisplaySourcesForServerLocked(serverID, removedVirtualIDs)

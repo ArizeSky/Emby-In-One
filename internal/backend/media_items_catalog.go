@@ -201,7 +201,7 @@ func (a *App) buildItemsContainerBrowse(w http.ResponseWriter, r *http.Request, 
 				ensureSortFields(base)
 			} else {
 				ensureCatalogSortFields(base)
-				requestMergedCandidateSet(base)
+				a.requestMergedCandidateSet(base)
 			}
 			clients := make([]*UpstreamClient, 0, len(instances))
 			budget := catalogFetchBudget(reqCtx)

@@ -79,7 +79,11 @@ func (s *IDStore) loadImageSources() error {
 	if err := s.db.exec(`CREATE INDEX IF NOT EXISTS idx_image_sources_server ON image_sources(server_id)`); err != nil {
 		return err
 	}
-	stmt, err := s.db.prepare(`SELECT virtual_id, image_type, tag, server_id, original_id, updated_at FROM image_sources`)
+	query := `SELECT virtual_id, image_type, tag, server_id, original_id, updated_at FROM image_sources`
+	if s.imageOrder != nil {
+		query += fmt.Sprintf(" ORDER BY updated_at DESC,rowid DESC LIMIT %d", s.imageOrder.limit)
+	}
+	stmt, err := s.db.prepare(query)
 	if err != nil {
 		return err
 	}
@@ -96,7 +100,11 @@ func (s *IDStore) loadImageSources() error {
 			virtualID: stmt.columnText(0), imageType: stmt.columnText(1), tag: stmt.columnText(2),
 			serverID: stmt.columnText(3), originalID: stmt.columnText(4), updatedAt: stmt.columnInt64(5),
 		}
-		s.imageSources[imageSourceKey(row.virtualID, row.imageType, row.tag)] = imageSourceEntry{
+		key := imageSourceKey(row.virtualID, row.imageType, row.tag)
+		if s.imageOrder != nil {
+			s.imageOrder.positions[key] = s.imageOrder.keys.PushFront(key)
+		}
+		s.imageSources[key] = imageSourceEntry{
 			ServerID: row.serverID, OriginalID: row.originalID, UpdatedAt: time.UnixMilli(row.updatedAt),
 			persisted: true,
 		}
@@ -154,6 +162,9 @@ func (s *IDStore) deleteImageSourcesForServer(serverID string) error {
 func (s *IDStore) PruneImageSources(now time.Time, ttl time.Duration, maxEntries int) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.imageOrder != nil && s.db != nil {
+		return s.pruneBoundedImagesLocked(now.Add(-ttl).UnixMilli(), maxEntries)
+	}
 	if len(s.imageSources) == 0 {
 		return 0, nil
 	}
@@ -202,7 +213,7 @@ func (s *IDStore) PruneImageSources(now time.Time, ttl time.Duration, maxEntries
 		}
 	}
 	for _, key := range stale {
-		delete(s.imageSources, key)
+		s.removeImageLocked(key)
 	}
 	return len(stale), nil
 }
@@ -253,7 +264,9 @@ func (s *IDStore) SetImageSource(virtualID, imageType, tag, serverID, originalID
 	}
 	now := time.Now()
 	err := s.persistImageSource(imageSourceRowNow(virtualID, imageType, tag, serverID, originalID, now))
-	s.imageSources[imageSourceKey(virtualID, imageType, tag)] = imageSourceEntry{
+	key := imageSourceKey(virtualID, imageType, tag)
+	s.touchImageLocked(key)
+	s.imageSources[key] = imageSourceEntry{
 		ServerID: serverID, OriginalID: originalID, UpdatedAt: now, persisted: err == nil,
 	}
 	if err != nil && s.logger != nil {
@@ -293,6 +306,7 @@ func (b *idWriteBatch) SetImageSource(virtualID, imageType, tag, serverID, origi
 		if s.imageSources == nil {
 			s.imageSources = map[string]imageSourceEntry{}
 		}
+		s.touchImageLocked(key)
 		s.imageSources[key] = entry
 	}
 	if s.db == nil {

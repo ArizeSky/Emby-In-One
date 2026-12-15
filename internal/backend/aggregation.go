@@ -50,12 +50,22 @@ func (a *App) aggregateUpstreamsWithReport(parentCtx context.Context, cfg aggreg
 	if len(tasks) == 0 {
 		return nil, report
 	}
+	if parentCtx.Err() != nil {
+		report.TimedOut = len(tasks)
+		report.Incomplete = true
+		return nil, report
+	}
 
 	// Background context: not tied to the HTTP request, so goroutines survive
 	// after the handler returns. Uses globalTimeout as hard deadline.
 	bgTimeout := cfg.globalTimeout
 	if bgTimeout <= 0 {
 		bgTimeout = 15 * time.Second
+	}
+	// Queued catalog work shares the request's absolute deadline. Grace
+	// still detaches late results, but queue time cannot buy a fresh budget.
+	if deadline, ok := parentCtx.Deadline(); ok && a.catalogSlots != nil {
+		bgTimeout = min(bgTimeout, time.Until(deadline))
 	}
 	bgCtx, bgCancel := context.WithTimeout(context.Background(), bgTimeout)
 
@@ -65,6 +75,12 @@ func (a *App) aggregateUpstreamsWithReport(parentCtx context.Context, cfg aggreg
 
 	for _, task := range tasks {
 		go func(t upstreamTask) {
+			if a.catalogSlots != nil {
+				if !a.takeCatalogSlot(bgCtx) {
+					return
+				}
+				defer func() { <-a.catalogSlots }()
+			}
 			res := t.fn(bgCtx)
 			resultCh <- indexedResult{index: t.index, result: res}
 		}(task)
@@ -208,13 +224,19 @@ type upstreamTask struct {
 
 // fanOutClients runs fn for every client in parallel and returns the results in the
 // input order, so callers can merge deterministically.
-func fanOutClients[T any](clients []*UpstreamClient, fn func(*UpstreamClient) T) []T {
+func fanOutClients[T any](ctx context.Context, a *App, clients []*UpstreamClient, fn func(*UpstreamClient) T) []T {
 	results := make([]T, len(clients))
 	var wg sync.WaitGroup
 	for i, client := range clients {
 		wg.Add(1)
 		go func(index int, c *UpstreamClient) {
 			defer wg.Done()
+			if a.catalogSlots != nil {
+				if !a.takeCatalogSlot(ctx) {
+					return
+				}
+				defer func() { <-a.catalogSlots }()
+			}
 			results[index] = fn(c)
 		}(i, client)
 	}

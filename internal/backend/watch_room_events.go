@@ -273,12 +273,12 @@ func (a *App) watchRoomFrozenSourceRevoked(r *http.Request, reqCtx *RequestConte
 // periodic check instead of surviving until reconnect.
 func (a *App) liveParentalReadSession(reqCtx *RequestContext) *parentalReadSession {
 	if reqCtx == nil || reqCtx.ProxyUser == nil || a.UserStore == nil {
-		return newParentalReadSession(0, false)
+		return a.newParentalReadSession(0, false)
 	}
 	if user := a.UserStore.Get(reqCtx.ProxyUser.UserID); user != nil {
-		return newParentalReadSession(user.MaxParentalRating, user.BlockUnratedItems)
+		return a.newParentalReadSession(user.MaxParentalRating, user.BlockUnratedItems)
 	}
-	return newParentalReadSession(0, false)
+	return a.newParentalReadSession(0, false)
 }
 
 // watchRoomIdentityFor builds the authenticated member handle of a request.

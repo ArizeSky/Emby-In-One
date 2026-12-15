@@ -570,14 +570,15 @@ type episodeInventoryRefresher struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu        sync.Mutex
-	pending   []*episodeInventoryRefreshTask
-	byKey     map[string]*episodeInventoryRefreshTask
-	running   int
-	maxQueued int
-	closed    bool
-	wg        sync.WaitGroup
-	now       func() time.Time
+	mu         sync.Mutex
+	pending    []*episodeInventoryRefreshTask
+	byKey      map[string]*episodeInventoryRefreshTask
+	running    int
+	maxQueued  int
+	maxRunning int
+	closed     bool
+	wg         sync.WaitGroup
+	now        func() time.Time
 }
 
 func newEpisodeInventoryRefresher(app *App) *episodeInventoryRefresher {
@@ -587,8 +588,8 @@ func newEpisodeInventoryRefresher(app *App) *episodeInventoryRefresher {
 		ctx:       ctx,
 		cancel:    cancel,
 		byKey:     map[string]*episodeInventoryRefreshTask{},
-		maxQueued: episodeInventoryRefreshQueueLimit,
-		now:       time.Now,
+		maxQueued: app.limits().queue, maxRunning: app.limits().refreshers,
+		now: time.Now,
 	}
 }
 
@@ -624,7 +625,11 @@ func (r *episodeInventoryRefresher) enqueue(userID string, key episodeInventoryK
 // startLocked launches queued tasks up to the concurrency limit. The caller holds
 // r.mu.
 func (r *episodeInventoryRefresher) startLocked() {
-	for !r.closed && r.running < episodeInventoryRefreshConcurrency && len(r.pending) > 0 {
+	maxRunning := r.maxRunning
+	if maxRunning <= 0 {
+		maxRunning = episodeInventoryRefreshConcurrency
+	}
+	for !r.closed && r.running < maxRunning && len(r.pending) > 0 {
 		task := r.pending[0]
 		r.pending = r.pending[1:]
 		r.running++

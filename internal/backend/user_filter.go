@@ -170,7 +170,7 @@ func (a *App) prepareLocalUserFilter(w http.ResponseWriter, r *http.Request, val
 	f.stripFrom(values)
 	// What comes back is a candidate set, not the answer.
 	setQueryValue(values, "StartIndex", "0")
-	setQueryValue(values, "Limit", strconv.Itoa(localFilterScanLimit))
+	setQueryValue(values, "Limit", strconv.Itoa(a.limits().localScan))
 	ensureSortFields(values)
 	return f, true
 }
@@ -286,9 +286,9 @@ func (a *App) filterCatalogItemsByLocalState(r *http.Request, items []map[string
 	recency := map[string]int64{}
 	kept := items
 	if f.positive() {
-		if len(items) >= localFilterScanLimit && a.Logger != nil {
+		if len(items) >= a.limits().localScan && a.Logger != nil {
 			a.Logger.Warnf("local user-state filter scanned %d upstream items (limit %d): the result may be truncated",
-				len(items), localFilterScanLimit)
+				len(items), a.limits().localScan)
 		}
 		// The positive candidate collection already read the same rows and
 		// reported a read failure as an incomplete candidate set; this second read

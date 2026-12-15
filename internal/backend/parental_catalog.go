@@ -133,7 +133,7 @@ func (a *App) containerBrowseBuild(w http.ResponseWriter, r *http.Request, resol
 		if genre := firstQueryValue(original, "GenreIds", "genreIds", "genreids"); genre != "" {
 			setQueryValue(query, "GenreIds", genre)
 		}
-		requestMergedCandidateSet(query)
+		a.requestMergedCandidateSet(query)
 		reqCtx := requestContextFrom(r.Context())
 		clients := a.containerClients(reqCtx, resolved)
 		results, incomplete := a.fetchItemsFromClients(r.Context(), reqCtx, clients, "/Users/%s/Items", query, nil, nil)

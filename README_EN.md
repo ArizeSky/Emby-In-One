@@ -337,6 +337,7 @@ server:
   port: 8096
   name: "Emby-In-One"        # Example name; the backend uses "Emby In One" when omitted
   # id: Auto-generated on first boot, do not modify manually
+  resourceProfile: standard
   # trustProxy: true        # Set to true when behind a reverse proxy (see below)
 
 admin:
@@ -398,6 +399,14 @@ Settings saved in the admin panel (server name, playback switches and timeouts) 
 The "Web large cache (in testing)" switch also lives in the admin panel's global settings; saving applies it to new playback sessions immediately (a session already playing keeps its original path until it ends). When off, the default behaviour is more mature but buffers only about 2 seconds, which demands a stronger network; when on, the large cache (300MB / 120 seconds) raises requirements on client-side device performance. The feature is under testing — if you hit problems, turn it back off. Accounting coverage is not fully closed yet.
 
 The strict path now propagates MSE startup/replay failures to the playback call; a startup wait exceeding 30 seconds reports failure, never assumed success. Pausing no longer cancels in-flight seek admission. MP4 HEVC/AV1/Opus/VVC/VP9/FLAC/ESDS native extradata, Matroska track CodecPrivate and non-image attachments now use slot admission/final-release accounting (FLAC selects its final payload before native allocation). Matroska image attachments use pre-allocation admission and real AVBuffer last-reference release, not an extradata slot. This does not establish strict MSE playback support for every codec, nor complete header/side-data coverage; synthetic AV1/Opus samples still fail explicitly on unsupported mux-planner capabilities.
+
+### Low-resource mode
+
+Choose low-resource mode in the admin panel or set `resourceProfile: low` under `server` in the configuration file. The default is `standard`. **Restart after changing this setting.**
+
+This mode targets machines with 1–2 CPU cores and 1–2 GB of RAM. It reduces cache sizes, scan windows and concurrency. Cold home loads and large library browsing may take longer. Fewer cache hits can increase upstream requests. Unplayed counts may more often be unknown. Partial totals are lower bounds. Scans can resume only while their snapshots remain cached, and very large listings may stay incomplete. For large libraries across multiple upstreams, we still recommend at least 2 cores and 4 GB of RAM.
+
+Explicit `GOMEMLIMIT` and `GOMAXPROCS` values take precedence over automatic estimates. The Go soft memory limit excludes native allocations such as SQLite memory.
 
 ### Reverse Proxy Trust (`trustProxy`)
 

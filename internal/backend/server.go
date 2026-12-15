@@ -14,6 +14,8 @@ import (
 
 // App is the main application struct holding all shared dependencies.
 type App struct {
+	profile         resourceProfile
+	catalogSlots    chan struct{}
 	Version         string
 	ConfigStore     *ConfigStore
 	Logger          *Logger
@@ -146,11 +148,15 @@ func NewApp() (*App, error) {
 	cfg := configStore.Snapshot()
 	logger := NewLogger(LogConfig{DataDir: cfg.DataDir})
 	logTimeoutNotice(logger, cfg.Timeouts)
+	profile := profileFor(cfg.Server.ResourceProfile)
+	if cfg.Server.ResourceProfile == lowProfile {
+		applyLowRuntime(logger)
+	}
 	upstreamIDs := make([]string, len(cfg.Upstream))
 	for i, u := range cfg.Upstream {
 		upstreamIDs[i] = u.ID
 	}
-	idStore, err := NewIDStore(cfg.DataDir, logger, upstreamIDs...)
+	idStore, err := newIDStoreWithProfile(cfg.DataDir, logger, profile, upstreamIDs...)
 	if err != nil {
 		return nil, err
 	}
@@ -208,6 +214,7 @@ func NewApp() (*App, error) {
 			logger.Warnf("EpisodeInventory init failed: %v (per-user unplayed counts disabled)", err)
 		} else {
 			episodeInventory = inventory
+			inventory.stageBytes = profile.stageBytes
 		}
 		// The theme store shares the IDStore-owned SQLite handle and never
 		// opens or closes it. A failure degrades /web to the builtin theme;
@@ -279,6 +286,7 @@ func NewApp() (*App, error) {
 		evictCtx:      evictCtx,
 		evictCancel:   evictCancel,
 	}
+	app.initResourceLimits(profile)
 	// An explicit played/unplayed decision is one user action on one media item,
 	// so the watch store must write it to every verified alias of that item.
 	if watchStore != nil {
@@ -499,7 +507,7 @@ func (a *App) Run() error {
 				// Image-owner hints are an optimisation table; keep it bounded so a
 				// long-lived deployment with many ephemeral virtual ids does not grow
 				// it without limit (review 08/P3-03).
-				if pruned, err := a.IDStore.PruneImageSources(time.Now(), imageSourceTTL, imageSourceMaxEntries); err != nil {
+				if pruned, err := a.IDStore.PruneImageSources(time.Now(), imageSourceTTL, a.limits().images); err != nil {
 					a.Logger.Warnf("ID store: image source hint pruning failed: %v", err)
 				} else if pruned > 0 {
 					a.Logger.Debugf("ID store: pruned %d expired image source hint(s)", pruned)

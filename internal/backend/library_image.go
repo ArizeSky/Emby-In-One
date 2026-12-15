@@ -55,7 +55,7 @@ func (a *App) handleLibraryNamedArray(w http.ResponseWriter, r *http.Request, up
 	batch := a.IDStore.beginWriteBatch()
 	clientUserID := a.clientFacingUserIDFor(r)
 
-	groups := fanOutClients(onlineClients, func(c *UpstreamClient) []map[string]any {
+	groups := fanOutClients(r.Context(), a, onlineClients, func(c *UpstreamClient) []map[string]any {
 		payload, err := c.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, upstreamPath, cloneValues(r.URL.Query()), nil)
 		if err != nil {
 			return nil
@@ -84,7 +84,7 @@ func (a *App) handleLibraryMediaFolders(w http.ResponseWriter, r *http.Request) 
 	batch := a.IDStore.beginWriteBatch()
 	clientUserID := a.clientFacingUserIDFor(r)
 
-	groups := fanOutClients(clients, func(c *UpstreamClient) []map[string]any {
+	groups := fanOutClients(r.Context(), a, clients, func(c *UpstreamClient) []map[string]any {
 		payload, err := c.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Library/MediaFolders", cloneValues(r.URL.Query()), nil)
 		if err != nil {
 			return nil
@@ -111,7 +111,7 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 	cfg := a.ConfigStore.Snapshot()
 	batch := a.IDStore.beginWriteBatch()
 	clientUserID := a.clientFacingUserIDFor(r)
-	groups := fanOutClients(clients, func(c *UpstreamClient) []map[string]any {
+	groups := fanOutClients(r.Context(), a, clients, func(c *UpstreamClient) []map[string]any {
 		query := cloneValues(r.URL.Query())
 		query.Set("UserId", c.clientUserID())
 		// Taxonomies scoped to a library arrive with a *virtual* ParentId. Translate it
@@ -352,7 +352,7 @@ func (a *App) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 	clients := a.allowedClients(reqCtx)
 
 	// A failed client returns nil so its group is simply absent from the merge.
-	perClient := fanOutClients(clients, func(c *UpstreamClient) *upstreamItemsResult {
+	perClient := fanOutClients(r.Context(), a, clients, func(c *UpstreamClient) *upstreamItemsResult {
 		query := cloneValues(r.URL.Query())
 		query.Set("UserId", c.clientUserID())
 		payload, err := c.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Search/Hints", query, nil)

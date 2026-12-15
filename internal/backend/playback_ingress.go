@@ -641,7 +641,7 @@ func (a *App) newStrictPlaybackContext(r *http.Request, proxyUser *tokenInfo, pa
 		PlaybackCredential: capability,
 		LegacyProxyUserID:  a.Auth.ProxyUserID(),
 		Identifiers:        a.newRequestIdentifierLookup(),
-		Parental:           newParentalReadSession(maxRating, blockUnrated),
+		Parental:           a.newParentalReadSession(maxRating, blockUnrated),
 	}
 }
 

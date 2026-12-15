@@ -87,6 +87,12 @@ func (a *App) collectUserViews(r *http.Request, clients []*UpstreamClient, visib
 	resultCh := make(chan viewsFetchResult, len(clients))
 	for index, client := range clients {
 		go func(index int, c *UpstreamClient) {
+			if a.catalogSlots != nil {
+				if !a.takeCatalogSlot(ctx) {
+					return
+				}
+				defer func() { <-a.catalogSlots }()
+			}
 			query := cloneValues(r.URL.Query())
 			query.Set("UserId", c.clientUserID())
 			payload, err := c.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, "/Users/"+c.clientUserID()+"/Views", query, nil)

@@ -22,10 +22,11 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	Port       int
-	Name       string
-	ID         string
-	TrustProxy bool
+	Port            int
+	Name            string
+	ID              string
+	TrustProxy      bool
+	ResourceProfile string
 }
 
 type AdminConfig struct {
@@ -139,6 +140,13 @@ func LoadConfigStore() (*ConfigStore, error) {
 		return nil, err
 	}
 	cfg.Path = path
+	switch cfg.Server.ResourceProfile {
+	case "":
+		cfg.Server.ResourceProfile = standardProfile
+	case standardProfile, lowProfile:
+	default:
+		return nil, fmt.Errorf("server.resourceProfile must be standard or low")
+	}
 	if cfg.Server.Port == 0 {
 		cfg.Server.Port = 8096
 	}
@@ -580,6 +588,8 @@ func assignSectionField(cfg *Config, section, key, value string) {
 			cfg.Server.Name = parseStringValue(value)
 		case "id":
 			cfg.Server.ID = parseStringValue(value)
+		case "resourceProfile":
+			cfg.Server.ResourceProfile = parseStringValue(value)
 		case "trustProxy":
 			cfg.Server.TrustProxy = parseBoolValue(value)
 		}
@@ -710,6 +720,9 @@ func renderConfigYAML(cfg *Config) string {
 	fmt.Fprintf(&b, "  port: %d\n", cfg.Server.Port)
 	fmt.Fprintf(&b, "  name: %s\n", yamlStr(cfg.Server.Name))
 	fmt.Fprintf(&b, "  id: %s\n", yamlStr(cfg.Server.ID))
+	if cfg.Server.ResourceProfile != "" {
+		fmt.Fprintf(&b, "  resourceProfile: %s\n", yamlStr(cfg.Server.ResourceProfile))
+	}
 	if cfg.Server.TrustProxy {
 		b.WriteString("  trustProxy: true\n")
 	}

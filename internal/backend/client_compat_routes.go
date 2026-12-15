@@ -539,7 +539,7 @@ func (a *App) itemAccessForLocalUser(r *http.Request, resolved *routeResolution,
 		// exist on stored accounts.
 		return true, true
 	}
-	session := newParentalReadSession(entry.user.MaxParentalRating, entry.user.BlockUnratedItems)
+	session := a.newParentalReadSession(entry.user.MaxParentalRating, entry.user.BlockUnratedItems)
 	if !session.restricted() {
 		return true, true
 	}

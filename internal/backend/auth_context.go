@@ -191,7 +191,7 @@ func (a *App) withContext(next http.HandlerFunc) http.HandlerFunc {
 			ProxyUser:         proxyUser,
 			LegacyProxyUserID: a.Auth.ProxyUserID(),
 			Identifiers:       a.newRequestIdentifierLookup(),
-			Parental:          newParentalReadSession(maxRating, blockUnrated),
+			Parental:          a.newParentalReadSession(maxRating, blockUnrated),
 		})
 		next(w, r.WithContext(ctx))
 	}

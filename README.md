@@ -345,6 +345,7 @@ server:
   port: 8096
   name: "Emby-In-One"        # 示例名称，省略时后端使用 "Emby In One"
   # id: 首次启动自动生成，请勿手动修改
+  resourceProfile: standard
   # trustProxy: true        # 部署在反向代理后面时设为 true（见下方说明）
 
 admin:
@@ -406,6 +407,14 @@ upstream:
 「Web 大缓存（测试中）」开关同样在管理面板的全局设置中，保存后立即对新的播放会话生效（正在播放的会话保持原路径直到结束）。关闭时为默认行为，较成熟，但缓存仅有 2 秒，对网络环境要求较高；开启后启用大缓存（300MB / 120 秒），对用户侧设备性能要求较高。该功能处于测试中，遇到问题请回退关闭；计账覆盖尚未全部闭合。
 
 严格路径现在会把 MSE 初始化／重播失败传回播放调用；启动等待超过 30 秒时报告失败，而不是假定成功。暂停不再取消在途 seek 的准入等待。MP4 HEVC／AV1／Opus／VVC／VP9／FLAC／ESDS native extradata、Matroska track CodecPrivate 及非图片附件已接入槽位准入与最终释放计账（FLAC 在 native 分配前选定最终 payload）。Matroska 图片附件采用分配前准入与真实 AVBuffer 最后引用释放，不走 extradata 槽位。这不代表每种 codec 均支持严格 MSE 播放，也不代表 header／side-data 已全部覆盖；AV1／Opus 合成素材仍会因 mux planner 能力不足明确失败。
+
+### 低配模式
+
+在管理面板的系统设置中选择「低配」，或在配置文件的 `server` 下设置 `resourceProfile: low`。默认值是 `standard`。**修改后需重启。**
+
+低配模式适合 1–2 核、1–2 GB 内存的机器。它会缩小缓存和单轮扫描范围，减少并发。冷启动首页和大库浏览可能更慢，缓存命中率下降时上游请求会增多。未看集数更容易显示为未知。部分结果的总数只是下界，只有快照仍保留时才能续扫，超大列表可能持续显示不完整。多上游大库仍建议至少 2 核、4 GB 内存。
+
+显式设置的 `GOMEMLIMIT` 和 `GOMAXPROCS` 优先于自动估算。Go 内存软上限不包含 SQLite 等原生内存。
 
 ### 反向代理信任 (`trustProxy`)
 

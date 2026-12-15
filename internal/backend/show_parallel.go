@@ -38,7 +38,7 @@ func (a *App) collectShowPages(r *http.Request, instances []seriesInstance, suff
 	allInstances := instances
 	instances = a.supersededShowCopies(instances)
 	budget := newCatalogRequestBudget()
-	slots := make(chan struct{}, showConcurrentRequests)
+	slots := make(chan struct{}, a.limits().shows)
 	if reqCtx != nil && reqCtx.Parental != nil {
 		budget = reqCtx.Parental.catalog
 		slots = reqCtx.Parental.showSlots
@@ -55,7 +55,7 @@ func (a *App) collectShowPages(r *http.Request, instances []seriesInstance, suff
 	close(jobs)
 	var workers sync.WaitGroup
 	defer func() { cancel(); workers.Wait() }()
-	for worker := 0; worker < min(showConcurrentRequests, len(instances)); worker++ {
+	for worker := 0; worker < min(a.limits().shows, len(instances)); worker++ {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()

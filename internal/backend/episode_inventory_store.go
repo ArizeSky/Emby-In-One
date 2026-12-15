@@ -130,11 +130,12 @@ type episodeInventoryStore struct {
 	seriesCount int
 	// maxBytes/maxSeries are the configured caps. Tests lower them instead of
 	// staging megabytes; production keeps the design's 64 MiB / 2000 series.
-	maxBytes  int64
-	maxSeries int
-	access    map[episodeInventoryKey]time.Time
-	active    map[episodeInventoryKey]int
-	now       func() time.Time
+	stageBytes int64
+	maxBytes   int64
+	maxSeries  int
+	access     map[episodeInventoryKey]time.Time
+	active     map[episodeInventoryKey]int
+	now        func() time.Time
 }
 
 // newEpisodeInventoryStore creates the two tables idempotently, audits the stored
@@ -144,12 +145,12 @@ func newEpisodeInventoryStore(db *sqliteDB, logger *Logger) (*episodeInventorySt
 		return nil, errEpisodeInventoryUnavailable
 	}
 	store := &episodeInventoryStore{
-		db:        db,
-		logger:    logger,
-		access:    map[episodeInventoryKey]time.Time{},
-		active:    map[episodeInventoryKey]int{},
-		now:       time.Now,
-		maxBytes:  episodeInventoryMaxBytes,
+		db:         db,
+		logger:     logger,
+		access:     map[episodeInventoryKey]time.Time{},
+		active:     map[episodeInventoryKey]int{},
+		now:        time.Now,
+		stageBytes: episodeInventoryStageBytes, maxBytes: episodeInventoryMaxBytes,
 		maxSeries: episodeInventoryMaxSeries,
 	}
 	if err := store.ensureSchema(); err != nil {
@@ -638,7 +639,7 @@ type episodeInventoryPublish struct {
 // an Episode whose parent is this physical series is acceptable: an upstream that
 // returned another series, a conflicting duplicate or a non-episode DTO cannot be
 // published as a complete inventory (design 6.4).
-func encodeInventoryEntries(key episodeInventoryKey, entries []episodeInventoryEntry) ([]string, int64, error) {
+func encodeInventoryEntries(key episodeInventoryKey, entries []episodeInventoryEntry, stageBytes int64) ([]string, int64, error) {
 	encoded := make([]string, len(entries))
 	seen := map[string]struct{}{}
 	var bytes int64
@@ -663,6 +664,9 @@ func encodeInventoryEntries(key episodeInventoryKey, entries []episodeInventoryE
 		encoded[i] = string(raw)
 		bytes += int64(len(raw)+len(entry.EpisodeOriginalID)+len(entry.SeasonOriginalID)+len(entry.VirtualItemID)) +
 			episodeInventoryRowOverhead
+		if bytes > stageBytes {
+			return nil, 0, fmt.Errorf("%w: %d staged bytes", errEpisodeInventoryCapExceeded, bytes)
+		}
 	}
 	return encoded, bytes, nil
 }
@@ -680,12 +684,13 @@ func (s *episodeInventoryStore) publish(pub episodeInventoryPublish) (episodeInv
 	if len(pub.Entries) > episodeInventoryMaxEpisodes {
 		return episodeInventoryHead{}, fmt.Errorf("%w: %d episodes", errEpisodeInventoryCapExceeded, len(pub.Entries))
 	}
-	encoded, bytes, err := encodeInventoryEntries(pub.Key, pub.Entries)
+	stageBytes := s.stageBytes
+	if stageBytes <= 0 {
+		stageBytes = episodeInventoryStageBytes
+	}
+	encoded, bytes, err := encodeInventoryEntries(pub.Key, pub.Entries, stageBytes)
 	if err != nil {
 		return episodeInventoryHead{}, err
-	}
-	if bytes > episodeInventoryStageBytes {
-		return episodeInventoryHead{}, fmt.Errorf("%w: %d staged bytes", errEpisodeInventoryCapExceeded, bytes)
 	}
 	// Attribution belongs to the generation its own scan proved. An unverified
 	// scan records no IDs at all, so a reader can never mistake "unknown" for

@@ -146,7 +146,7 @@ func (a *App) searchItemCopies(r *http.Request, clients []*UpstreamClient, skip 
 	var incomplete atomic.Bool
 	var workers sync.WaitGroup
 	kind := query.Get("IncludeItemTypes")
-	for range min(showConcurrentRequests, len(jobs)) {
+	for range min(a.limits().shows, len(jobs)) {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()

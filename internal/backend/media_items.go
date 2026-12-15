@@ -131,7 +131,7 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 		filter, localFilter = a.localUserStateIntersect(w, r, query)
 	} else {
 		filter, localFilter = a.prepareLocalUserFilter(w, r, query)
-		requestMergedCandidateSet(query)
+		a.requestMergedCandidateSet(query)
 	}
 	if !localFilter {
 		if err := validateCatalogSort(r.URL.Query()); err != nil {
@@ -335,7 +335,8 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 		setQueryValue(query, "ParentId", resolved.OriginalID)
 		setQueryValue(query, "UserId", resolved.Client.clientUserID())
 		setQueryValue(query, "StartIndex", "0")
-		setQueryValue(query, "Limit", strconv.Itoa(a.latestCandidateLimit(r)))
+		window := a.latestCandidateLimit(r)
+		setQueryValue(query, "Limit", strconv.Itoa(window))
 		prepareUpstreamCatalogRandom(query)
 		payload, err := resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Users/"+resolved.Client.clientUserID()+"/Items/Latest", query, nil)
 		if requestAbandoned(r.Context()) {
@@ -345,7 +346,11 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream request failed", "kind": "upstream-unavailable"})
 			return
 		}
-		items := a.parentalFilterServerItems(r, resolved.Client, asItems(payload))
+		raw := asItems(payload)
+		if a.scanCapped(payload, len(raw), window) {
+			markIncompleteResultsHeader(w)
+		}
+		items := a.parentalFilterServerItems(r, resolved.Client, raw)
 		randomOrder := catalogHasRandomSort(r.URL.Query())
 		if randomOrder {
 			// Random order is keyed on virtual IDs, which must exist before sorting.
@@ -370,7 +375,7 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, paged)
 		return
 	}
-	requestMergedCandidateSet(query)
+	a.requestMergedCandidateSet(query)
 	latestGrace := time.Duration(a.ConfigStore.Snapshot().Timeouts.LatestGracePeriod) * time.Millisecond
 	results, incomplete := a.fetchItemsAcrossUpstreamsWithGrace(r.Context(), requestContextFrom(r.Context()), "/Users/%s/Items/Latest", query, nil, &latestGrace)
 	if requestAbandoned(r.Context()) {
@@ -415,7 +420,7 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 func (a *App) latestCandidateLimit(r *http.Request) int {
 	query := r.URL.Query()
 	if !latestDefaultOrder(query) || a.parentalSessionFor(r).restricted() {
-		return mergedItemsScanLimit
+		return a.limits().scan
 	}
 	start, limit := 0, 20
 	if v, err := strconv.Atoi(queryValue(query, "StartIndex")); err == nil && v > 0 {
@@ -424,7 +429,7 @@ func (a *App) latestCandidateLimit(r *http.Request) int {
 	if v, err := strconv.Atoi(queryValue(query, "Limit")); err == nil && v > 0 {
 		limit = v
 	}
-	return min(max((start+limit)*2, latestMinCandidates), mergedItemsScanLimit)
+	return min(max((start+limit)*2, latestMinCandidates), a.limits().scan)
 }
 
 const latestMinCandidates = 100
