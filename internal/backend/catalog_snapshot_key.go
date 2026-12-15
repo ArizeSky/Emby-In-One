@@ -12,7 +12,7 @@ import (
 
 // catalogSnapshotKeyVersion is part of the hash material. Bump it whenever the
 // key composition or fill semantics change so old entries cannot be reused.
-const catalogSnapshotKeyVersion = "catalog-snapshot-key-v2"
+const catalogSnapshotKeyVersion = "catalog-snapshot-key-v3"
 
 // catalogSnapshotKey hashes everything that can change one upstream's raw
 // candidate set. It deliberately returns only a hex digest: callers may log or
@@ -21,6 +21,8 @@ const catalogSnapshotKeyVersion = "catalog-snapshot-key-v2"
 // The key includes:
 //   - the full configured and runtime upstream identity/config, including a
 //     consistent UserID/AccessToken pair read under the client lock;
+//   - in passthrough mode only, a digest of the resolved outbound identity
+//     headers, since the upstream may restrict results by device;
 //   - path, body, and the canonical full query with the proxy-owned
 //     StartIndex/Limit removed.
 //
@@ -29,7 +31,7 @@ const catalogSnapshotKeyVersion = "catalog-snapshot-key-v2"
 // (parental filtering, grants, local UserData, virtual IDs) is applied by the
 // caller on each request. A user's hidden libraries reach the upstream as a
 // ParentId scope, which is part of the query. Proxy users sharing an upstream
-// account therefore share its scans.
+// account therefore share its scans when the outbound identity is the same.
 //
 // Fields, filters, sort order, RandomSeed, ParentId and every other client
 // parameter therefore stay distinct. A query prepared with an internal
@@ -52,6 +54,17 @@ func catalogSnapshotKey(a *App, reqCtx *RequestContext, c *UpstreamClient, pathT
 	writeCatalogKeyField(&key, "body", bodyCanonical)
 	writeCatalogKeyField(&key, "query", catalogSnapshotCanonicalQuery(query))
 	writeCatalogUpstreamKeyFields(&key, &upstream)
+	if upstream.Config.SpoofClient == "passthrough" {
+		var identity *ClientIdentityService
+		if a != nil {
+			identity = a.Identity
+		}
+		digest, err := catalogSnapshotJSONFingerprint(upstream.identityHeaders(reqCtx, identity))
+		if err != nil {
+			return "", err
+		}
+		writeCatalogKeyField(&key, "upstream.passthroughIdentity", digest)
+	}
 	if a != nil && a.ConfigStore != nil {
 		digest, err := a.ConfigStore.catalogSnapshotFingerprint()
 		if err != nil {

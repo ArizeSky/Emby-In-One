@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"net/url"
 	"sync"
@@ -90,7 +91,12 @@ func (a *App) fetchPlaybackCandidates(r *http.Request, instances []seriesInstanc
 			// a user that does not exist there and answer 500.
 			instQuery := cloneValues(query)
 			setQueryValue(instQuery, "UserId", inst.Client.clientUserID())
-			instBody := cloneCatalogRawMap(body)
+			// Only the top-level UserId varies. Outbound preparation and JSON
+			// encoding treat the shared DeviceProfile and other nested values as read-only.
+			instBody := maps.Clone(body)
+			if instBody == nil {
+				instBody = map[string]any{}
+			}
 			instBody["UserId"] = inst.Client.clientUserID()
 			c.payload, c.binding, c.err = a.fetchPlaybackCandidate(fr, inst.Client, inst.OriginalID, instQuery, instBody)
 			results <- outcome{index, c}
