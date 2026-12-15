@@ -351,7 +351,7 @@ func (s *IDStore) isSolePhysicalCopy(virtualID, serverID, originalID string) boo
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	entry, ok := s.virtualToOriginal[virtualID]
-	return ok && len(entry.OtherInstances) == 0 && s.serverIDLocked(entry.server) == serverID && entry.OriginalID == originalID
+	return ok && len(entry.others) == 0 && s.serverIDLocked(entry.server) == serverID && entry.OriginalID == originalID
 }
 
 // imageHintConflicts reports whether a recorded hint for the tag names an owner

@@ -379,7 +379,7 @@ func (a *App) buildEpisodeInventoryEntries(serverID, seriesOriginalID string, ro
 		// that another open batch may have registered but not committed.
 		a.IDStore.mu.RLock()
 		mapped := a.IDStore.virtualToOriginal[virtualID]
-		if mapped != nil && (!mapped.persisted || (a.IDStore.db != nil && len(mapped.durableOthers) < len(mapped.OtherInstances))) {
+		if mapped != nil && (!mapped.persisted || a.IDStore.hasPendingInstancesLocked(mapped)) {
 			batch.enqueue(idBatchRow{virtualID: virtualID})
 		}
 		a.IDStore.mu.RUnlock()

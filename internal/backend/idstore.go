@@ -238,7 +238,7 @@ func (s *IDStore) DB() *sqliteDB {
 func (s *IDStore) additionalCount() int {
 	count := 0
 	for _, entry := range s.virtualToOriginal {
-		count += len(entry.OtherInstances)
+		count += len(entry.others)
 	}
 	return count
 }
@@ -288,10 +288,8 @@ func (s *IDStore) load() error {
 		originalID := addStmt.columnText(1)
 		serverID := addStmt.columnText(2)
 		if entry, ok := s.virtualToOriginal[virtualID]; ok {
-			serverID = s.serverIDLocked(s.internServerLocked(serverID))
-			pair := AdditionalInstance{OriginalID: originalID, ServerID: serverID}
-			entry.OtherInstances = appendIfMissing(entry.OtherInstances, pair)
-			entry.markAdditionalDurable(pair)
+			i, _ := s.ensureAdditionalLocked(entry, AdditionalInstance{OriginalID: originalID, ServerID: serverID})
+			entry.markAdditionalDurable(i)
 			s.originalToVirtual[compositeKey(originalID, serverID)] = virtualID
 		}
 	}
@@ -325,9 +323,12 @@ const (
 // a re-home that happened while the batch was open wins over these values.
 type idBatchRow struct {
 	additional bool
-	virtualID  string
-	originalID string
-	serverID   string
+	// Only valid on rows rebuilt from the live slice inside commitBatch.
+	// The store lock keeps indices stable through the transaction.
+	additionalIndex int32
+	virtualID       string
+	originalID      string
+	serverID        string
 	// kind and lastSeen are serialized from the live entry at commit time, so a
 	// promotion that happened while the batch was open is written correctly.
 	// Additional-instance rows have no life cycle and leave them zero.
@@ -465,11 +466,14 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 			row := s.primaryRowLocked(virtualID, entry)
 			primaryRows = append(primaryRows, row)
 		}
-		for _, instance := range entry.OtherInstances {
-			if s.db == nil || entry.additionalDurable(instance) {
+		if !s.hasPendingInstancesLocked(entry) {
+			continue
+		}
+		for i, instance := range entry.others {
+			if instance.durable {
 				continue
 			}
-			additionalRows = append(additionalRows, idBatchRow{additional: true, virtualID: virtualID, originalID: instance.OriginalID, serverID: instance.ServerID})
+			additionalRows = append(additionalRows, s.additionalRowLocked(virtualID, entry, i))
 		}
 	}
 	// Ownership edges are serialized from the live state for the same reason the
@@ -520,7 +524,7 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 		entry.markPersisted(row.lastSeen)
 	}
 	for _, row := range additionalRows {
-		s.virtualToOriginal[row.virtualID].markAdditionalDurable(AdditionalInstance{OriginalID: row.originalID, ServerID: row.serverID})
+		s.virtualToOriginal[row.virtualID].markAdditionalDurable(int(row.additionalIndex))
 	}
 	for _, relation := range liveRelations {
 		s.markRelationDurableLocked(resourceRelationKey{relation.kind, relation.serverID, relation.resourceID}, relation.parentID)
@@ -739,7 +743,7 @@ func (s *IDStore) ResolveVirtualID(virtualID string) *ResolvedID {
 	return &ResolvedID{
 		OriginalID:     entry.OriginalID,
 		ServerID:       s.serverIDLocked(entry.server),
-		OtherInstances: append([]AdditionalInstance(nil), entry.OtherInstances...),
+		OtherInstances: s.appendAdditionalLocked(nil, entry),
 	}
 }
 
@@ -760,7 +764,7 @@ func (s *IDStore) ResolveByOriginalID(originalID string) *ResolvedID {
 		return &ResolvedID{
 			OriginalID:     entry.OriginalID,
 			ServerID:       s.serverIDLocked(entry.server),
-			OtherInstances: append([]AdditionalInstance(nil), entry.OtherInstances...),
+			OtherInstances: s.appendAdditionalLocked(nil, entry),
 		}
 	}
 	return nil
@@ -778,30 +782,29 @@ func (s *IDStore) AliasVirtualIDs(virtualID string) []string {
 func (s *IDStore) aliasVirtualIDsLocked(virtualID string) []string {
 	seen := map[string]bool{virtualID: true}
 	queue := []string{virtualID}
+	visit := func(originalID string, server serverNumber) {
+		for _, candidate := range s.originalIDToVirtual[originalID] {
+			if seen[candidate] {
+				continue
+			}
+			other := s.virtualToOriginal[candidate]
+			if other == nil {
+				continue
+			}
+			if ownsStoredPairLocked(other, originalID, server) {
+				seen[candidate] = true
+				queue = append(queue, candidate)
+			}
+		}
+	}
 	for i := 0; i < len(queue); i++ {
 		entry := s.virtualToOriginal[queue[i]]
 		if entry == nil {
 			continue
 		}
-		pairs := append([]AdditionalInstance{{OriginalID: entry.OriginalID, ServerID: s.serverIDLocked(entry.server)}}, entry.OtherInstances...)
-		for _, pair := range pairs {
-			for _, candidate := range s.originalIDToVirtual[pair.OriginalID] {
-				if seen[candidate] {
-					continue
-				}
-				other := s.virtualToOriginal[candidate]
-				if other == nil {
-					continue
-				}
-				shared := other.OriginalID == pair.OriginalID && s.serverIDLocked(other.server) == pair.ServerID
-				for _, instance := range other.OtherInstances {
-					shared = shared || instance == pair
-				}
-				if shared {
-					seen[candidate] = true
-					queue = append(queue, candidate)
-				}
-			}
+		visit(entry.OriginalID, entry.server)
+		for j := range entry.others {
+			visit(entry.others[j].OriginalID, entry.others[j].server)
 		}
 	}
 	sort.Strings(queue[1:])
@@ -852,8 +855,8 @@ func (s *IDStore) rebuildIndexesLocked() {
 			rebuilt[primaryKey] = virtualID
 		}
 		byOriginal[entry.OriginalID] = append(byOriginal[entry.OriginalID], virtualID)
-		for _, other := range entry.OtherInstances {
-			key := compositeKey(other.OriginalID, other.ServerID)
+		for _, other := range entry.others {
+			key := compositeKey(other.OriginalID, s.serverIDLocked(other.server))
 			if _, exists := rebuilt[key]; !exists {
 				rebuilt[key] = virtualID
 			}

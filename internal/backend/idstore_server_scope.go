@@ -19,19 +19,5 @@ func (s *IDStore) KnownOriginalIDOnServer(originalID, serverID string) bool {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, virtualID := range s.originalIDToVirtual[originalID] {
-		entry := s.virtualToOriginal[virtualID]
-		if entry == nil {
-			continue
-		}
-		if entry.OriginalID == originalID && s.serverIDLocked(entry.server) == serverID {
-			return true
-		}
-		for _, instance := range entry.OtherInstances {
-			if instance.OriginalID == originalID && instance.ServerID == serverID {
-				return true
-			}
-		}
-	}
-	return false
+	return s.pairHeldLocked(originalID, serverID)
 }

@@ -3,7 +3,6 @@ package backend
 import (
 	"net/http"
 	"reflect"
-	"slices"
 )
 
 func (b *idWriteBatch) defersMappings() bool {
@@ -31,14 +30,13 @@ func (s *IDStore) persistNewEntryLocked(id string, entry *idEntry, batch *idWrit
 
 func (s *IDStore) canReusePairLocked(entry *idEntry, pair AdditionalInstance, batch *idWriteBatch) bool {
 	if batch.defersMappings() {
-		return (entry.OriginalID == pair.OriginalID && s.serverIDLocked(entry.server) == pair.ServerID) ||
-			slices.Contains(entry.OtherInstances, pair)
+		return s.ownsPairLocked(entry, pair)
 	}
 	return entry.persisted && s.pairDurableLocked(entry, pair)
 }
 
 func (s *IDStore) hasPendingInstancesLocked(entry *idEntry) bool {
-	return s.db != nil && len(entry.OtherInstances) > len(entry.durableOthers)
+	return s.db != nil && len(entry.others) > int(entry.durableCount)
 }
 
 // An ordinary caller can encounter candidates another request registered in
@@ -50,8 +48,8 @@ func (s *IDStore) persistPendingInstancesLocked(id string, entry *idEntry, batch
 	if batch != nil && batch.enqueue(idBatchRow{virtualID: id}) {
 		return // commitBatch writes all live pending copies of each touched ID.
 	}
-	for _, pair := range entry.OtherInstances {
-		s.persistAdditionalLocked(id, entry, pair, batch)
+	for i := range entry.others {
+		s.persistAdditionalLocked(id, entry, i, batch)
 	}
 }
 

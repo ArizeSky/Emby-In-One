@@ -303,16 +303,16 @@ func (s *IDStore) dropMappingLocked(virtualID string) {
 	delete(s.virtualToOriginal, virtualID)
 	// Every family the dropped entry linked holds one of its copies' original ids.
 	touched := s.pairHoldersLocked([]string{virtualID}, entry.OriginalID)
-	for _, other := range entry.OtherInstances {
+	for _, other := range entry.others {
 		touched = s.pairHoldersLocked(touched, other.OriginalID)
 	}
 	s.bumpAliasFamiliesLocked(touched)
 	if s.originalToVirtual[compositeKey(entry.OriginalID, s.serverIDLocked(entry.server))] == virtualID {
 		delete(s.originalToVirtual, compositeKey(entry.OriginalID, s.serverIDLocked(entry.server)))
 	}
-	for _, other := range entry.OtherInstances {
-		if s.originalToVirtual[compositeKey(other.OriginalID, other.ServerID)] == virtualID {
-			delete(s.originalToVirtual, compositeKey(other.OriginalID, other.ServerID))
+	for _, other := range entry.others {
+		if s.originalToVirtual[compositeKey(other.OriginalID, s.serverIDLocked(other.server))] == virtualID {
+			delete(s.originalToVirtual, compositeKey(other.OriginalID, s.serverIDLocked(other.server)))
 		}
 	}
 	s.originalIDToVirtual[entry.OriginalID] = removeStringValue(s.originalIDToVirtual[entry.OriginalID], virtualID)

@@ -108,13 +108,8 @@ func (s *IDStore) pairHeldLocked(originalID, serverID string) bool {
 		if entry == nil {
 			continue
 		}
-		if entry.OriginalID == originalID && s.serverIDLocked(entry.server) == serverID {
+		if s.ownsPairLocked(entry, pair) {
 			return true
-		}
-		for _, instance := range entry.OtherInstances {
-			if instance == pair {
-				return true
-			}
 		}
 	}
 	return false

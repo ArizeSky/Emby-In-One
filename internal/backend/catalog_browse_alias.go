@@ -52,7 +52,7 @@ func browseAliasFamilyLocked(store *IDStore, id string) []string {
 	if entry == nil {
 		return []string{id}
 	}
-	if len(entry.OtherInstances) == 0 {
+	if len(entry.others) == 0 {
 		related := store.originalIDToVirtual[entry.OriginalID]
 		if len(related) == 0 || (len(related) == 1 && related[0] == id) {
 			return []string{id}
@@ -102,15 +102,15 @@ func (w *browseDigestWriter) pairs(store *IDStore, entry *idEntry) {
 		w.count(0)
 		return
 	}
-	w.count(1 + len(entry.OtherInstances))
-	if len(entry.OtherInstances) == 0 {
+	w.count(1 + len(entry.others))
+	if len(entry.others) == 0 {
 		w.field(entry.OriginalID)
 		w.field(store.serverIDLocked(entry.server))
 		return
 	}
-	pairs := make([]AdditionalInstance, 0, 1+len(entry.OtherInstances))
+	pairs := make([]AdditionalInstance, 0, 1+len(entry.others))
 	pairs = append(pairs, AdditionalInstance{OriginalID: entry.OriginalID, ServerID: store.serverIDLocked(entry.server)})
-	pairs = append(pairs, entry.OtherInstances...)
+	pairs = store.appendAdditionalLocked(pairs, entry)
 	sort.Slice(pairs, func(i, j int) bool {
 		if pairs[i].OriginalID != pairs[j].OriginalID {
 			return pairs[i].OriginalID < pairs[j].OriginalID

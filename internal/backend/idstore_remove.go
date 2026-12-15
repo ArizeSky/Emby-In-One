@@ -38,12 +38,12 @@ func (s *IDStore) removeServer(serverID string, inventory *episodeInventoryStore
 	removedVirtualIDs := map[string]bool{}
 	replacements := map[string]*idEntry{}
 	for virtualID, entry := range s.virtualToOriginal {
-		survivors := entry.OtherInstances
+		survivors := entry.others
 		primaryTarget := s.serverIDLocked(entry.server) == serverID
-		if !primaryTarget && !slices.ContainsFunc(survivors, func(pair AdditionalInstance) bool { return pair.ServerID == serverID }) {
+		if !primaryTarget && !slices.ContainsFunc(survivors, func(pair storedInstance) bool { return s.serverIDLocked(pair.server) == serverID }) {
 			continue
 		}
-		survivors = slices.DeleteFunc(slices.Clone(survivors), func(pair AdditionalInstance) bool { return pair.ServerID == serverID })
+		survivors = slices.DeleteFunc(slices.Clone(survivors), func(pair storedInstance) bool { return s.serverIDLocked(pair.server) == serverID })
 		if primaryTarget && len(survivors) == 0 {
 			removedVirtualIDs[virtualID] = true
 			groups = append(groups, serverIDRemovalGroup{virtualID: virtualID, remove: true})
@@ -51,26 +51,30 @@ func (s *IDStore) removeServer(serverID string, inventory *episodeInventoryStore
 		}
 		// Rehoming does not change the lifecycle. Reuse its clock without
 		// copying an atomic value or mutating the original before commit.
-		next := &idEntry{OriginalID: entry.OriginalID, server: entry.server, OtherInstances: survivors,
+		next := &idEntry{OriginalID: entry.OriginalID, server: entry.server, others: survivors,
 			kind: entry.kind, times: entry.times, persisted: entry.persisted}
 		if primaryTarget {
 			sort.Slice(survivors, func(i, j int) bool {
-				if survivors[i].ServerID != survivors[j].ServerID {
-					return survivors[i].ServerID < survivors[j].ServerID
+				if survivors[i].server != survivors[j].server {
+					return s.serverIDLocked(survivors[i].server) < s.serverIDLocked(survivors[j].server)
 				}
 				return survivors[i].OriginalID < survivors[j].OriginalID
 			})
-			next.OriginalID, next.server = survivors[0].OriginalID, s.internServerLocked(survivors[0].ServerID)
-			next.OtherInstances = survivors[1:]
+			next.OriginalID, next.server = survivors[0].OriginalID, survivors[0].server
+			if len(survivors) > 1 {
+				next.others = survivors[1:]
+			} else {
+				next.others = nil
+			}
 			next.persisted = true // The transaction upserts even a previously deferred primary.
 		}
 		groups = append(groups, serverIDRemovalGroup{
 			virtualID: virtualID, primaryTarget: primaryTarget,
 			route: AdditionalInstance{OriginalID: next.OriginalID, ServerID: s.serverIDLocked(next.server)},
 		})
-		for _, pair := range next.OtherInstances {
-			if entry.additionalDurable(pair) {
-				next.markAdditionalDurable(pair)
+		for _, pair := range next.others {
+			if pair.durable {
+				next.durableCount++
 			}
 		}
 		replacements[virtualID] = next

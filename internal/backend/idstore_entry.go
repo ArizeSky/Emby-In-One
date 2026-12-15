@@ -30,6 +30,14 @@ func (s *IDStore) serverIDLocked(n serverNumber) string {
 	return s.serverIDs[n-1]
 }
 
+func (s *IDStore) lookupServerLocked(id string) (serverNumber, bool) {
+	if id == "" {
+		return 0, true
+	}
+	n, ok := s.serverNumbers[id]
+	return n, ok
+}
+
 type mappingKind uint8
 
 const (
@@ -52,20 +60,28 @@ type mappingTimes struct {
 	lastSeenPersisted int64
 }
 
+// The marker follows its physical copy through sorting and removal. The
+// server number refers to the same append-only dictionary as the primary.
+type storedInstance struct {
+	OriginalID string
+	server     serverNumber
+	durable    bool
+}
+
 type idEntry struct {
-	durableOthers  map[AdditionalInstance]struct{}
-	OriginalID     string
-	OtherInstances []AdditionalInstance
-	times          *mappingTimes
-	server         serverNumber
-	kind           mappingKind
+	OriginalID   string
+	others       []storedInstance
+	durableCount int32
+	times        *mappingTimes
+	server       serverNumber
+	kind         mappingKind
 	// An in-memory primary can precede its batch commit. Ordinary callers
 	// must persist it (and any pending copies) before emitting its public ID.
 	persisted bool
 }
 
 func (s *IDStore) newEntryLocked(originalID, serverID, kind string, seen int64) *idEntry {
-	e := &idEntry{OriginalID: originalID, server: s.internServerLocked(serverID), OtherInstances: []AdditionalInstance{}}
+	e := &idEntry{OriginalID: originalID, server: s.internServerLocked(serverID)}
 	if kind == idKindSession {
 		e.kind = sessionMapping
 	}

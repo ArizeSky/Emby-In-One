@@ -1,17 +1,70 @@
 package backend
 
-import "slices"
-
-func (entry *idEntry) markAdditionalDurable(pair AdditionalInstance) {
-	if entry.durableOthers == nil {
-		entry.durableOthers = make(map[AdditionalInstance]struct{})
+// All access to stored copies, including their durability, uses IDStore.mu.
+func (s *IDStore) additionalIndexLocked(entry *idEntry, pair AdditionalInstance) int {
+	if len(entry.others) == 0 {
+		return -1
 	}
-	entry.durableOthers[pair] = struct{}{}
+	if len(entry.others) > 2 {
+		server, ok := s.lookupServerLocked(pair.ServerID)
+		if !ok {
+			return -1
+		}
+		for i := range entry.others {
+			if entry.others[i].server == server && entry.others[i].OriginalID == pair.OriginalID {
+				return i
+			}
+		}
+		return -1
+	}
+	for i := range entry.others {
+		if entry.others[i].OriginalID == pair.OriginalID && s.serverIDLocked(entry.others[i].server) == pair.ServerID {
+			return i
+		}
+	}
+	return -1
 }
 
-func (entry *idEntry) additionalDurable(pair AdditionalInstance) bool {
-	_, ok := entry.durableOthers[pair]
-	return ok
+func ownsStoredPairLocked(entry *idEntry, originalID string, server serverNumber) bool {
+	if entry.server == server && entry.OriginalID == originalID {
+		return true
+	}
+	for i := range entry.others {
+		if entry.others[i].server == server && entry.others[i].OriginalID == originalID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *IDStore) ensureAdditionalLocked(entry *idEntry, pair AdditionalInstance) (int, bool) {
+	if i := s.additionalIndexLocked(entry, pair); i >= 0 {
+		return i, false
+	}
+	entry.others = append(entry.others, storedInstance{OriginalID: pair.OriginalID, server: s.internServerLocked(pair.ServerID)})
+	return len(entry.others) - 1, true
+}
+
+func (entry *idEntry) markAdditionalDurable(i int) {
+	if !entry.others[i].durable {
+		entry.others[i].durable = true
+		entry.durableCount++
+	}
+}
+
+// Convert into caller-owned storage. Never expose the internal slice.
+func (s *IDStore) appendAdditionalLocked(dst []AdditionalInstance, entry *idEntry) []AdditionalInstance {
+	if dst == nil && len(entry.others) > 0 {
+		dst = make([]AdditionalInstance, 0, len(entry.others))
+	}
+	for _, other := range entry.others {
+		dst = append(dst, AdditionalInstance{OriginalID: other.OriginalID, ServerID: s.serverIDLocked(other.server)})
+	}
+	return dst
+}
+
+func (s *IDStore) ownsPairLocked(entry *idEntry, pair AdditionalInstance) bool {
+	return (entry.OriginalID == pair.OriginalID && s.serverIDLocked(entry.server) == pair.ServerID) || s.additionalIndexLocked(entry, pair) >= 0
 }
 
 // Callers check primary durability separately, including after a session promotion.
@@ -19,25 +72,28 @@ func (s *IDStore) pairDurableLocked(entry *idEntry, pair AdditionalInstance) boo
 	if entry.OriginalID == pair.OriginalID && s.serverIDLocked(entry.server) == pair.ServerID {
 		return true
 	}
-	if s.db == nil {
-		return slices.Contains(entry.OtherInstances, pair)
-	}
-	return entry.additionalDurable(pair)
+	i := s.additionalIndexLocked(entry, pair)
+	return i >= 0 && (s.db == nil || entry.others[i].durable)
 }
 
-func (s *IDStore) persistAdditionalLocked(virtualID string, entry *idEntry, pair AdditionalInstance, batch *idWriteBatch) {
-	if batch.defersMappings() || s.db == nil || entry.additionalDurable(pair) {
+func (s *IDStore) additionalRowLocked(id string, entry *idEntry, i int) idBatchRow {
+	other := entry.others[i]
+	return idBatchRow{additional: true, additionalIndex: int32(i), virtualID: id, originalID: other.OriginalID, serverID: s.serverIDLocked(other.server)}
+}
+
+func (s *IDStore) persistAdditionalLocked(virtualID string, entry *idEntry, i int, batch *idWriteBatch) {
+	if batch.defersMappings() || s.db == nil || entry.others[i].durable {
 		return
 	}
-	row := idBatchRow{additional: true, virtualID: virtualID, originalID: pair.OriginalID, serverID: pair.ServerID}
+	row := s.additionalRowLocked(virtualID, entry, i)
 	if batch != nil && batch.enqueue(row) {
 		return
 	}
-	if err := s.db.writeParams(sqliteInsertAdditionalInstance, virtualID, pair.OriginalID, pair.ServerID); err != nil {
+	if err := s.db.writeParams(sqliteInsertAdditionalInstance, virtualID, row.originalID, row.serverID); err != nil {
 		s.logPersistFailure(row, err)
 		return
 	}
-	entry.markAdditionalDurable(pair)
+	entry.markAdditionalDurable(i)
 }
 
 func (s *IDStore) AssociateAdditionalInstance(virtualID, originalID, serverID string) {
@@ -71,11 +127,8 @@ func (s *IDStore) associateAdditionalInstance(virtualID, originalID, serverID st
 	if entry.OriginalID == originalID && s.serverIDLocked(entry.server) == serverID {
 		return
 	}
-	pair.ServerID = s.serverIDLocked(s.internServerLocked(serverID))
-	s.persistAdditionalLocked(virtualID, entry, pair, batch)
-	before := len(entry.OtherInstances)
-	entry.OtherInstances = appendIfMissing(entry.OtherInstances, pair)
-	changed := len(entry.OtherInstances) != before
+	i, changed := s.ensureAdditionalLocked(entry, pair)
+	s.persistAdditionalLocked(virtualID, entry, i, batch)
 	s.originalToVirtual[key] = virtualID
 	if !containsString(s.originalIDToVirtual[originalID], virtualID) {
 		s.originalIDToVirtual[originalID] = append(s.originalIDToVirtual[originalID], virtualID)
