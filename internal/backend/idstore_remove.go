@@ -129,11 +129,7 @@ func (s *IDStore) removeServer(serverID string, inventory *episodeInventoryStore
 			delete(s.imageSources, key)
 		}
 	}
-	for virtualID, source := range s.displaySources {
-		if source.ServerID == serverID || removedVirtualIDs[virtualID] {
-			delete(s.displaySources, virtualID)
-		}
-	}
+	s.deleteDisplaySourcesForServerLocked(serverID, removedVirtualIDs)
 	return nil
 }
 

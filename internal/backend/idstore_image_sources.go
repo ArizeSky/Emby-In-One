@@ -12,7 +12,6 @@ package backend
 import (
 	"fmt"
 	"hash/fnv"
-	"maps"
 	"sort"
 	"time"
 )
@@ -32,6 +31,7 @@ const (
 	imageSourceRefreshSpread = 2 * 24 * time.Hour
 	imageSourceTTL           = 30 * 24 * time.Hour
 	imageSourceMaxEntries    = 200000
+	displaySourceMaxEntries  = 100000
 )
 
 // imageSourceRow is one persisted ownership hint; the in-memory map is keyed by
@@ -372,32 +372,94 @@ func (s *IDStore) SetDisplaySource(virtualID, serverID, originalID string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.displaySources == nil {
-		s.displaySources = map[string]imageSourceEntry{}
-	}
-	s.displaySources[virtualID] = imageSourceEntry{ServerID: serverID, OriginalID: originalID}
+	s.setDisplaySourceLocked(virtualID, AdditionalInstance{ServerID: serverID, OriginalID: originalID})
 }
 
-func (s *IDStore) setDisplaySources(sources map[string]imageSourceEntry) {
+func (s *IDStore) setDisplaySources(sources map[string]AdditionalInstance) {
 	if len(sources) == 0 {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.displaySources == nil {
-		s.displaySources = make(map[string]imageSourceEntry, len(sources))
+	for id, source := range sources {
+		s.setDisplaySourceLocked(id, source)
 	}
-	maps.Copy(s.displaySources, sources)
+}
+
+// setDisplaySourceLocked records a display-source hint in the current
+// generation. Keys are kept disjoint across displaySources and
+// displaySourcesPrev, and the current generation rotates once it reaches half
+// the limit so the combined count never exceeds the configured cap.
+func (s *IDStore) setDisplaySourceLocked(id string, source AdditionalInstance) {
+	if s.displaySources == nil {
+		s.displaySources = make(map[string]AdditionalInstance)
+	}
+	if _, ok := s.displaySources[id]; ok {
+		s.displaySources[id] = source
+		return
+	}
+	delete(s.displaySourcesPrev, id)
+	limit := s.displayLimit
+	if limit <= 0 {
+		limit = displaySourceMaxEntries
+	}
+	if limit == 1 {
+		if len(s.displaySources) >= 1 {
+			s.displaySources = make(map[string]AdditionalInstance)
+		}
+		s.displaySourcesPrev = nil
+	} else if len(s.displaySources) >= limit/2 {
+		s.displaySourcesPrev = s.displaySources
+		s.displaySources = make(map[string]AdditionalInstance)
+	}
+	s.displaySources[id] = source
+}
+
+func (s *IDStore) deleteDisplaySourceLocked(id string) {
+	delete(s.displaySources, id)
+	delete(s.displaySourcesPrev, id)
+}
+
+func (s *IDStore) deleteDisplaySourcesForServerLocked(serverID string, removedVirtualIDs map[string]bool) {
+	for virtualID, source := range s.displaySources {
+		if source.ServerID == serverID || removedVirtualIDs[virtualID] {
+			delete(s.displaySources, virtualID)
+		}
+	}
+	for virtualID, source := range s.displaySourcesPrev {
+		if source.ServerID == serverID || removedVirtualIDs[virtualID] {
+			delete(s.displaySourcesPrev, virtualID)
+		}
+	}
+}
+
+func (s *IDStore) displaySourceCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.displaySources) + len(s.displaySourcesPrev)
 }
 
 // ResolveDisplaySource returns the recorded display-winning instance for a
-// virtual item, if one has been recorded by a merge.
+// virtual item, if one has been recorded by a merge. Hot hits in the current
+// generation take only the read lock; a hit in the older generation promotes
+// the entry once so active items survive the next rotation.
 func (s *IDStore) ResolveDisplaySource(virtualID string) (AdditionalInstance, bool) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	entry, ok := s.displaySources[virtualID]
+	if entry, ok := s.displaySources[virtualID]; ok {
+		s.mu.RUnlock()
+		return entry, true
+	}
+	entry, ok := s.displaySourcesPrev[virtualID]
+	s.mu.RUnlock()
 	if !ok {
 		return AdditionalInstance{}, false
 	}
-	return AdditionalInstance{OriginalID: entry.OriginalID, ServerID: entry.ServerID}, true
+	s.mu.Lock()
+	if _, hot := s.displaySources[virtualID]; !hot {
+		if current, stillPrev := s.displaySourcesPrev[virtualID]; stillPrev {
+			s.setDisplaySourceLocked(virtualID, current)
+		}
+	}
+	s.mu.Unlock()
+	return entry, true
 }

@@ -99,22 +99,18 @@ func catalogSnapshotPageFingerprint(items []map[string]any) string {
 	return hex.EncodeToString(hash.Sum(nil))
 }
 
-// cloneCatalogRawItemsMeasured deep-copies a raw page and, in the same walk,
-// estimates its JSON size for the store-wide byte guard. The estimate follows
-// the encoded form (quotes, separators, number text) but ignores string
-// escaping, so it replaces a full json.Marshal of every page that was only
-// used to read its length.
-func cloneCatalogRawItemsMeasured(items []map[string]any) ([]map[string]any, int64) {
+// measureCatalogRawItems estimates the encoded size without allocating a
+// second tree. As before, count separators and quotes but not string escapes.
+func measureCatalogRawItems(items []map[string]any) int64 {
 	if items == nil {
-		return nil, 0
+		return 0
 	}
 	var m catalogRawMeasure
-	out := make([]map[string]any, len(items))
-	m.size += 2 + int64(max(len(items)-1, 0))
-	for i, item := range items {
-		out[i] = m.cloneMap(item)
+	m.size = 2 + int64(max(len(items)-1, 0))
+	for _, item := range items {
+		m.measureMap(item)
 	}
-	return out, m.size
+	return m.size
 }
 
 type catalogRawMeasure struct {
@@ -122,54 +118,44 @@ type catalogRawMeasure struct {
 	scratch [32]byte
 }
 
-func (m *catalogRawMeasure) cloneMap(item map[string]any) map[string]any {
+func (m *catalogRawMeasure) measureMap(item map[string]any) {
 	if item == nil {
 		m.size += 4
-		return nil
+		return
 	}
-	out := make(map[string]any, len(item))
 	m.size += 2 + int64(max(len(item)-1, 0))
 	for key, value := range item {
 		m.size += int64(len(key)) + 3
-		out[key] = m.cloneValue(value)
+		m.measureValue(value)
 	}
-	return out
 }
 
-func (m *catalogRawMeasure) cloneValue(value any) any {
+func (m *catalogRawMeasure) measureValue(value any) {
 	switch typed := value.(type) {
 	case map[string]any:
-		return m.cloneMap(typed)
+		m.measureMap(typed)
 	case []any:
 		if typed == nil {
 			m.size += 4
-			return []any(nil)
+			return
 		}
-		out := make([]any, len(typed))
 		m.size += 2 + int64(max(len(typed)-1, 0))
-		for i, entry := range typed {
-			out[i] = m.cloneValue(entry)
+		for _, entry := range typed {
+			m.measureValue(entry)
 		}
-		return out
 	case string:
 		m.size += int64(len(typed)) + 2
-		return typed
 	case float64:
 		m.size += int64(len(strconv.AppendFloat(m.scratch[:0], typed, 'g', -1, 64)))
-		return typed
 	case bool:
 		m.size += 5
-		return typed
 	case nil:
 		m.size += 4
-		return nil
 	case json.Number:
 		m.size += int64(len(typed))
-		return typed
 	default:
 		// Rare non-decoder shapes keep the exact encoded length.
 		m.size += catalogSnapshotPayloadBytes([]map[string]any{{"": typed}}) - 6
-		return cloneCatalogRawValue(typed)
 	}
 }
 

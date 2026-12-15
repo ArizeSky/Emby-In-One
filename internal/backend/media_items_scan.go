@@ -93,7 +93,9 @@ func (a *App) fetchMergedItemsFromUpstream(ctx context.Context, reqCtx *RequestC
 		}
 		page := asItems(payload)
 		total, hasTotal := totalRecordCount(payload)
-		return catalogSnapshotPage{Items: page, Total: total, HasTotal: hasTotal}, nil
+		// RequestJSON decoded a fresh tree. Neither the envelope nor the
+		// nested rows escape this fetcher except through the returned page.
+		return catalogSnapshotPage{Items: page, TransferItems: true, Total: total, HasTotal: hasTotal}, nil
 	}
 
 	key, keyErr := catalogSnapshotKey(a, reqCtx, c, pathTemplate, query, body)

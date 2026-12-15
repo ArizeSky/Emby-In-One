@@ -322,7 +322,7 @@ func (s *IDStore) dropMappingLocked(virtualID string) {
 	// Routing hints and image sources are keyed by resource IDs; a session ID
 	// cannot appear there, but the two constant-time maps are cheap to clear.
 	delete(s.activeStreamServer, virtualID)
-	delete(s.displaySources, virtualID)
+	s.deleteDisplaySourceLocked(virtualID)
 }
 
 // expiredSessionRelationKeysLocked plans ownership cleanup under the store lock.

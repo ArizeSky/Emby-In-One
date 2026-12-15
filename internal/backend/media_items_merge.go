@@ -480,10 +480,10 @@ func (a *App) mergeRoundRobinItemsWithOptions(results []upstreamItemsResult, cli
 	// that follows a permission filter writes the sources for what is actually
 	// served (review C-14).
 	if !opts.identityOnly {
-		displays := make(map[string]imageSourceEntry, len(entries))
+		displays := make(map[string]AdditionalInstance, len(entries))
 		for _, entry := range entries {
 			if entry.virtualID != "" && entry.serverID != "" && entry.originalID != "" {
-				displays[entry.virtualID] = imageSourceEntry{ServerID: entry.serverID, OriginalID: entry.originalID}
+				displays[entry.virtualID] = AdditionalInstance{ServerID: entry.serverID, OriginalID: entry.originalID}
 			}
 			if entry.mergedIndex >= 0 && entry.mergedIndex < len(merged) {
 				recordImageSourceTags(batch, entry.virtualID, entry.serverID, entry.originalID, merged[entry.mergedIndex])

@@ -104,6 +104,9 @@ func (s catalogSnapshotSpec) normalized() catalogSnapshotSpec {
 // fetcher owns HTTP and the shared catalog budget; the store owns offsets,
 // windows, deduplication, caps and persistence.
 type catalogSnapshotPage struct {
+	// TransferItems gives the store exclusive ownership of the returned rows
+	// and their nested values. Fetchers retaining any of them leave it false.
+	TransferItems   bool
 	Items           []map[string]any
 	Total           int
 	HasTotal        bool
@@ -405,6 +408,9 @@ func (s *catalogSnapshotStore) runFill(ctx context.Context, e *catalogSnapshotEn
 		}
 
 		fingerprint := catalogSnapshotPageFingerprint(items)
+		if !page.TransferItems {
+			items = cloneCatalogRawItems(items)
+		}
 		added, repeated, storageReason := s.appendPage(e, items, fingerprint, spec)
 		if repeated {
 			s.markPartial(e, catalogSnapshotPartialRepeatedPage)
@@ -485,13 +491,10 @@ func (s *catalogSnapshotStore) lowerWindow(e *catalogSnapshotEntry, window int) 
 	}
 }
 
-// appendPage measures and clones the already windowed page before taking the
-// store lock. Only the fill leader can append to e.
+// appendPage takes ownership of the windowed rows. Only the fill leader
+// appends to e, and published rows are immutable across continuations.
 func (s *catalogSnapshotStore) appendPage(e *catalogSnapshotEntry, items []map[string]any, fingerprint string, spec catalogSnapshotSpec) (int, bool, string) {
-	cloned, pageBytes := cloneCatalogRawItemsMeasured(items)
-	if pageBytes > s.maxBytes {
-		cloned = nil
-	}
+	pageBytes := measureCatalogRawItems(items)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -513,12 +516,12 @@ func (s *catalogSnapshotStore) appendPage(e *catalogSnapshotEntry, items []map[s
 			return 0, false, catalogSnapshotPartialByteLimit
 		}
 	}
-	e.items = append(e.items, cloned...)
+	e.items = append(e.items, items...)
 	e.bytes += pageBytes
 	e.nextOffset = len(e.items)
 	e.seenPages[fingerprint] = struct{}{}
 	s.bytes += pageBytes
-	return len(cloned), false, ""
+	return len(items), false, ""
 }
 
 func (s *catalogSnapshotStore) markPartial(e *catalogSnapshotEntry, reason string) {

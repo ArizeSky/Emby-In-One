@@ -84,11 +84,17 @@ type IDStore struct {
 
 	virtualToOriginal   map[string]*idEntry
 	originalToVirtual   map[string]string
-	originalIDToVirtual map[string][]string          // originalID → virtual IDs known for it
-	activeStreamServer  map[string]activeStreamEntry // virtualItemID → last-chosen server
-	imageSources        map[string]imageSourceEntry  // virtualID|type|tag → real image source
-	displaySources      map[string]imageSourceEntry  // virtualID → display winner's real instance
-	resourceParents     map[resourceRelationKey]map[string]bool
+	originalIDToVirtual map[string][]string           // originalID → virtual IDs known for it
+	activeStreamServer  map[string]activeStreamEntry  // virtualItemID → last-chosen server
+	imageSources        map[string]imageSourceEntry   // virtualID|type|tag → real image source
+	displaySources      map[string]AdditionalInstance // virtualID → display winner's real instance (current generation)
+	// Two-generation approximate LRU for displaySources: writes fill the current
+	// map up to half the limit and rotate it into displaySourcesPrev, dropping the
+	// older generation in O(1) without per-entry list nodes. Both maps are guarded
+	// by mu and hold disjoint keys.
+	displaySourcesPrev map[string]AdditionalInstance
+	displayLimit       int // configured before use; zero selects displaySourceMaxEntries
+	resourceParents    map[resourceRelationKey]map[string]bool
 	// resourceParentsDurable records which of those edges id_resource_parents actually
 	// holds. A binding registered through a batch is visible in memory before its
 	// commit, so "the map has it" does not mean "a restart keeps it": a caller that
@@ -126,7 +132,7 @@ func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore
 		originalIDToVirtual: map[string][]string{},
 		activeStreamServer:  map[string]activeStreamEntry{},
 		imageSources:        map[string]imageSourceEntry{},
-		displaySources:      map[string]imageSourceEntry{},
+		displaySources:      map[string]AdditionalInstance{},
 	}
 
 	dbPath := filepath.Join(dataDir, "mappings.db")
