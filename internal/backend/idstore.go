@@ -67,13 +67,9 @@ type IDStore struct {
 	displaySourcesPrev map[string]AdditionalInstance
 	imageOrder         *imageSourceOrder
 	displayLimit       int // configured before use; zero selects displaySourceMaxEntries
-	resourceParents    map[resourceRelationKey]map[string]bool
-	// resourceParentsDurable records which of those edges id_resource_parents actually
-	// holds. A binding registered through a batch is visible in memory before its
-	// commit, so "the map has it" does not mean "a restart keeps it": a caller that
-	// answers a client with such a binding has to persist it itself. Guarded by
-	// IDStore.mu.
-	resourceParentsDurable map[resourceRelationKey]map[string]bool
+	// Pending ownership is visible immediately. Each caller must still
+	// persist the edge itself until a commit marks it durable under mu.
+	resourceParents map[resourceRelationKey]resourceParentSet
 	// aliasGen changes whenever an existing alias family may have changed: an
 	// entry gained or lost a physical copy, a mapping was dropped, or the indexes
 	// were rebuilt. Minting a mapping for a pair no entry holds yet cannot join an
@@ -483,10 +479,11 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 	liveRelations := make([]resourceParentRow, 0, len(relations))
 	for _, relation := range relations {
 		key := resourceRelationKey{relation.kind, relation.serverID, relation.resourceID}
-		if !s.resourceParents[key][relation.parentID] {
+		present, durable := s.relationLocked(key, relation.parentID)
+		if !present {
 			continue
 		}
-		if s.relationDurableLocked(key, relation.parentID) {
+		if durable {
 			continue // another caller persisted it while this batch was open
 		}
 		liveRelations = append(liveRelations, relation)
@@ -527,7 +524,7 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 		s.virtualToOriginal[row.virtualID].markAdditionalDurable(int(row.additionalIndex))
 	}
 	for _, relation := range liveRelations {
-		s.markRelationDurableLocked(resourceRelationKey{relation.kind, relation.serverID, relation.resourceID}, relation.parentID)
+		s.putRelationLocked(resourceRelationKey{relation.kind, relation.serverID, relation.resourceID}, relation.parentID, true)
 	}
 	for key := range images {
 		entry := s.imageSources[key]

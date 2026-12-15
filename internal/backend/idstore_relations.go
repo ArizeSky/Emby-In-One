@@ -11,10 +11,74 @@ type resourceRelationKey struct {
 	kind, serverID, resourceID string
 }
 
+// The first edge lives inline. Only shared resources allocate an extra map.
+// Presence and durability are independent even when several batches overlap.
+type resourceParentSet struct {
+	first   string
+	extra   map[string]bool
+	durable bool
+}
+
+func (p resourceParentSet) lookup(id string) (present, durable bool) {
+	if id == p.first {
+		return true, p.durable
+	}
+	durable, present = p.extra[id]
+	return
+}
+
+func (p resourceParentSet) each(yield func(string) bool) {
+	if !yield(p.first) {
+		return
+	}
+	for id := range p.extra {
+		if !yield(id) {
+			return
+		}
+	}
+}
+
+func internRelationKind(kind string) string {
+	switch kind {
+	case "season":
+		return "season"
+	case "source":
+		return "source"
+	case "session":
+		return "session"
+	case "source-session":
+		return "source-session"
+	case "session-source":
+		return "session-source"
+	case "episode-series":
+		return "episode-series"
+	default:
+		return kind
+	}
+}
+
+func (s *IDStore) putRelationLocked(key resourceRelationKey, id string, durable bool) {
+	if s.resourceParents == nil {
+		s.resourceParents = make(map[resourceRelationKey]resourceParentSet)
+	}
+	key.kind = internRelationKind(key.kind)
+	key.serverID = s.serverIDLocked(s.internServerLocked(key.serverID))
+	p, ok := s.resourceParents[key]
+	if !ok {
+		p = resourceParentSet{first: id, durable: durable}
+	} else if p.first == id {
+		p.durable = p.durable || durable
+	} else {
+		if p.extra == nil {
+			p.extra = make(map[string]bool)
+		}
+		p.extra[id] = p.extra[id] || durable
+	}
+	s.resourceParents[key] = p
+}
+
 func (s *IDStore) loadResourceRelations() error {
-	s.resourceParents = map[resourceRelationKey]map[string]bool{}
-	// Every edge read back from the table is durable by definition.
-	s.resourceParentsDurable = map[resourceRelationKey]map[string]bool{}
+	s.resourceParents = make(map[resourceRelationKey]resourceParentSet)
 	if s.db == nil {
 		return nil
 	}
@@ -35,15 +99,7 @@ func (s *IDStore) loadResourceRelations() error {
 			return err
 		}
 		key := resourceRelationKey{stmt.columnText(0), stmt.columnText(1), stmt.columnText(2)}
-		if s.resourceParents[key] == nil {
-			s.resourceParents[key] = map[string]bool{}
-		}
-		parentID := stmt.columnText(3)
-		s.resourceParents[key][parentID] = true
-		if s.resourceParentsDurable[key] == nil {
-			s.resourceParentsDurable[key] = map[string]bool{}
-		}
-		s.resourceParentsDurable[key][parentID] = true
+		s.putRelationLocked(key, stmt.columnText(3), true)
 	}
 }
 
@@ -73,17 +129,18 @@ func (s *IDStore) registerResourceParent(kind, serverID, resourceID, parentID st
 	}
 	key := resourceRelationKey{kind, serverID, resourceID}
 	s.mu.RLock()
-	known := s.resourceParents[key][parentID] && s.relationDurableLocked(key, parentID)
+	_, known := s.relationLocked(key, parentID)
 	s.mu.RUnlock()
 	if known {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	durable := s.relationDurableLocked(key, parentID)
-	if s.resourceParents[key][parentID] && durable {
+	_, durable := s.relationLocked(key, parentID)
+	if durable {
 		return
 	}
+	durable = s.db == nil
 	if !durable {
 		queued := batch != nil && batch.enqueueRelation(resourceParentRow{
 			kind: kind, serverID: serverID, resourceID: resourceID, parentID: parentID,
@@ -95,56 +152,43 @@ func (s *IDStore) registerResourceParent(kind, serverID, resourceID, parentID st
 				}
 				return // Never expose a binding that will silently change on restart.
 			}
-			s.markRelationDurableLocked(key, parentID)
+			durable = true
 		}
 		// A queued edge is visible now but durable only at commit. A caller that
 		// arrives while it is still pending re-queues (or writes) it itself, so no
 		// response depends on another request's commit.
 	}
-	if s.resourceParents == nil {
-		s.resourceParents = map[resourceRelationKey]map[string]bool{}
-	}
-	if s.resourceParents[key] == nil {
-		s.resourceParents[key] = map[string]bool{}
-	}
-	s.resourceParents[key][parentID] = true
+	s.putRelationLocked(key, parentID, durable)
 }
 
-// relationDurableLocked reports whether id_resource_parents is known to hold this
-// edge. A memory-only store has nothing to persist, so it is always durable.
-func (s *IDStore) relationDurableLocked(key resourceRelationKey, parentID string) bool {
-	if s.db == nil {
-		return true
+func (s *IDStore) relationLocked(key resourceRelationKey, id string) (present, durable bool) {
+	p, ok := s.resourceParents[key]
+	if !ok {
+		return false, false
 	}
-	return s.resourceParentsDurable[key][parentID]
-}
-
-// markRelationDurableLocked records that the edge is on disk now.
-func (s *IDStore) markRelationDurableLocked(key resourceRelationKey, parentID string) {
-	if s.db == nil {
-		return
-	}
-	if s.resourceParentsDurable == nil {
-		s.resourceParentsDurable = map[resourceRelationKey]map[string]bool{}
-	}
-	if s.resourceParentsDurable[key] == nil {
-		s.resourceParentsDurable[key] = map[string]bool{}
-	}
-	s.resourceParentsDurable[key][parentID] = true
+	return p.lookup(id)
 }
 
 func (s *IDStore) resourceParentMatches(kind, serverID, resourceID, parentID string) (matches, known bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	parents := s.resourceParents[resourceRelationKey{kind, serverID, resourceID}]
-	return parents[parentID], len(parents) > 0
+	parents, known := s.resourceParents[resourceRelationKey{kind, serverID, resourceID}]
+	matches, _ = parents.lookup(parentID)
+	return known && matches, known
 }
 
 func (s *IDStore) resourceParentIDs(kind, serverID, resourceID string) []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var ids []string
-	for id := range s.resourceParents[resourceRelationKey{kind, serverID, resourceID}] {
+	parents, ok := s.resourceParents[resourceRelationKey{kind, serverID, resourceID}]
+	if !ok {
+		return nil
+	}
+	if len(parents.extra) == 0 {
+		return []string{parents.first}
+	}
+	ids := make([]string, 0, 1+len(parents.extra))
+	for id := range parents.each {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)

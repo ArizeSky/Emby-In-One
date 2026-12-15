@@ -288,7 +288,6 @@ func (s *IDStore) collectSessionMappings(candidates []idMappingCandidate, ttl ti
 	}
 	for _, key := range relations {
 		delete(s.resourceParents, key)
-		delete(s.resourceParentsDurable, key)
 	}
 	return len(expired), nil
 }
@@ -355,7 +354,7 @@ func (s *IDStore) expiredSessionRelationKeysLocked(removed []idMappingCandidate)
 		if expired {
 			keys = append(keys, key)
 		}
-		for native := range parents {
+		for native := range parents.each {
 			nativeKey := resourceRelationKey{"session", key.serverID, native}
 			if expired {
 				nativeSessions[nativeKey] = true

@@ -113,7 +113,6 @@ func (s *IDStore) removeServer(serverID string, inventory *episodeInventoryStore
 	for key := range s.resourceParents {
 		if key.serverID == serverID {
 			delete(s.resourceParents, key)
-			delete(s.resourceParentsDurable, key)
 		}
 	}
 	s.rebuildIndexesLocked()
