@@ -393,6 +393,7 @@ func (a *App) fetchLocalFilterTarget(ctx context.Context, reqCtx *RequestContext
 		// complete empty set, not a failure worth querying for.
 		return result
 	}
+	typeFilters := parseMetadataTypeFilters(serverQuery)
 	path := strings.Replace(pathTemplate, "%s", target.client.clientUserID(), 1)
 	lookup := metadataLookup{app: a, reqCtx: reqCtx, client: target.client, session: session, takeBudget: session.catalog.tryAcquire}
 	for _, batch := range localFilterIDBatches(target.ids) {
@@ -412,7 +413,16 @@ func (a *App) fetchLocalFilterTarget(ctx context.Context, reqCtx *RequestContext
 		}
 		payload, partial := lookup.items(ctx, path, pageQuery, batch)
 		items, suspicious, short := validateLocalFilterBatch(payload, batch)
-		result.Items = append(result.Items, items...)
+		// Validate the raw envelope first: TotalRecordCount can include rows
+		// that the upstream returned despite the requested type constraints.
+		for _, item := range items {
+			match, known := typeFilters.matches(item)
+			if !known {
+				partial = true
+			} else if match {
+				result.Items = append(result.Items, item)
+			}
+		}
 		if partial || suspicious || short {
 			result.Complete = false
 			result.Truncated = true

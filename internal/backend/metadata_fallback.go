@@ -162,7 +162,11 @@ func (m metadataLookup) items(ctx context.Context, path string, query url.Values
 // when its DTO proves membership. Never silently broaden a search, taxonomy
 // filter or recursive scope that would require additional upstream facts.
 func metadataDetailMatches(item map[string]any, query url.Values) (match, known bool) {
-	unknown := false
+	match, known = parseMetadataTypeFilters(query).matches(item)
+	if known && !match {
+		return false, true
+	}
+	unknown := !known
 	for key, values := range query {
 		switch strings.ToLower(key) {
 		case "ids", "userid", "fields", "startindex", "limit", "sortby", "sortorder", "randomseed", "recursive",
@@ -203,29 +207,7 @@ func metadataDetailMatches(item map[string]any, query url.Values) (match, known 
 			}
 			unknown = true
 		case "includeitemtypes", "excludeitemtypes", "mediatypes":
-			candidates := splitQueryList(strings.Join(values, ","))
-			if len(candidates) == 0 {
-				continue
-			}
-			field := "Type"
-			if strings.EqualFold(key, "MediaTypes") {
-				field = "MediaType"
-			}
-			value := itemText(item, field)
-			if value == "" {
-				unknown = true
-				continue
-			}
-			found := false
-			for _, candidate := range candidates {
-				if strings.EqualFold(candidate, value) {
-					found = true
-					break
-				}
-			}
-			if found == strings.EqualFold(key, "ExcludeItemTypes") {
-				return false, true
-			}
+			// Already checked against the DTO above.
 		default:
 			unknown = true
 		}
@@ -234,4 +216,73 @@ func metadataDetailMatches(item map[string]any, query url.Values) (match, known 
 		return false, false
 	}
 	return true, true
+}
+
+// Both ID batches and individual details can bypass upstream type filters.
+// Combine repeated values and differently cased spellings of the same key.
+type metadataTypeFilters struct {
+	include []string
+	exclude []string
+	media   []string
+}
+
+func parseMetadataTypeFilters(query url.Values) metadataTypeFilters {
+	var filters metadataTypeFilters
+	for key, values := range query {
+		var dst *[]string
+		switch strings.ToLower(key) {
+		case "includeitemtypes":
+			dst = &filters.include
+		case "excludeitemtypes":
+			dst = &filters.exclude
+		case "mediatypes":
+			dst = &filters.media
+		default:
+			continue
+		}
+		for _, raw := range values {
+			if parts := splitQueryList(raw); len(parts) > 0 {
+				*dst = append(*dst, parts...)
+			}
+		}
+	}
+	return filters
+}
+
+func metadataValueInList(value string, candidates []string) bool {
+	for _, candidate := range candidates {
+		if strings.EqualFold(candidate, value) {
+			return true
+		}
+	}
+	return false
+}
+
+func (filters metadataTypeFilters) matches(item map[string]any) (match, known bool) {
+	if len(filters.include) == 0 && len(filters.exclude) == 0 && len(filters.media) == 0 {
+		return true, true
+	}
+	unknown := false
+	if len(filters.include) > 0 || len(filters.exclude) > 0 {
+		itemType := strings.TrimSpace(itemText(item, "Type"))
+		if itemType == "" {
+			unknown = true
+		} else {
+			if len(filters.include) > 0 && !metadataValueInList(itemType, filters.include) {
+				return false, true
+			}
+			if len(filters.exclude) > 0 && metadataValueInList(itemType, filters.exclude) {
+				return false, true
+			}
+		}
+	}
+	if len(filters.media) > 0 {
+		mediaType := strings.TrimSpace(itemText(item, "MediaType"))
+		if mediaType == "" {
+			unknown = true
+		} else if !metadataValueInList(mediaType, filters.media) {
+			return false, true
+		}
+	}
+	return !unknown, !unknown
 }
