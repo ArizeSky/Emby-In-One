@@ -40,7 +40,12 @@ func newParentalReadSession(maxRating int, blockUnrated bool) *parentalReadSessi
 }
 
 func (a *App) newParentalReadSession(maxRating int, blockUnrated bool) *parentalReadSession {
-	return parentalSessionWithSlots(maxRating, blockUnrated, a.limits().shows)
+	limits := a.limits()
+	session := parentalSessionWithSlots(maxRating, blockUnrated, limits.shows)
+	if limits.fanout > 0 {
+		session.slots = make(chan struct{}, min(2, limits.fanout))
+	}
+	return session
 }
 
 func parentalSessionWithSlots(maxRating int, blockUnrated bool, slots int) *parentalReadSession {

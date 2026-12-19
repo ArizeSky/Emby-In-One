@@ -248,6 +248,11 @@ func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *
 				sameCopy: recordedCopies[progress.VirtualItemID] == watchMetadataKey{progress.ServerID, progress.OriginalItemID},
 			}
 		}
+		if reqCtx.Parental != nil && reqCtx.Parental.catalog.wasDenied() {
+			incomplete = true
+			w.Header().Set("X-EIO-Incomplete-Reason", "metadata-budget")
+			break
+		}
 		if !fullOrder && desiredEnd > 0 && len(enriched) >= desiredEnd {
 			if len(page) == batchSize {
 				// A full WatchStore page can have a tail that was not scanned;

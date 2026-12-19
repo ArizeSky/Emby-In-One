@@ -200,10 +200,12 @@ func (a *App) translateTaxonomyIDs(raw, serverID string) (string, bool) {
 	return strings.Join(out, ","), true
 }
 
-// Standalone Latest and series NextUp do not go through Fill. Only flag
-// truncation due to a reduced profile window, not Latest's normal headroom.
+// Standalone Latest and series NextUp do not go through Fill. Flag truncation
+// only when the request used the full scan window, not Latest's normal
+// headroom; a known total beyond the returned rows is a lower bound even at the
+// standard scan limit.
 func (a *App) scanCapped(payload any, rows, window int) bool {
-	if window != a.limits().scan || window >= mergedItemsScanLimit {
+	if window != a.limits().scan {
 		return false
 	}
 	total, known := totalRecordCount(payload)

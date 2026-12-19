@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"sort"
 	"strconv"
+	"time"
 )
 
 type indexedItem struct {
@@ -46,17 +47,48 @@ func (a *App) handleLibrarySelectableRemoteLibraries(w http.ResponseWriter, r *h
 	a.handleLibraryNamedArray(w, r, "/Library/SelectableRemoteLibraries")
 }
 
+// fanOutRequest derives the fan-out context. In the low profile, queued and
+// in-flight catalog fan-out shares the configured global timeout even when the
+// client request carries no deadline; the standard profile keeps the request
+// context unchanged.
+func (a *App) fanOutRequest(r *http.Request) (*http.Request, context.CancelFunc) {
+	if a.catalogSlots == nil {
+		return r, func() {}
+	}
+	timeout := time.Duration(a.ConfigStore.Snapshot().Timeouts.Global) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	return r.WithContext(ctx), cancel
+}
+
+// finishLowProfileFanOut reports whether the handler should continue writing a
+// response. In the low profile an abandoned request stops silently while an
+// expired global budget keeps the collected results and marks them incomplete.
+func (a *App) finishLowProfileFanOut(w http.ResponseWriter, r, fanOutR *http.Request) bool {
+	if requestAbandoned(r.Context()) {
+		return false
+	}
+	if a.catalogSlots != nil && fanOutR.Context().Err() == context.DeadlineExceeded {
+		markIncompleteResultsHeader(w)
+	}
+	return true
+}
+
 func (a *App) handleLibraryNamedArray(w http.ResponseWriter, r *http.Request, upstreamPath string) {
 	reqCtx := requestContextFrom(r.Context())
 	onlineClients := a.allowedClients(reqCtx)
 	cfg := a.ConfigStore.Snapshot()
+	fanOutR, cancel := a.fanOutRequest(r)
+	defer cancel()
 	multiSource := len(onlineClients) > 1
 	hidden := a.hiddenLibrariesFor(reqCtx)
 	batch := a.IDStore.beginWriteBatch()
 	clientUserID := a.clientFacingUserIDFor(r)
 
-	groups := fanOutClients(r.Context(), a, onlineClients, func(c *UpstreamClient) []map[string]any {
-		payload, err := c.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, upstreamPath, cloneValues(r.URL.Query()), nil)
+	groups := fanOutClients(fanOutR.Context(), a, onlineClients, func(c *UpstreamClient) []map[string]any {
+		payload, err := c.RequestJSON(fanOutR.Context(), reqCtx, a.Identity, http.MethodGet, upstreamPath, cloneValues(r.URL.Query()), nil)
 		if err != nil {
 			return nil
 		}
@@ -72,6 +104,9 @@ func (a *App) handleLibraryNamedArray(w http.ResponseWriter, r *http.Request, up
 		}
 		return items
 	})
+	if !a.finishLowProfileFanOut(w, r, fanOutR) {
+		return
+	}
 	batch.commit()
 	writeJSON(w, http.StatusOK, flattenItems(groups))
 }
@@ -80,12 +115,14 @@ func (a *App) handleLibraryMediaFolders(w http.ResponseWriter, r *http.Request) 
 	reqCtx := requestContextFrom(r.Context())
 	clients := a.allowedClients(reqCtx)
 	cfg := a.ConfigStore.Snapshot()
+	fanOutR, cancel := a.fanOutRequest(r)
+	defer cancel()
 	hidden := a.hiddenLibrariesFor(reqCtx)
 	batch := a.IDStore.beginWriteBatch()
 	clientUserID := a.clientFacingUserIDFor(r)
 
-	groups := fanOutClients(r.Context(), a, clients, func(c *UpstreamClient) []map[string]any {
-		payload, err := c.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Library/MediaFolders", cloneValues(r.URL.Query()), nil)
+	groups := fanOutClients(fanOutR.Context(), a, clients, func(c *UpstreamClient) []map[string]any {
+		payload, err := c.RequestJSON(fanOutR.Context(), reqCtx, a.Identity, http.MethodGet, "/Library/MediaFolders", cloneValues(r.URL.Query()), nil)
 		if err != nil {
 			return nil
 		}
@@ -96,9 +133,12 @@ func (a *App) handleLibraryMediaFolders(w http.ResponseWriter, r *http.Request) 
 		}
 		return items
 	})
+	if !a.finishLowProfileFanOut(w, r, fanOutR) {
+		return
+	}
 	batch.commit()
 	results := flattenItems(groups)
-	writeJSON(w, http.StatusOK, map[string]any{"Items": toAnySlice(results), "TotalRecordCount": len(results), "StartIndex": 0})
+	a.writeItemsResponse(w, map[string]any{"Items": toAnySlice(results), "TotalRecordCount": len(results), "StartIndex": 0}, incompleteResultsMarked(w))
 }
 
 func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endpoint string) {
@@ -109,9 +149,11 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 	}
 	clients := a.allowedClients(reqCtx)
 	cfg := a.ConfigStore.Snapshot()
+	fanOutR, cancel := a.fanOutRequest(r)
+	defer cancel()
 	batch := a.IDStore.beginWriteBatch()
 	clientUserID := a.clientFacingUserIDFor(r)
-	groups := fanOutClients(r.Context(), a, clients, func(c *UpstreamClient) []map[string]any {
+	groups := fanOutClients(fanOutR.Context(), a, clients, func(c *UpstreamClient) []map[string]any {
 		query := cloneValues(r.URL.Query())
 		query.Set("UserId", c.clientUserID())
 		// Taxonomies scoped to a library arrive with a *virtual* ParentId. Translate it
@@ -133,7 +175,7 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 			}
 			query = translated.Query
 		}
-		payload, err := c.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, "/"+endpoint, query, nil)
+		payload, err := c.RequestJSON(fanOutR.Context(), reqCtx, a.Identity, http.MethodGet, "/"+endpoint, query, nil)
 		if err != nil {
 			return nil
 		}
@@ -143,9 +185,12 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 		}
 		return items
 	})
+	if !a.finishLowProfileFanOut(w, r, fanOutR) {
+		return
+	}
 	batch.commit()
 	results := flattenItems(groups)
-	writeJSON(w, http.StatusOK, map[string]any{"Items": toAnySlice(results), "TotalRecordCount": len(results), "StartIndex": 0})
+	a.writeItemsResponse(w, map[string]any{"Items": toAnySlice(results), "TotalRecordCount": len(results), "StartIndex": 0}, incompleteResultsMarked(w))
 }
 func (a *App) handleShowsSeasons(w http.ResponseWriter, r *http.Request) {
 	a.serveShowBrowse(w, r, a.collectShowSeasons)
@@ -350,12 +395,14 @@ func (a *App) collectShowEpisodes(r *http.Request, resolved *routeResolution) ([
 func (a *App) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 	reqCtx := requestContextFrom(r.Context())
 	clients := a.allowedClients(reqCtx)
+	fanOutR, cancel := a.fanOutRequest(r)
+	defer cancel()
 
 	// A failed client returns nil so its group is simply absent from the merge.
-	perClient := fanOutClients(r.Context(), a, clients, func(c *UpstreamClient) *upstreamItemsResult {
+	perClient := fanOutClients(fanOutR.Context(), a, clients, func(c *UpstreamClient) *upstreamItemsResult {
 		query := cloneValues(r.URL.Query())
 		query.Set("UserId", c.clientUserID())
-		payload, err := c.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Search/Hints", query, nil)
+		payload, err := c.RequestJSON(fanOutR.Context(), reqCtx, a.Identity, http.MethodGet, "/Search/Hints", query, nil)
 		if err != nil {
 			return nil
 		}
@@ -370,7 +417,7 @@ func (a *App) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 		return &upstreamItemsResult{ServerID: c.ID, Items: items}
 	})
 
-	if requestAbandoned(r.Context()) {
+	if !a.finishLowProfileFanOut(w, r, fanOutR) {
 		return
 	}
 	collected := make([]upstreamItemsResult, 0, len(perClient))
@@ -390,7 +437,7 @@ func (a *App) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 		"TotalRecordCount": len(merged),
 	}
 	if a.parentalResponseReady(w, r, payload) {
-		writeJSON(w, http.StatusOK, payload)
+		a.writeItemsResponse(w, payload, incompleteResultsMarked(w))
 	}
 }
 

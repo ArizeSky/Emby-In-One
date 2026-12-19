@@ -16,49 +16,74 @@ func (a *App) fetchWatchMetadata(r *http.Request, reqCtx *RequestContext, groups
 	var incomplete atomic.Bool
 	fields := url.Values{"Fields": {"BasicSyncInfo,CanDelete,PrimaryImageAspectRatio,Overview,DateCreated,MediaSources,SortName,Studios,Taglines,Genres,CommunityRating,OfficialRating,CustomRating,Type,SeriesId,SeasonId,ParentId,CumulativeRunTimeTicks,Chapters,ProviderIds"}}
 	addCatalogSortFields(fields, r.URL.Query())
-	forEachMetadataUpstream(r.Context(), groups, cap(session.slots), func(serverID string, ids []string) {
-		if !a.canUseAggregatedServer(reqCtx, serverID) {
-			return
-		}
-		client := a.Upstream.ClientByID(serverID)
-		if client == nil || !client.IsOnline() {
-			return
-		}
-		lookup := metadataLookup{app: a, reqCtx: reqCtx, client: client, session: session, takeBudget: session.catalog.tryAcquire}
-		for start := 0; start < len(ids); start += parentalConfirmBatchSize {
-			end := min(start+parentalConfirmBatchSize, len(ids))
-			if r.Context().Err() != nil {
+	// Try every server's batch routes before spending the shared HTTP
+	// budget on one-item reads. A rejected batch must not starve peers.
+	fallback := make(map[string][]string)
+	read := func(details bool) func(string, []string) {
+		return func(serverID string, ids []string) {
+			if !a.canUseAggregatedServer(reqCtx, serverID) {
+				incomplete.Store(true)
 				return
 			}
-			batch := ids[start:end]
-			payload, partial := lookup.items(r.Context(), "/Items", metadataQuery(client, batch, fields.Get("Fields")), batch)
-			if partial {
+			client := a.Upstream.ClientByID(serverID)
+			if client == nil || !client.IsOnline() {
 				incomplete.Store(true)
+				return
 			}
-			requested, seen := map[string]bool{}, map[string]bool{}
-			for _, id := range batch {
-				requested[id] = true
-			}
-			var rows []map[string]any
-			for _, item := range asItems(payload) {
-				id, _ := item["Id"].(string)
-				if requested[id] {
-					rows = append(rows, item)
-					seen[id] = true
+			lookup := metadataLookup{app: a, reqCtx: reqCtx, client: client, session: session, takeBudget: session.catalog.tryAcquire}
+			for start := 0; start < len(ids); start += parentalConfirmBatchSize {
+				if r.Context().Err() != nil {
+					return
 				}
+				batch := ids[start:min(start+parentalConfirmBatchSize, len(ids))]
+				query := metadataQuery(client, batch, fields.Get("Fields"))
+				var payload any
+				if details {
+					var partial bool
+					payload, partial = lookup.details(r.Context(), query, batch)
+					if partial {
+						incomplete.Store(true)
+					}
+				} else {
+					var err error
+					payload, err = lookup.batch(r.Context(), "/Items", query)
+					if canFallbackMetadataBatch(r.Context(), err) {
+						mu.Lock()
+						fallback[serverID] = append(fallback[serverID], batch...)
+						mu.Unlock()
+						continue
+					}
+					if err != nil {
+						incomplete.Store(true)
+					}
+				}
+				requested, seen := map[string]bool{}, map[string]bool{}
+				for _, id := range batch {
+					requested[id] = true
+				}
+				var rows []map[string]any
+				for _, item := range asItems(payload) {
+					id, _ := item["Id"].(string)
+					if requested[id] {
+						rows = append(rows, item)
+						seen[id] = true
+					}
+				}
+				if session.restricted() && len(seen) < len(requested) {
+					session.note(parentalUnconfirmed)
+				}
+				kept := a.parentalFilterServerItems(r, client, rows)
+				mu.Lock()
+				for _, item := range kept {
+					id, _ := item["Id"].(string)
+					fetched[watchMetadataKey{serverID, id}] = item
+				}
+				mu.Unlock()
 			}
-			if session.restricted() && len(seen) < len(requested) {
-				session.note(parentalUnconfirmed)
-			}
-			kept := a.parentalFilterServerItems(r, client, rows)
-			mu.Lock()
-			for _, item := range kept {
-				id, _ := item["Id"].(string)
-				fetched[watchMetadataKey{serverID, id}] = item
-			}
-			mu.Unlock()
 		}
-	})
+	}
+	forEachMetadataUpstream(r.Context(), groups, cap(session.slots), read(false))
+	forEachMetadataUpstream(r.Context(), fallback, cap(session.slots), read(true))
 	if len(groups) != 0 && session.restricted() && r.Context().Err() != nil {
 		session.note(parentalUnconfirmed)
 	}

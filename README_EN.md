@@ -406,7 +406,11 @@ Choose low-resource mode in the admin panel or set `resourceProfile: low` under 
 
 This mode targets machines with 1–2 CPU cores and 1–2 GB of RAM. It reduces cache sizes, scan windows and concurrency. Cold home loads and large library browsing may take longer. Fewer cache hits can increase upstream requests. Unplayed counts may more often be unknown. Partial totals are lower bounds. Scans can resume only while their snapshots remain cached, and very large listings may stay incomplete. For large libraries across multiple upstreams, we still recommend at least 2 cores and 4 GB of RAM.
 
+Low-resource mode allows two concurrent metadata lookups per request. Queue time counts toward the global timeout for libraries, categories and search hints. Continue Watching prioritizes batch lookups. If the request budget runs out, confirmed items are returned with `X-EIO-Incomplete-Reason: metadata-budget`.
+
 Explicit `GOMEMLIMIT` and `GOMAXPROCS` values take precedence over automatic estimates. The Go soft memory limit excludes native allocations such as SQLite memory.
+
+For temporary diagnostics, set `EIO_PPROF_ADDR=127.0.0.1:6060`. Profiling is off by default and accepts only loopback listeners and local Host values. Mutex and blocking samples add overhead while enabled. Keep the endpoint behind the loopback interface, avoid publishing it through a reverse proxy, and unset the variable and restart after troubleshooting.
 
 ### Reverse Proxy Trust (`trustProxy`)
 

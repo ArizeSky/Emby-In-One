@@ -31,7 +31,7 @@ func (m metadataLookup) get(ctx context.Context, path string, query url.Values) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !m.takeBudget() {
+	if m.takeBudget == nil || !m.takeBudget() {
 		return nil, errMetadataBudget
 	}
 	return m.client.RequestJSON(ctx, m.reqCtx, m.app.Identity, http.MethodGet, path, query, nil)
@@ -111,8 +111,15 @@ func (m metadataLookup) items(ctx context.Context, path string, query url.Values
 	if err == nil {
 		return payload, false
 	}
+	if !canFallbackMetadataBatch(ctx, err) {
+		return nil, true
+	}
+	return m.details(ctx, query, ids)
+}
+
+func (m metadataLookup) details(ctx context.Context, query url.Values, ids []string) (payload any, incomplete bool) {
 	userPath, ok := m.userPath()
-	if !ok || !canFallbackMetadataBatch(ctx, err) {
+	if !ok {
 		return nil, true
 	}
 

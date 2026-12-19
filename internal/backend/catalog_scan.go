@@ -13,6 +13,7 @@ import (
 type catalogRequestBudget struct {
 	mu        sync.Mutex
 	remaining int
+	denied    bool
 }
 
 // newCatalogRequestBudget returns the default per-request catalog budget.
@@ -29,6 +30,7 @@ func (b *catalogRequestBudget) tryAcquire() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.remaining <= 0 {
+		b.denied = true
 		return false
 	}
 	b.remaining--
@@ -79,4 +81,13 @@ func (a *App) writeItemsResponse(w http.ResponseWriter, payload map[string]any, 
 		markIncompleteResults(w, payload)
 	}
 	writeJSON(w, http.StatusOK, payload)
+}
+
+func (b *catalogRequestBudget) wasDenied() bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.denied
 }
