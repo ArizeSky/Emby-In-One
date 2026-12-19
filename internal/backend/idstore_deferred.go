@@ -63,11 +63,17 @@ func (s *IDStore) persistEmitted(value any) error {
 	batch := s.beginWriteBatch()
 	s.mu.RLock()
 	seen := make(map[string]bool)
-	visitPayloadStrings(reflect.ValueOf(value), func(id string) {
+	visitPayloadStrings(reflect.ValueOf(value), batch.collectPageImages, func(id string) {
 		entry := s.virtualToOriginal[id]
-		if entry != nil && (!entry.persisted || s.hasPendingInstancesLocked(entry)) && !seen[id] {
+		if entry != nil && !seen[id] {
 			seen[id] = true
-			batch.enqueue(idBatchRow{virtualID: id})
+			if !entry.persisted || s.hasPendingInstancesLocked(entry) {
+				batch.enqueue(idBatchRow{virtualID: id})
+			}
+			batch.collectPageRelations(s.serverIDLocked(entry.server), entry.OriginalID)
+			for _, copy := range entry.others {
+				batch.collectPageRelations(s.serverIDLocked(copy.server), copy.OriginalID)
+			}
 		}
 	})
 	s.mu.RUnlock()
@@ -76,21 +82,24 @@ func (s *IDStore) persistEmitted(value any) error {
 
 // Rewritten DTOs and local overlays can use both typed and interface slices
 // and maps. Trickplay uses a media source ID as a JSON object key.
-func visitPayloadStrings(v reflect.Value, visit func(string)) {
+func visitPayloadStrings(v reflect.Value, images func(map[string]any), visit func(string)) {
 	switch v.Kind() {
 	case reflect.Interface:
-		visitPayloadStrings(v.Elem(), visit)
+		visitPayloadStrings(v.Elem(), images, visit)
 	case reflect.String:
 		visit(v.String())
 	case reflect.Map:
+		if item, ok := v.Interface().(map[string]any); ok {
+			images(item)
+		}
 		it := v.MapRange()
 		for it.Next() {
-			visitPayloadStrings(it.Key(), visit)
-			visitPayloadStrings(it.Value(), visit)
+			visitPayloadStrings(it.Key(), images, visit)
+			visitPayloadStrings(it.Value(), images, visit)
 		}
 	case reflect.Slice, reflect.Array:
 		for i := 0; i < v.Len(); i++ {
-			visitPayloadStrings(v.Index(i), visit)
+			visitPayloadStrings(v.Index(i), images, visit)
 		}
 	}
 }
@@ -102,4 +111,51 @@ func (a *App) persistPageOrUnavailable(w http.ResponseWriter, page any) bool {
 		return false
 	}
 	return true
+}
+
+// The caller holds IDStore.mu for reading. Resolve ownership from the same
+// physical keys registered before rewriting. No global scan or per-round
+// pending index is needed, even when a frozen round is served much later.
+func (b *idWriteBatch) collectPageRelations(server, original string) {
+	for _, kind := range []string{"episode-series", "season", "source"} {
+		key := resourceRelationKey{kind, server, original}
+		if parents, ok := b.store.resourceParents[key]; ok {
+			parents.each(func(parent string) bool {
+				if _, durable := parents.lookup(parent); !durable {
+					b.relations = append(b.relations, resourceParentRow{kind, server, original, parent})
+				}
+				return true
+			})
+		}
+	}
+}
+
+func (b *idWriteBatch) collectPageImages(item map[string]any) {
+	id, _ := item["Id"].(string)
+	if id == "" || b.store.virtualToOriginal[id] == nil {
+		return
+	}
+	collect := func(kind string, raw any) {
+		tag, _ := raw.(string)
+		if tag == "" {
+			return
+		}
+		key := imageSourceKey(id, kind, tag)
+		hint, ok := b.store.imageSources[key]
+		if !ok || hint.persisted {
+			return
+		}
+		if b.images == nil {
+			b.images = make(map[string]imageSourceRow)
+		}
+		b.images[key] = imageSourceRowNow(id, kind, tag, hint.ServerID, hint.OriginalID, hint.UpdatedAt)
+	}
+	tags, _ := item["ImageTags"].(map[string]any)
+	for kind, tag := range tags {
+		collect(kind, tag)
+	}
+	backdrops, _ := item["BackdropImageTags"].([]any)
+	for _, tag := range backdrops {
+		collect("Backdrop", tag)
+	}
 }

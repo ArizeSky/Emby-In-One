@@ -309,7 +309,7 @@ func (b *idWriteBatch) SetImageSource(virtualID, imageType, tag, serverID, origi
 		s.touchImageLocked(key)
 		s.imageSources[key] = entry
 	}
-	if s.db == nil {
+	if s.db == nil || b.pageScoped {
 		return
 	}
 	row := imageSourceRowNow(virtualID, imageType, tag, serverID, originalID, now)

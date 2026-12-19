@@ -336,12 +336,13 @@ type idBatchRow struct {
 // AssociateAdditionalInstance for the duration of one operation.
 //
 // Memory indexes are updated immediately. Ordinary batches queue touched IDs
-// and commit their live rows before returning. Deferred candidate merges queue
-// only ownership edges and image hints. Their response writer calls persistEmitted
+// and commit their live rows before returning. Candidate merges also defer edges
+// and image hints for off-page items. Their response writer calls persistEmitted
 // after pagination. Finish populating a batch before committing it.
 type idWriteBatch struct {
-	store    *IDStore
-	deferred bool
+	store      *IDStore
+	deferred   bool
+	pageScoped bool // defer ownership and images as well as mappings
 
 	mu      sync.Mutex
 	pending []idBatchRow
@@ -394,7 +395,9 @@ func (b *idWriteBatch) enqueueRelation(row resourceParentRow) bool {
 	if b.closed {
 		return false
 	}
-	b.relations = append(b.relations, row)
+	if !b.pageScoped {
+		b.relations = append(b.relations, row)
+	}
 	return true
 }
 

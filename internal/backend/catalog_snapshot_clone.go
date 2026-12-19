@@ -4,7 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"math"
 	"strconv"
+	"unicode/utf8"
 )
 
 // cloneCatalogRawItems returns a deep copy of raw upstream items. The scanner's
@@ -99,8 +101,44 @@ func catalogSnapshotPageFingerprint(items []map[string]any) string {
 	return hex.EncodeToString(hash.Sum(nil))
 }
 
-// measureCatalogRawItems estimates the encoded size without allocating a
-// second tree. As before, count separators and quotes but not string escapes.
+// jsonStringBytes follows encoding/json's default HTML-safe string quoting.
+func jsonStringBytes(s string) int64 {
+	n := int64(2)
+	for len(s) > 0 {
+		c := s[0]
+		if c >= utf8.RuneSelf {
+			r, size := utf8.DecodeRuneInString(s)
+			if size == 1 {
+				// Go versions differ on literal vs escaped replacement runes.
+				// Upstream JSON is already UTF-8, so only unusual local values
+				// need the encoder for this suffix.
+				tail, _ := json.Marshal(s)
+				return n + int64(len(tail)) - 2
+			}
+			if r == '\u2028' || r == '\u2029' {
+				n += 6
+			} else {
+				n += int64(size)
+			}
+			s = s[size:]
+			continue
+		}
+		s = s[1:]
+		switch c {
+		case '"', '\\', '\b', '\f', '\n', '\r', '\t':
+			n += 2
+		default:
+			if c < 0x20 || c == '<' || c == '>' || c == '&' {
+				n += 6
+			} else {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// Count the serialized JSON page without building a second page-sized buffer.
 func measureCatalogRawItems(items []map[string]any) int64 {
 	if items == nil {
 		return 0
@@ -125,7 +163,7 @@ func (m *catalogRawMeasure) measureMap(item map[string]any) {
 	}
 	m.size += 2 + int64(max(len(item)-1, 0))
 	for key, value := range item {
-		m.size += int64(len(key)) + 3
+		m.size += jsonStringBytes(key) + 1
 		m.measureValue(value)
 	}
 }
@@ -144,33 +182,36 @@ func (m *catalogRawMeasure) measureValue(value any) {
 			m.measureValue(entry)
 		}
 	case string:
-		m.size += int64(len(typed)) + 2
+		m.size += jsonStringBytes(typed)
 	case float64:
-		m.size += int64(len(strconv.AppendFloat(m.scratch[:0], typed, 'g', -1, 64)))
+		abs := math.Abs(typed)
+		if math.IsNaN(typed) || math.IsInf(typed, 0) {
+			m.size = 1 << 62
+			return
+		}
+		format := byte('f')
+		if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+			format = 'e'
+		}
+		buf := strconv.AppendFloat(m.scratch[:0], typed, format, -1, 64)
+		m.size += int64(len(buf))
+		if n := len(buf); format == 'e' && buf[n-4] == 'e' && buf[n-3] == '-' && buf[n-2] == '0' {
+			m.size--
+		}
 	case bool:
-		m.size += 5
+		if typed {
+			m.size += 4
+		} else {
+			m.size += 5
+		}
 	case nil:
 		m.size += 4
-	case json.Number:
-		m.size += int64(len(typed))
 	default:
-		// Rare non-decoder shapes keep the exact encoded length.
-		m.size += catalogSnapshotPayloadBytes([]map[string]any{{"": typed}}) - 6
+		raw, err := json.Marshal(typed)
+		if err != nil {
+			m.size = 1 << 62
+			return
+		}
+		m.size += int64(len(raw))
 	}
-}
-
-// catalogSnapshotPayloadBytes is the serialized raw size used by the 32 MiB
-// store-wide guard. It intentionally measures the JSON form the cache retains,
-// not Go map overhead.
-func catalogSnapshotPayloadBytes(items []map[string]any) int64 {
-	if len(items) == 0 {
-		return 0
-	}
-	raw, err := json.Marshal(items)
-	if err != nil {
-		// Refusing a page we cannot measure is safer than admitting it to a
-		// bounded store with an unknown size.
-		return 1<<62 - 1
-	}
-	return int64(len(raw))
 }

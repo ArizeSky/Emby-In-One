@@ -309,6 +309,7 @@ func (a *App) mergeRoundRobinItemsWithOptions(results []upstreamItemsResult, cli
 	// commit instead of one per item (and one per ID inside it).
 	batch := a.IDStore.beginWriteBatch()
 	batch.deferred = opts.deferPersist
+	batch.pageScoped = opts.deferPersist
 	defer batch.commit()
 	merged := make([]map[string]any, 0)
 	seenProviders := map[string][]*dedupSeenEntry{}

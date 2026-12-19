@@ -646,10 +646,15 @@ func (a *App) finishTaxonomyDetailEntity(r *http.Request, kind taxonomyDetailKin
 	}
 	for _, candidate := range group {
 		associates = appendIfMissing(associates, AdditionalInstance{OriginalID: candidate.OriginalID, ServerID: candidate.ServerID})
-		recordImageSourceTags(batch, virtualID, candidate.ServerID, candidate.OriginalID, candidate.DTO)
 	}
+	// Every proven copy must be associated before image tags are recorded: the
+	// sole-copy shortcut would otherwise skip hints for the primary copy before
+	// its siblings are known, and the image handler could not route their tags.
 	for _, instance := range associates {
 		batch.AssociateAdditionalInstance(virtualID, instance.OriginalID, instance.ServerID)
+	}
+	for _, candidate := range group {
+		recordImageSourceTags(batch, virtualID, candidate.ServerID, candidate.OriginalID, candidate.DTO)
 	}
 	a.IDStore.SetDisplaySource(virtualID, display.ServerID, display.OriginalID)
 	return &taxonomyDetailEntity{Kind: kind, VirtualID: virtualID, DTO: dto, Instances: associates}
