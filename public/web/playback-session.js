@@ -568,6 +568,45 @@
       updatePlaybackInfo({ engine: latestEngine, mediaSource: playSrc.value, playbackState: player.playbackState });
     }
 
+    // End-of-media auto-advance reads the background episode queue. If the
+    // media ends while that queue is still loading, wait in this session
+    // (bounded) for it to settle instead of leaving with no next episode;
+    // teardown/source switches bump the generation and cancel the wait.
+    const ENDED_QUEUE_WAIT_MS = 2000;
+    let endedWait = null;
+    function cancelEndedWait() {
+      if (!endedWait) return;
+      clearTimeout(endedWait.timer); endedWait = null;
+    }
+    function stillEnded(instance, generation, endPosition) {
+      if (player !== instance || generation !== playbackGeneration) return false;
+      const video = instance.video || instance.host?.querySelector?.('video') || null;
+      if (video && typeof video.ended === 'boolean') return video.ended;
+      // Decoder-only paths expose no ended flag: a backward move is the proof.
+      return !(endPosition > 0 && (Number(instance.positionTicks) || 0) < endPosition - 10000000);
+    }
+    function handlePlaybackEnded(instance, generation) {
+      if (player !== instance || generation !== playbackGeneration) return;
+      if (!episodeQueueLoading.value) {
+        cancelEndedWait();
+        if (!playerExperience.ended()) exitPlayer();
+        return;
+      }
+      if (endedWait && endedWait.instance === instance && endedWait.generation === generation) return;
+      cancelEndedWait();
+      const endPosition = Number(instance.positionTicks) || 0;
+      const wait = endedWait = { instance, generation, timer: null };
+      const finish = () => {
+        if (endedWait !== wait) return;
+        endedWait = null; clearTimeout(wait.timer);
+        if (stillEnded(instance, generation, endPosition) && !playerExperience.ended()) exitPlayer();
+      };
+      wait.timer = setTimeout(finish, ENDED_QUEUE_WAIT_MS); wait.timer?.unref?.();
+      let request;
+      try { request = loadEpisodeQueue(); } catch (error) { request = null; }
+      if (request?.then) request.then(finish, finish); else finish();
+    }
+
     function createPlaybackInstance(item, generation, attempt) {
       const instance = new EIOPlayer(playerContainer.value, subtitleSettings, playerExperience.trace);
       player = instance;
@@ -630,7 +669,7 @@
           { PositionTicks: ticks, IsPaused: !instance.playing })
           .catch(error => reportEventFailure(instance, error));
       };
-      instance.onEnded = () => { if (player === instance && !playerExperience.ended()) exitPlayer(); };
+      instance.onEnded = () => handlePlaybackEnded(instance, generation);
       instance.onError = (msg) => {
         if (player !== instance || generation !== playbackGeneration) return;
         handlePlaybackFailure(new Error(msg), generation,
@@ -809,6 +848,7 @@
       const endedInstance = player;
       const endedGeneration = playbackGeneration;
       playbackGeneration++;
+      cancelEndedWait();
       playerExperience.stop();
       // Fail the in-flight route generation before the room layer is notified:
       // a room waiting on this startup must observe the cancellation, and a

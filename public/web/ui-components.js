@@ -87,6 +87,14 @@
       },
       onClickCapture(event) {
         if (!this.suppressClick) return;
+        // Keyboard and assistive-technology activation (Enter/Space on the
+        // focused link) reports detail === 0 and is never the synthetic click
+        // that follows a long-press or context menu. Let it through and drop
+        // the stale suppression instead of swallowing the keyboard action.
+        if (event.detail === 0) {
+          this.suppressClick = false;
+          return;
+        }
         event.preventDefault();
         event.stopPropagation();
         this.suppressClick = false;

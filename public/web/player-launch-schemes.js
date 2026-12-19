@@ -8,7 +8,7 @@
  *   macOS         IINA, Infuse, MPV
  *   iOS / iPadOS  Infuse, VLC
  *   Windows       PotPlayer, MPV
- *   Linux         MPV
+ *   Linux         MPV (desktop Linux; Android/ChromeOS/Chromecast are "other")
  *   anything else no direct launch (copy the ticket link instead)
  *
  * Only the absolute, already-validated ticket address is passed in. Query-style
@@ -138,6 +138,10 @@
       if (/iphone|ipad|ipod/i.test(probe)) return PLATFORM.IOS;
       if (/macintosh|mac os x|macos/i.test(probe)) return PLATFORM.MACOS;
       if (/windows|win32|win64/i.test(probe)) return PLATFORM.WINDOWS;
+      // Android, ChromeOS and Chromecast all advertise "Linux"/"X11" in their
+      // user agent but cannot open a desktop mpv:// handler: keep them on the
+      // copy-only "other" path instead of offering a launch that cannot work.
+      if (/\b(android|cros|crkey)\b/i.test(probe)) return PLATFORM.OTHER;
       if (/linux|x11/i.test(probe)) return PLATFORM.LINUX;
       return PLATFORM.OTHER;
     }

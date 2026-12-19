@@ -129,7 +129,10 @@
 
     function retry(response, status, cause) {
       var retryAfter = null;
-      if (response && response.headers && typeof response.headers.get === 'function') {
+      // Retry-After is defined for throttling; a stray header on another 5xx
+      // must not stretch the bounded backoff beyond its budget.
+      if ((status === 429 || status === 503) && response && response.headers
+        && typeof response.headers.get === 'function') {
         retryAfter = parseRetryAfterMs(response.headers.get('Retry-After'));
       }
       var waitMs = retryAfter == null
