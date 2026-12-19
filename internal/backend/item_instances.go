@@ -49,7 +49,6 @@ func (a *App) discoverItemCopies(r *http.Request, primary *routeResolution, item
 	// Commit in allowedClients order, regardless of cache hits or HTTP order,
 	// as one write unit.
 	batch := a.IDStore.beginWriteBatch()
-	defer func() { _ = batch.commit() }()
 	for i, ids := range matches {
 		seen := make(map[string]bool, len(ids))
 		for _, id := range ids {
@@ -59,6 +58,9 @@ func (a *App) discoverItemCopies(r *http.Request, primary *routeResolution, item
 			seen[id] = true
 			batch.AssociateAdditionalInstance(r.PathValue("itemId"), id, clients[i].ID)
 		}
+	}
+	if err := batch.commit(); err != nil {
+		incomplete = true
 	}
 	return incomplete
 }

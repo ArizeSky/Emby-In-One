@@ -778,7 +778,9 @@ func discoveryProviderQuery(terms []string) url.Values {
 // registerDiscoveredCopies registers the validated rows of one discovery page
 // and reports the confirmed copy (empty when the page proves none) together with
 // whether the page was conclusive. A full page or an envelope that still owes
-// rows is a truncated view, not proof that no further copy exists.
+// rows is a truncated view, not proof that no further copy exists. Likewise a
+// demoted same-family old id alone proves nothing about a replacement, so it is
+// never conclusive either.
 func (r *seriesIdentityResolver) registerDiscoveredCopies(target *seriesIdentityMember, peer *UpstreamClient, payload any, familyFacts []dedupFacts) (string, bool) {
 	block, ok := payload.(map[string]any)
 	if !ok {
@@ -799,6 +801,7 @@ func (r *seriesIdentityResolver) registerDiscoveredCopies(target *seriesIdentity
 
 	copyID := ""
 	var copyFacts dedupFacts
+	skippedDemotedMatch := false
 	for _, item := range items {
 		id := strings.TrimSpace(itemText(item, "Id"))
 		facts := dedupFactsOf(item)
@@ -817,7 +820,9 @@ func (r *seriesIdentityResolver) registerDiscoveredCopies(target *seriesIdentity
 		}
 		pair := AdditionalInstance{OriginalID: id, ServerID: peer.ID}
 		if r.app.replicaDemotions.demoted(pair, r.now) && slices.Contains(r.app.IDStore.PhysicalInstances(target.virtualID), pair) {
-			// The stale id a rescan replaced is not a new copy of anything.
+			// The stale id a rescan replaced is not a new copy of anything, but
+			// seeing it also does not prove that the server holds no replacement.
+			skippedDemotedMatch = true
 			continue
 		}
 		if copyID != "" && copyID != id {
@@ -826,8 +831,14 @@ func (r *seriesIdentityResolver) registerDiscoveredCopies(target *seriesIdentity
 		}
 		copyID, copyFacts = id, facts
 	}
-	if copyID == "" || !conclusive {
+	if copyID == "" {
+		if skippedDemotedMatch {
+			return "", false
+		}
 		return "", conclusive
+	}
+	if !conclusive {
+		return "", false
 	}
 	candidateVirtualID := r.batch.GetOrCreateVirtualID(copyID, peer.ID)
 	r.batch.AssociateAdditionalInstance(target.virtualID, copyID, peer.ID)

@@ -83,7 +83,7 @@ func (a *App) collectShowPages(r *http.Request, instances []seriesInstance, suff
 							// fetchShowPages independently scans from zero to the end.
 							// Remove only the client window, preserving all filters.
 							deleteQueryValues(query, "Limit", "StartIndex")
-							outcome.Published, outcome.Reason = a.publishScannedEpisodeInventory(inst, query, rows)
+							outcome.Published, outcome.Reason = a.publishScannedEpisodeInventory(ctx, inst, query, rows)
 						} else {
 							outcome.Reason = "scan-incomplete"
 						}

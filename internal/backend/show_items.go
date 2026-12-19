@@ -8,10 +8,12 @@ import (
 	"strconv"
 )
 
-// A short page without a total still ends browsing for compatibility, but
-// cannot prove completeness for the persistent inventory (servers may cap
-// page size below our requested limit). Only an empty end or a consistent
-// count covering every distinct row proves that fact.
+// A short page without a total cannot prove completeness for the persistent
+// inventory (servers may cap page size below our requested limit), so paging
+// keeps requesting from the actual offset until an empty page, an error or the
+// request budget runs out. Only an empty end or a consistent count covering
+// every distinct row proves that fact; a non-empty short page without a total
+// never does on its own.
 func (a *App) fetchShowPages(ctx context.Context, reqCtx *RequestContext, inst seriesInstance, path string, query url.Values, budget *catalogRequestBudget, page func([]map[string]any)) ([]map[string]any, bool, error) {
 	query = cloneValues(query)
 	takeCatalogBrowseID(query)
@@ -76,13 +78,16 @@ func (a *App) fetchShowPages(ctx context.Context, reqCtx *RequestContext, inst s
 			expected = total
 		}
 		offset += len(batch)
-		if expected < 0 && len(batch) < 200 {
-			return items, len(batch) == 0, nil
+		if expected < 0 {
+			if len(batch) == 0 {
+				return items, true, nil
+			}
+			continue
 		}
 		if offset == expected {
 			return items, true, nil
 		}
-		if len(batch) == 0 || expected >= 0 && offset > expected {
+		if len(batch) == 0 || offset > expected {
 			return items, false, fmt.Errorf("upstream show page is incomplete")
 		}
 	}

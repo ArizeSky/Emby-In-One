@@ -26,6 +26,7 @@ type preparedUAChanges struct {
 // client built by Reload. No pool state is modified here, so a failed save can
 // still abandon the change cleanly.
 func (p *UpstreamPool) prepareUAChanges(cfg Config, ids []string, profiles map[string]ResidentUA) *preparedUAChanges {
+	cfg.Server.ResourceProfile = p.startupProfile
 	p.mu.RLock()
 	oldByID := make(map[string]*UpstreamClient, len(p.clients))
 	for _, c := range p.clients {
@@ -110,7 +111,7 @@ func (p *UpstreamPool) publishUAChanges(change *preparedUAChanges) {
 	p.mu.Unlock()
 
 	for _, old := range retired {
-		if old == nil || old.transport == nil || old.transport == sharedTransport || stillInUse[old.transport] {
+		if old == nil || old.transport == nil || old.transport == sharedTransport || old.transport == lowSharedTransport || stillInUse[old.transport] {
 			continue
 		}
 		if closer, ok := old.transport.(interface{ CloseIdleConnections() }); ok {

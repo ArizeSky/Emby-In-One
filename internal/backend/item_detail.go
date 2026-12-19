@@ -182,12 +182,13 @@ func (a *App) handleMergedItemDetail(w http.ResponseWriter, r *http.Request, ins
 	bgCtx, bgCancel := context.WithTimeout(r.Context(), globalTimeout)
 
 	type instanceResult struct {
-		index        int
-		serverID     string
-		data         map[string]any
-		mediaSources []map[string]any
-		allowed      bool
-		confirmed    bool
+		index         int
+		serverID      string
+		data          map[string]any
+		mediaSources  []map[string]any
+		allowed       bool
+		confirmed     bool
+		persistFailed bool
 	}
 	resultCh := make(chan *instanceResult, len(instances))
 	ordered := make([]*instanceResult, len(instances))
@@ -241,13 +242,19 @@ func (a *App) handleMergedItemDetail(w http.ResponseWriter, r *http.Request, ins
 				}
 				mediaSources = append(mediaSources, ms)
 			}
-			_ = batch.commit()
+			if err := batch.commit(); err != nil {
+				// The virtual source IDs and relations in this copy only exist in
+				// memory after a failed commit; never hand them to the response.
+				resultCh <- &instanceResult{index: index, serverID: si.ServerID, allowed: true, confirmed: true, persistFailed: true}
+				return
+			}
 			resultCh <- &instanceResult{index: index, serverID: si.ServerID, data: data, mediaSources: mediaSources, allowed: true, confirmed: true}
 		}(index, inst)
 	}
 
 	received := 0
 	failed := 0
+	persistFailed := 0
 	denied := 0
 	unconfirmed := 0
 
@@ -260,6 +267,11 @@ func (a *App) handleMergedItemDetail(w http.ResponseWriter, r *http.Request, ins
 		case res := <-resultCh:
 			received++
 			if res == nil {
+				failed++
+				continue
+			}
+			if res.persistFailed {
+				persistFailed++
 				failed++
 				continue
 			}
@@ -301,6 +313,11 @@ metadataDone:
 		allMediaSources = append(allMediaSources, res.mediaSources...)
 	}
 	if base == nil {
+		// Local identity persistence failed and no copy could be returned.
+		if persistFailed > 0 {
+			writeDetailPersistenceFailure(w)
+			return
+		}
 		// Every instance was either denied by policy or could not be checked.
 		// A definite deny is a 403; only unconfirmable/unreachable metadata is
 		// a 502 (plan §8.5).
@@ -321,7 +338,9 @@ metadataDone:
 	// delete-and-restore: prevent rewriteResponseIDs from double-wrapping
 	// already-virtualised MediaSource IDs and creating orphan mappings
 	delete(base, "MediaSources")
-	rewriteResponseIDs(base, baseServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
+	if !a.rewriteDetailIDs(w, r, base, baseServerID, cfg.Server.ID) {
+		return
+	}
 	base["Id"] = r.PathValue("itemId")
 	base["MediaSources"] = mediaSources
 	// The merged base still carries the winning copy's own upstream Path.
@@ -339,4 +358,19 @@ metadataDone:
 	// Each contributing instance was already checked with inheritance. Checking
 	// the sparse response DTO again would discard that confirmed parent rating.
 	writeJSON(w, http.StatusOK, base)
+}
+
+func writeDetailPersistenceFailure(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"message": "Item identity could not be saved", "retryable": true})
+}
+
+func (a *App) rewriteDetailIDs(w http.ResponseWriter, r *http.Request, payload any, server, proxy string) bool {
+	batch := a.IDStore.beginWriteBatch()
+	rewriteResponseIDsInto(payload, server, a.IDStore, proxy, a.clientFacingUserIDFor(r), batch)
+	if batch.commit() != nil {
+		writeDetailPersistenceFailure(w)
+		return false
+	}
+	return true
 }

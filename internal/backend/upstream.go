@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +46,15 @@ var sharedTransport = &http.Transport{
 	// Disable automatic decompression to ensure we don't return decompressed bytes
 	// with mismatching Content-Length headers back to the client.
 	DisableCompression: true,
+}
+
+var lowSharedTransport = lowIdleTransport(sharedTransport)
+
+func lowIdleTransport(base *http.Transport) *http.Transport {
+	transport := base.Clone()
+	transport.MaxIdleConns = 32
+	transport.MaxIdleConnsPerHost = 8
+	return transport
 }
 
 const recoveryDebounce = 30 * time.Second
@@ -97,11 +107,15 @@ type UpstreamClient struct {
 }
 
 type UpstreamPool struct {
-	mu       sync.RWMutex
-	clients  []*UpstreamClient
-	logger   *Logger
-	identity *ClientIdentityService
-	health   *healthCheckRunner
+	// Register inventory writes while the client is still in the pool. Only
+	// removal waits for them, after swapping clients and releasing mu.
+	inventoryWrites map[string]*sync.WaitGroup
+	startupProfile  string
+	mu              sync.RWMutex
+	clients         []*UpstreamClient
+	logger          *Logger
+	identity        *ClientIdentityService
+	health          *healthCheckRunner
 	// loginRetry holds failed-login backoff state across pool rebuilds. It is
 	// memory-only and survives Reload/UA swaps so the same config and identity
 	// continue their existing window instead of restarting the retry storm.
@@ -110,7 +124,7 @@ type UpstreamPool struct {
 
 func NewUpstreamPool(cfg Config, logger *Logger) *UpstreamPool {
 	identity := activeIdentityService()
-	pool := &UpstreamPool{logger: logger, identity: identity, loginRetry: newUpstreamLoginRetryRegistry()}
+	pool := &UpstreamPool{startupProfile: cfg.Server.ResourceProfile, logger: logger, identity: identity, loginRetry: newUpstreamLoginRetryRegistry()}
 	if identity != nil {
 		identity.RegisterCaptureListener(pool.handleCapturedIdentity)
 	}
@@ -146,6 +160,7 @@ func (p *UpstreamPool) LoginAll() {
 }
 
 func (p *UpstreamPool) Reload(cfg Config) {
+	cfg.Server.ResourceProfile = p.startupProfile
 	p.mu.RLock()
 	oldClients := append([]*UpstreamClient(nil), p.clients...)
 	p.mu.RUnlock()
@@ -190,7 +205,17 @@ func (p *UpstreamPool) Reload(cfg Config) {
 		p.identity = activeIdentityService()
 	}
 	p.clients = clients
+	var removed []*sync.WaitGroup
+	for id, writes := range p.inventoryWrites {
+		if !slices.ContainsFunc(clients, func(c *UpstreamClient) bool { return c.ID == id }) {
+			removed = append(removed, writes)
+			delete(p.inventoryWrites, id)
+		}
+	}
 	p.mu.Unlock()
+	for _, writes := range removed {
+		writes.Wait()
+	}
 
 	// Every reload builds fresh per-proxy transports, and once its client is replaced
 	// nothing else holds a reference to the old one: its pooled connections stayed open
@@ -202,7 +227,7 @@ func (p *UpstreamPool) Reload(cfg Config) {
 		stillInUse[client.transport] = true
 	}
 	for _, old := range oldClients {
-		if old == nil || old.transport == nil || old.transport == sharedTransport || stillInUse[old.transport] {
+		if old == nil || old.transport == nil || old.transport == sharedTransport || old.transport == lowSharedTransport || stillInUse[old.transport] {
 			continue
 		}
 		if closer, ok := old.transport.(interface{ CloseIdleConnections() }); ok {
@@ -351,6 +376,13 @@ func newUpstreamClient(cfg Config, upstream UpstreamConfig, index int, logger *L
 		}
 	}
 
+	if cfg.Server.ResourceProfile == lowProfile {
+		if transport == sharedTransport {
+			transport = lowSharedTransport
+		} else if proxy, ok := transport.(*http.Transport); ok {
+			transport = lowIdleTransport(proxy)
+		}
+	}
 	client := &UpstreamClient{
 		ID:             upstream.ID,
 		ServerIndex:    index,

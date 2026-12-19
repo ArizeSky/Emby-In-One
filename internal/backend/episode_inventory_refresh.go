@@ -318,22 +318,30 @@ func episodeInventoryCoordinate(item map[string]any, key string) int {
 	return -1
 }
 
-// lockInventorySource guards a local write against administrative removal.
-// Reload removes the client before the deletion transaction. Holding the pool
-// read lock through the write orders it before Reload, or rejects it afterward.
+// Pin membership until a local inventory write finishes. Reload detaches the
+// group before waiting, so no Add can race a removed server's Wait.
 func (a *App) lockInventorySource(serverID string) (unlock func(), ok bool) {
-	if a.Upstream == nil {
-		// Standalone IDStore users have no managed upstream pool.
+	pool := a.Upstream
+	if pool == nil {
 		return func() {}, true
 	}
-	pool := a.Upstream
-	pool.mu.RLock()
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
 	for _, client := range pool.clients {
-		if client != nil && client.ID == serverID {
-			return pool.mu.RUnlock, true
+		if client == nil || client.ID != serverID {
+			continue
 		}
+		if pool.inventoryWrites == nil {
+			pool.inventoryWrites = make(map[string]*sync.WaitGroup)
+		}
+		writes := pool.inventoryWrites[serverID]
+		if writes == nil {
+			writes = new(sync.WaitGroup)
+			pool.inventoryWrites[serverID] = writes
+		}
+		writes.Add(1)
+		return writes.Done, true
 	}
-	pool.mu.RUnlock()
 	return nil, false
 }
 
@@ -445,11 +453,11 @@ func (s *IDStore) inventoryIDsDurableLocked(serverID string, entries []episodeIn
 }
 
 // publishScannedEpisodeInventory publishes one physical series' complete episode
-// scan. It runs on the request's own goroutine and adds exactly one bounded
-// ancestor read that proves the series' library attribution; the caller already
-// fetched the whole episode list (design 6.3). It returns whether a complete
-// inventory was published and, when not, the bounded reason.
-func (a *App) publishScannedEpisodeInventory(inst seriesInstance, query url.Values, rows []map[string]any) (bool, string) {
+// scan. It runs on the request's own goroutine under ctx and adds exactly one
+// bounded ancestor read that proves the series' library attribution; the caller
+// already fetched the whole episode list (design 6.3). It returns whether a
+// complete inventory was published and, when not, the bounded reason.
+func (a *App) publishScannedEpisodeInventory(ctx context.Context, inst seriesInstance, query url.Values, rows []map[string]any) (bool, string) {
 	if a == nil || a.EpisodeInventory == nil {
 		return false, "store-unavailable"
 	}
@@ -472,7 +480,7 @@ func (a *App) publishScannedEpisodeInventory(inst seriesInstance, query url.Valu
 	// One bounded ancestor read proves which library this generation belongs to.
 	// Its failure never blocks the publish: the generation is stored unverified and
 	// the count side answers unknown instead of guessing "not hidden".
-	libraryIDs, libraryVerified := a.resolveSeriesLibraryAncestry(context.Background(), inst.Client, inst.OriginalID)
+	libraryIDs, libraryVerified := a.resolveSeriesLibraryAncestry(ctx, inst.Client, inst.OriginalID)
 	if _, err := a.publishEpisodeInventory(episodeInventoryPublish{
 		Key:             key,
 		RefreshEpoch:    epoch,
