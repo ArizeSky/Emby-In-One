@@ -149,6 +149,13 @@ func (a *App) recoverUpstreamDeletions() {
 	}
 }
 
+func (d upstreamDeletion) retryPath() string {
+	if d.operationID == "" {
+		return ""
+	}
+	return "/admin/api/upstream/" + url.PathEscape(d.serverID) + "?operationId=" + d.operationID
+}
+
 // stage is an internal diagnostic label; never pass upstream or SQL error text.
 func (a *App) writeDeletionFailure(w http.ResponseWriter, d upstreamDeletion, stage string) {
 	if a.Logger != nil && a.noticeThrottle.allow("upstream-deletion:"+stage) {
@@ -157,7 +164,7 @@ func (a *App) writeDeletionFailure(w http.ResponseWriter, d upstreamDeletion, st
 	body := map[string]any{"error": "上游删除未完成，请重试", "retryable": true}
 	if d.operationID != "" {
 		body["operationId"] = d.operationID
-		body["retryPath"] = "/admin/api/upstream/" + url.PathEscape(d.serverID) + "?operationId=" + d.operationID
+		body["retryPath"] = d.retryPath()
 	}
 	w.Header().Set("Retry-After", "1")
 	writeJSON(w, http.StatusServiceUnavailable, body)
@@ -183,6 +190,20 @@ func (a *App) handleAdminUpstreamDelete(w http.ResponseWriter, r *http.Request) 
 		}
 		if op != "" && op != d.operationID {
 			continue
+		}
+		if op == "" {
+			// A legacy numeric path key can now address a different server. The
+			// pending journal row still belongs to the old server, so do not
+			// clear it or delete anything; point the caller at the old operation.
+			if _, existing, ok := parsePathUpstream(r, &cfg); ok && existing.ID != d.serverID {
+				body := map[string]any{"error": "该路径当前指向另一个服务器，旧删除操作仍需重试", "retryable": true}
+				if d.operationID != "" {
+					body["operationId"] = d.operationID
+					body["retryPath"] = d.retryPath()
+				}
+				writeJSON(w, http.StatusConflict, body)
+				return
+			}
 		}
 		if d.configured(cfg) {
 			if err := d.clear(a.IDStore.DB()); err != nil {
