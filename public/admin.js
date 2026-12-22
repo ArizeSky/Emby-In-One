@@ -14,28 +14,101 @@ function emptyStats() {
 }
 function emptySettings() {
   return {
-    serverName: '', resourceProfile: 'standard', playbackMode: 'proxy', dualCache: false,
+    serverName: '', resourceProfile: 'standard', playbackMode: 'proxy', proxyImages: false, dualCache: false,
     adminUsername: '', adminPassword: '', currentPassword: '',
     timeouts: { api: 30000, global: 15000, login: 10000, healthCheck: 10000, healthInterval: 60000, searchGracePeriod: 3000, metadataGracePeriod: 3000, latestGracePeriod: 0 }
   };
 }
+function normalizeProxyImagesMode(value) {
+  return value === 'direct' || value === 'proxy' ? value : 'inherit';
+}
+// Keep the DOM order stable during a drag. Each tbody contains one server and its optional details.
+// Pointer and keyboard movement only preview positions. A drop writes one pair of original indices.
+function nodeMovePreview(grip, from, scroller, announce) {
+  const table = grip.closest('table');
+  const groups = Array.from(table.tBodies);
+  const bounds = groups.map(group => group.getBoundingClientRect());
+  const source = groups[from];
+  const origin = bounds[from];
+  const initialScroll = scroller.scrollTop;
+  let target = from;
+  let frame = 0;
+
+  function preview(to, delta) {
+    source.style.transform = 'translateY(' + delta + 'px)';
+    if (to === target) return;
+    target = to;
+    groups.forEach((group, index) => {
+      if (index === from) return;
+      const shift = index > from && index <= to ? -1 : index < from && index >= to ? 1 : 0;
+      group.style.transform = shift ? 'translateY(' + (shift * origin.height) + 'px)' : '';
+    });
+    announce(to);
+  }
+
+  table.classList.add('moving-node');
+  source.classList.add('moving-source');
+  announce(from);
+  return {
+    get target() { return target; },
+    point(startY, y) {
+      cancelAnimationFrame(frame);
+      const update = () => {
+        const delta = y - startY + scroller.scrollTop - initialScroll;
+        const cursor = startY + delta;
+        let to = 0;
+        while (to + 1 < bounds.length && cursor >= bounds[to + 1].top) to++;
+        preview(to, Math.max(bounds[0].top - origin.top,
+          Math.min(delta, bounds[bounds.length - 1].bottom - origin.bottom)));
+        // Scroll only while the pointer is near a visible edge, including below the mobile toolbar.
+        const top = Math.max(table.tHead.getBoundingClientRect().bottom,
+          document.querySelector('.mobile-bar')?.getBoundingClientRect().bottom || 0);
+        const bottom = scroller.getBoundingClientRect().bottom;
+        const step = y < top + 35 ? -10 : y > bottom - 35 ? 10 : 0;
+        if (!step || (step < 0 ? to === 0 : to === groups.length - 1)) return;
+        const before = scroller.scrollTop;
+        scroller.scrollTop += step;
+        if (scroller.scrollTop !== before) frame = requestAnimationFrame(update);
+      };
+      update();
+    },
+    step(direction) {
+      const to = Math.max(0, Math.min(target + direction, groups.length - 1));
+      const delta = to > from ? bounds[to].bottom - origin.bottom : bounds[to].top - origin.top;
+      preview(to, delta);
+      grip.scrollIntoView({ block: 'nearest' });
+    },
+    clear() {
+      cancelAnimationFrame(frame);
+      groups.forEach(group => { group.style.transform = ''; });
+      source.classList.remove('moving-source');
+      table.classList.remove('moving-node');
+    },
+  };
+}
+
 createApp({
+  components: {
+    PlaybackHelp: { template: '#playback-help', props: { mode: String, proxyImages: Boolean } },
+  },
   data() {
     return {
       isLoggedIn: false, loginForm: { user: '', pass: '' }, loginError: '',
       showSidebar: false,
       clientInfo: null,
       currentPage: 'dashboard', pages: [
-        {id:'dashboard', name:'系统概览', icon:'layout-dashboard'},
-        {id:'servers', name:'上游节点', icon:'server'},
-        {id:'playback', name:'当前播放', icon:'activity'},
-        {id:'ua', name:'UA 管理', icon:'fingerprint'},
-        {id:'users', name:'用户管理', icon:'users'},
-        {id:'proxies', name:'网络代理', icon:'shield'},
-        {id:'settings', name:'全局设置', icon:'settings'},
-        {id:'themes', name:'主题管理', icon:'palette'},
-        {id:'logs', name:'运行日志', icon:'terminal'}
+        {id:'dashboard', name:'系统概览', icon:'layout-dashboard', section:'监控'},
+        {id:'playback', name:'当前播放', icon:'activity', summary:'查看各节点的并发用量和播放会话。'},
+        {id:'logs', name:'运行日志', icon:'terminal', summary:'按级别和关键词筛选最近 500 条记录。'},
+        {id:'servers', name:'上游节点', icon:'server', section:'管理', summary:'拖动左侧手柄排序，点击铃铛设置保活提醒。'},
+        {id:'users', name:'用户管理', icon:'users', summary:'管理账号、内容分级和服务器访问权限。'},
+        {id:'ua', name:'UA 管理', icon:'fingerprint', summary:'查看采集到的客户端身份，并分配给上游节点。'},
+        {id:'proxies', name:'网络代理', icon:'shield', summary:'配置 EIO 连接上游时可用的网络代理。'},
+        {id:'settings', name:'全局设置', icon:'settings', section:'系统', summary:'配置系统、管理员账户和各节点的默认行为。'},
+        {id:'themes', name:'主题管理', icon:'palette', summary:'管理 Web 媒体库的主题和默认外观。'}
       ],
+      statusTime: '', statusError: false, statusLoading: false,
+      nodeSearch: '', nodeState: 'all', userSearch: '', userState: 'all',
       stats: emptyStats(),
       upstreamList: [], proxyList: [],
       settings: emptySettings(),
@@ -47,7 +120,7 @@ createApp({
       adminUsernameOriginal: '',   // 服务端当前的管理员用户名，用于判断这次保存是否真的改了用户名
       logs: [], isLoadingLogs: false, saveSuccess: false,
       logLevelFilter: 'ALL', logSearch: '',
-      showModal: false, editIndex: null, serverForm: {},
+      showModal: false, editID: null, editIndex: null, serverForm: {},
       showProxyModal: false, proxyForm: { name: '', url: '' },
       proxyTestState: { loading: false, result: null },
       userList: [], showUserModal: false, editUserId: null, userForm: { username: '', password: '', enabled: true, allowedServers: [], maxParentalRating: 0, blockUnratedItems: false },
@@ -58,31 +131,92 @@ createApp({
       aggregationPending: {},
       // 观看/保活：筛选与排序只影响派生视图，不改 upstreamList 顺序。
       activityFilter: 'all', activitySort: 'default',
+      serverState: 'all', serverSearch: '', expandedServer: null, reorderPending: false, moveNotice: '',
       activityDialog: activityModule ? activityModule.newDialogState() : null,
       // 主题管理只保存可序列化视图；AbortController/File 在 admin-theme.js 内部。
       themeAdmin: themeModule ? themeModule.newState() : null,
       playbackPanel: playbackModule ? playbackModule.newState() : null,
     };
   },
-  computed: { pageTitle() { return this.pages.find(p => p.id === this.currentPage)?.name || '管理面板'; },
+  computed: {
+    activePage() { return this.pages.find(p => p.id === this.currentPage); },
+    pageTitle() { return this.activePage?.name || '管理面板'; },
+    dashboardNodes() {
+      const term = this.nodeSearch.trim().toLowerCase();
+      return this.stats.upstream.filter(s =>
+        (this.nodeState === 'all' || s.online === (this.nodeState === 'online')) &&
+        (!term || [s.name, s.url].some(v => v?.toLowerCase().includes(term))));
+    },
+    visibleUsers() {
+      const term = this.userSearch.trim().toLowerCase();
+      return this.userList.filter(u =>
+        (this.userState === 'all' || u.enabled === (this.userState === 'enabled')) &&
+        (!term || u.username.toLowerCase().includes(term)));
+    },
+    searchedLogs() {
+      const query = this.logSearch.trim().toLowerCase();
+      return query ? this.logs.filter(entry => entry.message.toLowerCase().includes(query)) : this.logs;
+    },
+    logCounts() {
+      const counts = { ALL: this.searchedLogs.length, ERROR: 0, WARN: 0, INFO: 0, DEBUG: 0 };
+      for (const entry of this.searchedLogs) {
+        const level = entry.level.toUpperCase();
+        if (level !== 'ALL' && Object.prototype.hasOwnProperty.call(counts, level)) counts[level]++;
+      }
+      return counts;
+    },
+    serverPlaybackMode() {
+      return this.serverForm.playbackMode || (this.settingsLoadState === 'loaded' ? this.settings.playbackMode : '');
+    },
+    serverProxyImages() {
+      if (this.serverForm.proxyImagesMode === 'proxy') return true;
+      if (this.serverForm.proxyImagesMode === 'direct') return false;
+      return this.settingsLoadState === 'loaded' ? this.settings.proxyImages : null;
+    },
+    onlinePercent() {
+      return this.stats.upstreamCount ? Math.round(100 * this.stats.upstreamOnline / this.stats.upstreamCount) : 0;
+    },
     dashStats() { return [
-      {label:'上游服务器', val:this.stats.upstreamCount, icon:'server', bg:'bg-blue-50 text-blue-600'},
-      {label:'在线节点', val:this.stats.upstreamOnline, icon:'activity', bg:'bg-green-50 text-green-600'},
-      {label:'ID 映射数', val:this.stats.idMappings.mappingCount, icon:'link', bg:'bg-purple-50 text-purple-600'},
-      {label:'存储引擎', val:this.stats.idMappings.persistent?'SQLite':'Memory', icon:'database', bg:'bg-orange-50 text-orange-600'}
+      {label:'默认播放', val:({proxy:'中转', direct:'直连', redirect:'302 重定向'})[this.stats.playbackMode] || '—', icon:'play-circle', bg:'bg-blue-50 text-blue-600'},
+      {label:'ID 映射数', val:(this.stats.idMappings?.mappingCount ?? 0).toLocaleString(), icon:'link', bg:'bg-violet-50 text-violet-600'},
+      {label:'存储引擎', val:this.stats.idMappings?.persistent ? 'SQLite' : 'Memory', icon:'database', bg:'bg-teal-50 text-teal-600'}
     ];},
     filteredLogs() {
-      return this.logs.filter(l => {
-        if (this.logLevelFilter !== 'ALL' && l.level.toUpperCase() !== this.logLevelFilter) return false;
-        if (this.logSearch && !l.message.toLowerCase().includes(this.logSearch.toLowerCase())) return false;
-        return true;
-      });
+      return this.logLevelFilter === 'ALL' ? this.searchedLogs :
+        this.searchedLogs.filter(entry => entry.level.toUpperCase() === this.logLevelFilter);
+    },
+    serverTabs() {
+      const list = this.upstreamList;
+      const online = list.filter(s => s.online).length;
+      return [
+        {id:'all', label:'全部', count:list.length},
+        {id:'online', label:'在线', count:online},
+        {id:'offline', label:'离线', count:list.length - online},
+        {id:'paused', label:'暂停聚合', count:list.filter(s => s.aggregationEnabled === false).length},
+      ];
     },
     activityRows() {
-      if (!activityModule) return (Array.isArray(this.upstreamList) ? this.upstreamList : []).map((server, index) => ({ server, index, state: 'unknown' }));
-      return activityModule.deriveList(this.upstreamList, { filter: this.activityFilter, sort: this.activitySort });
+      const rows = activityModule
+        ? activityModule.deriveList(this.upstreamList, { filter:this.activityFilter, sort:this.activitySort })
+        : this.upstreamList.map((server, index) => ({ server, index, state:'unknown' }));
+      const term = this.serverSearch.trim().toLowerCase();
+      return rows.filter(({server}) => {
+        if (this.serverState === 'paused' && server.aggregationEnabled !== false) return false;
+        if (this.serverState === 'online' && !server.online) return false;
+        if (this.serverState === 'offline' && server.online) return false;
+        return !term || [server.name, server.url].some(v => v?.toLowerCase().includes(term));
+      }).map(row => ({
+        ...row, key:row.server.id || row.index, badge:this.activityBadge(row.server),
+        mode:row.server.playbackMode || (this.settingsLoadState === 'loaded' ? this.settings.playbackMode : ''),
+      }));
     },
-    activityReorderEnabled() { return activityModule ? activityModule.reorderAllowed({ filter: this.activityFilter, sort: this.activitySort }) : true; },
+    activityReorderEnabled() {
+      return this.serverState === 'all' && !this.serverSearch.trim() &&
+        (!activityModule || activityModule.reorderAllowed({ filter:this.activityFilter, sort:this.activitySort }));
+    },
+    canMoveServer() {
+      return this.upstreamList.length > 1 && this.activityReorderEnabled && !this.reorderPending && !this.listErrors.upstream;
+    },
     activityFilterOptions() { return activityModule ? activityModule.filterOptions() : []; },
     activitySortOptions() { return activityModule ? activityModule.sortOptions() : []; },
     activityDetail() {
@@ -103,11 +237,40 @@ createApp({
     themeCanInstall() { return themeModule && this.themeAdmin ? themeModule.canInstall(this.themeAdmin) : false; }
   },
   watch: {
-    currentPage(v) { if (v === 'ua') { this.uaLoading = true; if (!this.uaLoadedOnce) this.uaError = ''; } this.stopUAReconnectPoll(); if (v !== 'servers') this.closeActivity(); if (v !== 'themes') this.themeLeave(); if (v !== 'playback') this.playbackLeave(); if(this._refreshTimer) clearTimeout(this._refreshTimer); this.abortRefresh(); this._refreshTimer = setTimeout(()=>{this.refresh(); this.$nextTick(() => lucide.createIcons());}, 50); }
+    upstreamList() { this.endMove(); },
+    canMoveServer(allowed) { if (!allowed) this.endMove(); },
+    currentPage(v) {
+      this.endMove();
+      this.statusLoading = false;
+      this.expandedServer = null;
+      this.$nextTick(() => this.$refs.mainPanel?.scrollTo(0, 0));
+      if (v === 'settings' || v === 'servers') this.settingsLoadState = 'loading';
+      if (v === 'ua') { this.uaLoading = true; if (!this.uaLoadedOnce) this.uaError = ''; }
+      this.stopUAReconnectPoll();
+      if (v !== 'servers') this.closeActivity();
+      if (v !== 'themes') this.themeLeave();
+      if (v !== 'playback') this.playbackLeave();
+      if (this._refreshTimer) clearTimeout(this._refreshTimer);
+      this.abortRefresh();
+      this._refreshTimer = setTimeout(() => { this.refresh(); this.$nextTick(() => lucide.createIcons()); }, 50);
+    }
+  },
+  // New rows, tabs and dialogs also mount icons without a network refresh.
+  updated() {
+    if (this.$el.parentElement?.querySelector('i[data-lucide]')) lucide.createIcons();
   },
   mounted() { const t = localStorage.getItem('eio_admin_token'); if(t) this.checkAuth(t); this.$nextTick(() => lucide.createIcons()); },
   methods: {
     navigateTo(id) { this.currentPage = id; this.showSidebar = false; },
+    ratingLabel(value) {
+      if (!value) return '不限制';
+      const labels = { 1:'G / TV-Y', 3:'TV-Y7', 4:'TV-Y7-FV', 5:'PG', 7:'PG-13', 8:'TV-14', 9:'R / TV-MA', 10:'NC-17', 15:'全部' };
+      return labels[value] ? value + ' · ' + labels[value] : String(value);
+    },
+    scrollToLatest() {
+      const box = this.$refs.logBox;
+      if (box) box.scrollTop = box.scrollHeight;
+    },
     async api(path, opts = {}) {
       const t = localStorage.getItem('eio_admin_token');
       // skipAuthLogout：登出接口自身返回 401（令牌已失效/已被吊销）时不能再走一遍
@@ -193,6 +356,7 @@ createApp({
     // AbortController 真正取消 fetch，settingsRequestID 让 settings 的迟到响应
     // 一并作废。
     clearSession() {
+      this.endMove();
       this.sessionEpoch++;
       this.abortRefresh();
       this.settingsRequestID++;
@@ -202,6 +366,9 @@ createApp({
       this.uaPending = {}; this.aggregationPending = {};
       this.upstreamList = []; this.proxyList = []; this.userList = []; this.logs = []; this.isLoadingLogs = false;
       this.stats = emptyStats();
+      this.statusTime = ''; this.statusError = this.statusLoading = this.showSidebar = false;
+      this.nodeSearch = this.userSearch = ''; this.nodeState = this.userState = 'all';
+      this.serverSearch = ''; this.serverState = 'all'; this.expandedServer = null; this.reorderPending = false;
       this.clientInfo = null;
       this.listErrors = { upstream: '', proxies: '', users: '', logs: '' };
       this.userLibraryGroups = []; this.adminLibraryGroups = []; this.adminHomeError = '';
@@ -253,20 +420,29 @@ createApp({
       if(this.currentPage === 'servers') this.refreshServers(signal);
       if(this.currentPage === 'users') this.refreshUsers(signal);
       if(this.currentPage === 'proxies') this.refreshProxies(signal);
-      if(this.currentPage === 'settings') this.refreshSettings(signal);
+      // 上游表单需要已保存的全局值，不能用初始值或全局设置页未保存的草稿预览继承结果。
+      if(this.currentPage === 'settings' || this.currentPage === 'servers') this.refreshSettings(signal);
       if(this.currentPage === 'themes') this.themeRefresh();
       if(this.currentPage === 'playback') this.playbackRefresh();
       if(this.currentPage === 'logs') this.refreshLogs(signal);
       if(this.currentPage === 'ua') this.refreshUAs(signal);
     },
     async refreshDashboard(signal, verifiedStatus) {
+      this.statusLoading = true;
       const epoch = this.sessionEpoch;
       try {
         const stats = verifiedStatus ?? await this.api('/admin/api/status', { signal });
         // 退出后迟到的旧 200 是 401 校验挡不住的：epoch 变了就丢弃，不写 stats。
         if (this.staleSession(epoch) || signal?.aborted) return;
         this.stats = stats;
-      } catch(e) { if (this.staleSession(epoch) || signal?.aborted || this.isAbort(e)) return; }
+        this.statusError = false;
+        this.statusTime = new Date().toLocaleTimeString('zh-CN', {hour12:false});
+      } catch(e) {
+        if (this.staleSession(epoch) || signal?.aborted || this.isAbort(e)) return;
+        this.statusError = true;
+      } finally {
+        if (!this.staleSession(epoch) && !signal?.aborted) this.statusLoading = false;
+      }
       this.refreshClientInfo(signal);
       this.$nextTick(()=>lucide.createIcons());
     },
@@ -308,14 +484,18 @@ createApp({
       this.saveSuccess = false;
       try {
         const s = await this.api('/admin/api/settings', { signal });
-        if (requestID !== this.settingsRequestID || this.staleSession(epoch)) return;
+        if (requestID !== this.settingsRequestID || this.staleSession(epoch) || signal?.aborted) return;
         if (!s || typeof s !== 'object' || Array.isArray(s)) throw new Error('设置响应格式无效');
-        this.settings = { ...this.settings, ...s, adminPassword: '', currentPassword: '', timeouts: s.timeouts || this.settings.timeouts, dualCache: s.dualCache === true };
+        this.settings = {
+          ...this.settings, ...s, adminPassword: '', currentPassword: '', timeouts: s.timeouts || this.settings.timeouts,
+          playbackMode: s.playbackMode || 'proxy', proxyImages: s.proxyImages === true, dualCache: s.dualCache === true,
+        };
         this.adminUsernameOriginal = s.adminUsername || '';
         this.settingsLoadedOnce = true;
         this.settingsLoadState = 'loaded';
+        if (this.currentPage === 'settings') this.$nextTick(() => lucide.createIcons());
       } catch(e) {
-        if (requestID !== this.settingsRequestID || this.staleSession(epoch) || this.isAbort(e)) return;
+        if (requestID !== this.settingsRequestID || this.staleSession(epoch) || signal?.aborted || this.isAbort(e)) return;
         this.settingsLoadState = 'error';
         this.settingsError = e.message || '加载设置失败';
       }
@@ -328,6 +508,7 @@ createApp({
         serverName: this.settings.serverName,
         resourceProfile: this.settings.resourceProfile,
         playbackMode: this.settings.playbackMode,
+        proxyImages: this.settings.proxyImages === true,
         dualCache: this.settings.dualCache === true,
         adminUsername: this.settings.adminUsername,
         timeouts: { ...this.settings.timeouts },
@@ -344,7 +525,7 @@ createApp({
       return payload;
     },
     async saveSettings() {
-      if (!this.settingsLoadedOnce || this.settingsLoadState === 'loading') { alert('设置尚未成功加载，无法保存'); return; }
+      if (!this.settingsLoadedOnce || this.settingsLoadState !== 'loaded') { alert('设置尚未成功加载，无法保存'); return; }
       const nextUsername = (this.settings.adminUsername || '').trim();
       const usernameChanged = !!nextUsername && nextUsername !== this.adminUsernameOriginal;
       const passwordChanged = !!this.settings.adminPassword;
@@ -374,7 +555,7 @@ createApp({
         const logs = await this.api('/admin/api/logs?limit=500', { signal });
         if (this.staleSession(epoch)) return;
         this.logs = logs; this.listErrors.logs = '';
-        this.$nextTick(() => { const b=this.$refs.logBox; if(b) b.scrollTop=b.scrollHeight; lucide.createIcons(); });
+        this.$nextTick(() => { this.scrollToLatest(); lucide.createIcons(); });
       } catch(e) {
         if (this.staleSession(epoch) || this.isAbort(e)) return;
         this.listErrors.logs = e.message || '加载日志失败';
@@ -405,14 +586,26 @@ createApp({
       } catch (e) { alert('下载日志失败：' + (e.message || '未知错误')); }
     },
     async clearLogs() { if(!confirm('确认清空所有日志？')) return; try { await this.api('/admin/api/logs', { method:'DELETE' }); this.logs = []; } catch(e) { alert('清空失败：' + (e.message || '未知错误')); } },
-    getProxyName(id) { const p = this.proxyList.find(x => x.id === id); return p ? p.name : '不使用'; },
-    openAddServer() { this.editID = null; this.editIndex = null; this.serverForm = { name:'', url:'', username:'', password:'', apiKey:'', streamingUrlsText:'', authType:'password', playbackMode:'', spoofClient:'passthrough', uaProfileId:'', expectedIdentityBinding:null, followRedirects:true, proxyId:null, priorityMetadata:false, directRedirect:false, pagedScan:false, maxConcurrent:0, clearPassword:false, customUserAgent:'', customClient:'', customClientVersion:'', customDeviceName:'', customDeviceId:'' }; this.showModal = true; this.refreshServerUAOptions(); },
+    resetServerView() {
+      this.serverSearch = ''; this.serverState = 'all';
+      this.activityFilter = 'all'; this.activitySort = 'default';
+    },
+    traceOf(message) {
+      return message.match(/\btrace[=:]([a-f\d]{24})\b/i)?.[1] || '';
+    },
+    playbackModeLabel(mode) {
+      return ({ proxy: '中转模式', direct: '直连模式', redirect: '302 重定向模式' })[mode] || '未知模式';
+    },
+    getProxyName(id) { return id ? this.proxyList.find(x => x.id === id)?.name || '代理不可用' : '不使用'; },
+    openAddServer() { this.openServerForm(null); },
+    editServer(s) { this.openServerForm(s); },
     // 列表行同时携带只读运行状态（loginRetryFailure、activity、常驻 UA 元数据
     // 等），保存时不能把整行展开回传。编辑表单只取写入字段，expectedIdentityBinding
     // 固定为“打开表单时看到的绑定”，用于服务端识别过期保存（COMPLETION-REVIEW §3）。
-    editServer(s) {
-      this.editID = s.id || s.index;
-      this.editIndex = s.index;
+    openServerForm(server) {
+      const s = server || {};
+      this.editID = s.id || (s.index ?? null);
+      this.editIndex = s.index ?? null;
       const streaming = (s.streamingUrls && s.streamingUrls.length ? s.streamingUrls : (s.streamingUrl ? [s.streamingUrl] : []));
       const spoofClient = s.spoofClient || 'passthrough';
       const uaProfileId = s.uaProfileId || '';
@@ -421,13 +614,14 @@ createApp({
         username: s.username || '', password: '', apiKey: '',
         authType: s.authType || 'password',
         playbackMode: s.playbackMode || '',
+        // 列表中的 proxyImages 仅表示当前结果，不能据此推断是否继承。
+        proxyImagesMode: normalizeProxyImagesMode(s.proxyImagesMode),
         spoofClient,
         uaProfileId,
-        expectedIdentityBinding: { spoofClient, uaProfileId },
+        expectedIdentityBinding: server ? { spoofClient, uaProfileId } : null,
         followRedirects: s.followRedirects !== false,
         proxyId: s.proxyId || null,
         priorityMetadata: !!s.priorityMetadata,
-        directRedirect: !!s.directRedirect,
         pagedScan: !!s.pagedScan,
         maxConcurrent: s.maxConcurrent || 0,
         clearPassword: false,
@@ -451,14 +645,15 @@ createApp({
         password: form.password || '',
         apiKey: form.apiKey || '',
         authType: form.authType || 'password',
-        ...(form.playbackMode ? { playbackMode: form.playbackMode } : {}),
+        // 显式提交两种继承值，编辑时才会清除之前的单机设置。
+        playbackMode: form.playbackMode || '',
+        proxyImagesMode: normalizeProxyImagesMode(form.proxyImagesMode),
         spoofClient: form.spoofClient || 'passthrough',
         followRedirects: form.followRedirects !== false,
         // 空串表示“不使用代理”，编辑时才能把已绑定的代理清掉（null 会被服务端
         // 视为“未提供”而保持原值）。
         proxyId: form.proxyId || '',
         priorityMetadata: form.priorityMetadata === true,
-        directRedirect: form.directRedirect === true,
         pagedScan: form.pagedScan === true,
         customUserAgent: form.customUserAgent || '',
         customClient: form.customClient || '',
@@ -512,7 +707,71 @@ createApp({
     },
     async deleteServer(id) { if(!confirm('删除服务器？')) return; try { await this.api('/admin/api/upstream/'+id, { method:'DELETE' }); await this.refreshServers(); } catch(e) { alert('删除失败：' + (e.message || '未知错误')); } },
     async reconnectServer(id) { try { await this.api('/admin/api/upstream/'+id+'/reconnect', { method:'POST' }); await this.refreshServers(); } catch(e) { alert('重连失败：' + (e.message || '未知错误')); } },
-    async reorder(from, to) { try { await this.api('/admin/api/upstream/reorder', { method:'POST', body:JSON.stringify({fromIndex:from, toIndex:to}) }); await this.refreshServers(); } catch(e) { alert('排序失败：' + (e.message || '未知错误')); } },
+    startMove(event, row) {
+      if (!this.canMoveServer || this._move || !event.isPrimary || event.button !== 0) return;
+      const grip = event.currentTarget;
+      grip.focus({ preventScroll: true });
+      grip.setPointerCapture(event.pointerId);
+      this._move = { grip, row, pointer: event.pointerId, startY: event.clientY };
+    },
+    previewMove(move) {
+      return nodeMovePreview(move.grip, move.row.index, this.$refs.mainPanel, to => {
+        this.moveNotice = move.row.server.name + '，第 ' + (to + 1) + ' 位，共 ' + this.upstreamList.length + ' 位';
+      });
+    },
+    trackMove(event) {
+      const move = this._move;
+      if (!move || event.pointerId !== move.pointer) return;
+      if (!move.preview && Math.abs(event.clientY - move.startY) < 5) return;
+      if (!move.preview) move.preview = this.previewMove(move);
+      move.preview.point(move.startY, event.clientY);
+    },
+    keyMove(event, row) {
+      if (event.key === 'Escape') { this.endMove(); return; }
+      if (!this.canMoveServer || this._move?.pointer != null) return;
+      if (event.key === ' ' || event.key === 'Enter') {
+        event.preventDefault();
+        if (event.repeat) return;
+        if (this._move) { this.endMove(true); return; }
+        const move = { grip: event.currentTarget, row };
+        move.preview = this.previewMove(move);
+        this._move = move;
+      } else if (this._move && ['ArrowUp', 'ArrowDown'].includes(event.key)) {
+        event.preventDefault();
+        this._move.preview.step(event.key === 'ArrowUp' ? -1 : 1);
+      }
+    },
+    async endMove(commit = false, event) {
+      const move = this._move;
+      if (!move || (event && event.pointerId !== move.pointer)) return;
+      this._move = null;
+      const { grip, pointer, preview, row } = move;
+      if (pointer != null && grip.hasPointerCapture(pointer)) grip.releasePointerCapture(pointer);
+      if (!preview) return;
+      preview.clear();
+      this.moveNotice = '';
+      if (!commit || preview.target === row.index || this.upstreamList[row.index] !== row.server) return;
+      await this.reorder(row.index, preview.target);
+      await this.$nextTick();
+      if (pointer == null && grip.isConnected && document.activeElement === document.body) grip.focus();
+    },
+    async reorder(from, to) {
+      // The API moves by index. Never reuse the previous list's positions while it reloads.
+      if (!this.canMoveServer || !this.upstreamList[from] || !this.upstreamList[to]) return;
+      const epoch = this.sessionEpoch;
+      this.reorderPending = true;
+      try {
+        await this.api('/admin/api/upstream/reorder', {
+          method: 'POST', body: JSON.stringify({ fromIndex: from, toIndex: to }),
+        });
+      } catch (e) {
+        if (!this.staleSession(epoch)) alert('排序失败：' + (e.message || '未知错误'));
+      } finally {
+        // A lost acknowledgement may still mean the move was applied.
+        if (!this.staleSession(epoch)) await this.refreshUpstream();
+        if (!this.staleSession(epoch)) this.reorderPending = false;
+      }
+    },
     // --- 主题管理（逻辑在 admin-theme.js） ---------------------------------
     // 这里只做方法与事件接线：每个方法一行委托，状态与 CAS 规则都在模块里，
     // 避免把上传/预览/冲突处理重新堆回 admin.js。
@@ -613,7 +872,11 @@ createApp({
           ? { ...row, aggregationEnabled: result.aggregationEnabled } : row);
         this.stats.upstream = (this.stats.upstream || []).map(row => row.id === id
           ? { ...row, aggregationEnabled: result.aggregationEnabled } : row);
-        if (this.currentPage === 'servers') await this.refreshServers(this.refreshSignal());
+        if (this.currentPage === 'servers') {
+          // abortRefresh also cancelled any pending lookup of the inherited playback mode.
+          if (this.settingsLoadState === 'loading') this.refreshSettings(this.refreshSignal());
+          await this.refreshServers(this.refreshSignal());
+        }
         if (this.currentPage === 'dashboard') await this.refreshDashboard(this.refreshSignal());
       } catch (e) {
         if (this.staleSession(epoch)) return;
