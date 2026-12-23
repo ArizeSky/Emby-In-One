@@ -13,7 +13,7 @@
  *
  * Only the absolute, already-validated ticket address is passed in. Query-style
  * schemes (`?url=`) encode it exactly once; path-style schemes (`mpv://`,
- * `potplayer://`) take the verified absolute URL as-is, keeping its own `%`
+ * `potplayer:`) take the verified absolute URL as-is, keeping its own `%`
  * escapes. An unknown scheme id or an unsupported platform yields `null`, so
  * the controller can keep refusing anything outside this table.
  *
@@ -73,7 +73,10 @@
         id: 'potplayer',
         label: 'PotPlayer',
         platforms: Object.freeze([PLATFORM.WINDOWS]),
-        build: function (url) { return 'potplayer://' + url; }
+        // No `//` after the scheme: browsers parse `potplayer://https://host` as
+        // host "https" with an empty port and drop the colon (`https//host`),
+        // so PotPlayer would receive a broken address.
+        build: function (url) { return 'potplayer:' + url; }
       }),
       mpv: Object.freeze({
         id: 'mpv',
