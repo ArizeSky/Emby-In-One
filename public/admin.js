@@ -387,7 +387,7 @@ createApp({
         // 改密会吊销包括本次会话在内的全部令牌，下一个请求必然 401：保存成功
         // 后立刻回登录页，而不是先显示“保存成功”再静默失效。
         if (passwordChanged) { this.forceLogout('密码已修改，请使用新密码重新登录'); return; }
-        this.saveSuccess = true;
+        this.saveSuccess = true; this.$nextTick(() => lucide.createIcons());
         setTimeout(()=>this.saveSuccess=false,3000);
       } catch(e) {
         if (this.staleSession(epoch)) return; // 会话已结束（含 401 已提示过期），不再二次报错
