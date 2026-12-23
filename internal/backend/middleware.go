@@ -143,7 +143,9 @@ func (a *App) serveAdminAPIWithAudit(next http.Handler, w http.ResponseWriter, r
 		}
 	}
 	next.ServeHTTP(sc, r)
-	if r.Method == http.MethodGet && sc.status < http.StatusBadRequest {
+	// A large backup arrives in hundreds of pieces; only failed ones are worth a line.
+	uploadPiece := r.Method == http.MethodPut && strings.Contains(r.URL.Path, adminBackupPath+"/upload/")
+	if (r.Method == http.MethodGet || uploadPiece) && sc.status < http.StatusBadRequest {
 		return
 	}
 	trace := "none"

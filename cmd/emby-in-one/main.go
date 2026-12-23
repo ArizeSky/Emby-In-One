@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -30,8 +31,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runResetPassword(args[1:], stdout, stderr)
 	}
 
+	if len(args) > 0 && args[0] == "--restore" {
+		return runRestore(args[1:], os.Stdin, stdout, stderr)
+	}
+
 	startPprof(stderr)
-	app, err := backend.NewApp()
+	app, err := backend.StartApp()
 	if err != nil {
 		_, _ = io.WriteString(stderr, err.Error()+"\n")
 		return 1
@@ -60,6 +65,30 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if closeErr != nil {
 		return 1
 	}
+	return 0
+}
+
+// runRestore prepares a backup file; the next start of the service applies it.
+// The password of an encrypted backup is read from stdin, which keeps it out of
+// the process list and the shell history.
+func runRestore(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) != 1 || strings.HasPrefix(args[0], "-") {
+		_, _ = io.WriteString(stderr, "usage: emby-in-one --restore <backup-file>\n")
+		return 1
+	}
+	createdAt, err := backend.ScheduleRestore(args[0], func() (string, error) {
+		_, _ = io.WriteString(stderr, "Backup password: ")
+		line, err := bufio.NewReader(stdin).ReadString('\n')
+		if err != nil && (err != io.EOF || line == "") {
+			return "", fmt.Errorf("read backup password from stdin: %w", err)
+		}
+		return strings.TrimRight(line, "\r\n"), nil
+	})
+	if err != nil {
+		_, _ = io.WriteString(stderr, err.Error()+"\n")
+		return 1
+	}
+	_, _ = fmt.Fprintf(stdout, "Backup from %s is ready. Restart the service to apply it.\n", createdAt.Local().Format(time.RFC3339))
 	return 0
 }
 

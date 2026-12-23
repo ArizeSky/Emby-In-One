@@ -31,6 +31,7 @@ func (a *App) Handler() http.Handler {
 	a.registerWatchRoomRoutes(mux)
 	a.registerSessionAndUserStateRoutes(mux)
 	a.registerThemeRoutes(mux)
+	a.registerBackupRoutes(mux)
 	// Fixed-path client compatibility entries (/Users/Me, /Users/Query,
 	// /Users/Prefixes, /Users/ItemAccess, /Users/CopyDataOptions, /Items/Intros)
 	// and the two client preference families. They are answered locally and

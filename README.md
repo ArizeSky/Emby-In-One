@@ -29,6 +29,7 @@
 - [管理面板](#管理面板)
 - [SSH 管理菜单](#ssh-管理菜单)
 - [数据目录说明](#数据目录说明)
+- [备份与恢复](#备份与恢复)
 - [常见问题](#常见问题)
 - [免责声明](#免责声明)
 - [项目架构](#项目架构-供开发者查阅)
@@ -76,6 +77,7 @@
 **运维**
 
 - **管理面板与 SSH 菜单** — 在 Web 管理面板或 SSH 菜单中管理上游、用户与设置，支持二进制与 Docker 部署；Release 安装器升级前自动备份，新版本启动失败时自动恢复。
+- **备份与恢复** — 在管理面板手动或定时备份配置、用户与观看记录，可保存到本机目录、S3 兼容存储和 WebDAV，支持加密，并可在面板中一键恢复，详见[备份与恢复](#备份与恢复)。
 
 ---
 
@@ -786,6 +788,7 @@ environment:
 | **用户管理** | 创建、编辑、启用/禁用、删除普通用户，配置可访问服务器、内容分级上限、拦截未分级内容和首页隐藏库 |
 | **网络代理** | HTTP/HTTPS 代理池管理，支持一键连通性测试 |
 | **全局设置** | 系统名称、默认播放模式、Web 大缓存、管理员账号、超时与宽恕期配置；修改管理员用户名或密码时需验证当前密码 |
+| **备份与恢复** | 手动与定时备份、保存位置（本机目录 / S3 / WebDAV）、加密、下载、上传与恢复，见[备份与恢复](#备份与恢复) |
 | **运行日志** | 实时日志查看，支持级别筛选（ERROR/WARN/INFO/DEBUG）、关键词搜索、下载原始日志文件、清空日志 |
 
 > 管理面板侧边栏底部显示当前运行版本号。对于 `spoofClient: passthrough` 的新增/编辑（无论密码还是 API Key），如果当前没有已捕获的客户端身份，管理 API 仍会保存配置，但会返回 warning，并把该上游保留为 offline，等待管理员用真实客户端登录一次后自动重试；全新部署也可改用 `custom` 模式显式定义身份。
@@ -840,6 +843,17 @@ environment:
 | PUT | `/admin/api/users/:id` | 修改普通用户 |
 | DELETE | `/admin/api/users/:id` | 删除普通用户（自动清除观看数据） |
 | POST | `/admin/api/logout` | 管理员登出 |
+| GET | `/admin/api/backup` | 备份设置、最近结果、当前任务与恢复状态（不返回密钥） |
+| PUT | `/admin/api/backup/settings` | 保存备份设置（需当前管理员密码） |
+| POST | `/admin/api/backup/test` | 测试一个保存位置能否写入、读取和删除 |
+| POST | `/admin/api/backup/run` | 立即备份到所有已启用的位置 |
+| GET | `/admin/api/backup/archives/:target` | 列出某个位置（`local` / `s3` / `webdav`）的备份 |
+| DELETE | `/admin/api/backup/archives/:target/:name` | 删除一份备份 |
+| POST | `/admin/api/backup/download` | 获取一次性下载链接（需当前管理员密码） |
+| POST / PUT | `/admin/api/backup/upload`、`/admin/api/backup/upload/:id?offset=N` | 分片上传备份文件 |
+| POST | `/admin/api/backup/restore/prepare` | 读取并检查一份备份，不改动数据 |
+| POST | `/admin/api/backup/restore/apply` | 确认恢复并重启（需当前管理员密码） |
+| DELETE | `/admin/api/backup/restore` | 取消尚未执行的恢复，或清除上次恢复的结果 |
 
 ---
 
@@ -873,9 +887,54 @@ Docker 菜单提供启停、状态、日志、管理员账号与密码修改及�
   - `captured-headers.json` — passthrough 客户端头持久化
   - `ua-library.json` — 最近采集及常驻客户端身份库
   - `themes/` — 已安装主题的资源与隔离/暂存内容
+  - `backup.json` — 备份设置（含 S3、WebDAV 凭据），不会写入备份文件
+  - `backups/` — 本机备份的默认保存目录
+  - `restore/`、`backup-work/` — 恢复与备份过程中的暂存内容
   - `emby-in-one.log` — 日志文件及其轮转备份
 
 `data/` 的实际位置可以通过配置文件顶层的 [`dataDir`](#数据目录-datadir) 键改写。
+
+---
+
+## 备份与恢复
+
+在管理面板「备份与恢复」中设置。定时备份默认关闭，备份时无需停止服务。
+
+**备份内容**：`config.yaml`、数据库（用户、观看记录、收藏、播放列表、ID 映射等）、登录令牌、客户端 UA 与已安装的主题。日志、媒体文件和备份设置本身不在其中。
+
+**保存位置**（可同时启用多个）：
+
+| 位置 | 适用 |
+|------|------|
+| 本机目录 | 默认为数据目录下的 `backups/`；也可填写已挂载的 NAS（SMB / NFS）、移动硬盘或 rclone 挂载目录的绝对路径。Docker 需先把目录映射进容器 |
+| S3 兼容存储 | AWS S3、Cloudflare R2（区域填 `auto`）、Backblaze B2、MinIO、阿里云 OSS、腾讯云 COS 等 |
+| WebDAV | Nextcloud、坚果云（使用应用密码）、群晖等；其他网盘可通过 AList、OpenList 或 `rclone serve webdav` 转接 |
+
+备份也可以直接从面板下载到电脑。S3 与 WebDAV 可使用「网络代理」中的代理。
+
+- **定时**：每 1–30 天在指定时间（服务器时区）执行，每个位置各保留最近 N 份定时备份（默认 7 份），手动备份不会自动删除。某个位置失败时自动重试，不影响其他位置。
+- **加密**：备份含有上游账号与密码。启用 S3 或 WebDAV 时必须设置备份密码（至少 8 个字符）。**请另外保存备份密码，忘记后无法在其他机器上恢复。**
+
+**恢复**：在面板中选择已有的备份，或上传备份文件，核对信息后确认。程序会先在本机备份当前数据，再重启并换入备份内容；如果无法用恢复的数据启动，会自动换回原来的数据。
+
+- 管理员账号、密码与登录状态会变为备份时的内容；端口、数据目录与备份设置保持当前机器的值。
+- Windows 上需手动重启程序后才会恢复。
+- 迁移到新机器：安装后登录面板，上传旧机器的备份并恢复即可。
+
+无法打开管理面板时，可以用命令行恢复，命令完成后重启服务生效。加密的备份会提示输入备份密码：
+
+```bash
+# 二进制部署
+cd /opt/emby-in-one
+sudo ./emby-in-one --restore /path/to/eio-backup-xxxx.tar.gz.enc
+sudo systemctl restart emby-in-one
+
+# Docker：先把备份文件放入 data/ 目录
+docker exec -it <容器名> ./emby-in-one --restore /app/data/eio-backup-xxxx.tar.gz.enc
+docker restart <容器名>
+```
+
+命令行恢复不会另外制作备份，被替换的原文件保留在 `data/restore/previous/`，确认无误后可自行删除。
 
 ---
 
@@ -969,6 +1028,7 @@ Emby-In-One/
 │   ├── admin-activity.js   上游观看活动管理
 │   ├── admin-theme.js      主题管理
 │   ├── admin-metrics.js    实时性能
+│   ├── admin-backup.js     备份与恢复
 │   ├── web/               Web 客户端、播放会话、字幕及外观模块
 │   └── vendor/            本地静态资源，含 web/libmedia/ 播放器及其 Worker/WASM
 ├── web-src/                播放器共享模块维护源，与 vendor 接线同步；不直接发布为静态目录

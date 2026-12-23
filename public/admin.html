@@ -571,6 +571,155 @@
       </template>
     </div>
 
+    <!-- Backup and restore. No lucide icons in here: they are replaced once per page
+         switch, and most of this section appears later. -->
+    <div v-if="currentPage === 'backup' && backupPanel" class="space-y-4 md:space-y-6">
+      <div v-if="backupPanel.error" role="alert" class="card p-4 text-amber-700 bg-amber-50 border border-amber-200">{{ backupPanel.error }} <button type="button" @click="backupRefresh()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
+      <div v-if="!backupView && !backupPanel.error" role="status" class="card p-6 text-sm text-slate-500">正在读取备份状态...</div>
+      <template v-if="backupView && backupPanel.form">
+      <div v-if="backupPanel.restartingFrom" role="status" class="card p-4 text-sm text-blue-600 bg-blue-50">正在恢复：{{ backupView.phase || '程序正在重启' }}。请不要关闭程序，完成后本页会自动更新。</div>
+      <div v-else-if="backupView.notice" :role="backupView.notice.tone === 'bad' ? 'alert' : 'status'" class="card p-4 text-sm flex flex-wrap items-center gap-3"
+        :class="{ ok: 'text-green-700 bg-green-50', bad: 'text-red-600 bg-red-50', wait: 'text-amber-700 bg-amber-50' }[backupView.notice.tone]">
+        <span class="min-w-0 break-words">{{ backupView.notice.text }}</span>
+        <button type="button" @click="backupDo('dismiss')" :disabled="backupView.blocked" class="px-3 py-1 border bg-white text-slate-600 rounded-lg disabled:opacity-50">{{ backupView.notice.button }}</button>
+      </div>
+      <div v-if="backupPanel.actionError" role="alert" class="card p-4 text-sm text-red-600 bg-red-50 break-words">{{ backupPanel.actionError }}</div>
+
+      <section class="card p-4 md:p-6 space-y-4" aria-labelledby="backup-status-title">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 id="backup-status-title" class="font-bold text-slate-800">备份状态</h3>
+            <p class="mt-1 text-sm text-slate-500">{{ backupView.next }}。当前数据库 {{ backupView.database }}，压缩后通常会小很多。</p>
+          </div>
+          <button type="button" @click="backupDo('run')" :disabled="backupView.blocked || !backupView.hasTarget" class="btn-primary px-5 py-2 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed">{{ backupView.running ? '处理中…' : '立即备份' }}</button>
+        </div>
+        <p class="text-sm" role="status"><span v-if="backupView.running" class="text-blue-600">{{ backupView.phase }}…</span><span v-else-if="backupPanel.notice" class="text-green-700">{{ backupPanel.notice }}</span><span v-else-if="!backupView.hasTarget" class="text-amber-700">请先在下方启用至少一个保存位置，并保存设置。</span><span v-else class="text-slate-500">备份包含配置、上游账号、用户、观看记录、收藏、UA 和主题，不含日志与媒体文件。</span></p>
+        <p v-if="backupView.retry" class="text-sm text-amber-700">{{ backupView.retry }}</p>
+        <dl v-if="backupView.results.length" class="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div v-for="r in backupView.results" :key="r.id" class="border border-slate-200 rounded-lg p-3 text-sm min-w-0">
+            <dt class="font-medium">{{ r.name }}<span v-if="r.disabled" class="text-slate-400 font-normal">（已停用）</span></dt>
+            <dd class="mt-1"><span :class="{ ok: 'text-green-700', bad: 'text-red-600', none: 'text-slate-500' }[r.tone]">{{ r.label }}</span> <span class="text-slate-500">{{ r.text }}</span></dd>
+            <dd v-if="r.error" class="mt-1 text-xs text-red-600 break-words">{{ r.error }}</dd>
+          </div>
+        </dl>
+      </section>
+
+      <form @submit.prevent="backupDo('save')" class="space-y-4 md:space-y-6" autocomplete="off">
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 md:gap-6">
+          <section class="card p-4 md:p-6 space-y-4">
+            <div>
+              <h3 class="font-bold text-slate-800">定时备份</h3>
+              <p class="mt-1 text-sm text-slate-500">到时间后备份到下方启用的所有位置</p>
+            </div>
+            <label class="flex items-center space-x-2 text-sm font-medium"><input type="checkbox" v-model="backupPanel.form.schedule.enabled" class="w-4 h-4"><span>开启定时备份</span></label>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div><label for="backup-days" class="block text-sm font-medium mb-1">间隔<span class="ml-1 text-slate-400 font-normal">天</span></label><input id="backup-days" type="number" min="1" max="30" required v-model.number="backupPanel.form.schedule.everyDays" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+              <div><label for="backup-time" class="block text-sm font-medium mb-1">时间</label><input id="backup-time" type="time" required v-model="backupPanel.form.schedule.time" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+              <div><label for="backup-keep" class="block text-sm font-medium mb-1">保留份数</label><input id="backup-keep" type="number" min="1" max="365" required v-model.number="backupPanel.form.keep" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            </div>
+            <p class="text-xs text-slate-500">时间按服务器时区（{{ backupView.timezone }}）计算。每个位置只保留最近这么多份定时备份，手动备份不会自动删除。</p>
+          </section>
+          <section class="card p-4 md:p-6 space-y-4">
+            <div>
+              <h3 class="font-bold text-slate-800">加密</h3>
+              <p class="mt-1 text-sm text-slate-500">备份里有上游账号和密码；使用 S3 或 WebDAV 时必须加密</p>
+            </div>
+            <label class="flex items-center space-x-2 text-sm font-medium"><input type="checkbox" v-model="backupPanel.form.encryption.enabled" class="w-4 h-4"><span>用密码加密备份</span></label>
+            <div v-if="backupPanel.form.encryption.enabled" class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div><label for="backup-secret" class="block text-sm font-medium mb-1">备份密码</label><input id="backup-secret" type="password" autocomplete="new-password" maxlength="128" v-model="backupPanel.form.encryption.password" :placeholder="backupPanel.form.encryption.set ? '已设置，留空则不修改' : '至少 8 个字符'" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+              <div><label for="backup-secret-repeat" class="block text-sm font-medium mb-1">再输入一次</label><input id="backup-secret-repeat" type="password" autocomplete="new-password" maxlength="128" v-model="backupPanel.form.encryption.repeat" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            </div>
+            <p v-if="backupPanel.form.encryption.enabled" class="text-xs text-amber-700">请把备份密码另外记下来。忘记后，加密的备份在别的机器上无法恢复。修改密码只影响之后的备份，旧备份仍用旧密码。</p>
+            <p v-else-if="backupView.remote" class="text-xs text-red-600">已启用远程位置，请开启加密后再保存。</p>
+          </section>
+        </div>
+
+        <section class="card p-4 md:p-6 space-y-4 md:space-y-6">
+          <div>
+            <h3 class="font-bold text-slate-800">保存位置</h3>
+            <p class="mt-1 text-sm text-slate-500">可以同时启用多个。只存在本机时，硬盘损坏会同时丢失数据和备份。</p>
+          </div>
+          <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            <fieldset v-for="t in ['local', 's3', 'webdav']" :key="t" class="space-y-4 min-w-0">
+              <legend class="w-full text-sm font-bold text-slate-600 pb-2 border-b border-slate-100"><label class="flex items-center space-x-2"><input type="checkbox" v-model="backupPanel.form[t].enabled" class="w-4 h-4"><span>{{ { local: '本机目录', s3: 'S3 对象存储', webdav: 'WebDAV' }[t] }}</span></label></legend>
+              <p v-if="t === 'local'" class="text-xs text-slate-500">留空使用默认目录。可以填写已挂载的 NAS、移动硬盘或 rclone 目录的绝对路径；Docker 中需要先把目录映射进容器。</p>
+              <p v-else-if="t === 's3'" class="text-xs text-slate-500">适用于 AWS S3、Cloudflare R2（区域填 auto）、Backblaze B2、MinIO、阿里云 OSS、腾讯云 COS 等。</p>
+              <p v-else class="text-xs text-slate-500">适用于 Nextcloud、坚果云（使用应用密码）、群晖，以及用 AList、OpenList 或 rclone 转接的网盘。目录不存在时会自动创建。</p>
+              <template v-if="backupPanel.form[t].enabled">
+                <template v-if="t === 'local'">
+                  <div><label for="backup-dir" class="block text-sm font-medium mb-1">目录</label><input id="backup-dir" type="text" v-model="backupPanel.form.local.dir" :placeholder="backupPanel.data.defaultDir" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+                </template>
+                <template v-else-if="t === 's3'">
+                  <div><label for="backup-s3-endpoint" class="block text-sm font-medium mb-1">服务地址</label><input id="backup-s3-endpoint" type="text" v-model="backupPanel.form.s3.endpoint" placeholder="https://s3.example.com" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+                  <div class="grid grid-cols-2 gap-4">
+                    <div><label for="backup-s3-bucket" class="block text-sm font-medium mb-1">存储桶</label><input id="backup-s3-bucket" type="text" v-model="backupPanel.form.s3.bucket" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+                    <div><label for="backup-s3-region" class="block text-sm font-medium mb-1">区域</label><input id="backup-s3-region" type="text" v-model="backupPanel.form.s3.region" placeholder="us-east-1" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+                  </div>
+                  <div><label for="backup-s3-prefix" class="block text-sm font-medium mb-1">目录<span class="ml-1 text-slate-400 font-normal">可选</span></label><input id="backup-s3-prefix" type="text" v-model="backupPanel.form.s3.prefix" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+                  <div><label for="backup-s3-key" class="block text-sm font-medium mb-1">Access Key</label><input id="backup-s3-key" type="text" autocomplete="off" v-model="backupPanel.form.s3.accessKeyId" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+                  <div><label for="backup-s3-secret" class="block text-sm font-medium mb-1">Secret Key</label><input id="backup-s3-secret" type="password" autocomplete="new-password" v-model="backupPanel.form.s3.secretAccessKey" :placeholder="backupPanel.form.s3.secretSet ? '已设置，留空则不修改' : ''" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+                  <label class="flex items-center space-x-2 text-sm"><input type="checkbox" v-model="backupPanel.form.s3.pathStyle" class="w-4 h-4"><span>使用路径形式的地址（MinIO 等自建服务）</span></label>
+                </template>
+                <template v-else>
+                  <div><label for="backup-dav-url" class="block text-sm font-medium mb-1">目录地址</label><input id="backup-dav-url" type="text" v-model="backupPanel.form.webdav.url" placeholder="https://dav.example.com/dav/emby-in-one" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+                  <div><label for="backup-dav-user" class="block text-sm font-medium mb-1">用户名</label><input id="backup-dav-user" type="text" autocomplete="off" v-model="backupPanel.form.webdav.username" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+                  <div><label for="backup-dav-pass" class="block text-sm font-medium mb-1">密码</label><input id="backup-dav-pass" type="password" autocomplete="new-password" v-model="backupPanel.form.webdav.password" :placeholder="backupPanel.form.webdav.passwordSet ? '已设置，留空则不修改' : ''" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+                </template>
+                <div v-if="t !== 'local' && (backupPanel.data.proxies.length || backupPanel.form[t].proxyId)"><label :for="'backup-proxy-' + t" class="block text-sm font-medium mb-1">网络代理</label><select :id="'backup-proxy-' + t" v-model="backupPanel.form[t].proxyId" class="w-full px-4 py-2 border rounded-lg bg-white focus:ring-2 focus:ring-blue-500 outline-none"><option value="">不使用</option><option v-for="p in backupPanel.data.proxies" :key="p.id" :value="p.id">{{ p.name }}</option><option v-if="backupPanel.form[t].proxyId && !backupPanel.data.proxies.some(p => p.id === backupPanel.form[t].proxyId)" :value="backupPanel.form[t].proxyId">已删除的代理，请重新选择</option></select></div>
+                <div class="text-sm space-y-1">
+                  <button type="button" @click="backupDo('test', t)" :disabled="!!backupPanel.testing" class="px-3 py-1 border rounded-lg bg-white text-slate-600 hover:bg-slate-50 disabled:opacity-50">{{ backupPanel.testing === t ? '正在测试…' : '测试' }}</button>
+                  <p v-if="backupPanel.tests[t]" role="status" class="break-words" :class="backupPanel.tests[t].ok ? 'text-green-700' : 'text-red-600'">{{ backupPanel.tests[t].text }}</p>
+                </div>
+              </template>
+            </fieldset>
+          </div>
+        </section>
+
+        <div class="card px-4 md:px-6 py-3 flex flex-wrap items-center gap-3">
+          <label for="backup-current-password" class="text-sm font-medium">当前管理员密码</label>
+          <input id="backup-current-password" type="password" autocomplete="current-password" v-model="backupPanel.currentPassword" class="w-full sm:w-64 px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+          <button type="submit" :disabled="backupPanel.saving || !!backupPanel.restartingFrom" class="btn-primary px-6 py-2 rounded-lg disabled:opacity-50">{{ backupPanel.saving ? '正在保存…' : '保存设置' }}</button>
+          <span v-if="backupPanel.saveError" role="alert" class="text-sm text-red-600 min-w-0 break-words">{{ backupPanel.saveError }}</span>
+          <span v-else-if="backupPanel.notice" class="text-sm text-green-700">{{ backupPanel.notice }}</span>
+        </div>
+      </form>
+
+      <section class="card p-4 md:p-6 space-y-4" aria-labelledby="backup-list-title">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 id="backup-list-title" class="font-bold text-slate-800">恢复</h3>
+            <p class="mt-1 text-sm text-slate-500">选择一份已有的备份，或上传下载到电脑上的备份文件。确认之前不会改动任何数据。</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <select aria-label="备份所在位置" :value="backupPanel.list.target" @change="backupDo('loadList', $event.target.value)" class="px-3 py-2 border rounded-lg bg-white text-sm"><option v-for="t in backupView.listTargets" :key="t.id" :value="t.id">{{ t.name }}</option></select>
+            <button type="button" @click="backupDo('loadList')" :disabled="backupPanel.list.loading" class="px-4 py-2 border rounded-lg bg-white text-sm disabled:opacity-50">刷新</button>
+            <label class="px-4 py-2 border rounded-lg bg-white text-sm cursor-pointer focus-within:ring-2 focus-within:ring-blue-500" :class="{ 'opacity-50': backupView.blocked }">上传备份文件<input type="file" accept=".gz,.enc" :disabled="backupView.blocked" @change="backupFile" class="sr-only"></label>
+          </div>
+        </div>
+        <div v-if="backupPanel.upload" role="status" class="text-sm text-blue-600 space-y-1"><p class="break-words">正在上传 {{ backupPanel.upload.name }}：{{ backupPanel.upload.percent }}%</p><progress :value="backupPanel.upload.percent" max="100" class="w-full"></progress></div>
+        <p v-if="backupPanel.list.error" role="alert" class="text-sm text-red-600 break-words">无法读取备份列表：{{ backupPanel.list.error }}</p>
+        <p v-else-if="!backupView.items.length" class="py-6 text-center text-sm text-slate-500">{{ backupPanel.list.items ? '这个位置还没有备份' : '正在读取…' }}</p>
+        <div v-else class="overflow-x-auto">
+          <table class="w-full min-w-[600px] text-left text-sm">
+            <thead class="bg-slate-50 text-slate-500 text-xs font-semibold"><tr><th class="px-4 py-3">时间</th><th class="px-4 py-3">类型</th><th class="px-4 py-3">大小</th><th class="px-4 py-3">操作</th></tr></thead>
+            <tbody class="divide-y divide-slate-100">
+              <tr v-for="b in backupView.items" :key="b.name" :title="b.name">
+                <td class="px-4 py-3 whitespace-nowrap">{{ b.when }}</td>
+                <td class="px-4 py-3">{{ b.kind }}<span class="ml-2 text-slate-500">{{ b.encrypted ? '已加密' : '未加密' }}</span><span v-if="b.foreign" class="ml-2 text-amber-700">来自其他服务器</span></td>
+                <td class="px-4 py-3 whitespace-nowrap">{{ b.size }}</td>
+                <td class="px-4 py-3 whitespace-nowrap space-x-3">
+                  <button type="button" @click="backupDo('restoreFrom', b.name)" :disabled="backupView.blocked" class="text-blue-600 hover:underline disabled:opacity-50">恢复</button>
+                  <button type="button" @click="backupDo('openDownload', b.name)" class="text-blue-600 hover:underline">下载</button>
+                  <button type="button" @click="backupDo('remove', b.name)" :disabled="backupView.blocked" class="text-red-600 hover:underline disabled:opacity-50">删除</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      </template>
+    </div>
+
     <!-- Users -->
     <div v-if="currentPage === 'users'" class="space-y-6">
       <div v-if="listErrors.users" role="alert" class="card p-4 text-amber-700 bg-amber-50 border border-amber-200">用户列表加载失败：{{ listErrors.users }} <button @click="refreshUsers()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
@@ -620,6 +769,32 @@
       <div class="card overflow-hidden"><div class="log-container p-4 md:p-6 h-[70vh] overflow-y-auto" ref="logBox"><div v-for="(l, idx) in filteredLogs" :key="idx" class="mb-1"><span class="opacity-40">[{{ l.timestamp }}]</span><span :class="'level-' + l.level.toUpperCase()" class="mx-2">[{{ l.level.toUpperCase() }}]</span><span>{{ l.message }}</span></div></div></div>
     </div>
   </main>
+
+  <!-- Backup dialogs: download, backup password, restore confirmation -->
+  <div v-if="backupPanel && backupPanel.dialog" class="fixed inset-0 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center z-[500] p-4">
+    <form @submit.prevent="backupDo('submitDialog')" role="dialog" aria-modal="true" aria-labelledby="backup-dialog-title" class="card w-full max-w-lg p-4 md:p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+      <h3 id="backup-dialog-title" class="text-xl font-bold">{{ { download: '下载备份', password: '输入备份密码', restore: '确认恢复' }[backupPanel.dialog.kind] }}</h3>
+      <p v-if="backupPanel.dialog.kind === 'download'" class="text-sm text-slate-500 break-words">{{ backupPanel.dialog.name }}<br>备份里有上游账号和密码，请妥善保管下载的文件。</p>
+      <p v-if="backupPanel.dialog.kind === 'password'" class="text-sm text-slate-500">这份备份使用了另一个密码加密。请输入制作这份备份时设置的备份密码。</p>
+      <template v-if="backupPanel.dialog.kind === 'restore'">
+        <dl class="grid grid-cols-2 gap-2 text-sm"><template v-for="r in backupPanel.dialog.rows" :key="r.label"><dt class="text-slate-500">{{ r.label }}</dt><dd class="font-medium break-words">{{ r.value }}</dd></template></dl>
+        <div class="p-3 text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-lg space-y-2">
+          <p v-if="!backupPanel.dialog.sameServer"><b>这份备份来自另一台 Emby-In-One 服务器。</b></p>
+          <ul class="list-disc pl-5"><li>现在的配置、用户、观看记录和收藏会全部换成备份里的内容</li><li>管理员账号、密码和登录状态也会变成备份时的，可能需要重新登录</li><li>端口、数据目录和本页的备份设置保持不变</li><li>{{ backupPanel.data && backupPanel.data.canRestart ? '程序会自动重启，正在播放的视频会中断' : '需要手动重启程序后才会恢复' }}</li></ul>
+          <p>恢复前会先在本机自动备份当前数据。如果程序无法用恢复的数据启动，会自动换回原来的数据。</p>
+        </div>
+      </template>
+      <div>
+        <label for="backup-dialog-password" class="block text-sm font-medium mb-1">{{ backupPanel.dialog.kind === 'password' ? '备份密码' : '当前管理员密码' }}</label>
+        <input id="backup-dialog-password" type="password" :autocomplete="backupPanel.dialog.kind === 'password' ? 'off' : 'current-password'" v-model="backupPanel.dialog.password" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+      </div>
+      <p v-if="backupPanel.dialog.error" role="alert" class="p-3 text-sm text-red-600 bg-red-50 rounded-lg break-words">{{ backupPanel.dialog.error }}</p>
+      <div class="flex justify-end space-x-3">
+        <button type="button" @click="backupDo('closeDialog')" :disabled="backupPanel.dialog.busy" class="px-5 py-2 rounded-xl text-slate-600 hover:bg-slate-100 disabled:opacity-50">取消</button>
+        <button type="submit" :disabled="backupPanel.dialog.busy" class="btn-primary px-6 py-2 rounded-xl font-bold disabled:opacity-50">{{ { download: '下载', password: '继续', restore: '开始恢复' }[backupPanel.dialog.kind] }}</button>
+      </div>
+    </form>
+  </div>
 
   <!-- Theme Upload / Update Dialog -->
   <div v-if="themeAdmin && themeAdmin.dialog" class="fixed inset-0 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center z-[500] p-4">
@@ -940,6 +1115,7 @@
 <script src="admin-theme.js"></script>
 <script src="admin-playback.js"></script>
 <script src="admin-metrics.js"></script>
+<script src="admin-backup.js"></script>
 <script src="admin.js"></script>
 </body>
 </html>

@@ -8,6 +8,8 @@ const themeModule = typeof EIOAdminTheme === 'undefined' ? null : EIOAdminTheme;
 const playbackModule = typeof EIOAdminPlayback === 'undefined' ? null : EIOAdminPlayback;
 // 实时性能：轮询、差值计算与曲线都在 admin-metrics.js。
 const metricsModule = typeof EIOAdminMetrics === 'undefined' ? null : EIOAdminMetrics;
+// 备份与恢复：任务轮询、分片上传与恢复流程都在 admin-backup.js。
+const backupModule = typeof EIOAdminBackup === 'undefined' ? null : EIOAdminBackup;
 // 会话级状态的初值工厂：data() 与 clearSession() 共用同一份字面量，退出后才能
 // 精确回到“首次登录”的状态（尤其是 settings 里的口令字段），不会因为两处各写
 // 一份字面量而漂移。
@@ -36,6 +38,7 @@ createApp({
         {id:'proxies', name:'网络代理', icon:'shield'},
         {id:'settings', name:'全局设置', icon:'settings'},
         {id:'themes', name:'主题管理', icon:'palette'},
+        {id:'backup', name:'备份与恢复', icon:'database-backup'},
         {id:'logs', name:'运行日志', icon:'terminal'}
       ],
       stats: emptyStats(), retryClock: Date.now(),
@@ -65,6 +68,7 @@ createApp({
       themeAdmin: themeModule ? themeModule.newState() : null,
       playbackPanel: playbackModule ? playbackModule.newState() : null,
       metricsPanel: metricsModule ? metricsModule.newState() : null,
+      backupPanel: backupModule ? backupModule.newState() : null,
     };
   },
   computed: { pageTitle() { return this.pages.find(p => p.id === this.currentPage)?.name || '管理面板'; },
@@ -75,6 +79,7 @@ createApp({
       {label:'存储引擎', val:this.stats.idMappings.persistent?'SQLite':'Memory', icon:'database', bg:'bg-orange-50 text-orange-600'}
     ];},
     metricsView() { return metricsModule ? metricsModule.view(this.metricsPanel) : null; },
+    backupView() { return backupModule ? backupModule.view(this.backupPanel) : null; },
     filteredLogs() {
       return this.logs.filter(l => {
         if (this.logLevelFilter !== 'ALL' && l.level.toUpperCase() !== this.logLevelFilter) return false;
@@ -109,7 +114,7 @@ createApp({
   watch: {
     stats: 'scheduleRetryClock',
     upstreamList: 'scheduleRetryClock',
-    currentPage(v) { if (v === 'ua') { this.uaLoading = true; if (!this.uaLoadedOnce) this.uaError = ''; } this.stopUAReconnectPoll(); if (v !== 'servers') this.closeActivity(); if (v !== 'themes') this.themeLeave(); if (v !== 'playback') this.playbackLeave(); if (v !== 'dashboard') this.metricsLeave(); if(this._refreshTimer) clearTimeout(this._refreshTimer); this.abortRefresh(); this._refreshTimer = setTimeout(()=>{this.refresh(); this.$nextTick(() => lucide.createIcons());}, 50); }
+    currentPage(v) { if (v === 'ua') { this.uaLoading = true; if (!this.uaLoadedOnce) this.uaError = ''; } this.stopUAReconnectPoll(); if (v !== 'servers') this.closeActivity(); if (v !== 'themes') this.themeLeave(); if (v !== 'playback') this.playbackLeave(); if (v !== 'dashboard') this.metricsLeave(); if (v !== 'backup') this.backupDo('leave'); if(this._refreshTimer) clearTimeout(this._refreshTimer); this.abortRefresh(); this._refreshTimer = setTimeout(()=>{this.refresh(); this.$nextTick(() => lucide.createIcons());}, 50); }
   },
   mounted() { const t = localStorage.getItem('eio_admin_token'); if(t) this.checkAuth(t); this.$nextTick(() => lucide.createIcons()); },
   beforeUnmount() { clearTimeout(this._retryTimer); },
@@ -229,7 +234,7 @@ createApp({
       clearTimeout(this._refreshTimer); this._refreshTimer = null;
       clearTimeout(this._retryTimer); this._retryTimer = null;
       this.settingsRequestID++;
-      this.stopUAReconnectPoll(); this.closeActivity(); this.themeReset(); this.playbackReset(); this.metricsReset();
+      this.stopUAReconnectPoll(); this.closeActivity(); this.themeReset(); this.playbackReset(); this.metricsReset(); this.backupDo('reset');
       this.uaRequestID++; this.uaLoadedOnce = false; this.uaLoading = false; this.uaError = ''; this.uaRecent = []; this.uaResident = []; this.uaServers = [];
       this.uaDetail = null; this.uaSaveDialog = null; this.uaReplaceDialog = null; this.uaAssignmentDialog = null;
       this.uaPending = {}; this.aggregationPending = {};
@@ -289,6 +294,7 @@ createApp({
       if(this.currentPage === 'settings') this.refreshSettings(signal);
       if(this.currentPage === 'themes') this.themeRefresh();
       if(this.currentPage === 'playback') this.playbackRefresh();
+      if(this.currentPage === 'backup') this.backupRefresh();
       if(this.currentPage === 'logs') this.refreshLogs(signal);
       if(this.currentPage === 'ua') this.refreshUAs(signal);
     },
@@ -566,6 +572,9 @@ createApp({
     metricsHover(event) { if (metricsModule) metricsModule.hover(this.metricsPanel, event); },
     metricsUnhover() { if (metricsModule) metricsModule.unhover(this.metricsPanel); },
     metricsChoose(answer) { return metricsModule ? metricsModule.choose(this.metricsPanel, answer, this.metricsOptions()) : Promise.resolve(); },
+    backupDo(action, ...args) { return backupModule ? backupModule[action](this.backupPanel, ...args) : Promise.resolve(); },
+    backupRefresh() { return this.backupDo('refresh', { api: (path, opts) => this.api(path, opts), confirm: message => confirm(message), signedOut: message => this.forceLogout(message) }); },
+    backupFile(event) { const file = event.target.files[0]; event.target.value = ''; return this.backupDo('upload', file); },
     metricsRestart() { return metricsModule ? metricsModule.restart(this.metricsPanel, this.metricsOptions()) : Promise.resolve(); },
     // --- 当前播放（只读，逻辑在 admin-playback.js） ------------------------
     playbackRefresh() {

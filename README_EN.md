@@ -29,6 +29,7 @@ Based on Go language, it implements a multi-server Emby aggregation proxy — me
 - [Admin Panel](#admin-panel)
 - [SSH Management Menu](#ssh-management-menu)
 - [Data Directory Description](#data-directory-description)
+- [Backup and Restore](#backup-and-restore)
 - [FAQ](#faq)
 - [Disclaimer](#disclaimer)
 - [Project Architecture](#project-architecture-developer-reference)
@@ -76,6 +77,7 @@ Based on Go language, it implements a multi-server Emby aggregation proxy — me
 **Operations**
 
 - **Admin panel and SSH menu** — Manage upstreams, users and settings from the Web admin panel or the SSH menu, for binary and Docker deployments; the Release installer backs up before upgrading and restores automatically if the new version fails to start.
+- **Backup and restore** — Back up configuration, users and watch history from the admin panel, manually or on a schedule, to a local directory, S3-compatible storage and WebDAV, with encryption and one-click restore. See [Backup and Restore](#backup-and-restore).
 
 ---
 
@@ -778,6 +780,7 @@ Access `http://your-ip:8096/admin`, logging in with the admin credentials from t
 | **User Mgmt** | Create, edit, enable/disable, delete regular users, and configure accessible servers, the parental rating cap, blocking unrated items and hidden home libraries |
 | **Network Proxies** | HTTP/HTTPS proxy pool management, supports one-click connectivity testing |
 | **Global Settings** | System name, default playback mode, Web large cache, admin account, timeout & grace period configuration; changing the admin username or password requires the current password |
+| **Backup and Restore** | Manual and scheduled backups, destinations (local directory / S3 / WebDAV), encryption, download, upload and restore; see [Backup and Restore](#backup-and-restore) |
 | **Runtime Logs** | Real-time log viewing, supports level filtering (ERROR/WARN/INFO/DEBUG), keyword search, downloading raw log files, and clearing logs |
 
 > The admin panel sidebar displays the current running version number. For adding/editing `spoofClient: passthrough` upstreams (password or API key), if there is no captured client identity available, the admin API will still save the configuration but return a warning, keeping the upstream as offline until the admin logs in once with a real client and triggers automatic retry; a brand-new deployment can also switch to `custom` mode and define the identity explicitly.
@@ -832,6 +835,17 @@ All APIs require authentication (`X-Emby-Token` header or `api_key` query parame
 | PUT | `/admin/api/users/:id` | Modify a regular user |
 | DELETE | `/admin/api/users/:id` | Delete a regular user (auto-clears watch data) |
 | POST | `/admin/api/logout` | Admin logout |
+| GET | `/admin/api/backup` | Backup settings, latest results, current job and restore state (never returns secrets) |
+| PUT | `/admin/api/backup/settings` | Save backup settings (requires the current admin password) |
+| POST | `/admin/api/backup/test` | Test whether a destination can be written, read and deleted from |
+| POST | `/admin/api/backup/run` | Back up to every enabled destination now |
+| GET | `/admin/api/backup/archives/:target` | List the backups at a destination (`local` / `s3` / `webdav`) |
+| DELETE | `/admin/api/backup/archives/:target/:name` | Delete a backup |
+| POST | `/admin/api/backup/download` | Get a single-use download link (requires the current admin password) |
+| POST / PUT | `/admin/api/backup/upload`, `/admin/api/backup/upload/:id?offset=N` | Upload a backup file in pieces |
+| POST | `/admin/api/backup/restore/prepare` | Read and check a backup without changing any data |
+| POST | `/admin/api/backup/restore/apply` | Confirm the restore and restart (requires the current admin password) |
+| DELETE | `/admin/api/backup/restore` | Cancel a restore that has not run yet, or clear the last restore result |
 
 ---
 
@@ -865,9 +879,54 @@ Runtime directories:
   - `captured-headers.json` — Passthrough client headers persistence
   - `ua-library.json` — Recently captured and resident client identity library
   - `themes/` — Installed theme resources and quarantine/staging content
+  - `backup.json` — Backup settings (including S3 and WebDAV credentials); never part of a backup
+  - `backups/` — Default directory for local backups
+  - `restore/`, `backup-work/` — Temporary content while restoring and backing up
   - `emby-in-one.log` — Log file and its rotated backups
 
 The actual location of `data/` can be changed with the top-level [`dataDir`](#data-directory-datadir) key in the config file.
+
+---
+
+## Backup and Restore
+
+Configure it under "备份与恢复" (Backup and Restore) in the admin panel. Scheduled backups are off by default. The service keeps running during a backup.
+
+**Contents**: `config.yaml`, the database (users, watch history, favorites, playlists, ID mappings and so on), login tokens, client UAs and installed themes. Logs, media files and the backup settings themselves are not included.
+
+**Destinations** (several can be enabled at once):
+
+| Destination | Use with |
+|-------------|----------|
+| Local directory | `backups/` in the data directory by default, or the absolute path of a mounted NAS (SMB / NFS), external drive or rclone mount. With Docker, map the directory into the container first |
+| S3-compatible storage | AWS S3, Cloudflare R2 (region `auto`), Backblaze B2, MinIO, Alibaba Cloud OSS, Tencent Cloud COS and others |
+| WebDAV | Nextcloud, Jianguoyun (with an app password), Synology and others; other cloud drives through AList, OpenList or `rclone serve webdav` |
+
+Backups can also be downloaded to your computer from the panel. S3 and WebDAV can use a proxy from "Network Proxies".
+
+- **Schedule**: runs every 1–30 days at a set time (server time zone). Each destination keeps the latest N scheduled backups (7 by default); manual backups are never deleted automatically. A failed destination is retried without affecting the others.
+- **Encryption**: backups contain upstream accounts and passwords. A backup password (at least 8 characters) is required when S3 or WebDAV is enabled. **Keep the backup password somewhere else: without it, a backup cannot be restored on another machine.**
+
+**Restore**: choose an existing backup in the panel or upload a backup file, check its details and confirm. The program first backs up the current data locally, then restarts and swaps the backup in. If it cannot start with the restored data, it returns to the previous data automatically.
+
+- The admin account, password and logins become those of the backup. The port, data directory and backup settings of the current machine stay.
+- On Windows, restart the program manually to apply the restore.
+- To move to a new machine, install, log in to the panel, then upload and restore the backup from the old machine.
+
+When the admin panel is not reachable, restore from the command line, then restart the service to apply it. The backup password is asked for if the backup is encrypted:
+
+```bash
+# Binary deployment
+cd /opt/emby-in-one
+sudo ./emby-in-one --restore /path/to/eio-backup-xxxx.tar.gz.enc
+sudo systemctl restart emby-in-one
+
+# Docker: put the backup file into the data/ directory first
+docker exec -it <container> ./emby-in-one --restore /app/data/eio-backup-xxxx.tar.gz.enc
+docker restart <container>
+```
+
+The command line does not make another backup. The replaced files are kept in `data/restore/previous/`; delete them once everything works.
 
 ---
 
@@ -961,6 +1020,7 @@ Emby-In-One/
 │   ├── admin-activity.js   Upstream viewing-activity management
 │   ├── admin-theme.js      Theme management
 │   ├── admin-metrics.js    Real-time performance
+│   ├── admin-backup.js     Backup and restore
 │   ├── web/               Web client, playback sessions, subtitles and appearance modules
 │   └── vendor/            Local static assets, including the maintained web/libmedia/ player and Worker/WASM files
 ├── web-src/                Maintained player shared-module sources, synchronized with vendor; not served directly

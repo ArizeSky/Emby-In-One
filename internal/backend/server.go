@@ -46,6 +46,9 @@ type App struct {
 	// handle or its schema is unavailable; list routes then answer 503 instead of
 	// pretending a write was saved, and no local container ID resolves.
 	LocalMediaLists *localMediaListsStore
+	// Backup creates and stores backups and prepares a restore. It is nil when
+	// its settings file is unreadable; the backup routes then answer 503.
+	Backup *backupService
 	// activityTracker owns the bounded in-memory session accumulation, and the
 	// scope/policy/health helpers are safe on their zero value.
 	activityTracker  *upstreamActivityTracker
@@ -158,6 +161,7 @@ func NewApp() (*App, error) {
 	}
 	idStore, err := newIDStoreWithProfile(cfg.DataDir, logger, profile, upstreamIDs...)
 	if err != nil {
+		_ = logger.Close()
 		return nil, err
 	}
 	identity := NewClientIdentityServiceFromDetectedConfig(logger)
@@ -168,6 +172,9 @@ func NewApp() (*App, error) {
 	identity.SetUALibrary(uaLibrary)
 	auth, err := NewAuthManager(configStore, identity, logger)
 	if err != nil {
+		// StartApp may undo a restore and try again in this process.
+		_ = idStore.Close()
+		_ = logger.Close()
 		return nil, err
 	}
 	upstream := NewUpstreamPool(cfg, logger)
@@ -290,6 +297,9 @@ func NewApp() (*App, error) {
 		evictCancel:   evictCancel,
 	}
 	app.initResourceLimits(profile)
+	if app.Backup, err = newBackupService(app, cfg.DataDir); err != nil {
+		logger.Warnf("Backup unavailable: %v", err)
+	}
 	// An explicit played/unplayed decision is one user action on one media item,
 	// so the watch store must write it to every verified alias of that item.
 	if watchStore != nil {
@@ -340,6 +350,8 @@ func (a *App) Close() error {
 // closeAll performs the ordered teardown once; Close makes it idempotent.
 func (a *App) closeAll() error {
 	var closeErr error
+	// A running backup reads the database: end it first.
+	a.Backup.close()
 	// Cancel targeted login jobs first and wait for them: they hold client
 	// references and must not outlive the pool's health checks.
 	if a.uaJobsCancel != nil {
@@ -518,6 +530,8 @@ func (a *App) Run() error {
 			}
 		}
 	}()
+
+	a.Backup.runSchedule()
 
 	// Graceful shutdown on SIGINT/SIGTERM or a restart from the admin panel.
 	shutdownCh, finish := a.watchShutdown()

@@ -57,8 +57,12 @@ func (a *App) handleAdminRestart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"success": true})
+	a.requestRestart("from the admin panel")
+}
+
+func (a *App) requestRestart(reason string) {
 	if a.restart.requested.CompareAndSwap(false, true) {
-		a.Logger.Infof("Restart requested from the admin panel")
+		a.Logger.Infof("Restart requested %s", reason)
 		a.restart.ch <- struct{}{}
 	}
 }

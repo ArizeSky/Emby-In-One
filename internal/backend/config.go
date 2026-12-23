@@ -19,6 +19,9 @@ type Config struct {
 	Timeouts TimeoutsConfig
 	Proxies  []ProxyConfig
 	Upstream []UpstreamConfig
+	// dataDirSetting is dataDir as written in the file, or empty when the file
+	// leaves it out. DataDir always holds the directory in use.
+	dataDirSetting string
 }
 
 type ServerConfig struct {
@@ -459,6 +462,7 @@ func parseConfigYAML(raw string) (*Config, error) {
 				}
 			case "dataDir":
 				cfg.DataDir = parseStringValue(val)
+				cfg.dataDirSetting = cfg.DataDir
 			}
 			continue
 		}
@@ -738,6 +742,9 @@ func joinQuoted(items []string) string {
 
 func renderConfigYAML(cfg *Config) string {
 	var b strings.Builder
+	if cfg.dataDirSetting != "" {
+		fmt.Fprintf(&b, "dataDir: %s\n\n", yamlStr(cfg.dataDirSetting))
+	}
 	b.WriteString("server:\n")
 	fmt.Fprintf(&b, "  port: %d\n", cfg.Server.Port)
 	fmt.Fprintf(&b, "  name: %s\n", yamlStr(cfg.Server.Name))
