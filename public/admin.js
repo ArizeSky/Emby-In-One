@@ -45,7 +45,7 @@ createApp({
       // 会话 epoch：clearSession 递增它，在发起时捕获的异步处理器据此把迟到的
       // 成功/失败响应一起丢弃（成功的旧 200 回写是 401 令牌校验挡不住的）。
       sessionEpoch: 0,
-      listErrors: { upstream: '', proxies: '', users: '', logs: '' },
+      listErrors: { upstream: '', proxies: '', users: '', logs: '' }, listLoaded: {},
       adminUsernameOriginal: '',   // 服务端当前的管理员用户名，用于判断这次保存是否真的改了用户名
       logs: [], isLoadingLogs: false, saveSuccess: false,
       logLevelFilter: 'ALL', logSearch: '',
@@ -236,7 +236,7 @@ createApp({
       this.upstreamList = []; this.proxyList = []; this.userList = []; this.logs = []; this.isLoadingLogs = false;
       this.stats = emptyStats();
       this.clientInfo = null;
-      this.listErrors = { upstream: '', proxies: '', users: '', logs: '' };
+      this.listErrors = { upstream: '', proxies: '', users: '', logs: '' }; this.listLoaded = {};
       this.userLibraryGroups = []; this.adminLibraryGroups = []; this.adminHomeError = '';
       this.adminHomeOpen = false; this.libraryGroupsLoading = false;
       // 表单态属于上一会话：留着口令或上次编辑的行，等于把它交给下一位管理员。
@@ -317,12 +317,17 @@ createApp({
       try {
         const list = await this.api('/admin/api/' + path, { signal });
         if (this.staleSession(epoch) || signal?.aborted) return;
-        this[field] = list; this.listErrors[errorKey] = '';
+        this[field] = list; this.listErrors[errorKey] = ''; this.listLoaded[errorKey] = true;
       } catch(e) {
         if (this.staleSession(epoch) || signal?.aborted || this.isAbort(e)) return;
         this.listErrors[errorKey] = e.message || errorText;
       }
       this.$nextTick(() => lucide.createIcons());
+    },
+    // 首次成功加载前不能说“没有数据”：数据可能只是还没到，或加载失败。
+    listEmptyText(key, emptyText) {
+      if (this.listLoaded[key]) return emptyText;
+      return this.listErrors[key] ? '暂无数据' : '正在加载…';
     },
     refreshUpstream(signal) {
       return this.refreshList('upstream', 'upstreamList', 'upstream', '加载服务器列表失败', signal);

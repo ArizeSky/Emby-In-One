@@ -206,7 +206,7 @@
       <table class="w-full min-w-[700px] text-left border-collapse">
         <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase"><tr><th class="px-6 py-4">顺序</th><th class="px-6 py-4">名称</th><th class="px-6 py-4">地址</th><th class="px-6 py-4">代理</th><th class="px-6 py-4">权重</th><th class="px-6 py-4">状态</th><th class="px-6 py-4" title="有效观看=同一可靠会话累计达到门槛且上游确认上报；不是保活成功保证">观看活动</th><th class="px-6 py-4">保活提醒</th><th class="px-6 py-4">操作</th></tr></thead>
         <tbody class="divide-y divide-slate-100">
-          <tr v-if="activityRows.length === 0"><td colspan="9" class="px-6 p-8 text-center text-slate-400 italic">没有符合当前筛选条件的上游节点。</td></tr>
+          <tr v-if="activityRows.length === 0"><td colspan="9" class="px-6 p-8 text-center text-slate-400 italic">{{ listEmptyText('upstream', upstreamList.length ? '没有符合当前筛选条件的上游节点。' : '还没有添加上游节点。') }}</td></tr>
           <tr v-for="row in activityRows" :key="row.server.id || row.server.index" class="hover:bg-slate-50/50">
             <td class="px-6 py-4 flex flex-col space-y-1">
               <button @click="reorder(row.index, row.index-1)" :disabled="!activityReorderEnabled || row.index===0" class="hover:text-blue-600 disabled:opacity-20" title="上移（仅在默认视图可用）"><i data-lucide="chevron-up" class="w-4 h-4"></i></button>
@@ -350,7 +350,7 @@
     <!-- Proxies -->
     <div v-if="currentPage === 'proxies'" class="space-y-6">
       <div v-if="listErrors.proxies" role="alert" class="card p-4 text-amber-700 bg-amber-50 border border-amber-200">代理列表加载失败：{{ listErrors.proxies }} <button @click="refreshProxies()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
-      <div v-else-if="proxyList.length === 0" class="card p-12 text-center text-slate-400 italic">暂未添加网络代理</div>
+      <div v-else-if="proxyList.length === 0" class="card p-12 text-center text-slate-400 italic">{{ listEmptyText('proxies', '暂未添加网络代理') }}</div>
       <div v-else class="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6">
         <div v-for="p in proxyList" :key="p.id" class="card p-4 md:p-6 flex justify-between items-center">
           <div class="min-w-0 flex-1 mr-3"><h4 class="font-bold text-lg">{{ p.name }}</h4><p class="text-sm text-slate-500 font-mono truncate">{{ p.url }}</p></div>
@@ -362,48 +362,133 @@
       </div>
     </div>
 
-    <!-- Settings -->
-    <div v-if="currentPage === 'settings'" class="card p-4 md:p-8 space-y-6 max-w-2xl">
-      <div v-if="settingsLoadState === 'error'" role="alert" class="p-3 text-amber-700 bg-amber-50 border border-amber-200 rounded-lg">设置加载失败：{{ settingsError }} <button @click="refreshSettings()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
-        <div class="space-y-4"><h3 class="text-xs font-bold text-slate-400 uppercase tracking-widest">系统设置<span v-if="settingsLoadState === 'loading'" role="status" class="ml-2 font-normal">正在加载…</span></h3>
-          <div><label class="block text-sm font-medium mb-1">系统名称</label><input type="text" v-model="settings.serverName" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+    <!-- Settings: topic cards that fill the page width. The save bar stays in view
+         and carries the loading notice, so neither shifts the form. -->
+    <div v-if="currentPage === 'settings'" class="space-y-4 md:space-y-6">
+      <div v-if="settingsLoadState === 'error'" role="alert" class="card p-4 text-amber-700 bg-amber-50 border border-amber-200">设置加载失败：{{ settingsError }} <button @click="refreshSettings()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
+      <div class="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-4 md:gap-6">
+        <section class="card p-4 md:p-6 space-y-4">
+          <div>
+            <h3 class="font-bold text-slate-800">基本</h3>
+            <p class="mt-1 text-sm text-slate-500">显示名称与资源占用</p>
+          </div>
+          <div>
+            <label for="setting-server-name" class="block text-sm font-medium mb-1">系统名称</label>
+            <input id="setting-server-name" type="text" v-model="settings.serverName" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+          </div>
           <div>
             <label for="resource-profile" class="block text-sm font-medium mb-1">资源模式</label>
-            <select id="resource-profile" v-model="settings.resourceProfile" class="w-full px-4 py-2 border rounded-lg outline-none">
+            <select id="resource-profile" v-model="settings.resourceProfile" class="w-full px-4 py-2 border rounded-lg bg-white focus:ring-2 focus:ring-blue-500 outline-none">
               <option value="standard">标准（默认）</option>
               <option value="low">低配</option>
             </select>
-            <p class="mt-1 text-xs text-slate-500">修改后需重启，保存后可在「系统概览」点击「立即重启」。低配模式减少内存和并发，大库可能只显示部分结果。</p>
+            <p class="mt-1 text-xs text-slate-500">低配模式减少内存和并发，大库可能只显示部分结果。修改后需重启，保存后可在「系统概览」点击「立即重启」。</p>
           </div>
-          <div><label class="block text-sm font-medium mb-1">默认播放模式</label><select v-model="settings.playbackMode" class="w-full px-4 py-2 border rounded-lg outline-none"><option value="proxy">代理模式 (Proxy)</option><option value="redirect">直连模式 (302)</option></select><p v-if="settings.playbackMode === 'redirect'" class="mt-1 text-xs text-amber-600 bg-amber-50 border border-amber-200 rounded p-2">⚠ <b>直连播放模式的安全风险：</b>直连播放模式会把上游账号凭据写入 302 跳转链接，<b>任何能播放的用户都可从中提取凭据</b>并绕过本代理直连上游（相当于上游管理员权限）。请为该上游使用<b>专用的受限账号</b>（仅授予必要的媒体库播放权限、不授予管理权限，不要复用上游管理员账号），或改用代理模式。</p></div>
-          <div><label class="block text-sm font-medium mb-1">Web 大缓存（测试中）</label><select v-model="settings.dualCache" class="w-full px-4 py-2 border rounded-lg outline-none"><option :value="false">关闭（默认，基准播放，缓存约 2s）</option><option :value="true">开启（300MB / 120s 大缓存）</option></select><p class="mt-1 text-xs text-slate-400">关闭时为默认行为，较成熟，但缓存仅有 2 秒，对网络环境要求较高；开启后启用大缓存（300MB / 120 秒），对用户侧设备性能要求较高。该功能处于测试中，遇到问题请回退关闭。</p></div>
-        </div>
-        <div class="space-y-4"><h3 class="text-xs font-bold text-slate-400 uppercase tracking-widest">管理员账户</h3>
-          <div><label class="block text-sm font-medium mb-1">管理用户名</label><input type="text" v-model="settings.adminUsername" maxlength="50" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
-          <div><label class="block text-sm font-medium mb-1">修改密码</label><input type="password" v-model="settings.adminPassword" autocomplete="new-password" minlength="8" maxlength="128" placeholder="留空则不修改（8–128 字符）" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
-          <div v-if="settings.adminPassword || (settings.adminUsername && settings.adminUsername !== adminUsernameOriginal)"><label class="block text-sm font-medium mb-1">当前密码（验证）</label><input type="password" v-model="settings.currentPassword" autocomplete="current-password" placeholder="修改用户名或密码时，请输入当前密码以确认" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"><p class="mt-1 text-xs text-slate-400">修改管理员用户名或密码都需要当前密码；用户名未改动且密码留空时无需填写。</p></div>
-        </div>
-      </div>
-      <div class="space-y-4">
-        <h3 class="text-xs font-bold text-slate-400 uppercase tracking-widest">超时设置</h3>
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div><label class="block text-sm font-medium mb-1">API 请求超时 (ms)</label><input type="number" v-model.number="settings.timeouts.api" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
-          <div><label class="block text-sm font-medium mb-1">全局请求超时 (ms)</label><input type="number" v-model.number="settings.timeouts.global" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
-          <div><label class="block text-sm font-medium mb-1">登录超时 (ms)</label><input type="number" v-model.number="settings.timeouts.login" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
-          <div><label class="block text-sm font-medium mb-1">健康检查超时 (ms)</label><input type="number" v-model.number="settings.timeouts.healthCheck" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
-          <div><label class="block text-sm font-medium mb-1">健康检查间隔 (ms)</label><input type="number" v-model.number="settings.timeouts.healthInterval" min="5000" step="5000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+        </section>
+        <section class="card p-4 md:p-6 space-y-4">
           <div>
-            <label class="block text-sm font-medium mb-1">重试随机延迟 (%)</label>
-            <input type="number" v-model.number="settings.timeouts.retryJitterPercent" min="0" max="50" step="1" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
-            <p class="text-xs text-slate-500 mt-1">失败重试时随机多等一段时间，避免固定节奏；最多多等 1 小时，0 为关闭</p>
+            <h3 class="font-bold text-slate-800">播放</h3>
+            <p class="mt-1 text-sm text-slate-500">播放线路与网页播放器缓存</p>
           </div>
-          <div><label class="block text-sm font-medium mb-1">搜索聚合宽恕期 (ms) <span class="text-slate-400 font-normal">0=禁用</span></label><input type="number" v-model.number="settings.timeouts.searchGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
-          <div><label class="block text-sm font-medium mb-1">元数据获取宽恕期 (ms) <span class="text-slate-400 font-normal">0=禁用</span></label><input type="number" v-model.number="settings.timeouts.metadataGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
-          <div><label class="block text-sm font-medium mb-1">最新添加宽恕期 (ms) <span class="text-slate-400 font-normal">0=禁用</span></label><input type="number" v-model.number="settings.timeouts.latestGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
-        </div>
+          <div>
+            <label for="setting-playback-mode" class="block text-sm font-medium mb-1">默认播放模式</label>
+            <select id="setting-playback-mode" v-model="settings.playbackMode" class="w-full px-4 py-2 border rounded-lg bg-white focus:ring-2 focus:ring-blue-500 outline-none"><option value="proxy">代理模式 (Proxy)</option><option value="redirect">直连模式 (302)</option></select>
+            <p v-if="settings.playbackMode === 'redirect'" class="mt-1 text-xs text-amber-600 bg-amber-50 border border-amber-200 rounded p-2">⚠ <b>直连播放模式的安全风险：</b>直连播放模式会把上游账号凭据写入 302 跳转链接，<b>任何能播放的用户都可从中提取凭据</b>并绕过本代理直连上游（相当于上游管理员权限）。请为该上游使用<b>专用的受限账号</b>（仅授予必要的媒体库播放权限、不授予管理权限，不要复用上游管理员账号），或改用代理模式。</p>
+          </div>
+          <div>
+            <label for="setting-dual-cache" class="block text-sm font-medium mb-1">Web 大缓存（测试中）</label>
+            <select id="setting-dual-cache" v-model="settings.dualCache" class="w-full px-4 py-2 border rounded-lg bg-white focus:ring-2 focus:ring-blue-500 outline-none"><option :value="false">关闭（默认，缓存约 2 秒）</option><option :value="true">开启（300MB / 120 秒）</option></select>
+            <p class="mt-1 text-xs text-slate-500">关闭时较成熟，但对网络要求较高；开启后可缓冲更久，对观看设备的性能要求较高。遇到问题请关闭。</p>
+          </div>
+        </section>
+        <section class="card p-4 md:p-6 space-y-4 lg:col-span-2 xl:col-span-1">
+          <div>
+            <h3 class="font-bold text-slate-800">管理员账户</h3>
+            <p class="mt-1 text-sm text-slate-500">修改用户名或密码需要验证当前密码</p>
+          </div>
+          <div class="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-1 gap-4">
+            <div>
+              <label for="setting-admin-username" class="block text-sm font-medium mb-1">管理用户名</label>
+              <input id="setting-admin-username" type="text" v-model="settings.adminUsername" maxlength="50" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+            </div>
+            <div>
+              <label for="setting-admin-password" class="block text-sm font-medium mb-1">修改密码</label>
+              <input id="setting-admin-password" type="password" v-model="settings.adminPassword" autocomplete="new-password" minlength="8" maxlength="128" placeholder="留空则不修改（8–128 字符）" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+            </div>
+            <div v-if="settings.adminPassword || (settings.adminUsername && settings.adminUsername !== adminUsernameOriginal)">
+              <label for="setting-current-password" class="block text-sm font-medium mb-1">当前密码（验证）</label>
+              <input id="setting-current-password" type="password" v-model="settings.currentPassword" autocomplete="current-password" placeholder="请输入当前密码以确认" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+            </div>
+          </div>
+        </section>
       </div>
-      <div class="pt-4 flex items-center space-x-4"><button @click="saveSettings" :disabled="!settingsLoadedOnce || settingsLoadState === 'loading'" class="btn-primary px-8 py-2.5 rounded-xl font-bold disabled:opacity-50 disabled:cursor-not-allowed">保存修改</button><span v-if="saveSuccess" class="text-green-600 text-sm flex items-center space-x-1"><i data-lucide="check-circle" class="w-4 h-4"></i><span>保存成功！</span></span></div>
+      <section class="card p-4 md:p-6 space-y-4 md:space-y-6">
+        <div>
+            <h3 class="font-bold text-slate-800">超时与重试</h3>
+            <p class="mt-1 text-sm text-slate-500">上游网络较慢时可适当调大；清空某一项再保存，会保留它原来的值</p>
+          </div>
+        <div class="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-6">
+          <div class="space-y-4">
+            <h4 class="text-sm font-bold text-slate-600 pb-2 border-b border-slate-100">请求超时</h4>
+            <div>
+              <label for="timeout-api" class="block text-sm font-medium mb-1">API 请求超时<span class="ml-1 text-slate-400 font-normal">毫秒</span></label>
+              <input id="timeout-api" type="number" v-model.number="settings.timeouts.api" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+              <p class="mt-1 text-xs text-slate-500">单次请求上游的最长等待时间</p>
+            </div>
+            <div>
+              <label for="timeout-global" class="block text-sm font-medium mb-1">全局请求超时<span class="ml-1 text-slate-400 font-normal">毫秒</span></label>
+              <input id="timeout-global" type="number" v-model.number="settings.timeouts.global" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+              <p class="mt-1 text-xs text-slate-500">聚合多台服务器时的总等待上限</p>
+            </div>
+            <div>
+              <label for="timeout-login" class="block text-sm font-medium mb-1">登录超时<span class="ml-1 text-slate-400 font-normal">毫秒</span></label>
+              <input id="timeout-login" type="number" v-model.number="settings.timeouts.login" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+              <p class="mt-1 text-xs text-slate-500">上游登录较慢时调大，超过即判为登录失败</p>
+            </div>
+          </div>
+          <div class="space-y-4">
+            <h4 class="text-sm font-bold text-slate-600 pb-2 border-b border-slate-100">健康检查与重试</h4>
+            <div>
+              <label for="timeout-health-check" class="block text-sm font-medium mb-1">健康检查超时<span class="ml-1 text-slate-400 font-normal">毫秒</span></label>
+              <input id="timeout-health-check" type="number" v-model.number="settings.timeouts.healthCheck" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+              <p class="mt-1 text-xs text-slate-500">重新连接离线服务器时的等待时间</p>
+            </div>
+            <div>
+              <label for="timeout-health-interval" class="block text-sm font-medium mb-1">健康检查间隔<span class="ml-1 text-slate-400 font-normal">毫秒</span></label>
+              <input id="timeout-health-interval" type="number" v-model.number="settings.timeouts.healthInterval" min="5000" step="5000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+              <p class="mt-1 text-xs text-slate-500">每隔多久检查一次上游状态</p>
+            </div>
+            <div>
+              <label for="timeout-retry-jitter" class="block text-sm font-medium mb-1">重试随机延迟<span class="ml-1 text-slate-400 font-normal">%</span></label>
+              <input id="timeout-retry-jitter" type="number" v-model.number="settings.timeouts.retryJitterPercent" min="0" max="50" step="1" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+              <p class="mt-1 text-xs text-slate-500">失败重试时随机多等一段时间，避免固定节奏；最多多等 1 小时，0 为关闭</p>
+            </div>
+          </div>
+          <div class="space-y-4">
+            <h4 class="text-sm font-bold text-slate-600 pb-2 border-b border-slate-100">聚合宽恕期</h4>
+            <div>
+              <label for="grace-search" class="block text-sm font-medium mb-1">搜索与播放信息<span class="ml-1 text-slate-400 font-normal">毫秒</span></label>
+              <input id="grace-search" type="number" v-model.number="settings.timeouts.searchGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+              <p class="mt-1 text-xs text-slate-500">收到首个结果后，再等其他服务器多久；0 为禁用</p>
+            </div>
+            <div>
+              <label for="grace-metadata" class="block text-sm font-medium mb-1">元数据获取<span class="ml-1 text-slate-400 font-normal">毫秒</span></label>
+              <input id="grace-metadata" type="number" v-model.number="settings.timeouts.metadataGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+              <p class="mt-1 text-xs text-slate-500">获取条目资料时，再等其他服务器多久；0 为禁用</p>
+            </div>
+            <div>
+              <label for="grace-latest" class="block text-sm font-medium mb-1">最新添加<span class="ml-1 text-slate-400 font-normal">毫秒</span></label>
+              <input id="grace-latest" type="number" v-model.number="settings.timeouts.latestGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+              <p class="mt-1 text-xs text-slate-500">首页「最新添加」加载慢时可设为正数；0 为等待全部服务器</p>
+            </div>
+          </div>
+        </div>
+      </section>
+      <div class="card sticky -bottom-4 md:-bottom-8 z-10 px-4 md:px-6 py-3 flex items-center space-x-4">
+        <button @click="saveSettings" :disabled="!settingsLoadedOnce || settingsLoadState === 'loading'" class="btn-primary px-8 py-2.5 rounded-xl font-bold disabled:opacity-50 disabled:cursor-not-allowed">保存修改</button>
+        <span v-if="settingsLoadState === 'loading'" role="status" class="text-sm text-slate-400">正在加载…</span>
+        <span v-if="saveSuccess" role="status" class="text-green-600 text-sm flex items-center space-x-1"><i data-lucide="check-circle" class="w-4 h-4"></i><span>保存成功！</span></span>
+      </div>
     </div>
 
     <!-- Themes -->
@@ -497,7 +582,7 @@
         </div>
         <button @click="openAdminHome" class="btn-primary px-4 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="layout-grid" class="w-4 h-4"></i><span>首页库显示</span></button>
       </div>
-      <div v-if="!listErrors.users && userList.length === 0" class="card p-12 text-center text-slate-400 italic">暂未添加普通用户</div>
+      <div v-if="!listErrors.users && userList.length === 0" class="card p-12 text-center text-slate-400 italic">{{ listEmptyText('users', '暂未添加普通用户') }}</div>
       <div v-else-if="userList.length > 0" class="card overflow-x-auto">
         <table class="w-full min-w-[600px] text-left border-collapse">
           <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase"><tr><th class="px-6 py-4">用户名</th><th class="px-6 py-4">允许服务器</th><th class="px-6 py-4">状态</th><th class="px-6 py-4">创建时间</th><th class="px-6 py-4">操作</th></tr></thead>
