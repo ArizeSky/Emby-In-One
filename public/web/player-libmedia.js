@@ -242,9 +242,8 @@
       return this.options?.eioDualCache?.enabled === true && !this._dualCacheDecline;
     }
 
-    // EIO_MSE_PLAN_UNSUPPORTED is a typed capability refusal raised before any
-    // mutation (ordinary budget pressure never throws it). Records the decline
-    // once so every later engine of this player runs baseline MSE.
+    // Typed capability refusal, never ordinary budget pressure. Recorded once,
+    // so every later engine of this player runs baseline MSE.
     _declinesStrictDualCache(error) {
       if (!this._strictDualCacheRequested() || error?.code !== 'EIO_MSE_PLAN_UNSUPPORTED') return false;
       const planReason = typeof error.planReason === 'string' ? error.planReason : null;
@@ -254,8 +253,7 @@
       return true;
     }
 
-    // Cleanup-gate interface for the host app: a wedged engine means the old
-    // decoder is still alive, so no new engine may be created on this player.
+    // Cleanup gate for the host app: a wedged engine is still alive, so no new one may start.
     isEngineWedged() {
       return this._engineWedged != null;
     }
@@ -883,6 +881,8 @@
       if (this._destroyed || this._recovering) return;
       if (!this._fallbackUsed && this._declinesStrictDualCache(error)) {
         this._recovering = true;
+        // The refusal can come from the seek itself: reopen at its target.
+        if (this._seekingTo != null) this.positionTicks = Math.round(this._seekingTo.target * 10000000);
         try {
           await this._restartEngine(this.url, this.options.playbackChoice);
           if (this.subtitleIndex >= 0) this._startDefaultSubtitle(this.subtitleIndex);
@@ -1155,7 +1155,10 @@
         if (this._destroyed || attempt.generation !== this._engineGeneration) throw abortError();
         if (attempt.core) {
           const core = attempt.core;
-          await core.seek(BigInt(Math.round(target * 1000)));
+          const seeking = this._seekingTo = { target };
+          const settled = () => { if (this._seekingTo === seeking) this._seekingTo = null; };
+          // The refusal that failed this seek may arrive after it, over another port.
+          await core.seek(BigInt(Math.round(target * 1000))).then(settled, error => { setTimeout(settled, 1000); throw error; });
           // The core seek cannot be cancelled. If its bounded adapter wait
           // already timed out, the late completion must not rewrite progress.
           if (attempt.timedOut) return;

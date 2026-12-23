@@ -119,43 +119,8 @@ function eioMseQueueChunkBytes(t){
   }
   return i
 }
-function eioMsePacketPayload(t){
-  if(!t||t<=0)return 0;
-  const e=s.f[15](t+28);
-  return Number.isSafeInteger(e)&&e>0?e:0
-}
-/* Header extradata kind from the real codecpar: H.264 AVCC is identified by the
-   avcC first byte 1; anything else stays AnnexB and is refused by the planner. */
-function eioMseExtradataKind(t){
-  const e={};
-  const i=t&&t.streams||[];
-  for(let n=0;n<i.length;n++){
-    const s=i[n],o=s&&s.codecpar||{};
-    let c=null;
-    try{c=o.extradata||null}catch(err){return null}
-    const d=c&&(typeof c==="number"?o.extradataSize:c.length)>0?(typeof c==="number"?(0,a.s3)(c,o.extradataSize)[0]:c[0]):-1;
-    e[s.index]=27===o.codecId?(1===d?"avcc":"annexb"):"copy"
-  }
-  return e
-}
-/* Actual known compressed extradata of the AnnexB->AVCC filter input codecpar
-   (a byte copy of the stream codecpar). This is informational residentBefore
-   only; it is never added as a workset charge. */
-function eioMseBsfExtradataBytes(t,e){
-  if(!e||!e.annexb2AvccFilter)return 0;
-  let i=0;
-  const n=t&&t.streams||[];
-  for(let o=0;o<n.length;o++){
-    const c=n[o]&&n[o].codecpar||{};
-    let d=null;
-    try{d=c.extradata||null}catch(err){return -1}
-    const u=d&&"number"==typeof d.length?d.length:(Number.isSafeInteger(c.extradataSize)?c.extradataSize:0);
-    if(!Number.isSafeInteger(u)||u<0)return -1;
-    i+=u;
-    if(!Number.isSafeInteger(i))return -1
-  }
-  return i
-}
+const eioAnnex=i(90216);
+const {eioMsePacketPayload,eioMseExtradataKind,eioMseBsfExtradataBytes}=eioAnnex.native(a,s);
 /* EIO-MSE-PROGRESS:BEGIN read-only observation helpers. Every helper degrades an
    absent, non-scalar or unreadable property to null instead of fabricating a
    false/zero measurement; nothing here writes to the observed objects. */
@@ -252,7 +217,9 @@ async afterSeek(taskId,time){
   // Serialize admission, not the whole producer: unregister must revoke it.
   const admitted=await i(90198).transition(task,()=>{
     gate.reopen();
-    return {value:this.eioRunMuxProducer(task,"afterSeek",()=>this.eioAfterSeekInternal(taskId,time))};
+    return {value:this.eioRunMuxProducer(task,"afterSeek",()=>this.eioAfterSeekInternal(taskId,time).catch(error=>{
+      this.eioNotifyPlanUnsupported(task,error);throw error;
+    }))};
   });
   return admitted.value;
 }
@@ -285,7 +252,7 @@ eioPullLifetime(t){
         readI32:p=>s.f[15](p),readU32:p=>s.f[20](p),readBigInt:p=>s.f[17](p),
         writeI32:(p,v)=>c.M[15](p,v),writeBigInt:(p,v)=>c.M[17](p,v),
         scale:(v,p,tb)=>(0,h.Mr)(v,p,tb),scaleInt:(v,a,b)=>(0,h.k)(v,a,b),
-        minBig:(a,b)=>x.jk(a,b),maxBig:(a,b)=>x.T9(a,b),diffBig:(a,b)=>x.tn(a,b),
+        minBig:(a,b)=>x.jk(a,b),maxBig:(a,b)=>x.T9(a,b),diffBig:(a,b)=>x.tn(a-b),
         millisecondsTimeBase:m.i0,noTimestamp:m.Dh,timeBaseIndex:r.o9,
         getSideData:(p,type)=>(0,f.rU)(p,type),setSideData:(p,type,d,n)=>(0,f.Ow)(p,type,d,n),setPacketData:(p,d,n)=>(0,f.NX)(p,d,n),
         allocBytes:n=>(0,l.sY)(n),writeBytes:(d,n,v)=>(0,a.lW)(d,n,v),
@@ -293,7 +260,7 @@ eioPullLifetime(t){
         copyPacket:(dst,src)=>(0,f.rN)(dst,src),isKeyframe:p=>1&s.f[15](p+36),
         isRandomAccessVideo:(st,p)=>27===s.f[15](st.codecpar+4)&&U.mW(p,s.f[20](st.codecpar+12)?1+(3&k.r8(s.f[20](st.codecpar+12)+4)):4)||173===s.f[15](st.codecpar+4)&&I.mW(p,s.f[20](st.codecpar+12)?1+(3&k.r8(s.f[20](st.codecpar+12)+21)):4),
         codecparId:st=>s.f[15](st.codecpar+4),releaseCodecpar:p=>(0,g.dn)(p),
-        videoTimeBase:p=>(0,n.A)(p,o.Q),delay:ms=>new E.A(ms/1000)
+        videoTimeBase:p=>(0,n.A)(p+72,o.Q),delay:ms=>new E.A(ms/1000)
       }
     })
   }
@@ -365,8 +332,16 @@ eioRunLoopStep(t,run){
   try{return this.eioRunMuxProducer(t.eioMuxTask,"loop",run)}
   catch(err){
     t.eioLoopError=eioProgressLoopFailure(err);
+    this.eioNotifyPlanUnsupported(t.eioMuxTask,err);
     throw err
   }
+}
+/* A planner refusal after startup has no pending RPC that could carry it. Tell
+   the player once per task so it can reopen the stream on baseline MSE. */
+eioNotifyPlanUnsupported(task,error){
+  if(!task||task.eioPlanNotified||!task.controlIPCPort||!error||error.code!=="EIO_MSE_PLAN_UNSUPPORTED")return;
+  task.eioPlanNotified=!0;
+  task.controlIPCPort.notify("eioPlanUnsupported",{planReason:typeof error.planReason==="string"?error.planReason:null});
 }
 /* EIO-MSE-LOOP-ERROR:END */
 /* EIO-MSE-PROGRESS:RPC read-only steady-loop observation. Only scalars that

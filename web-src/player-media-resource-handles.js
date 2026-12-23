@@ -891,6 +891,14 @@
         this._finish(record);
         return { ok: true, releasedBytes: 0, retiredBytes: record.bytes, external: true };
       }
+      /* A retired slot can be claimed by another thread while it is being
+       * inspected. Nothing is known yet, so keep the charge and let the caller
+       * retry instead of recording a permanent release failure. */
+      if (inspected && inspected.ok !== true && inspected.code === 'busy') {
+        return failure('busy', 'the ownership record changed while inspecting; retry the release', {
+          chargedBytes: record.bytes
+        });
+      }
     }
 
     if (record.kind === 'owned') {

@@ -8,14 +8,14 @@
     'shared-media-domain.js?v=eio-native-clock-2',
     'owned-media-resources.js?v=eio-structure-2',
     'shared-media-release-registry.js?v=eio-structure-2',
-    'media-resource-handles.js?v=eio-handles-1',
+    'media-resource-handles.js?v=eio-handles-2',
     'codecpar-leases.js?v=eio-pull-lifetime-1',
     'mse-packet-ownership.js?v=eio-pull-lifetime-1',
     'native-playback-clock.js?v=eio-native-clock-1',
     'native-playback-clock-source.js?v=eio-native-clock-1',
     'payload-transfer.js?v=eio-payload-transfer-1',
     'mux-producers.js?v=eio-mux-producers-1',
-    'mux-producer-lifecycle.js?v=eio-plan-reason-1',
+    'mux-producer-lifecycle.js?v=eio-source-reopen-1',
     'mse-pull-lifetime.js?v=eio-pull-lifetime-1',
     'hls-http-retry.js?v=eio-hls-retry-2',
   ];
@@ -45,7 +45,7 @@
     libmedia() {
       if (typeof root.AVPlayer === 'function') return Promise.resolve();
       return libmedia ||= Promise.all(chunks.map(path => loadScript('libmedia/' + path)))
-        .then(() => loadScript('libmedia/avplayer.js?v=eio-mse-output-2', () => typeof root.AVPlayer === 'function'))
+        .then(() => loadScript('libmedia/avplayer.js?v=eio-annex-1', () => typeof root.AVPlayer === 'function'))
         .catch(error => { libmedia = null; throw error; });
     },
     ass() {
