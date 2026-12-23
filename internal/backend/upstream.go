@@ -686,8 +686,8 @@ func (c *UpstreamClient) RequestJSON(ctx context.Context, reqCtx *RequestContext
 		payload, _ := io.ReadAll(io.LimitReader(reader, 64*1024))
 		return nil, &upstreamResponseError{StatusCode: resp.StatusCode, Method: method, Path: path, Detail: trimErrorDetail(payload)}
 	}
-	var decoded any
-	if err := json.NewDecoder(reader).Decode(&decoded); err != nil {
+	decoded, err := decodeUpstreamJSON(reader)
+	if err != nil {
 		return nil, err
 	}
 	if compressed != nil {
