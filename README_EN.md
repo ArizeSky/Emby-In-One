@@ -403,9 +403,17 @@ The "Web large cache (in testing)" switch also lives in the admin panel's global
 
 The strict path now propagates MSE startup/replay failures to the playback call; a startup wait exceeding 30 seconds reports failure, never assumed success. Pausing no longer cancels in-flight seek admission. MP4 HEVC/AV1/Opus/VVC/VP9/FLAC/ESDS native extradata, Matroska track CodecPrivate and non-image attachments now use slot admission/final-release accounting (FLAC selects its final payload before native allocation). Matroska image attachments use pre-allocation admission and real AVBuffer last-reference release, not an extradata slot. This does not establish strict MSE playback support for every codec, nor complete header/side-data coverage; synthetic AV1/Opus samples still fail explicitly on unsupported mux-planner capabilities.
 
+### Real-time performance
+
+The admin panel's overview page shows CPU usage, memory usage, requests in progress and forwarded media traffic for the last 5 minutes, updated every 2 seconds. CPU and memory show both this program and the whole machine; when a container has resource limits, the figures are relative to those limits. Expand the details section for uptime, cache usage, database size and more.
+
+Data is collected only while the page is open. It is not written to the database and is cleared when the page is closed or reloaded. Direct playback (302) does not pass through this machine and is not counted as forwarded traffic. On systems other than Linux, some figures are shown as unknown.
+
 ### Low-resource mode
 
 Choose low-resource mode in the admin panel or set `resourceProfile: low` under `server` in the configuration file. The default is `standard`. **Restart after changing this setting.**
+
+In standard mode, the overview page recommends low-resource mode when at most 2 GB of memory or fewer than 2 CPU cores are available. The program never switches on its own, and the recommendation disappears once you enable low-resource mode or choose to keep standard mode.
 
 This mode targets machines with 1–2 CPU cores and 1–2 GB of RAM. It reduces cache sizes, scan windows and concurrency. Cold home loads and large library browsing may take longer. Fewer cache hits can increase upstream requests. Unplayed counts may more often be unknown. Partial totals are lower bounds. Scans can resume only while their snapshots remain cached, and very large listings may stay incomplete. For large libraries across multiple upstreams, we still recommend at least 2 cores and 4 GB of RAM.
 
@@ -950,6 +958,7 @@ Emby-In-One/
 │   ├── admin.js            Main admin module
 │   ├── admin-activity.js   Upstream viewing-activity management
 │   ├── admin-theme.js      Theme management
+│   ├── admin-metrics.js    Real-time performance
 │   ├── web/               Web client, playback sessions, subtitles and appearance modules
 │   └── vendor/            Local static assets, including the maintained web/libmedia/ player and Worker/WASM files
 ├── web-src/                Maintained player shared-module sources, synchronized with vendor; not served directly

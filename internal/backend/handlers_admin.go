@@ -57,14 +57,15 @@ type adminIdentityBinding struct {
 }
 
 type adminSettingsInput struct {
-	ResourceProfile *string                    `json:"resourceProfile"`
-	ServerName      *string                    `json:"serverName"`
-	PlaybackMode    *string                    `json:"playbackMode"`
-	DualCache       *bool                      `json:"dualCache"`
-	AdminUsername   *string                    `json:"adminUsername"`
-	AdminPassword   *string                    `json:"adminPassword"`
-	CurrentPassword *string                    `json:"currentPassword"`
-	Timeouts        map[string]json.RawMessage `json:"timeouts"`
+	ResourceProfile       *string                    `json:"resourceProfile"`
+	ResourceHintDismissed *bool                      `json:"resourceHintDismissed"`
+	ServerName            *string                    `json:"serverName"`
+	PlaybackMode          *string                    `json:"playbackMode"`
+	DualCache             *bool                      `json:"dualCache"`
+	AdminUsername         *string                    `json:"adminUsername"`
+	AdminPassword         *string                    `json:"adminPassword"`
+	CurrentPassword       *string                    `json:"currentPassword"`
+	Timeouts              map[string]json.RawMessage `json:"timeouts"`
 	// Port is the read-only listening port the settings view reports. The port is
 	// bound at startup and cannot be changed from this page, so a cached panel that
 	// echoes the whole GET response back is accepted and the value is ignored
@@ -651,7 +652,15 @@ func (a *App) handleAdminSettingsUpdate(w http.ResponseWriter, r *http.Request) 
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "resourceProfile must be standard or low"})
 			return
 		}
+		if *body.ResourceProfile != cfg.Server.ResourceProfile {
+			// Switching either way is an explicit choice: going back to standard
+			// later must not bring the recommendation back.
+			nextCfg.Server.ResourceHintDismissed = true
+		}
 		nextCfg.Server.ResourceProfile = *body.ResourceProfile
+	}
+	if body.ResourceHintDismissed != nil {
+		nextCfg.Server.ResourceHintDismissed = *body.ResourceHintDismissed
 	}
 	if body.ServerName != nil {
 		name := strings.TrimSpace(*body.ServerName)
@@ -1114,12 +1123,15 @@ func (a *App) commitConfig(nextCfg Config) error {
 	return a.commitConfigFull(nextCfg, true)
 }
 
-// Retry timing is shared by the pool and episode inventory. A jitter-only
-// change takes effect after a successful save without restarting the runner.
+// Retry timing is shared by the pool and episode inventory, and the resource
+// profile only matters at the next start. A save that changes nothing else takes
+// effect without rebuilding the running upstream clients.
 func (a *App) commitConfigSettingsOnly(nextCfg Config) error {
 	prev := a.ConfigStore.Snapshot()
-	if prev.Timeouts.RetryJitterPercent != nextCfg.Timeouts.RetryJitterPercent {
+	if !reflect.DeepEqual(prev, nextCfg) {
 		prev.Timeouts.RetryJitterPercent = nextCfg.Timeouts.RetryJitterPercent
+		prev.Server.ResourceProfile = nextCfg.Server.ResourceProfile
+		prev.Server.ResourceHintDismissed = nextCfg.Server.ResourceHintDismissed
 		if reflect.DeepEqual(prev, nextCfg) {
 			if err := a.ConfigStore.SaveAndReplace(nextCfg); err != nil {
 				return err

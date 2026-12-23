@@ -39,6 +39,11 @@ type hostLimits struct {
 	memory int64
 	source string
 	cpus   int
+	// quota is the unrounded CPU limit behind cpus. The directories are the
+	// cgroups that impose the two limits; empty when nothing below the physical
+	// machine does.
+	quota             float64
+	cpuDir, memoryDir string
 }
 
 func readHostLimits(read func(string) ([]byte, error)) hostLimits {
@@ -87,6 +92,12 @@ func readHostLimits(read func(string) ([]byte, error)) hostLimits {
 			// already report paths relative to that subtree.
 			if group == root || strings.HasPrefix(group, root+"/") {
 				group = strings.TrimPrefix(group, root)
+			} else if root != "/" && group != "/" {
+				// Otherwise the mount may show an unrelated subtree, whose limits
+				// do not apply here. Every cgroup directory has cgroup.procs.
+				if _, err := read(filepath.Join(base, filepath.Clean(group), "cgroup.procs")); err != nil {
+					continue
+				}
 			}
 			for dir := filepath.Join(base, filepath.Clean("/"+group)); ; dir = filepath.Dir(dir) {
 				if controller == "memory" {
@@ -95,7 +106,7 @@ func readHostLimits(read func(string) ([]byte, error)) hostLimits {
 						name = "memory.max"
 					}
 					if m := positiveLimit(file(filepath.Join(dir, name))); m > 0 && (limits.memory == 0 || m < limits.memory) {
-						limits.memory, limits.source = m, name
+						limits.memory, limits.source, limits.memoryDir = m, name, dir
 					}
 				} else {
 					var quota, period int64
@@ -112,6 +123,9 @@ func readHostLimits(read func(string) ([]byte, error)) hostLimits {
 						cpus := max(1, int(quota/period))
 						if limits.cpus == 0 || cpus < limits.cpus {
 							limits.cpus = cpus
+						}
+						if exact := float64(quota) / float64(period); limits.quota == 0 || exact < limits.quota {
+							limits.quota, limits.cpuDir = exact, dir
 						}
 					}
 				}

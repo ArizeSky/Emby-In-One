@@ -79,3 +79,16 @@ body {
 .aggregation-control:hover .aggregation-tooltip,
 .aggregation-control:focus-within .aggregation-tooltip { opacity: 1; visibility: visible; }
 .aggregation-paused { display: inline-block; margin-left: 8px; color: #b45309; font-size: 12px; }
+
+/* Performance block on the overview page. The two series colours are a pair
+ * checked for colour-vision deficiency on white. Lines keep their width while
+ * the SVG stretches with its card. */
+.metrics-own { --series: #257de0; }
+.metrics-all { --series: #f47230; }
+.metrics-top { margin-top: 8px; color: #64748b; font-size: 11px; line-height: 14px; text-align: right; }
+.metrics-chart { display: block; width: 100%; height: 64px; margin-bottom: 6px; touch-action: pan-y; }
+.metrics-chart path { fill: none; vector-effect: non-scaling-stroke; }
+.metrics-grid { stroke: #e2e8f0; stroke-width: 1px; }
+.metrics-cursor { stroke: #94a3b8; stroke-width: 1px; }
+.metrics-line { stroke: var(--series); stroke-width: 2px; stroke-linecap: round; stroke-linejoin: round; }
+.metrics-key { display: inline-block; width: 12px; height: 2px; margin-right: 6px; vertical-align: middle; background: var(--series); }

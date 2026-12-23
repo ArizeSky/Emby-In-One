@@ -6,6 +6,8 @@ const activityModule = typeof EIOAdminActivity === 'undefined' ? null : EIOAdmin
 const themeModule = typeof EIOAdminTheme === 'undefined' ? null : EIOAdminTheme;
 // 当前播放（只读）：快照、自动刷新与格式化都在 admin-playback.js。
 const playbackModule = typeof EIOAdminPlayback === 'undefined' ? null : EIOAdminPlayback;
+// 实时性能：轮询、差值计算与曲线都在 admin-metrics.js。
+const metricsModule = typeof EIOAdminMetrics === 'undefined' ? null : EIOAdminMetrics;
 // 会话级状态的初值工厂：data() 与 clearSession() 共用同一份字面量，退出后才能
 // 精确回到“首次登录”的状态（尤其是 settings 里的口令字段），不会因为两处各写
 // 一份字面量而漂移。
@@ -62,6 +64,7 @@ createApp({
       // 主题管理只保存可序列化视图；AbortController/File 在 admin-theme.js 内部。
       themeAdmin: themeModule ? themeModule.newState() : null,
       playbackPanel: playbackModule ? playbackModule.newState() : null,
+      metricsPanel: metricsModule ? metricsModule.newState() : null,
     };
   },
   computed: { pageTitle() { return this.pages.find(p => p.id === this.currentPage)?.name || '管理面板'; },
@@ -71,6 +74,7 @@ createApp({
       {label:'ID 映射数', val:this.stats.idMappings.mappingCount, icon:'link', bg:'bg-purple-50 text-purple-600'},
       {label:'存储引擎', val:this.stats.idMappings.persistent?'SQLite':'Memory', icon:'database', bg:'bg-orange-50 text-orange-600'}
     ];},
+    metricsView() { return metricsModule ? metricsModule.view(this.metricsPanel) : null; },
     filteredLogs() {
       return this.logs.filter(l => {
         if (this.logLevelFilter !== 'ALL' && l.level.toUpperCase() !== this.logLevelFilter) return false;
@@ -105,7 +109,7 @@ createApp({
   watch: {
     stats: 'scheduleRetryClock',
     upstreamList: 'scheduleRetryClock',
-    currentPage(v) { if (v === 'ua') { this.uaLoading = true; if (!this.uaLoadedOnce) this.uaError = ''; } this.stopUAReconnectPoll(); if (v !== 'servers') this.closeActivity(); if (v !== 'themes') this.themeLeave(); if (v !== 'playback') this.playbackLeave(); if(this._refreshTimer) clearTimeout(this._refreshTimer); this.abortRefresh(); this._refreshTimer = setTimeout(()=>{this.refresh(); this.$nextTick(() => lucide.createIcons());}, 50); }
+    currentPage(v) { if (v === 'ua') { this.uaLoading = true; if (!this.uaLoadedOnce) this.uaError = ''; } this.stopUAReconnectPoll(); if (v !== 'servers') this.closeActivity(); if (v !== 'themes') this.themeLeave(); if (v !== 'playback') this.playbackLeave(); if (v !== 'dashboard') this.metricsLeave(); if(this._refreshTimer) clearTimeout(this._refreshTimer); this.abortRefresh(); this._refreshTimer = setTimeout(()=>{this.refresh(); this.$nextTick(() => lucide.createIcons());}, 50); }
   },
   mounted() { const t = localStorage.getItem('eio_admin_token'); if(t) this.checkAuth(t); this.$nextTick(() => lucide.createIcons()); },
   beforeUnmount() { clearTimeout(this._retryTimer); },
@@ -221,9 +225,11 @@ createApp({
     clearSession() {
       this.sessionEpoch++;
       this.abortRefresh();
+      // 切页的延迟刷新若在退出后才触发，会在登录页上重新开始轮询。
+      clearTimeout(this._refreshTimer); this._refreshTimer = null;
       clearTimeout(this._retryTimer); this._retryTimer = null;
       this.settingsRequestID++;
-      this.stopUAReconnectPoll(); this.closeActivity(); this.themeReset(); this.playbackReset();
+      this.stopUAReconnectPoll(); this.closeActivity(); this.themeReset(); this.playbackReset(); this.metricsReset();
       this.uaRequestID++; this.uaLoadedOnce = false; this.uaLoading = false; this.uaError = ''; this.uaRecent = []; this.uaResident = []; this.uaServers = [];
       this.uaDetail = null; this.uaSaveDialog = null; this.uaReplaceDialog = null; this.uaAssignmentDialog = null;
       this.uaPending = {}; this.aggregationPending = {};
@@ -276,7 +282,7 @@ createApp({
     refresh(verifiedStatus) {
       this.abortRefresh();
       const signal = this.refreshSignal();
-      if(this.currentPage === 'dashboard') this.refreshDashboard(signal, verifiedStatus);
+      if(this.currentPage === 'dashboard') { this.refreshDashboard(signal, verifiedStatus); this.metricsRefresh(); }
       if(this.currentPage === 'servers') this.refreshServers(signal);
       if(this.currentPage === 'users') this.refreshUsers(signal);
       if(this.currentPage === 'proxies') this.refreshProxies(signal);
@@ -547,6 +553,14 @@ createApp({
       if (!themeModule || !this.themeAdmin) return Promise.resolve();
       return themeModule.refreshThemes(this.themeAdmin, { api: (path, opts) => this.api(path, opts) });
     },
+    // --- 实时性能（逻辑在 admin-metrics.js） --------------------------------
+    metricsOptions() { return { api: (path, opts) => this.api(path, opts) }; },
+    metricsRefresh() { return metricsModule ? metricsModule.refresh(this.metricsPanel, this.metricsOptions()) : Promise.resolve(); },
+    metricsLeave() { if (metricsModule) metricsModule.leave(this.metricsPanel); },
+    metricsReset() { if (metricsModule) metricsModule.reset(this.metricsPanel); },
+    metricsHover(event) { if (metricsModule) metricsModule.hover(this.metricsPanel, event); },
+    metricsUnhover() { if (metricsModule) metricsModule.unhover(this.metricsPanel); },
+    metricsChoose(answer) { return metricsModule ? metricsModule.choose(this.metricsPanel, answer, this.metricsOptions()) : Promise.resolve(); },
     // --- 当前播放（只读，逻辑在 admin-playback.js） ------------------------
     playbackRefresh() {
       if (!playbackModule || !this.playbackPanel) return Promise.resolve();

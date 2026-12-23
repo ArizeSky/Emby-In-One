@@ -27,6 +27,9 @@ type ServerConfig struct {
 	ID              string
 	TrustProxy      bool
 	ResourceProfile string
+	// ResourceHintDismissed records that an administrator chose a profile, so
+	// the panel stops recommending the low one on small machines.
+	ResourceHintDismissed bool
 }
 
 type AdminConfig struct {
@@ -591,6 +594,8 @@ func assignSectionField(cfg *Config, section, key, value string) {
 			cfg.Server.ID = parseStringValue(value)
 		case "resourceProfile":
 			cfg.Server.ResourceProfile = parseStringValue(value)
+		case "resourceHintDismissed":
+			cfg.Server.ResourceHintDismissed = parseBoolValue(value)
 		case "trustProxy":
 			cfg.Server.TrustProxy = parseBoolValue(value)
 		}
@@ -729,6 +734,9 @@ func renderConfigYAML(cfg *Config) string {
 	fmt.Fprintf(&b, "  id: %s\n", yamlStr(cfg.Server.ID))
 	if cfg.Server.ResourceProfile != "" {
 		fmt.Fprintf(&b, "  resourceProfile: %s\n", yamlStr(cfg.Server.ResourceProfile))
+	}
+	if cfg.Server.ResourceHintDismissed {
+		b.WriteString("  resourceHintDismissed: true\n")
 	}
 	if cfg.Server.TrustProxy {
 		b.WriteString("  trustProxy: true\n")

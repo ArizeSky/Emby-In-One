@@ -123,6 +123,7 @@ func copyStreamBody(w io.Writer, req streamCopyRequest) streamCopyResult {
 		n, err := w.Write(p)
 		if n > 0 {
 			written += int64(n)
+			mediaBytesForwarded.Add(int64(n))
 			if req.Activity != nil {
 				req.Activity()
 			}

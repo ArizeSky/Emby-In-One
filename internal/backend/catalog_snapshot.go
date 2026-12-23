@@ -174,6 +174,13 @@ type catalogSnapshotStore struct {
 	ttl        time.Duration
 }
 
+// usage reports the committed entries and their approximate size.
+func (s *catalogSnapshotStore) usage() (int, int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.entries), s.bytes
+}
+
 type catalogSnapshotClaim struct {
 	entry  *catalogSnapshotEntry
 	fill   *catalogSnapshotFill

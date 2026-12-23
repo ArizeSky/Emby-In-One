@@ -15,6 +15,7 @@ import (
 // App is the main application struct holding all shared dependencies.
 type App struct {
 	profile         resourceProfile
+	metrics         appMetrics
 	catalogSlots    chan struct{}
 	Version         string
 	ConfigStore     *ConfigStore
@@ -254,6 +255,7 @@ func NewApp() (*App, error) {
 	evictCtx, evictCancel := context.WithCancel(context.Background())
 
 	app := &App{
+		metrics:              appMetrics{startedAt: time.Now()},
 		ConfigStore:          configStore,
 		Logger:               logger,
 		IDStore:              idStore,
