@@ -78,6 +78,7 @@ func (a *App) finishLowProfileFanOut(w http.ResponseWriter, r, fanOutR *http.Req
 
 func (a *App) handleLibraryNamedArray(w http.ResponseWriter, r *http.Request, upstreamPath string) {
 	reqCtx := requestContextFrom(r.Context())
+	defer a.retryForbiddenOnActivity(reqCtx)
 	onlineClients := a.allowedClients(reqCtx)
 	cfg := a.ConfigStore.Snapshot()
 	fanOutR, cancel := a.fanOutRequest(r)
@@ -113,6 +114,7 @@ func (a *App) handleLibraryNamedArray(w http.ResponseWriter, r *http.Request, up
 
 func (a *App) handleLibraryMediaFolders(w http.ResponseWriter, r *http.Request) {
 	reqCtx := requestContextFrom(r.Context())
+	defer a.retryForbiddenOnActivity(reqCtx)
 	clients := a.allowedClients(reqCtx)
 	cfg := a.ConfigStore.Snapshot()
 	fanOutR, cancel := a.fanOutRequest(r)
@@ -147,6 +149,7 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 		invalidBatchIDResponse(w)
 		return
 	}
+	defer a.retryForbiddenOnActivity(reqCtx)
 	clients := a.allowedClients(reqCtx)
 	cfg := a.ConfigStore.Snapshot()
 	fanOutR, cancel := a.fanOutRequest(r)
@@ -394,6 +397,7 @@ func (a *App) collectShowEpisodes(r *http.Request, resolved *routeResolution) ([
 
 func (a *App) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 	reqCtx := requestContextFrom(r.Context())
+	defer a.retryForbiddenOnActivity(reqCtx)
 	clients := a.allowedClients(reqCtx)
 	fanOutR, cancel := a.fanOutRequest(r)
 	defer cancel()

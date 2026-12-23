@@ -47,11 +47,14 @@ func episodeInventoryBackoff(previous time.Duration) time.Duration {
 	if previous < minWindow {
 		return minWindow
 	}
-	next := previous * 2
-	if next > maxWindow {
-		return maxWindow
+	// The stored window includes up to 50% jitter. Recover its base tier
+	// before doubling so successive failures never compound the extra delay.
+	for tier := minWindow; tier < maxWindow; tier *= 2 {
+		if previous < tier*2 {
+			return min(tier*2, maxWindow)
+		}
 	}
-	return next
+	return maxWindow
 }
 
 // boundedFailureClass keeps only a short lowercase label so no upstream error text
@@ -102,7 +105,7 @@ func (s *episodeInventoryStore) recordFailure(key episodeInventoryKey, class str
 				previous = time.Duration(current.RetryAfter-current.LastAttemptAt) * time.Millisecond
 			}
 		}
-		retryAfter := now.Add(episodeInventoryBackoff(previous)).UnixMilli()
+		retryAfter := now.Add(s.timing.delay(episodeInventoryBackoff(previous))).UnixMilli()
 		query := "INSERT INTO episode_inventory_heads (" +
 			"server_id, series_original_id, source_view_hash, active_generation," +
 			" complete, completed_at, expires_at, last_attempt_at, retry_after," +

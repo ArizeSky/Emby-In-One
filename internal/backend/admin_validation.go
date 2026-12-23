@@ -183,6 +183,11 @@ func withRedirectWarning(draft UpstreamConfig, result upstreamValidationResult) 
 
 func (a *App) validateUpstreamConnectivity(cfg Config, draft UpstreamConfig, index int, reqCtx *RequestContext) (upstreamValidationResult, error) {
 	client := newUpstreamClient(cfg, draft, index, a.Logger)
+	// An explicit test bypasses the window, but still counts as a login attempt
+	// for the server-wide activity cooldown. Draft credentials have their own key.
+	if a.Upstream != nil {
+		client.loginRetry = a.Upstream.loginRetryRegistryStore()
+	}
 	if draft.SpoofClient == "passthrough" {
 		_, headers := client.resolveIdentityHeaders(reqCtx, a.Identity, nil)
 		if !isRealClientIdentity(headers) {
@@ -301,7 +306,7 @@ const (
 // 0, which disables the grace timer.
 var (
 	positiveTimeoutKeys    = []string{"api", "global", "login", "healthCheck", "healthInterval"}
-	nonNegativeTimeoutKeys = []string{"searchGracePeriod", "metadataGracePeriod", "latestGracePeriod"}
+	nonNegativeTimeoutKeys = []string{"retryJitterPercent", "searchGracePeriod", "metadataGracePeriod", "latestGracePeriod"}
 )
 
 // assignTimeout copies one panel-supplied timeout override into the config.
@@ -315,6 +320,8 @@ func assignTimeout(timeouts *TimeoutsConfig, key string, value int) {
 		timeouts.Login = value
 	case "healthCheck":
 		timeouts.HealthCheck = value
+	case "retryJitterPercent":
+		timeouts.RetryJitterPercent = value
 	case "healthInterval":
 		timeouts.HealthInterval = value
 	case "searchGracePeriod":
@@ -330,6 +337,9 @@ func assignTimeout(timeouts *TimeoutsConfig, key string, value int) {
 // enough to overflow once converted to a time.Duration. It guards both the admin
 // panel and a hand-edited config file.
 func validateTimeouts(timeouts TimeoutsConfig) error {
+	if timeouts.RetryJitterPercent < 0 || timeouts.RetryJitterPercent > 50 {
+		return &httpError{message: "timeouts.retryJitterPercent 必须是 0 到 50 的整数百分比"}
+	}
 	checks := []struct {
 		name     string
 		value    int
@@ -637,6 +647,8 @@ func timeoutBounds(key string) (min, max int64, ok bool) {
 	switch key {
 	case "api", "global", "login", "healthCheck":
 		return 1, maxTimeoutMillis, true
+	case "retryJitterPercent":
+		return 0, 50, true
 	case "healthInterval":
 		return 1, maxIntervalMillis, true
 	case "searchGracePeriod", "metadataGracePeriod", "latestGracePeriod":

@@ -174,6 +174,7 @@ func (p *UpstreamPool) Reload(cfg Config) {
 
 	clients := make([]*UpstreamClient, 0, len(cfg.Upstream))
 	retryStore := p.loginRetryRegistryStore()
+	retryStore.timing.percent.Store(int32(cfg.Timeouts.RetryJitterPercent))
 	for i, upstream := range cfg.Upstream {
 		newClient := newUpstreamClient(cfg, upstream, i, p.logger)
 		newClient.onAuthError = p.handleUpstreamAuthError

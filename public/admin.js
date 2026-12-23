@@ -16,7 +16,7 @@ function emptySettings() {
   return {
     serverName: '', resourceProfile: 'standard', playbackMode: 'proxy', dualCache: false,
     adminUsername: '', adminPassword: '', currentPassword: '',
-    timeouts: { api: 30000, global: 15000, login: 10000, healthCheck: 10000, healthInterval: 60000, searchGracePeriod: 3000, metadataGracePeriod: 3000, latestGracePeriod: 0 }
+    timeouts: { api: 30000, global: 15000, login: 10000, healthCheck: 10000, healthInterval: 60000, retryJitterPercent: 30, searchGracePeriod: 3000, metadataGracePeriod: 3000, latestGracePeriod: 0 }
   };
 }
 createApp({
@@ -36,7 +36,7 @@ createApp({
         {id:'themes', name:'主题管理', icon:'palette'},
         {id:'logs', name:'运行日志', icon:'terminal'}
       ],
-      stats: emptyStats(),
+      stats: emptyStats(), retryClock: Date.now(),
       upstreamList: [], proxyList: [],
       settings: emptySettings(),
       settingsLoadState: 'loading', settingsLoadedOnce: false, settingsError: '', settingsRequestID: 0,
@@ -103,10 +103,36 @@ createApp({
     themeCanInstall() { return themeModule && this.themeAdmin ? themeModule.canInstall(this.themeAdmin) : false; }
   },
   watch: {
+    stats: 'scheduleRetryClock',
+    upstreamList: 'scheduleRetryClock',
     currentPage(v) { if (v === 'ua') { this.uaLoading = true; if (!this.uaLoadedOnce) this.uaError = ''; } this.stopUAReconnectPoll(); if (v !== 'servers') this.closeActivity(); if (v !== 'themes') this.themeLeave(); if (v !== 'playback') this.playbackLeave(); if(this._refreshTimer) clearTimeout(this._refreshTimer); this.abortRefresh(); this._refreshTimer = setTimeout(()=>{this.refresh(); this.$nextTick(() => lucide.createIcons());}, 50); }
   },
   mounted() { const t = localStorage.getItem('eio_admin_token'); if(t) this.checkAuth(t); this.$nextTick(() => lucide.createIcons()); },
+  beforeUnmount() { clearTimeout(this._retryTimer); },
   methods: {
+    scheduleRetryClock() {
+      clearTimeout(this._retryTimer);
+      this.retryClock = Date.now();
+      let next = Infinity;
+      for (const row of [...(this.stats.upstream || []), ...this.upstreamList]) {
+        const at = Date.parse(row.loginRetryNextAt);
+        if (!row.online && at > this.retryClock) next = Math.min(next, at);
+      }
+      if (Number.isFinite(next)) this._retryTimer = setTimeout(() => this.scheduleRetryClock(), Math.min(next - this.retryClock, 2147483647));
+    },
+    loginRetryText(row) {
+      if (row.online || !row.loginRetryFailures) return '';
+      const labels = {
+        unauthorized: '账号或密码被拒绝',
+        forbidden: '上游拒绝访问（账号、客户端或 IP 可能受限）',
+        'rate-limited': '上游限流',
+        unavailable: '上游暂时不可用'
+      };
+      const reason = Object.hasOwn(labels, row.loginRetryFailure) ? labels[row.loginRetryFailure] : '上游响应异常';
+      const at = Date.parse(row.loginRetryNextAt);
+      const next = at > Math.max(this.retryClock, Date.now()) ? '，下次重试 ' + new Date(at).toLocaleString() : '';
+      return reason + '，连续失败 ' + row.loginRetryFailures + ' 次' + next;
+    },
     navigateTo(id) { this.currentPage = id; this.showSidebar = false; },
     async api(path, opts = {}) {
       const t = localStorage.getItem('eio_admin_token');
@@ -195,6 +221,7 @@ createApp({
     clearSession() {
       this.sessionEpoch++;
       this.abortRefresh();
+      clearTimeout(this._retryTimer); this._retryTimer = null;
       this.settingsRequestID++;
       this.stopUAReconnectPoll(); this.closeActivity(); this.themeReset(); this.playbackReset();
       this.uaRequestID++; this.uaLoadedOnce = false; this.uaLoading = false; this.uaError = ''; this.uaRecent = []; this.uaResident = []; this.uaServers = [];

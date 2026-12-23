@@ -143,6 +143,7 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 	reqCtx := requestContextFrom(r.Context())
 	clients := a.allowedClients(reqCtx)
 	if len(clients) == 0 {
+		defer a.retryForbiddenOnActivity(reqCtx)
 		writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
 		return
 	}
@@ -301,6 +302,7 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			Start:       browseStart,
 			Limit:       browseLimit,
 			ViewServers: a.browseContainerViewServers(requestContextFrom(r.Context()), parentID),
+			ScopedView:  true,
 			RelatedIDs:  []string{parentID},
 			Build:       a.buildUserContainerBrowse(w, r, parentID, query),
 		})
@@ -327,7 +329,11 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 	ensureCatalogSortFields(query)
 	parentID := firstQueryValue(query, "ParentId", "parentId", "parentid")
 	if parentID != "" {
-		resolved, routeStatus := a.resolveRouteForRequest(requestContextFrom(r.Context()), parentID)
+		reqCtx := requestContextFrom(r.Context())
+		if owners := a.browseContainerViewServers(reqCtx, parentID); len(owners) > 0 {
+			defer a.retryForbiddenOnActivity(reqCtx, owners...)
+		}
+		resolved, routeStatus := a.resolveRouteForRequest(reqCtx, parentID)
 		if routeStatus != 0 || resolved == nil {
 			writeJSON(w, http.StatusOK, []any{})
 			return
@@ -376,6 +382,7 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.requestMergedCandidateSet(query)
+	defer a.retryForbiddenOnActivity(requestContextFrom(r.Context()))
 	latestGrace := time.Duration(a.ConfigStore.Snapshot().Timeouts.LatestGracePeriod) * time.Millisecond
 	results, incomplete := a.fetchItemsAcrossUpstreamsWithGrace(r.Context(), requestContextFrom(r.Context()), "/Users/%s/Items/Latest", query, nil, &latestGrace)
 	if requestAbandoned(r.Context()) {

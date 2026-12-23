@@ -118,6 +118,7 @@ type episodeInventorySnapshot struct {
 // episodeInventoryStore is the process-wide owner of the two shared tables. It
 // never opens or closes the database: it uses the IDStore-owned handle.
 type episodeInventoryStore struct {
+	timing *retryTiming
 	db     *sqliteDB
 	logger *Logger
 	// publishMu serializes publish/evict so two refreshes cannot each pass the

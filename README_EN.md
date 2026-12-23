@@ -355,6 +355,7 @@ timeouts:
   login: 30000           # Upstream login timeout (ms) — applies to login and API-key validation; exceeding it fails the login
   healthCheck: 30000     # Health check timeout (ms) — applies to reconnect probes of offline servers
   healthInterval: 60000  # Health check interval (ms)
+  retryJitterPercent: 30  # Retry jitter percentage, 0–50, 0 disables jitter
   searchGracePeriod: 3000     # Grace period for search, multi-version detail and PlaybackInfo aggregation — wait for other servers after the first usable result (ms), 0 disables it
   metadataGracePeriod: 3000   # Metadata fetch grace period (ms), 0 disables it
   latestGracePeriod: 0        # "Latest Added" grace period — 0 means wait for all servers (ms)
@@ -665,7 +666,10 @@ Each upstream Item ID is mapped globally to a lone virtual ID — 16 random byte
 
 ## Health Check
 
-- Operates `GET /System/Info/Public` **in parallel** across all upstreams every 60 seconds (configurable via `timeouts.healthInterval`)
+- Health checks use a base interval of 60 seconds, configurable via `timeouts.healthInterval`. Offline upstreams retry automatically after their backoff expires.
+- A 401 doubles the delay from 1 minute to 24 hours per account, even if the device changes. A 403 doubles it from 1 minute to 6 hours per identity. When an authenticated user searches or browses, an authorized upstream participating in aggregation and offline after a 403 can retry in the background if no login has been attempted for an hour. Manual reconnects and connection tests can run immediately.
+- A 429 honors `Retry-After` up to 24 hours or doubles the delay from 1 to 30 minutes without that header. Network and 5xx errors back off from 15 seconds to 5 minutes.
+- `timeouts.retryJitterPercent` defaults to 30. Login retries, health checks and failed episode inventory refreshes add a random delay of up to this percentage of the base interval, capped at one extra hour. With jitter enabled, consecutive logins in one health check are spaced 0–3 seconds apart. Changes apply to newly calculated delays.
 - Passthrough servers preferentially apply the server's prior successful login headers (persisted storage), relying next on the most recently captured headers guarding against nginx declines
 - Traces logs on state alterations (ONLINE → OFFLINE / OFFLINE → ONLINE)
 - Timers for health assessment instantly clear during graceful shutdowns

@@ -215,6 +215,7 @@ func NewApp() (*App, error) {
 		} else {
 			episodeInventory = inventory
 			inventory.stageBytes = profile.stageBytes
+			inventory.timing = &upstream.loginRetryRegistryStore().timing
 		}
 		// The theme store shares the IDStore-owned SQLite handle and never
 		// opens or closes it. A failure degrades /web to the builtin theme;

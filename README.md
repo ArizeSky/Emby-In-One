@@ -363,6 +363,7 @@ timeouts:
   login: 30000           # 上游登录超时（ms）——作用于登录与 API Key 校验，超过即判为登录失败
   healthCheck: 30000     # 健康检查超时（ms）——作用于离线服务器的重连探测
   healthInterval: 60000  # 健康检查间隔（ms）
+  retryJitterPercent: 30  # 重试随机延迟百分比，0–50，0 关闭
   searchGracePeriod: 3000     # 搜索、多版本详情与播放信息的聚合宽恕期——收到首个可用结果后继续等待其他服务器的时长（ms），0 表示禁用
   metadataGracePeriod: 3000   # 元数据获取宽恕期（ms），0 表示禁用
   latestGracePeriod: 0        # "最新添加"宽恕期——0 表示等待全部服务器（ms）
@@ -673,7 +674,10 @@ upstream:
 
 ## 健康检查
 
-- 每 60 秒（可通过 `timeouts.healthInterval` 配置）对所有上游服务器**并行**执行 `GET /System/Info/Public`
+- 健康检查的基础间隔由 `timeouts.healthInterval` 设置，默认为 60 秒。离线上游在退避窗口结束后才会自动登录。
+- 401 按账号从 1 分钟翻倍至 24 小时，换设备身份不会重置。403 按身份从 1 分钟翻倍至 6 小时。已登录用户搜索或浏览时，若获准聚合的上游因 403 离线且已有一小时未尝试登录，可在后台补试一次。手动重连和测试连接可立即执行。
+- 429 优先采用 `Retry-After`（最多 24 小时），缺失时从 1 分钟翻倍至 30 分钟。网络错误和 5xx 从 15 秒翻倍至 5 分钟。
+- `timeouts.retryJitterPercent` 默认为 30。登录重试、健康检查周期和剧集清单失败重试会在基础间隔上随机增加 0 至该百分比的时间，最多多等 1 小时。启用时，同一轮健康检查的多次登录之间随机等待 0–3 秒。保存后对新计算的间隔生效。
 - Passthrough 服务器优先使用该服务器上次成功登录的 headers（持久化存储），其次使用最近捕获的客户端头，避免被 nginx 拒绝
 - 状态变化时记录日志（ONLINE → OFFLINE / OFFLINE → ONLINE）
 - 健康检查定时器在优雅关机（graceful shutdown）时自动清理

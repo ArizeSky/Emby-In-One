@@ -42,6 +42,10 @@ type catalogBrowseListing struct {
 	// members depend on. An empty list means every server this request may use
 	// (the root listings, which read all of them).
 	ViewServers []string
+	// ScopedView marks a container/entity listing whose ViewServers already
+	// represent the exact owner set: an empty ViewServers then means "no
+	// authorized owners" rather than "all allowed servers" for activity retry.
+	ScopedView bool
 	// RelatedIDs are the parent IDs whose physical identity defines this listing.
 	RelatedIDs []string
 	// Build is the fresh-round collector.
@@ -204,6 +208,11 @@ func (a *App) writeCatalogBrowseView(w http.ResponseWriter, r *http.Request, vie
 // build-then-paginate path (an app without an authenticated owner context, e.g.
 // a minimal test app, keeps exactly the previous behaviour).
 func (a *App) serveItemsListing(w http.ResponseWriter, r *http.Request, listing catalogBrowseListing) {
+	// Scoped container and taxonomy pages only consider the owners of this view;
+	// an unknown or unauthorized scoped container must not widen to all servers.
+	if !listing.ScopedView || len(listing.ViewServers) > 0 {
+		defer a.retryForbiddenOnActivity(requestContextFrom(r.Context()), listing.ViewServers...)
+	}
 	if a.serveCatalogBrowseListing(w, r, listing) {
 		return
 	}

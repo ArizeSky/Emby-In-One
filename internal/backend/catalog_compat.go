@@ -361,6 +361,7 @@ func (a *App) handleCatalogItemsCounts(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	defer a.retryForbiddenOnActivity(reqCtx)
 	clients, missing := a.catalogCountScopeClients(reqCtx)
 	if missing > 0 {
 		writeCatalogCountsIncomplete(w, "upstream-offline")

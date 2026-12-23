@@ -164,6 +164,7 @@ func (a *App) unavailablePermittedServers(reqCtx *RequestContext, online []*Upst
 // an empty list, and a partial answer carries the incomplete-results marker.
 func (a *App) handleUserViews(w http.ResponseWriter, r *http.Request) {
 	reqCtx := requestContextFrom(r.Context())
+	defer a.retryForbiddenOnActivity(reqCtx)
 	onlineClients := a.allowedClients(reqCtx)
 	cfg := a.ConfigStore.Snapshot()
 	multiSource := len(onlineClients) > 1

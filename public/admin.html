@@ -125,7 +125,7 @@
             <tr v-for="s in stats.upstream" :key="s.name" class="hover:bg-slate-50/50 transition-colors">
               <td class="px-6 py-4 font-medium">{{ s.name }}</td><td class="px-6 py-4 text-slate-500 text-sm">{{ s.url }}</td>
               <td class="px-6 py-4"><span class="px-2 py-1 bg-slate-100 rounded text-xs">{{ s.playbackMode }}</span></td>
-              <td class="px-6 py-4"><span :class="s.online ? 'text-green-600' : 'text-red-600'" class="flex items-center space-x-2"><span class="w-2 h-2 rounded-full" :class="s.online ? 'bg-green-500' : 'bg-red-500'"></span><span>{{ s.online ? '在线' : '离线' }}</span></span><span v-if="s.aggregationEnabled === false" class="aggregation-paused">已暂停聚合</span></td>
+              <td class="px-6 py-4"><span :class="s.online ? 'text-green-600' : 'text-red-600'" class="flex items-center space-x-2"><span class="w-2 h-2 rounded-full" :class="s.online ? 'bg-green-500' : 'bg-red-500'"></span><span>{{ s.online ? '在线' : '离线' }}</span></span><div v-if="!s.online && s.loginRetryFailures" class="mt-1 text-xs text-slate-500">{{ loginRetryText(s) }}</div><span v-if="s.aggregationEnabled === false" class="aggregation-paused">已暂停聚合</span></td>
             </tr>
           </tbody>
         </table>
@@ -161,7 +161,7 @@
             <td class="px-6 py-4 text-slate-500 text-sm max-w-xs truncate">{{ row.server.url }}</td>
             <td class="px-6 py-4 text-sm">{{ getProxyName(row.server.proxyId) }}</td>
             <td class="px-6 py-4"><span v-if="row.server.priorityMetadata" class="px-2 py-0.5 bg-purple-100 text-purple-700 rounded text-xs font-bold">元数据优先</span><span v-if="row.server.directRedirect" class="ml-1 px-2 py-0.5 bg-emerald-100 text-emerald-700 rounded text-xs font-bold">302直通</span><span v-if="row.server.pagedScan" class="ml-1 px-2 py-0.5 bg-sky-100 text-sky-700 rounded text-xs font-bold">分页扫描</span></td>
-            <td class="px-6 py-4"><span :class="row.server.online ? 'bg-green-50 text-green-600' : 'bg-red-50 text-red-600'" class="px-2 py-1 rounded-full text-xs font-bold border">{{ row.server.online ? '在线' : '离线' }}</span><span v-if="row.server.aggregationEnabled === false" class="aggregation-paused">已暂停聚合</span></td>
+            <td class="px-6 py-4"><span :class="row.server.online ? 'bg-green-50 text-green-600' : 'bg-red-50 text-red-600'" class="px-2 py-1 rounded-full text-xs font-bold border">{{ row.server.online ? '在线' : '离线' }}</span><div v-if="!row.server.online && row.server.loginRetryFailures" class="mt-1 text-xs text-slate-500">{{ loginRetryText(row.server) }}</div><span v-if="row.server.aggregationEnabled === false" class="aggregation-paused">已暂停聚合</span></td>
             <td class="px-6 py-4 text-sm">
               <div>{{ activityObservedText(row.server, 'lastQualifiedAt') }}</div>
               <div class="text-xs text-slate-400" :title="activityObservedTitle(row.server, 'lastQualifiedAt')">有效观看</div>
@@ -337,6 +337,11 @@
           <div><label class="block text-sm font-medium mb-1">登录超时 (ms)</label><input type="number" v-model.number="settings.timeouts.login" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
           <div><label class="block text-sm font-medium mb-1">健康检查超时 (ms)</label><input type="number" v-model.number="settings.timeouts.healthCheck" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
           <div><label class="block text-sm font-medium mb-1">健康检查间隔 (ms)</label><input type="number" v-model.number="settings.timeouts.healthInterval" min="5000" step="5000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+          <div>
+            <label class="block text-sm font-medium mb-1">重试随机延迟 (%)</label>
+            <input type="number" v-model.number="settings.timeouts.retryJitterPercent" min="0" max="50" step="1" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+            <p class="text-xs text-slate-500 mt-1">失败重试时随机多等一段时间，避免固定节奏；最多多等 1 小时，0 为关闭</p>
+          </div>
           <div><label class="block text-sm font-medium mb-1">搜索聚合宽恕期 (ms) <span class="text-slate-400 font-normal">0=禁用</span></label><input type="number" v-model.number="settings.timeouts.searchGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
           <div><label class="block text-sm font-medium mb-1">元数据获取宽恕期 (ms) <span class="text-slate-400 font-normal">0=禁用</span></label><input type="number" v-model.number="settings.timeouts.metadataGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
           <div><label class="block text-sm font-medium mb-1">最新添加宽恕期 (ms) <span class="text-slate-400 font-normal">0=禁用</span></label><input type="number" v-model.number="settings.timeouts.latestGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>

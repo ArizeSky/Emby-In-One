@@ -52,6 +52,7 @@ type TimeoutsConfig struct {
 	Login               int
 	HealthCheck         int
 	HealthInterval      int
+	RetryJitterPercent  int
 	SearchGracePeriod   int // 搜索/批量聚合宽恕期 (ms)，默认 3000
 	MetadataGracePeriod int // 元数据多实例获取宽恕期 (ms)，默认 3000
 	LatestGracePeriod   int // 最新添加宽恕期 (ms)，0=禁用
@@ -421,7 +422,7 @@ func (s *ConfigStore) Save() error {
 }
 
 func parseConfigYAML(raw string) (*Config, error) {
-	cfg := &Config{Proxies: []ProxyConfig{}, Upstream: []UpstreamConfig{}}
+	cfg := &Config{Timeouts: TimeoutsConfig{RetryJitterPercent: defaultRetryJitterPercent}, Proxies: []ProxyConfig{}, Upstream: []UpstreamConfig{}}
 	section := ""
 	inList := false
 	listName := ""
@@ -619,6 +620,12 @@ func assignSectionField(cfg *Config, section, key, value string) {
 			cfg.Timeouts.Login = parseIntValue(value)
 		case "healthCheck":
 			cfg.Timeouts.HealthCheck = parseIntValue(value)
+		case "retryJitterPercent":
+			n, err := strconv.Atoi(parseStringValue(value))
+			if err != nil {
+				n = -1
+			}
+			cfg.Timeouts.RetryJitterPercent = n
 		case "healthInterval":
 			cfg.Timeouts.HealthInterval = parseIntValue(value)
 		case "searchGracePeriod":
@@ -742,6 +749,7 @@ func renderConfigYAML(cfg *Config) string {
 	fmt.Fprintf(&b, "  global: %d\n", cfg.Timeouts.Global)
 	fmt.Fprintf(&b, "  login: %d\n", cfg.Timeouts.Login)
 	fmt.Fprintf(&b, "  healthCheck: %d\n", cfg.Timeouts.HealthCheck)
+	fmt.Fprintf(&b, "  retryJitterPercent: %d\n", cfg.Timeouts.RetryJitterPercent)
 	fmt.Fprintf(&b, "  healthInterval: %d\n", cfg.Timeouts.HealthInterval)
 	fmt.Fprintf(&b, "  searchGracePeriod: %d\n", cfg.Timeouts.SearchGracePeriod)
 	fmt.Fprintf(&b, "  metadataGracePeriod: %d\n", cfg.Timeouts.MetadataGracePeriod)

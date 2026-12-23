@@ -57,15 +57,20 @@ func (p *UpstreamPool) restartHealthChecks(timeouts TimeoutsConfig) {
 	go func() {
 		liveHealthCheckRunners.Add(1)
 		defer liveHealthCheckRunners.Add(-1)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
+		timing := &p.loginRetryRegistryStore().timing
+		timer := time.NewTimer(timing.delay(interval))
+		defer timer.Stop()
 		defer close(runner.done)
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-timer.C:
 				p.runHealthCheckCycle(ctx)
+				if ctx.Err() != nil {
+					return
+				}
+				timer.Reset(timing.delay(interval))
 			}
 		}
 	}()
@@ -91,6 +96,9 @@ func (p *UpstreamPool) runHealthCheckCycle(ctx context.Context) {
 	offline := 0
 	attempted := 0
 	for _, client := range clients {
+		if ctx.Err() != nil {
+			return
+		}
 		if client == nil {
 			continue
 		}
@@ -112,23 +120,19 @@ func (p *UpstreamPool) runHealthCheckCycle(ctx context.Context) {
 			continue
 		}
 		offline++
-		if logger != nil {
-			logger.Debugf("[%s] Health check: offline, attempting re-login...", client.Name)
+		ticket, snapshot := client.admitLogin(nil, identity, nil, upstreamLoginAttemptAutomatic)
+		if ticket == nil {
+			continue
+		}
+		// Reserve before spacing, but do not charge the wait to the probe timeout.
+		if ctx.Err() != nil || (attempted > 0 && !ticket.registry.timing.stagger(ctx)) {
+			ticket.cancelAdmission()
+			return
 		}
 		wasBefore := client.IsOnline()
 		probeCtx, cancelProbe := context.WithTimeout(ctx, client.healthCheckTimeout())
-		// The offline re-login goes through the same non-blocking admission as
-		// every other automatic login: repeat 401/403/429/5xx failures inside the
-		// backoff window are skipped here instead of hitting the upstream again on
-		// every cycle. An online upstream keeps the stream-line probe path above.
-		admitted := client.loginAutomatic(probeCtx, nil, identity)
+		client.runAdmittedLogin(probeCtx, nil, identity, ticket, snapshot)
 		cancelProbe()
-		if !admitted {
-			if logger != nil {
-				logger.Debugf("[%s] Health check: re-login deferred by retry window", client.Name)
-			}
-			continue
-		}
 		attempted++
 		isNow := client.IsOnline()
 		if !wasBefore && isNow && logger != nil {

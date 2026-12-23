@@ -26,8 +26,9 @@ type adminUpstreamPanelEcho struct {
 	Online             *bool   `json:"online"`
 
 	// Login retry backoff: category and next-attempt time, never credentials.
-	LoginRetryFailure json.RawMessage `json:"loginRetryFailure"`
-	LoginRetryNextAt  json.RawMessage `json:"loginRetryNextAt"`
+	LoginRetryFailures json.RawMessage `json:"loginRetryFailures"`
+	LoginRetryFailure  json.RawMessage `json:"loginRetryFailure"`
+	LoginRetryNextAt   json.RawMessage `json:"loginRetryNextAt"`
 
 	// Resident-UA binding metadata read from the UA library.
 	UAProfileName        *string `json:"uaProfileName"`
