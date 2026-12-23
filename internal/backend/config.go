@@ -19,6 +19,10 @@ type Config struct {
 	Timeouts TimeoutsConfig
 	Proxies  []ProxyConfig
 	Upstream []UpstreamConfig
+
+	// Keep an environment-dependent default out of the saved YAML.
+	dataDirDefaulted bool
+	proxyImagesSet   bool
 }
 
 type ServerConfig struct {
@@ -36,6 +40,9 @@ type AdminConfig struct {
 
 type PlaybackConfig struct {
 	Mode string
+	// ProxyImages keeps image requests on this server when direct playback is
+	// selected. The zero value preserves the historical default for old configs.
+	ProxyImages bool
 	// DualCacheEnabled turns on the strict dual-cache admission path for the
 	// web player (300,000,000-byte / 120-second forward budget). The zero
 	// value keeps the default baseline playback, so old configs keep working.
@@ -69,13 +76,16 @@ type ProxyConfig struct {
 }
 
 type UpstreamConfig struct {
-	ID               string
-	Name             string
-	URL              string
-	Username         string
-	Password         string
-	APIKey           string
-	PlaybackMode     string
+	ID           string
+	Name         string
+	URL          string
+	Username     string
+	Password     string
+	APIKey       string
+	PlaybackMode string
+	// ProxyImages overrides playback.proxyImages for this upstream. Nil inherits
+	// the global value, while an explicit false keeps image handoff enabled.
+	ProxyImages      *bool
 	SpoofClient      string
 	UAProfileID      string
 	FollowRedirects  bool
@@ -97,13 +107,11 @@ type UpstreamConfig struct {
 	// servers accept a single Limit=5000 item query; a modified deployment refuses
 	// any window above 200 with a bare 400, so those need one marked here.
 	PagedScan bool
-	// DirectRedirect makes stream requests see the upstream's redirect instead of
-	// following it: a STRM-based server answers a stream request with a 302 to the
-	// netdisk's signed CDN link, and relaying that body through this proxy would
-	// spend the proxy host's own upload for the whole film. With the flag set, an
-	// external redirect target is handed to the client; targets that stay on the
-	// proxy itself or on the upstream's own hosts are fetched here instead.
-	DirectRedirect bool
+
+	// These fields exist only while parsing legacy YAML and are cleared before
+	// the parsed config is returned.
+	legacyDirectRedirect bool
+	playbackModeSet      bool
 }
 
 type ConfigStore struct {
@@ -161,6 +169,9 @@ func LoadConfigStore() (*ConfigStore, error) {
 	if cfg.Playback.Mode == "" {
 		cfg.Playback.Mode = "proxy"
 	}
+	if !cfg.proxyImagesSet {
+		cfg.Playback.ProxyImages = true
+	}
 	if cfg.Timeouts.API == 0 {
 		cfg.Timeouts.API = 30000
 	}
@@ -205,6 +216,7 @@ func LoadConfigStore() (*ConfigStore, error) {
 	}
 	if cfg.DataDir == "" {
 		cfg.DataDir = defaultDataDir()
+		cfg.dataDirDefaulted = true
 	}
 	store := &ConfigStore{config: cfg, adminFingerprint: adminCredentialFingerprint(cfg.Admin.Password)}
 	if dirty {
@@ -239,9 +251,6 @@ func normalizeUpstream(upstream *UpstreamConfig, index int, cfg *Config) {
 	normalizeStreamingURLs(upstream)
 	if upstream.Name == "" {
 		upstream.Name = fmt.Sprintf("Server %d", index+1)
-	}
-	if upstream.PlaybackMode == "" {
-		upstream.PlaybackMode = cfg.Playback.Mode
 	}
 	if upstream.SpoofClient == "" {
 		upstream.SpoofClient = "passthrough"
@@ -400,8 +409,31 @@ func cloneConfig(cfg Config) Config {
 	clone.Upstream = append([]UpstreamConfig(nil), cfg.Upstream...)
 	for i := range clone.Upstream {
 		clone.Upstream[i].StreamingURLs = append([]string(nil), cfg.Upstream[i].StreamingURLs...)
+		if cfg.Upstream[i].ProxyImages != nil {
+			proxyImages := *cfg.Upstream[i].ProxyImages
+			clone.Upstream[i].ProxyImages = &proxyImages
+		}
 	}
 	return clone
+}
+
+// effectiveProxyImages resolves an upstream override against the global
+// playback setting. A nil override preserves the long-standing global default.
+func effectiveProxyImages(global bool, override *bool) bool {
+	if override != nil {
+		return *override
+	}
+	return global
+}
+
+func upstreamProxyImagesMode(override *bool) string {
+	if override == nil {
+		return "inherit"
+	}
+	if *override {
+		return "proxy"
+	}
+	return "direct"
 }
 
 // Save renders the current config and writes it atomically. The lock is held
@@ -429,12 +461,12 @@ func parseConfigYAML(raw string) (*Config, error) {
 
 	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
 	for _, line := range lines {
-		if strings.TrimSpace(line) == "" {
+		line = stripYAMLComment(line)
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
 			continue
 		}
-		line = stripYAMLComment(line)
 		indent := len(line) - len(strings.TrimLeft(line, " "))
-		trimmed := strings.TrimSpace(line)
 
 		if indent == 0 {
 			inList = false
@@ -472,17 +504,31 @@ func parseConfigYAML(raw string) (*Config, error) {
 			trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))
 			if trimmed != "" {
 				key, value := parseKeyValue(trimmed)
-				assignListField(cfg, listName, currentIndex, key, value)
+				if err := assignListField(cfg, listName, currentIndex, key, value); err != nil {
+					return nil, err
+				}
 			}
 			continue
 		}
 
 		key, value := parseKeyValue(trimmed)
 		if inList && currentIndex >= 0 {
-			assignListField(cfg, listName, currentIndex, key, value)
+			if err := assignListField(cfg, listName, currentIndex, key, value); err != nil {
+				return nil, err
+			}
 			continue
 		}
-		assignSectionField(cfg, section, key, value)
+		if err := assignSectionField(cfg, section, key, value); err != nil {
+			return nil, err
+		}
+	}
+	for i := range cfg.Upstream {
+		upstream := &cfg.Upstream[i]
+		if upstream.legacyDirectRedirect && !upstream.playbackModeSet {
+			upstream.PlaybackMode = "redirect"
+		}
+		upstream.legacyDirectRedirect = false
+		upstream.playbackModeSet = false
 	}
 	return cfg, nil
 }
@@ -544,6 +590,17 @@ func parseBoolValue(value string) bool {
 	return value == "true" || value == "yes" || value == "1"
 }
 
+func parseProxyImagesValue(value string) (bool, error) {
+	switch strings.ToLower(parseStringValue(value)) {
+	case "true", "yes", "1", "on":
+		return true, nil
+	case "false", "no", "0", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid boolean %q", value)
+	}
+}
+
 // parseStringListValue parses a YAML flow sequence of scalars, e.g.
 // ["https://a", 'https://b']. It exists because the config parser is line
 // based and cannot read a block list nested inside an upstream entry; a flow
@@ -578,7 +635,7 @@ func parseIntValue(value string) int {
 	return n
 }
 
-func assignSectionField(cfg *Config, section, key, value string) {
+func assignSectionField(cfg *Config, section, key, value string) error {
 	switch section {
 	case "server":
 		switch key {
@@ -604,6 +661,13 @@ func assignSectionField(cfg *Config, section, key, value string) {
 		switch key {
 		case "mode":
 			cfg.Playback.Mode = parseStringValue(value)
+		case "proxyImages":
+			proxyImages, err := parseProxyImagesValue(value)
+			if err != nil {
+				return fmt.Errorf("playback.proxyImages: %w", err)
+			}
+			cfg.Playback.ProxyImages = proxyImages
+			cfg.proxyImagesSet = true
 		case "dualCache":
 			cfg.Playback.DualCacheEnabled = parseBoolValue(value)
 		case "watchParty":
@@ -631,9 +695,10 @@ func assignSectionField(cfg *Config, section, key, value string) {
 			cfg.Timeouts.StreamIdle = parseIntValue(value)
 		}
 	}
+	return nil
 }
 
-func assignListField(cfg *Config, listName string, index int, key, value string) {
+func assignListField(cfg *Config, listName string, index int, key, value string) error {
 	switch listName {
 	case "proxies":
 		proxy := &cfg.Proxies[index]
@@ -662,6 +727,18 @@ func assignListField(cfg *Config, listName string, index int, key, value string)
 			upstream.APIKey = parseStringValue(value)
 		case "playbackMode":
 			upstream.PlaybackMode = parseStringValue(value)
+			upstream.playbackModeSet = true
+		case "proxyImages":
+			switch strings.TrimSpace(value) {
+			case "", "~", "null", "Null", "NULL":
+				upstream.ProxyImages = nil
+			default:
+				proxyImages, err := parseProxyImagesValue(value)
+				if err != nil {
+					return fmt.Errorf("upstream[%d].proxyImages: %w", index, err)
+				}
+				upstream.ProxyImages = &proxyImages
+			}
 		case "spoofClient":
 			upstream.SpoofClient = parseStringValue(value)
 		case "uaProfileId":
@@ -693,9 +770,12 @@ func assignListField(cfg *Config, listName string, index int, key, value string)
 		case "pagedScan":
 			upstream.PagedScan = parseBoolValue(value)
 		case "directRedirect":
-			upstream.DirectRedirect = parseBoolValue(value)
+			if parseBoolValue(value) {
+				upstream.legacyDirectRedirect = true
+			}
 		}
 	}
+	return nil
 }
 
 func yamlStr(s string) string {
@@ -716,6 +796,9 @@ func joinQuoted(items []string) string {
 
 func renderConfigYAML(cfg *Config) string {
 	var b strings.Builder
+	if cfg.DataDir != "" && !cfg.dataDirDefaulted {
+		fmt.Fprintf(&b, "dataDir: %s\n\n", yamlStr(cfg.DataDir))
+	}
 	b.WriteString("server:\n")
 	fmt.Fprintf(&b, "  port: %d\n", cfg.Server.Port)
 	fmt.Fprintf(&b, "  name: %s\n", yamlStr(cfg.Server.Name))
@@ -734,6 +817,7 @@ func renderConfigYAML(cfg *Config) string {
 
 	b.WriteString("playback:\n")
 	fmt.Fprintf(&b, "  mode: %s\n", yamlStr(cfg.Playback.Mode))
+	fmt.Fprintf(&b, "  proxyImages: %t\n", cfg.Playback.ProxyImages)
 	fmt.Fprintf(&b, "  dualCache: %t\n", cfg.Playback.DualCacheEnabled)
 	fmt.Fprintf(&b, "  watchParty: %t\n\n", cfg.Playback.WatchPartyEnabled)
 
@@ -781,8 +865,11 @@ func renderConfigYAML(cfg *Config) string {
 				fmt.Fprintf(&b, "    username: %s\n", yamlStr(upstream.Username))
 				fmt.Fprintf(&b, "    password: %s\n", yamlStr(upstream.Password))
 			}
-			if upstream.PlaybackMode != cfg.Playback.Mode && upstream.PlaybackMode != "" {
+			if upstream.PlaybackMode != "" {
 				fmt.Fprintf(&b, "    playbackMode: %s\n", yamlStr(upstream.PlaybackMode))
+			}
+			if upstream.ProxyImages != nil {
+				fmt.Fprintf(&b, "    proxyImages: %t\n", *upstream.ProxyImages)
 			}
 			if upstream.SpoofClient != "" && upstream.SpoofClient != "passthrough" {
 				fmt.Fprintf(&b, "    spoofClient: %s\n", yamlStr(upstream.SpoofClient))
@@ -826,9 +913,6 @@ func renderConfigYAML(cfg *Config) string {
 			}
 			if upstream.PagedScan {
 				fmt.Fprintf(&b, "    pagedScan: true\n")
-			}
-			if upstream.DirectRedirect {
-				fmt.Fprintf(&b, "    directRedirect: true\n")
 			}
 		}
 	}

@@ -151,7 +151,6 @@ func writeCatalogUpstreamKeyFields(b *strings.Builder, c *UpstreamClient) {
 	writeCatalogKeyField(b, "config.customDeviceId", cfg.CustomDeviceId)
 	writeCatalogKeyInt(b, "config.maxConcurrent", cfg.MaxConcurrent)
 	writeCatalogKeyBool(b, "config.pagedScan", cfg.PagedScan)
-	writeCatalogKeyBool(b, "config.directRedirect", cfg.DirectRedirect)
 }
 
 // catalogSnapshotSecretDigest keeps raw credentials out of intermediate key

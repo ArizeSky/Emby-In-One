@@ -204,7 +204,7 @@ func (a *App) commitPlaybackNegotiation(r *http.Request, sources []map[string]an
 			}
 		}
 		if playbackStringField(source, "DirectStreamUrl") == "" && source[playbackDirectStreamUnavailableKey] != true {
-			fallback := "/Videos/" + r.PathValue("itemId") + "/stream." + directStreamContainer("", source)
+			fallback := strictPlaybackFallbackURL(source, r.PathValue("itemId"))
 			bound, err := strictPlaybackURL(fallback, attempt, cap)
 			if err != nil {
 				return err
@@ -254,6 +254,10 @@ func (a *App) commitPlaybackNegotiation(r *http.Request, sources []map[string]an
 	}
 	n.committed = true
 	return nil
+}
+
+func strictPlaybackFallbackURL(source map[string]any, virtualItemID string) string {
+	return "/" + playbackSourceRouteRoot(source) + "/" + virtualItemID + "/stream." + directStreamContainer("", source)
 }
 
 func strictPlaybackPreparationError(err error) *outboundPreparationError {

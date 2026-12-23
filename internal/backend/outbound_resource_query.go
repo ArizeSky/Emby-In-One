@@ -36,8 +36,7 @@ func prepareHopQueryWithProvenance(target *url.URL, trusted bool, token string, 
 		if err != nil {
 			return hopQueryError("invalid-resource-query")
 		}
-		switch strings.ToLower(decoded) {
-		case "sig", "signature", "hmac", "hash", "policy", "key-pair-id", "x-amz-signature", "x-goog-signature", "expires", "expire", "sv", "se":
+		if clientResourceTargetSignatureKeys[strings.ToLower(strings.TrimSpace(decoded))] {
 			signed = true
 		}
 	}
