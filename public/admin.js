@@ -449,7 +449,7 @@ createApp({
       } catch (e) { alert('下载日志失败：' + (e.message || '未知错误')); }
     },
     async clearLogs() { if(!confirm('确认清空所有日志？')) return; try { await this.api('/admin/api/logs', { method:'DELETE' }); this.logs = []; } catch(e) { alert('清空失败：' + (e.message || '未知错误')); } },
-    getProxyName(id) { const p = this.proxyList.find(x => x.id === id); return p ? p.name : '不使用'; },
+    getProxyName(id) { const p = this.proxyList.find(x => x.id === id); return p ? p.name : (!id ? '不使用' : (this.listLoaded.proxies ? '代理已删除' : '未知')); },
     openAddServer() { this.editID = null; this.editIndex = null; this.serverForm = { name:'', url:'', username:'', password:'', apiKey:'', streamingUrlsText:'', authType:'password', playbackMode:'', spoofClient:'passthrough', uaProfileId:'', expectedIdentityBinding:null, followRedirects:true, proxyId:null, priorityMetadata:false, directRedirect:false, pagedScan:false, maxConcurrent:0, clearPassword:false, customUserAgent:'', customClient:'', customClientVersion:'', customDeviceName:'', customDeviceId:'' }; this.showModal = true; this.refreshServerUAOptions(); },
     // 列表行同时携带只读运行状态（loginRetryFailure、activity、常驻 UA 元数据
     // 等），保存时不能把整行展开回传。编辑表单只取写入字段，expectedIdentityBinding

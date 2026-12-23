@@ -532,6 +532,10 @@ func (a *App) handleAdminProxiesCreate(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleAdminProxiesDelete(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	cfg := a.ConfigStore.Snapshot()
+	if names := upstreamsUsingProxy(cfg.Upstream, id); len(names) > 0 {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "以下上游正在使用该代理，请先为其更换代理或改为不使用：" + strings.Join(names, "、"), "conflict": true})
+		return
+	}
 	next := make([]ProxyConfig, 0, len(cfg.Proxies))
 	for _, proxy := range cfg.Proxies {
 		if proxy.ID != id {

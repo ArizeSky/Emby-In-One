@@ -209,6 +209,9 @@ func loginTransportFailureText(err error) string {
 	if errors.Is(err, errUpstreamLoginRedirectUntrusted) {
 		return errUpstreamLoginRedirectUntrusted.Error()
 	}
+	if errors.Is(err, errUpstreamProxyUnavailable) {
+		return errUpstreamProxyUnavailable.Error()
+	}
 	return "上游暂时不可用"
 }
 

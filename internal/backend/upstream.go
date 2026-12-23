@@ -22,15 +22,6 @@ import (
 // timeouts are normally much shorter.
 const upstreamHeaderTimeout = 5 * time.Minute
 
-// fallbackDirectTransport is sharedTransport without environment-proxy
-// discovery. "Falling back to direct" after an invalid per-upstream proxy URL
-// must not silently route through HTTP(S)_PROXY inherited by the process.
-var fallbackDirectTransport = func() *http.Transport {
-	transport := sharedTransport.Clone()
-	transport.Proxy = nil
-	return transport
-}()
-
 var sharedTransport = &http.Transport{
 	Proxy:                 http.ProxyFromEnvironment,
 	ForceAttemptHTTP2:     true,
@@ -312,22 +303,28 @@ func redactProxyURLForLog(raw string) string {
 }
 
 // buildProxyTransport creates an http.Transport that routes requests through the given proxy URL.
-// Returns (transport, true) on success, or (sharedTransport, false) on failure.
+// Returns (transport, true) on success, or (blockedProxyTransport, false) on failure.
 func buildProxyTransport(proxyURL string, logger *Logger, serverName string) (http.RoundTripper, bool) {
 	parsed, err := url.Parse(proxyURL)
 	if err != nil {
 		if logger != nil {
 			// Both the URL and the parse error can carry the credentials (the
 			// error embeds the raw URL); only redacted forms are logged.
-			logger.Errorf("[%s] Invalid proxy URL %q: %s; falling back to a direct connection through fallbackDirectTransport (Proxy=nil, environment proxy variables are not used)", serverName, redactProxyURLForLog(proxyURL), redactURLInError(err))
+			logger.Errorf("[%s] Invalid proxy URL %q: %s; refusing to connect without the proxy", serverName, redactProxyURLForLog(proxyURL), redactURLInError(err))
 		}
-		return fallbackDirectTransport, false
+		return blockedProxyTransport{}, false
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		if logger != nil {
-			logger.Errorf("[%s] Proxy URL must be http or https, got %q; falling back to a direct connection through fallbackDirectTransport (Proxy=nil, environment proxy variables are not used)", serverName, parsed.Scheme)
+			logger.Errorf("[%s] Proxy URL must be http or https, got %q; refusing to connect without the proxy", serverName, parsed.Scheme)
 		}
-		return fallbackDirectTransport, false
+		return blockedProxyTransport{}, false
+	}
+	if parsed.Host == "" {
+		if logger != nil {
+			logger.Errorf("[%s] Proxy URL has no host; refusing to connect without the proxy", serverName)
+		}
+		return blockedProxyTransport{}, false
 	}
 	return &http.Transport{
 		Proxy:                 http.ProxyURL(parsed),
@@ -360,23 +357,7 @@ func newUpstreamClient(cfg Config, upstream UpstreamConfig, index int, logger *L
 		streamBases = []string{baseURL}
 	}
 
-	// Resolve proxy: per-upstream transport if proxyId is set, otherwise shared
-	transport := http.RoundTripper(sharedTransport)
-	if proxy := findProxy(cfg.Proxies, upstream.ProxyID); proxy != nil {
-		if t, ok := buildProxyTransport(proxy.URL, logger, upstream.Name); ok {
-			transport = t
-			if logger != nil {
-				// Log proxy usage (mask credentials in URL)
-				masked := proxy.URL
-				if p, err := url.Parse(proxy.URL); err == nil && p.User != nil {
-					p.User = url.UserPassword("***", "***")
-					masked = p.String()
-				}
-				logger.Infof("[%s] Using proxy: %s (%s)", upstream.Name, proxy.Name, masked)
-			}
-		}
-	}
-
+	transport := upstreamTransport(cfg.Proxies, upstream, logger)
 	if cfg.Server.ResourceProfile == lowProfile {
 		if transport == sharedTransport {
 			transport = lowSharedTransport
