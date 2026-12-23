@@ -56,9 +56,9 @@ type TimeoutsConfig struct {
 	HealthCheck         int
 	HealthInterval      int
 	RetryJitterPercent  int
-	SearchGracePeriod   int // 搜索/批量聚合宽恕期 (ms)，默认 3000
+	SearchGracePeriod   int // 搜索/批量聚合宽恕期 (ms)，默认 3000，0=等待全部服务器
 	MetadataGracePeriod int // 元数据多实例获取宽恕期 (ms)，默认 3000
-	LatestGracePeriod   int // 最新添加宽恕期 (ms)，0=禁用
+	LatestGracePeriod   int // 最新添加宽恕期 (ms)，默认 0=等待全部服务器
 	// 中文：streamIdle 是单个上游媒体 Read 的空闲上限，默认 0=关闭。
 	// StreamIdle bounds one blocking upstream media Read. 0 (the default) keeps
 	// the previous behavior: no per-read watchdog. The admin panel surface is
@@ -184,13 +184,8 @@ func LoadConfigStore() (*ConfigStore, error) {
 	if cfg.Timeouts.HealthInterval == 0 {
 		cfg.Timeouts.HealthInterval = 60000
 	}
-	if cfg.Timeouts.SearchGracePeriod == 0 {
-		cfg.Timeouts.SearchGracePeriod = 3000
-	}
-	if cfg.Timeouts.MetadataGracePeriod == 0 {
-		cfg.Timeouts.MetadataGracePeriod = 3000
-	}
-	// LatestGracePeriod 默认 0：禁用，等待所有服务器返回
+	// The grace periods get their defaults in parseConfigYAML: an explicit 0 means
+	// "wait for every server" and must survive a restart.
 	if err := validateTimeouts(cfg.Timeouts); err != nil {
 		return nil, fmt.Errorf("config: %w", err)
 	}
@@ -425,7 +420,11 @@ func (s *ConfigStore) Save() error {
 }
 
 func parseConfigYAML(raw string) (*Config, error) {
-	cfg := &Config{Timeouts: TimeoutsConfig{RetryJitterPercent: defaultRetryJitterPercent}, Proxies: []ProxyConfig{}, Upstream: []UpstreamConfig{}}
+	cfg := &Config{Timeouts: TimeoutsConfig{
+		RetryJitterPercent:  defaultRetryJitterPercent,
+		SearchGracePeriod:   defaultGraceMillis,
+		MetadataGracePeriod: defaultGraceMillis,
+	}, Proxies: []ProxyConfig{}, Upstream: []UpstreamConfig{}}
 	section := ""
 	inList := false
 	listName := ""
@@ -582,6 +581,17 @@ func parseIntValue(value string) int {
 	return n
 }
 
+// defaultGraceMillis applies when a grace period is missing, blank or not a number.
+const defaultGraceMillis = 3000
+
+func parseGraceValue(value string) int {
+	n, err := strconv.Atoi(parseStringValue(value))
+	if err != nil {
+		return defaultGraceMillis
+	}
+	return n
+}
+
 func assignSectionField(cfg *Config, section, key, value string) {
 	switch section {
 	case "server":
@@ -634,9 +644,9 @@ func assignSectionField(cfg *Config, section, key, value string) {
 		case "healthInterval":
 			cfg.Timeouts.HealthInterval = parseIntValue(value)
 		case "searchGracePeriod":
-			cfg.Timeouts.SearchGracePeriod = parseIntValue(value)
+			cfg.Timeouts.SearchGracePeriod = parseGraceValue(value)
 		case "metadataGracePeriod":
-			cfg.Timeouts.MetadataGracePeriod = parseIntValue(value)
+			cfg.Timeouts.MetadataGracePeriod = parseGraceValue(value)
 		case "latestGracePeriod":
 			cfg.Timeouts.LatestGracePeriod = parseIntValue(value)
 		case "streamIdle":

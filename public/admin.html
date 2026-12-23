@@ -469,7 +469,7 @@
             <div>
               <label for="grace-search" class="block text-sm font-medium mb-1">搜索与播放信息<span class="ml-1 text-slate-400 font-normal">毫秒</span></label>
               <input id="grace-search" type="number" v-model.number="settings.timeouts.searchGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
-              <p class="mt-1 text-xs text-slate-500">收到首个结果后，再等其他服务器多久；0 为禁用</p>
+              <p class="mt-1 text-xs text-slate-500">收到首个结果后，再等其他服务器多久；0 为等待全部服务器</p>
             </div>
             <div>
               <label for="grace-metadata" class="block text-sm font-medium mb-1">元数据获取<span class="ml-1 text-slate-400 font-normal">毫秒</span></label>
