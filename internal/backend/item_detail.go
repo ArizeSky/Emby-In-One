@@ -284,8 +284,8 @@ func (a *App) handleMergedItemDetail(w http.ResponseWriter, r *http.Request, ins
 				continue
 			}
 			ordered[res.index] = res
-			if grace == nil && !waitAll && cfg.Timeouts.SearchGracePeriod > 0 && len(res.mediaSources) > 0 {
-				grace = time.NewTimer(time.Duration(cfg.Timeouts.SearchGracePeriod) * time.Millisecond)
+			if grace == nil && !waitAll && cfg.Timeouts.MetadataGracePeriod > 0 && len(res.mediaSources) > 0 {
+				grace = time.NewTimer(time.Duration(cfg.Timeouts.MetadataGracePeriod) * time.Millisecond)
 				graceC = grace.C
 			}
 		case <-graceC:

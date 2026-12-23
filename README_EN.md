@@ -358,8 +358,8 @@ timeouts:
   healthCheck: 30000     # Health check timeout (ms) — applies to reconnect probes of offline servers
   healthInterval: 60000  # Health check interval (ms)
   retryJitterPercent: 30  # Retry jitter percentage, 0–50, 0 disables jitter
-  searchGracePeriod: 3000     # Grace period for search, multi-version detail and PlaybackInfo aggregation — wait for other servers after the first usable result (ms), 0 waits for all servers
-  metadataGracePeriod: 3000   # Metadata fetch grace period (ms), 0 disables it
+  searchGracePeriod: 3000     # Grace period for search and PlaybackInfo aggregation — wait for other servers after the first usable result (ms), 0 waits for all servers
+  metadataGracePeriod: 3000   # Item detail (metadata) grace period — wait for versions from other servers after the first usable one (ms), 0 waits for all servers
   latestGracePeriod: 0        # "Latest Added" grace period — 0 means wait for all servers (ms)
   streamIdle: 0               # Idle bound for one upstream media read (ms); 0 disables it and slow reads are unaffected
 

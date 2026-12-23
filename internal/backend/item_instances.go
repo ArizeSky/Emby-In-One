@@ -133,10 +133,10 @@ func (a *App) searchItemCopies(r *http.Request, clients []*UpstreamClient, skip 
 	if timeouts.API > 0 {
 		perServer = min(perServer, time.Duration(timeouts.API)*time.Millisecond)
 	}
-	// For ordinary reads the search grace period bounds each speculative
+	// For ordinary reads the metadata grace period bounds each speculative
 	// lookup. An explicit source selection keeps the full API/global budget.
-	if timeouts.SearchGracePeriod > 0 && queryValue(r.URL.Query(), waitAllSourcesParam) != "1" {
-		perServer = min(perServer, time.Duration(timeouts.SearchGracePeriod)*time.Millisecond)
+	if timeouts.MetadataGracePeriod > 0 && queryValue(r.URL.Query(), waitAllSourcesParam) != "1" {
+		perServer = min(perServer, time.Duration(timeouts.MetadataGracePeriod)*time.Millisecond)
 	}
 	jobs := make(chan int, len(clients))
 	for i, client := range clients {

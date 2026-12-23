@@ -56,8 +56,8 @@ type TimeoutsConfig struct {
 	HealthCheck         int
 	HealthInterval      int
 	RetryJitterPercent  int
-	SearchGracePeriod   int // 搜索/批量聚合宽恕期 (ms)，默认 3000，0=等待全部服务器
-	MetadataGracePeriod int // 元数据多实例获取宽恕期 (ms)，默认 3000
+	SearchGracePeriod   int // 搜索、列表与播放信息的聚合宽恕期 (ms)，默认 3000，0=等待全部服务器
+	MetadataGracePeriod int // 条目详情多副本获取宽恕期 (ms)，默认 3000，0=等待全部服务器
 	LatestGracePeriod   int // 最新添加宽恕期 (ms)，默认 0=等待全部服务器
 	// 中文：streamIdle 是单个上游媒体 Read 的空闲上限，默认 0=关闭。
 	// StreamIdle bounds one blocking upstream media Read. 0 (the default) keeps
