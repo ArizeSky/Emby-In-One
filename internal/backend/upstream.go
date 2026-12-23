@@ -227,7 +227,7 @@ func (p *UpstreamPool) Reload(cfg Config) {
 		stillInUse[client.transport] = true
 	}
 	for _, old := range oldClients {
-		if old == nil || old.transport == nil || old.transport == sharedTransport || old.transport == lowSharedTransport || stillInUse[old.transport] {
+		if old == nil || old.transport == nil || old.transport == sharedTransport || old.transport == lowSharedTransport || old.transport == fallbackDirectTransport || stillInUse[old.transport] {
 			continue
 		}
 		if closer, ok := old.transport.(interface{ CloseIdleConnections() }); ok {
@@ -311,7 +311,7 @@ func redactProxyURLForLog(raw string) string {
 }
 
 // buildProxyTransport creates an http.Transport that routes requests through the given proxy URL.
-// Returns (transport, true) on success, or (sharedTransport, false) on failure.
+// Returns (transport, true) on success, or (fallbackDirectTransport, false) on failure.
 func buildProxyTransport(proxyURL string, logger *Logger, serverName string) (http.RoundTripper, bool) {
 	parsed, err := url.Parse(proxyURL)
 	if err != nil {
@@ -362,17 +362,16 @@ func newUpstreamClient(cfg Config, upstream UpstreamConfig, index int, logger *L
 	// Resolve proxy: per-upstream transport if proxyId is set, otherwise shared
 	transport := http.RoundTripper(sharedTransport)
 	if proxy := findProxy(cfg.Proxies, upstream.ProxyID); proxy != nil {
-		if t, ok := buildProxyTransport(proxy.URL, logger, upstream.Name); ok {
-			transport = t
-			if logger != nil {
-				// Log proxy usage (mask credentials in URL)
-				masked := proxy.URL
-				if p, err := url.Parse(proxy.URL); err == nil && p.User != nil {
-					p.User = url.UserPassword("***", "***")
-					masked = p.String()
-				}
-				logger.Infof("[%s] Using proxy: %s (%s)", upstream.Name, proxy.Name, masked)
+		var ok bool
+		transport, ok = buildProxyTransport(proxy.URL, logger, upstream.Name)
+		if ok && logger != nil {
+			// Log proxy usage (mask credentials in URL)
+			masked := proxy.URL
+			if p, err := url.Parse(proxy.URL); err == nil && p.User != nil {
+				p.User = url.UserPassword("***", "***")
+				masked = p.String()
 			}
+			logger.Infof("[%s] Using proxy: %s (%s)", upstream.Name, proxy.Name, masked)
 		}
 	}
 
@@ -731,44 +730,14 @@ func (c *UpstreamClient) StreamMethodWithIdentity(ctx context.Context, reqCtx *R
 	return c.doRequest(ctx, reqCtx, method, path, params, nil, headers, true)
 }
 
-// resolveStreamRedirectTarget classifies a 3xx the upstream answered on a stream
-// request. It returns the absolute target and whether this proxy must fetch it
-// itself: a target on the proxy's own address would loop, and one on the
-// upstream's own hosts would leak the upstream's address and identity to the
-// client. Only a target on an unrelated host — the signed CDN link of a STRM
-// source, typically — is safe to hand over. The target is reported in both cases.
-func (c *UpstreamClient) resolveStreamRedirectTarget(resp *http.Response, proxyHost string) (string, bool) {
-	location := strings.TrimSpace(resp.Header.Get("Location"))
-	if location == "" {
-		return "", true
-	}
-	var base *url.URL
-	if resp.Request != nil && resp.Request.URL != nil {
-		base = resp.Request.URL
-	}
-	abs, err := resolveRedirectTarget(base, location)
-	if err != nil || abs == nil || c.classifyOutboundTarget(abs) == outboundTargetRejected {
-		return "", true
-	}
-	if proxyHost != "" && strings.EqualFold(abs.Host, proxyHost) {
-		return abs.String(), true
-	}
-	for _, host := range c.selfHosts() {
-		if strings.EqualFold(abs.Host, host) {
-			return abs.String(), true
-		}
-	}
-	return abs.String(), false
-}
-
 // fetchRedirectTarget retrieves one upstream redirect target through this
 // proxy's own line. The target is taken as issued — the upstream built it for
 // exactly this request — so the path and query stay as they are apart from a
 // credential parameter that has to be refreshed from this hop's auth snapshot.
 // Single hop on purpose: each response is returned as-is (ErrUseLastResponse),
-// so the stream handler can re-evaluate every hop — an internal hop that
-// bounces to an external CDN must still reach the player instead of being
-// silently relayed from here.
+// so the stream handler can re-evaluate every destination. Internal targets are
+// fetched with the upstream identity. External media targets are fetched with
+// public headers and the trusted upstream's exact signed URL.
 //
 // snapshot is the identity resolved once for the whole fetch. Reusing it is what
 // keeps a same-origin follow from degrading to the Go default User-Agent after
@@ -864,23 +833,6 @@ func canonicalURLOrigin(u *url.URL) string {
 	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Hostname()) + ":" + port
 }
 
-// selfHosts lists the hosts this upstream answers on, across its API and stream
-// bases. The proxy's own address is per-request and passed in separately.
-func (c *UpstreamClient) selfHosts() []string {
-	bases := append([]string{c.BaseURL}, c.streamBaseCandidates()...)
-	hosts := make([]string, 0, len(bases))
-	seen := map[string]bool{}
-	for _, base := range bases {
-		u, err := url.Parse(base)
-		if err != nil || u.Host == "" || seen[u.Host] {
-			continue
-		}
-		seen[u.Host] = true
-		hosts = append(hosts, u.Host)
-	}
-	return hosts
-}
-
 // resolveRedirectTarget turns a possibly relative Location into an absolute URL,
 // resolved against the request that produced it.
 func resolveRedirectTarget(base *url.URL, location string) (*url.URL, error) {
@@ -906,10 +858,9 @@ func isRedirectStatus(status int) bool {
 	return false
 }
 
-// BuildURL prepares an upstream URL outside doRequest. It is used by the stream
-// redirect path, whose client talks to the upstream directly, so it must apply
-// exactly the same URL rules as a proxied request: identity normalization and one
-// credential written from this snapshot.
+// BuildURL prepares an upstream URL outside doRequest. The proxy uses it to
+// register a controlled media resource, so it must apply the same URL rules as
+// a proxied request: identity normalization and one credential from this snapshot.
 func (c *UpstreamClient) BuildURL(path string, params url.Values, stream bool, reqCtx *RequestContext) (string, error) {
 	return c.BuildURLForMode(path, params, stream, reqCtx, authModeNormal)
 }
@@ -924,8 +875,8 @@ func (c *UpstreamClient) BuildURLForMode(path string, params url.Values, stream 
 	}
 	base := c.BaseURL
 	if stream {
-		// The redirect hands one URL to the client for the whole playback, so it
-		// must be a line that currently answers: take the first live candidate.
+		// The controlled media resource is bound to one line for the whole
+		// playback, so take the first candidate that currently answers.
 		if candidates := c.streamBaseCandidates(); len(candidates) > 0 {
 			base = candidates[0]
 		} else {
@@ -964,6 +915,21 @@ func (c *UpstreamClient) doRequest(ctx context.Context, reqCtx *RequestContext, 
 	return c.doRequestForMode(ctx, reqCtx, method, path, params, body, headers, stream, authModeNormal)
 }
 
+// streamBaseAttempt observes the response before net/http parses Location or
+// follows a redirect. Each attempt belongs to one synchronous Client.Do call.
+type streamBaseAttempt struct {
+	http.RoundTripper
+	answered bool
+}
+
+func (a *streamBaseAttempt) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := a.RoundTripper.RoundTrip(req)
+	if err == nil && resp != nil {
+		a.answered = true
+	}
+	return resp, err
+}
+
 // doRequestForMode is the single exit for every HTTP request this proxy makes to
 // an upstream. It freezes one authentication snapshot per request and uses that
 // same snapshot for the URL, the body and the authentication headers, so a user
@@ -987,21 +953,22 @@ func (c *UpstreamClient) doRequestForMode(ctx context.Context, reqCtx *RequestCo
 		path = "/" + path
 	}
 	if !stream {
-		return c.doRequestOnce(ctx, reqCtx, method, path, params, body, headers, stream, mode, c.BaseURL)
+		return c.doRequestOnce(ctx, reqCtx, method, path, params, body, headers, nil, mode, c.BaseURL)
 	}
 
 	bases := c.streamBaseCandidates()
 	var lastErr error
 	for _, base := range bases {
-		resp, err := c.doRequestOnce(ctx, reqCtx, method, path, params, body, headers, stream, mode, base)
-		if err == nil {
+		attempt := &streamBaseAttempt{}
+		resp, err := c.doRequestOnce(ctx, reqCtx, method, path, params, body, headers, attempt, mode, base)
+		if attempt.answered {
 			c.markStreamBaseAlive(base)
-			return resp, nil
+			return resp, err
 		}
 		lastErr = err
-		// A cancelled request is the client going away, not a dead line; and a
-		// preparation error never touched the network. Neither justifies a retry.
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		// Transport timeouts can match DeadlineExceeded while the caller still
+		// has time to try another line. A canceled caller cannot retry.
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 			return nil, err
 		}
 		if _, isPrep := asPreparationError(err); isPrep {
@@ -1018,7 +985,8 @@ func (c *UpstreamClient) doRequestForMode(ctx context.Context, reqCtx *RequestCo
 // doRequestOnce performs one outbound request against one base URL. It is the
 // body of the pre-fallback doRequestForMode; every identity rule it applies is
 // unchanged.
-func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestContext, method, path string, params url.Values, body any, headers http.Header, stream bool, mode outboundAuthMode, base string) (*http.Response, error) {
+func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestContext, method, path string, params url.Values, body any, headers http.Header, attempt *streamBaseAttempt, mode outboundAuthMode, base string) (*http.Response, error) {
+	stream := attempt != nil
 	ctx = withOutboundTrace(ctx)
 	if c.Config.SpoofClient == "resident" && c.residentIdentity == nil {
 		return nil, newResidentIdentityMissingError()
@@ -1122,15 +1090,15 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 		// and the request's own lifetime — the request carries the client's context, so a
 		// client that goes away takes the upstream call with it.
 		timeout = 0
-		if config.DirectRedirect {
-			// The stream handler decides per response what a redirect means: an
-			// external target goes to the client, an internal one is fetched here.
-			// The probe must therefore see the 3xx itself instead of net/http
-			// following it transparently.
-			redirectPolicy = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		}
 	}
 	client := &http.Client{Transport: c.diagnosticTransport(ctx, string(mode)), Timeout: timeout, CheckRedirect: redirectPolicy}
+	if stream {
+		attempt.RoundTripper = client.Transport
+		if attempt.RoundTripper == nil {
+			attempt.RoundTripper = http.DefaultTransport
+		}
+		client.Transport = attempt
+	}
 	if c.logger != nil {
 		changed := preparedURL.changed
 		if bodyOutcome.changed {
@@ -1147,18 +1115,18 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 	if doErr != nil {
 		// net/http's redirect error includes the Location URL. Replace it before
 		// any diagnostic output, not merely before returning it to the caller.
-		if errors.Is(doErr, errUpstreamLoginRedirectUntrusted) {
+		switch {
+		case errors.Is(doErr, errUpstreamLoginRedirectUntrusted):
 			doErr = errUpstreamLoginRedirectUntrusted
+		case errors.Is(doErr, errUpstreamRedirectNotFollowed):
+			doErr = errUpstreamRedirectNotFollowed
 		}
 		if c.logger != nil {
 			c.logger.Errorf("[%s] Request failed: %s %s: %s", c.Name, method,
 				formatOutboundURLForLog(preparedURL.url.String()), redactURLInError(doErr))
 		}
-		// A refused password-login hop must not carry the target URL: net/http
-		// wraps it in a *url.Error built from the external Location, and this
-		// error reaches LastError, the admin API and the log.
-		if errors.Is(doErr, errUpstreamLoginRedirectUntrusted) {
-			return nil, errUpstreamLoginRedirectUntrusted
+		if doErr == errUpstreamLoginRedirectUntrusted || doErr == errUpstreamRedirectNotFollowed {
+			return nil, doErr
 		}
 		// net/http builds this error from the request URL, which for a stream
 		// request carries the upstream token. Handlers surface upstream errors to

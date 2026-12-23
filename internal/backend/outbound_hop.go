@@ -314,8 +314,9 @@ func (c *UpstreamClient) sendOutboundHop(ctx context.Context, reqCtx *RequestCon
 			request.Header.Add(key, value)
 		}
 	}
-	// One hop on purpose: the caller decides what the next hop means. It may be
-	// answered here (an internal line) or handed to the player (a CDN link).
+	// One hop on purpose: the caller reclassifies the target before fetching it.
+	// Internal targets use the upstream identity. External media targets use only
+	// public transport headers and their upstream-issued signed URL.
 	client := &http.Client{
 		Transport:     c.diagnosticTransport(ctx, "resource"),
 		Timeout:       0,

@@ -91,11 +91,9 @@ func preparationErrorBody(err error) map[string]any {
 	}
 }
 
-// errUpstreamRedirectNotFollowed is returned in place of following an upstream
-// redirect when the administrator turned redirect following off for that
-// upstream. It carries no URL of its own: the request URL this proxy builds can
-// contain the upstream token, and net/http wraps this error in a *url.Error that
-// already includes the original request URL.
+// errUpstreamRedirectNotFollowed is returned instead of exposing an upstream
+// Location when redirect following is disabled. The original request URL can
+// contain the upstream token, so callers must not surface the wrapped URL.
 var errUpstreamRedirectNotFollowed = errors.New("upstream redirect not followed (followRedirects is off)")
 
 // errUpstreamLoginRedirectUntrusted is returned instead of following a redirect

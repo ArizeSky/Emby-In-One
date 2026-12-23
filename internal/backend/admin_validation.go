@@ -108,8 +108,10 @@ func validateUpstreamDraft(ctx context.Context, draft UpstreamConfig) error {
 	if err := validateRequiredLength("upstream.name", strings.TrimSpace(draft.Name), 1, 100); err != nil {
 		return err
 	}
-	if err := validatePlaybackMode(draft.PlaybackMode); err != nil {
-		return err
+	if draft.PlaybackMode != "" {
+		if err := validatePlaybackMode(draft.PlaybackMode); err != nil {
+			return err
+		}
 	}
 	if err := validateSpoofClient(draft.SpoofClient); err != nil {
 		return err
@@ -161,26 +163,6 @@ type upstreamValidationResult struct {
 
 const passthroughDeferredWarning = "透传模式上游已保存，但当前没有可用的客户端身份信息，登录将稍后自动重试"
 
-// redirectCredentialWarning flags the direct-playback mode: the 302 the proxy returns
-// carries the shared upstream account's access token in its query string, so every user
-// who can start playback can read it and reach the upstream directly, outside the access
-// rules, concurrency limit and identity mapping this proxy exists to apply.
-const redirectCredentialWarning = "直连播放模式会把上游账号凭据写入跳转链接，任何能播放的用户都可从中提取凭据并绕过本代理直连上游（相当于上游管理员权限）。请为该上游使用专用的受限账号，或改用代理模式"
-
-// withRedirectWarning attaches the direct-playback warning to a validation result, keeping
-// any warning already there.
-func withRedirectWarning(draft UpstreamConfig, result upstreamValidationResult) upstreamValidationResult {
-	if draft.PlaybackMode != "redirect" {
-		return result
-	}
-	if result.Warning == "" {
-		result.Warning = redirectCredentialWarning
-		return result
-	}
-	result.Warning += "；" + redirectCredentialWarning
-	return result
-}
-
 func (a *App) validateUpstreamConnectivity(cfg Config, draft UpstreamConfig, index int, reqCtx *RequestContext) (upstreamValidationResult, error) {
 	client := newUpstreamClient(cfg, draft, index, a.Logger)
 	if draft.SpoofClient == "passthrough" {
@@ -189,7 +171,7 @@ func (a *App) validateUpstreamConnectivity(cfg Config, draft UpstreamConfig, ind
 			if a.Logger != nil {
 				a.Logger.Infof("[%s] Passthrough admin validation deferred — no captured client identity yet", draft.Name)
 			}
-			return withRedirectWarning(draft, upstreamValidationResult{Online: false, Warning: passthroughDeferredWarning}), nil
+			return upstreamValidationResult{Online: false, Warning: passthroughDeferredWarning}, nil
 		}
 	}
 	// 管理端的「测试连接」是用户主动触发的验证：走手动 admission，退避窗口内
@@ -197,7 +179,7 @@ func (a *App) validateUpstreamConnectivity(cfg Config, draft UpstreamConfig, ind
 	client.loginManual(context.Background(), reqCtx, a.Identity)
 	snapshot := client.snapshot()
 	if snapshot.Online && snapshot.AccessToken != "" && snapshot.UserID != "" {
-		return withRedirectWarning(draft, upstreamValidationResult{Online: true}), nil
+		return upstreamValidationResult{Online: true}, nil
 	}
 	if draft.SpoofClient == "passthrough" && isUpstreamAuthenticationRejection(snapshot.LastError) {
 		return upstreamValidationResult{}, fmt.Errorf("已使用客户端身份，但上游拒绝认证或访问（%s），请检查上游凭据、账号权限及客户端限制", redactURLInError(errors.New(snapshot.LastError)))
@@ -423,10 +405,19 @@ func normaliseUpstreamURLForCompare(raw string) string {
 
 func validatePlaybackMode(mode string) error {
 	switch strings.TrimSpace(mode) {
-	case "proxy", "redirect":
+	case "proxy", "direct", "redirect":
 		return nil
 	default:
-		return &httpError{message: "playbackMode 必须为 proxy 或 redirect"}
+		return &httpError{message: "playbackMode 必须为 proxy、direct 或 redirect"}
+	}
+}
+
+func validateProxyImagesMode(mode string) error {
+	switch strings.TrimSpace(mode) {
+	case "inherit", "direct", "proxy":
+		return nil
+	default:
+		return &httpError{message: "proxyImagesMode 必须为 inherit、direct 或 proxy"}
 	}
 }
 
@@ -479,6 +470,25 @@ func applyStreamingURLsInput(dst *UpstreamConfig, body adminUpstreamInput) {
 	}
 }
 
+// applyProxyImagesModeInput maps the admin API's three-state mode to the
+// optional YAML boolean. Inherit clears the override so the global setting is
+// consulted again.
+func applyProxyImagesModeInput(dst *UpstreamConfig, mode *string) {
+	if mode == nil {
+		return
+	}
+	switch strings.TrimSpace(*mode) {
+	case "inherit":
+		dst.ProxyImages = nil
+	case "direct":
+		proxyImages := false
+		dst.ProxyImages = &proxyImages
+	case "proxy":
+		proxyImages := true
+		dst.ProxyImages = &proxyImages
+	}
+}
+
 func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCreate bool) {
 	if isCreate {
 		if body.Name != nil {
@@ -499,23 +509,21 @@ func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCre
 		if body.PlaybackMode != nil {
 			dst.PlaybackMode = strings.TrimSpace(*body.PlaybackMode)
 		}
+		applyProxyImagesModeInput(dst, body.ProxyImagesMode)
 		if body.SpoofClient != nil {
 			dst.SpoofClient = strings.TrimSpace(*body.SpoofClient)
 		}
 		if body.UAProfileID != nil {
 			dst.UAProfileID = strings.TrimSpace(*body.UAProfileID)
 		}
-		if body.FollowRedirects != nil {
-			dst.FollowRedirects = *body.FollowRedirects
+		if follow := adminFollowRedirects(body); follow != nil {
+			dst.FollowRedirects = *follow
 		}
 		if body.ProxyID != nil {
 			dst.ProxyID = strings.TrimSpace(*body.ProxyID)
 		}
 		if body.PriorityMetadata != nil {
 			dst.PriorityMetadata = *body.PriorityMetadata
-		}
-		if body.DirectRedirect != nil {
-			dst.DirectRedirect = *body.DirectRedirect
 		}
 		if body.PagedScan != nil {
 			dst.PagedScan = *body.PagedScan
@@ -566,23 +574,21 @@ func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCre
 	if body.PlaybackMode != nil {
 		dst.PlaybackMode = strings.TrimSpace(*body.PlaybackMode)
 	}
+	applyProxyImagesModeInput(dst, body.ProxyImagesMode)
 	if body.SpoofClient != nil {
 		dst.SpoofClient = strings.TrimSpace(*body.SpoofClient)
 	}
 	if body.UAProfileID != nil {
 		dst.UAProfileID = strings.TrimSpace(*body.UAProfileID)
 	}
-	if body.FollowRedirects != nil {
-		dst.FollowRedirects = *body.FollowRedirects
+	if follow := adminFollowRedirects(body); follow != nil {
+		dst.FollowRedirects = *follow
 	}
 	if body.ProxyID != nil {
 		dst.ProxyID = strings.TrimSpace(*body.ProxyID)
 	}
 	if body.PriorityMetadata != nil {
 		dst.PriorityMetadata = *body.PriorityMetadata
-	}
-	if body.DirectRedirect != nil {
-		dst.DirectRedirect = *body.DirectRedirect
 	}
 	if body.PagedScan != nil {
 		dst.PagedScan = *body.PagedScan
@@ -609,6 +615,15 @@ func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCre
 		}
 	}
 	applyDeclaredAuthType(dst, body)
+}
+
+// adminFollowRedirects keeps older panels that send directRedirect working
+// while giving the current followRedirects field precedence when both appear.
+func adminFollowRedirects(body adminUpstreamInput) *bool {
+	if body.FollowRedirects != nil {
+		return body.FollowRedirects
+	}
+	return body.DirectRedirect
 }
 
 // applyDeclaredAuthType makes an explicitly declared authType authoritative for

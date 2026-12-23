@@ -13,15 +13,27 @@ const (
 	streamResourceCatchupGrace = 2 * time.Minute
 )
 
+// Only a native PlaybackInfo registration can authorize a client handoff.
+// The live playback mode still determines whether to probe the upstream.
+type streamHandoff uint8
+
+const (
+	relayResource streamHandoff = iota
+	upstreamHandoff
+	externalHandoff // An issued CDN URL is client-only. Never fetch it here.
+)
+
 type streamResourceEntry struct {
-	UserID        string
-	VirtualItemID string
-	ServerID      string
-	OriginalID    string
-	SourceID      string
-	PlaybackMedia bool
-	observed      bool
-	ResourceURL   string
+	UserID                        string
+	VirtualItemID                 string
+	ServerID                      string
+	OriginalID                    string
+	SourceID                      string
+	PlaybackMedia                 bool
+	NativeSession, ReservedServer string
+	Handoff                       streamHandoff
+	observed                      bool
+	ResourceURL                   string
 	// Provenance is the immutable registration authority for ResourceURL. It is
 	// copied by pointer with the entry and never edited; request-scoped additions
 	// derive a new value.
@@ -46,10 +58,13 @@ func (s *streamResourceStore) observePlayback(id string) bool {
 	return true
 }
 
-type resourceSessionKey struct{ user, item, server, original, timeline, attempt string }
+type resourceSessionKey struct {
+	user, item, server, original, timeline, attempt, source, nativeSession, reservedServer string
+	handoff                                                                                streamHandoff
+}
 
 func (e streamResourceEntry) sessionKey() resourceSessionKey {
-	return resourceSessionKey{e.UserID, e.VirtualItemID, e.ServerID, e.OriginalID, e.TimelineSession, e.AttemptID}
+	return resourceSessionKey{user: e.UserID, item: e.VirtualItemID, server: e.ServerID, original: e.OriginalID, timeline: e.TimelineSession, attempt: e.AttemptID, source: e.SourceID, nativeSession: e.NativeSession, reservedServer: e.ReservedServer, handoff: e.Handoff}
 }
 
 type resourceSession struct {
@@ -262,4 +277,31 @@ func (s *streamResourceStore) size() int {
 	defer s.mu.Unlock()
 	s.pruneLocked(s.now())
 	return len(s.entries)
+}
+
+// A player can ignore DirectStreamUrl and reconstruct /Videos/.../stream.ext.
+// Match only a uniquely negotiated, unexpired source in the same user session.
+// If a session or source is missing the normal native resolver remains in use.
+func (s *streamResourceStore) nativeHandle(user, item, server, original, source, session string) string {
+	if s == nil || user == "" || source == "" || session == "" {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	matched := ""
+	for key, group := range s.sessions {
+		if key.handoff == relayResource || key.attempt != "" || key.user != user || key.item != item || key.server != server || key.original != original || key.source != source || key.nativeSession != session || !now.Before(group.expires) {
+			continue
+		}
+		for id := range group.handles {
+			if e := s.entries[id]; e != nil && e.PlaybackMedia {
+				if matched != "" {
+					return ""
+				}
+				matched = id
+			}
+		}
+	}
+	return matched
 }

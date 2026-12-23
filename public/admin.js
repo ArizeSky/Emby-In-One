@@ -14,12 +14,18 @@ function emptyStats() {
 }
 function emptySettings() {
   return {
-    serverName: '', resourceProfile: 'standard', playbackMode: 'proxy', dualCache: false,
+    serverName: '', resourceProfile: 'standard', playbackMode: 'proxy', proxyImages: false, dualCache: false,
     adminUsername: '', adminPassword: '', currentPassword: '',
     timeouts: { api: 30000, global: 15000, login: 10000, healthCheck: 10000, healthInterval: 60000, searchGracePeriod: 3000, metadataGracePeriod: 3000, latestGracePeriod: 0 }
   };
 }
+function normalizeProxyImagesMode(value) {
+  return value === 'direct' || value === 'proxy' ? value : 'inherit';
+}
 createApp({
+  components: {
+    PlaybackHelp: { template: '#playback-help', props: { mode: String, proxyImages: Boolean } },
+  },
   data() {
     return {
       isLoggedIn: false, loginForm: { user: '', pass: '' }, loginError: '',
@@ -47,7 +53,7 @@ createApp({
       adminUsernameOriginal: '',   // 服务端当前的管理员用户名，用于判断这次保存是否真的改了用户名
       logs: [], isLoadingLogs: false, saveSuccess: false,
       logLevelFilter: 'ALL', logSearch: '',
-      showModal: false, editIndex: null, serverForm: {},
+      showModal: false, editID: null, editIndex: null, serverForm: {},
       showProxyModal: false, proxyForm: { name: '', url: '' },
       proxyTestState: { loading: false, result: null },
       userList: [], showUserModal: false, editUserId: null, userForm: { username: '', password: '', enabled: true, allowedServers: [], maxParentalRating: 0, blockUnratedItems: false },
@@ -65,6 +71,14 @@ createApp({
     };
   },
   computed: { pageTitle() { return this.pages.find(p => p.id === this.currentPage)?.name || '管理面板'; },
+    serverPlaybackMode() {
+      return this.serverForm.playbackMode || (this.settingsLoadState === 'loaded' ? this.settings.playbackMode : '');
+    },
+    serverProxyImages() {
+      if (this.serverForm.proxyImagesMode === 'proxy') return true;
+      if (this.serverForm.proxyImagesMode === 'direct') return false;
+      return this.settingsLoadState === 'loaded' ? this.settings.proxyImages : null;
+    },
     dashStats() { return [
       {label:'上游服务器', val:this.stats.upstreamCount, icon:'server', bg:'bg-blue-50 text-blue-600'},
       {label:'在线节点', val:this.stats.upstreamOnline, icon:'activity', bg:'bg-green-50 text-green-600'},
@@ -103,7 +117,17 @@ createApp({
     themeCanInstall() { return themeModule && this.themeAdmin ? themeModule.canInstall(this.themeAdmin) : false; }
   },
   watch: {
-    currentPage(v) { if (v === 'ua') { this.uaLoading = true; if (!this.uaLoadedOnce) this.uaError = ''; } this.stopUAReconnectPoll(); if (v !== 'servers') this.closeActivity(); if (v !== 'themes') this.themeLeave(); if (v !== 'playback') this.playbackLeave(); if(this._refreshTimer) clearTimeout(this._refreshTimer); this.abortRefresh(); this._refreshTimer = setTimeout(()=>{this.refresh(); this.$nextTick(() => lucide.createIcons());}, 50); }
+    currentPage(v) {
+      if (v === 'settings' || v === 'servers') this.settingsLoadState = 'loading';
+      if (v === 'ua') { this.uaLoading = true; if (!this.uaLoadedOnce) this.uaError = ''; }
+      this.stopUAReconnectPoll();
+      if (v !== 'servers') this.closeActivity();
+      if (v !== 'themes') this.themeLeave();
+      if (v !== 'playback') this.playbackLeave();
+      if (this._refreshTimer) clearTimeout(this._refreshTimer);
+      this.abortRefresh();
+      this._refreshTimer = setTimeout(() => { this.refresh(); this.$nextTick(() => lucide.createIcons()); }, 50);
+    }
   },
   mounted() { const t = localStorage.getItem('eio_admin_token'); if(t) this.checkAuth(t); this.$nextTick(() => lucide.createIcons()); },
   methods: {
@@ -253,7 +277,8 @@ createApp({
       if(this.currentPage === 'servers') this.refreshServers(signal);
       if(this.currentPage === 'users') this.refreshUsers(signal);
       if(this.currentPage === 'proxies') this.refreshProxies(signal);
-      if(this.currentPage === 'settings') this.refreshSettings(signal);
+      // 上游表单需要已保存的全局值，不能用初始值或全局设置页未保存的草稿预览继承结果。
+      if(this.currentPage === 'settings' || this.currentPage === 'servers') this.refreshSettings(signal);
       if(this.currentPage === 'themes') this.themeRefresh();
       if(this.currentPage === 'playback') this.playbackRefresh();
       if(this.currentPage === 'logs') this.refreshLogs(signal);
@@ -308,14 +333,17 @@ createApp({
       this.saveSuccess = false;
       try {
         const s = await this.api('/admin/api/settings', { signal });
-        if (requestID !== this.settingsRequestID || this.staleSession(epoch)) return;
+        if (requestID !== this.settingsRequestID || this.staleSession(epoch) || signal?.aborted) return;
         if (!s || typeof s !== 'object' || Array.isArray(s)) throw new Error('设置响应格式无效');
-        this.settings = { ...this.settings, ...s, adminPassword: '', currentPassword: '', timeouts: s.timeouts || this.settings.timeouts, dualCache: s.dualCache === true };
+        this.settings = {
+          ...this.settings, ...s, adminPassword: '', currentPassword: '', timeouts: s.timeouts || this.settings.timeouts,
+          playbackMode: s.playbackMode || 'proxy', proxyImages: s.proxyImages === true, dualCache: s.dualCache === true,
+        };
         this.adminUsernameOriginal = s.adminUsername || '';
         this.settingsLoadedOnce = true;
         this.settingsLoadState = 'loaded';
       } catch(e) {
-        if (requestID !== this.settingsRequestID || this.staleSession(epoch) || this.isAbort(e)) return;
+        if (requestID !== this.settingsRequestID || this.staleSession(epoch) || signal?.aborted || this.isAbort(e)) return;
         this.settingsLoadState = 'error';
         this.settingsError = e.message || '加载设置失败';
       }
@@ -328,6 +356,7 @@ createApp({
         serverName: this.settings.serverName,
         resourceProfile: this.settings.resourceProfile,
         playbackMode: this.settings.playbackMode,
+        proxyImages: this.settings.proxyImages === true,
         dualCache: this.settings.dualCache === true,
         adminUsername: this.settings.adminUsername,
         timeouts: { ...this.settings.timeouts },
@@ -344,7 +373,7 @@ createApp({
       return payload;
     },
     async saveSettings() {
-      if (!this.settingsLoadedOnce || this.settingsLoadState === 'loading') { alert('设置尚未成功加载，无法保存'); return; }
+      if (!this.settingsLoadedOnce || this.settingsLoadState !== 'loaded') { alert('设置尚未成功加载，无法保存'); return; }
       const nextUsername = (this.settings.adminUsername || '').trim();
       const usernameChanged = !!nextUsername && nextUsername !== this.adminUsernameOriginal;
       const passwordChanged = !!this.settings.adminPassword;
@@ -405,14 +434,25 @@ createApp({
       } catch (e) { alert('下载日志失败：' + (e.message || '未知错误')); }
     },
     async clearLogs() { if(!confirm('确认清空所有日志？')) return; try { await this.api('/admin/api/logs', { method:'DELETE' }); this.logs = []; } catch(e) { alert('清空失败：' + (e.message || '未知错误')); } },
+    serverRouteSummary(server) {
+      const mode = server.playbackMode || (this.settingsLoadState === 'loaded' ? this.settings.playbackMode : '');
+      if (!mode) return '继承全局播放设置';
+      const images = mode === 'proxy' || server.proxyImages ? '图片中转' : '图片直连';
+      return this.playbackModeLabel(mode) + ' · ' + images;
+    },
+    playbackModeLabel(mode) {
+      return ({ proxy: '中转模式', direct: '直连模式', redirect: '302 重定向模式' })[mode] || '未知模式';
+    },
     getProxyName(id) { const p = this.proxyList.find(x => x.id === id); return p ? p.name : '不使用'; },
-    openAddServer() { this.editID = null; this.editIndex = null; this.serverForm = { name:'', url:'', username:'', password:'', apiKey:'', streamingUrlsText:'', authType:'password', playbackMode:'', spoofClient:'passthrough', uaProfileId:'', expectedIdentityBinding:null, followRedirects:true, proxyId:null, priorityMetadata:false, directRedirect:false, pagedScan:false, maxConcurrent:0, clearPassword:false, customUserAgent:'', customClient:'', customClientVersion:'', customDeviceName:'', customDeviceId:'' }; this.showModal = true; this.refreshServerUAOptions(); },
+    openAddServer() { this.openServerForm(null); },
+    editServer(s) { this.openServerForm(s); },
     // 列表行同时携带只读运行状态（loginRetryFailure、activity、常驻 UA 元数据
     // 等），保存时不能把整行展开回传。编辑表单只取写入字段，expectedIdentityBinding
     // 固定为“打开表单时看到的绑定”，用于服务端识别过期保存（COMPLETION-REVIEW §3）。
-    editServer(s) {
-      this.editID = s.id || s.index;
-      this.editIndex = s.index;
+    openServerForm(server) {
+      const s = server || {};
+      this.editID = s.id || (s.index ?? null);
+      this.editIndex = s.index ?? null;
       const streaming = (s.streamingUrls && s.streamingUrls.length ? s.streamingUrls : (s.streamingUrl ? [s.streamingUrl] : []));
       const spoofClient = s.spoofClient || 'passthrough';
       const uaProfileId = s.uaProfileId || '';
@@ -421,13 +461,14 @@ createApp({
         username: s.username || '', password: '', apiKey: '',
         authType: s.authType || 'password',
         playbackMode: s.playbackMode || '',
+        // 列表中的 proxyImages 仅表示当前结果，不能据此推断是否继承。
+        proxyImagesMode: normalizeProxyImagesMode(s.proxyImagesMode),
         spoofClient,
         uaProfileId,
-        expectedIdentityBinding: { spoofClient, uaProfileId },
+        expectedIdentityBinding: server ? { spoofClient, uaProfileId } : null,
         followRedirects: s.followRedirects !== false,
         proxyId: s.proxyId || null,
         priorityMetadata: !!s.priorityMetadata,
-        directRedirect: !!s.directRedirect,
         pagedScan: !!s.pagedScan,
         maxConcurrent: s.maxConcurrent || 0,
         clearPassword: false,
@@ -451,14 +492,15 @@ createApp({
         password: form.password || '',
         apiKey: form.apiKey || '',
         authType: form.authType || 'password',
-        ...(form.playbackMode ? { playbackMode: form.playbackMode } : {}),
+        // 显式提交两种继承值，编辑时才会清除之前的单机设置。
+        playbackMode: form.playbackMode || '',
+        proxyImagesMode: normalizeProxyImagesMode(form.proxyImagesMode),
         spoofClient: form.spoofClient || 'passthrough',
         followRedirects: form.followRedirects !== false,
         // 空串表示“不使用代理”，编辑时才能把已绑定的代理清掉（null 会被服务端
         // 视为“未提供”而保持原值）。
         proxyId: form.proxyId || '',
         priorityMetadata: form.priorityMetadata === true,
-        directRedirect: form.directRedirect === true,
         pagedScan: form.pagedScan === true,
         customUserAgent: form.customUserAgent || '',
         customClient: form.customClient || '',

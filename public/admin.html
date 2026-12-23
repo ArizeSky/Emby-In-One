@@ -96,11 +96,11 @@
   </aside>
 
   <!-- Main -->
-  <main v-if="isLoggedIn" class="flex-1 p-4 md:p-8 pt-[4.5rem] md:pt-8 overflow-y-auto max-h-screen">
+  <main v-if="isLoggedIn" class="min-w-0 flex-1 p-4 md:p-8 pt-[4.5rem] md:pt-8 overflow-y-auto max-h-screen">
     <header class="flex flex-wrap justify-between items-center mb-6 md:mb-8 gap-2">
       <div><h2 class="text-xl md:text-2xl font-bold">{{ pageTitle }}</h2></div>
       <div class="flex flex-wrap gap-2">
-        <button v-if="currentPage === 'servers'" @click="openAddServer" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">添加服务器</span></button>
+        <button v-if="currentPage === 'servers'" @click="openAddServer" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span>添加服务器</span></button>
         <button v-if="currentPage === 'proxies'" @click="openAddProxy" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">添加代理</span></button>
         <button v-if="currentPage === 'users'" @click="openAddUser" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">添加用户</span></button>
         <button v-if="currentPage === 'playback' && playbackPanel" @click="playbackRefresh()" :disabled="playbackPanel.loading" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="refresh-cw" class="w-4 h-4"></i><span class="hidden sm:inline">刷新</span></button>
@@ -124,7 +124,7 @@
           <tbody class="divide-y divide-slate-100">
             <tr v-for="s in stats.upstream" :key="s.name" class="hover:bg-slate-50/50 transition-colors">
               <td class="px-6 py-4 font-medium">{{ s.name }}</td><td class="px-6 py-4 text-slate-500 text-sm">{{ s.url }}</td>
-              <td class="px-6 py-4"><span class="px-2 py-1 bg-slate-100 rounded text-xs">{{ s.playbackMode }}</span></td>
+              <td class="px-6 py-4"><span class="whitespace-nowrap px-2 py-1 bg-slate-100 rounded text-xs">{{ playbackModeLabel(s.playbackMode || stats.playbackMode) }}</span></td>
               <td class="px-6 py-4"><span :class="s.online ? 'text-green-600' : 'text-red-600'" class="flex items-center space-x-2"><span class="w-2 h-2 rounded-full" :class="s.online ? 'bg-green-500' : 'bg-red-500'"></span><span>{{ s.online ? '在线' : '离线' }}</span></span><span v-if="s.aggregationEnabled === false" class="aggregation-paused">已暂停聚合</span></td>
             </tr>
           </tbody>
@@ -157,10 +157,13 @@
               <button @click="reorder(row.index, row.index-1)" :disabled="!activityReorderEnabled || row.index===0" class="hover:text-blue-600 disabled:opacity-20" title="上移（仅在默认视图可用）"><i data-lucide="chevron-up" class="w-4 h-4"></i></button>
               <button @click="reorder(row.index, row.index+1)" :disabled="!activityReorderEnabled || row.index===upstreamList.length-1" class="hover:text-blue-600 disabled:opacity-20" title="下移（仅在默认视图可用）"><i data-lucide="chevron-down" class="w-4 h-4"></i></button>
             </td>
-            <td class="px-6 py-4 font-medium">{{ row.server.name }}</td>
+            <td class="px-4 py-4">
+              <div class="font-medium">{{ row.server.name }}</div>
+              <div class="mt-1 whitespace-nowrap text-xs text-slate-600">{{ serverRouteSummary(row.server) }}</div>
+            </td>
             <td class="px-6 py-4 text-slate-500 text-sm max-w-xs truncate">{{ row.server.url }}</td>
             <td class="px-6 py-4 text-sm">{{ getProxyName(row.server.proxyId) }}</td>
-            <td class="px-6 py-4"><span v-if="row.server.priorityMetadata" class="px-2 py-0.5 bg-purple-100 text-purple-700 rounded text-xs font-bold">元数据优先</span><span v-if="row.server.directRedirect" class="ml-1 px-2 py-0.5 bg-emerald-100 text-emerald-700 rounded text-xs font-bold">302直通</span><span v-if="row.server.pagedScan" class="ml-1 px-2 py-0.5 bg-sky-100 text-sky-700 rounded text-xs font-bold">分页扫描</span></td>
+            <td class="px-6 py-4"><span v-if="row.server.priorityMetadata" class="px-2 py-0.5 bg-purple-100 text-purple-700 rounded text-xs font-bold">元数据优先</span><span v-if="row.server.pagedScan" class="ml-1 px-2 py-0.5 bg-sky-100 text-sky-700 rounded text-xs font-bold">分页扫描</span></td>
             <td class="px-6 py-4"><span :class="row.server.online ? 'bg-green-50 text-green-600' : 'bg-red-50 text-red-600'" class="px-2 py-1 rounded-full text-xs font-bold border">{{ row.server.online ? '在线' : '离线' }}</span><span v-if="row.server.aggregationEnabled === false" class="aggregation-paused">已暂停聚合</span></td>
             <td class="px-6 py-4 text-sm">
               <div>{{ activityObservedText(row.server, 'lastQualifiedAt') }}</div>
@@ -173,7 +176,7 @@
               <span v-if="activitySourceText(row.server)" class="ml-1 text-xs text-slate-500">{{ activitySourceText(row.server) }}</span>
               <div class="text-xs text-slate-500 mt-1">{{ activityRemainingText(row.server) }}</div>
             </td>
-            <td class="px-6 py-4"><div class="flex items-center space-x-2 flex-nowrap"><span class="aggregation-control"><button type="button" class="aggregation-switch" role="switch" :aria-checked="row.server.aggregationEnabled !== false" :aria-label="(row.server.aggregationEnabled === false ? '开启聚合：' : '关闭聚合：') + row.server.name" :disabled="!!aggregationPending[row.server.id]" :class="{ 'is-enabled': row.server.aggregationEnabled !== false }" @click="setServerAggregation(row.server)"><span v-if="row.server.aggregationEnabled !== false" key="aggregation-on"><i data-lucide="toggle-right" class="w-5 h-5"></i></span><span v-else key="aggregation-off"><i data-lucide="toggle-left" class="w-5 h-5"></i></span></button><span role="tooltip" class="aggregation-tooltip">{{ aggregationPending[row.server.id] ? '保存中' : (row.server.aggregationEnabled === false ? '开启聚合' : '关闭聚合') }}</span></span><button @click="openActivity(row.server)" class="p-2 text-slate-400 hover:text-blue-600" title="保活提醒设置"><i data-lucide="settings" class="w-4 h-4"></i></button><button @click="editServer(row.server)" class="p-2 text-slate-400 hover:text-blue-600"><i data-lucide="edit-3" class="w-4 h-4"></i></button><button @click="reconnectServer(row.server.id || row.server.index)" class="p-2 text-slate-400 hover:text-green-600"><i data-lucide="refresh-cw" class="w-4 h-4"></i></button><button @click="deleteServer(row.server.id || row.server.index)" class="p-2 text-slate-400 hover:text-red-600"><i data-lucide="trash-2" class="w-4 h-4"></i></button></div></td>
+            <td class="px-6 py-4"><div class="flex items-center space-x-2 flex-nowrap"><span class="aggregation-control"><button type="button" class="aggregation-switch" role="switch" :aria-checked="row.server.aggregationEnabled !== false" :aria-label="(row.server.aggregationEnabled === false ? '开启聚合：' : '关闭聚合：') + row.server.name" :disabled="!!aggregationPending[row.server.id]" :class="{ 'is-enabled': row.server.aggregationEnabled !== false }" @click="setServerAggregation(row.server)"><span v-if="row.server.aggregationEnabled !== false" key="aggregation-on"><i data-lucide="toggle-right" class="w-5 h-5"></i></span><span v-else key="aggregation-off"><i data-lucide="toggle-left" class="w-5 h-5"></i></span></button><span role="tooltip" class="aggregation-tooltip">{{ aggregationPending[row.server.id] ? '保存中' : (row.server.aggregationEnabled === false ? '开启聚合' : '关闭聚合') }}</span></span><button @click="openActivity(row.server)" class="p-2 text-slate-400 hover:text-blue-600" title="保活提醒设置"><i data-lucide="settings" class="w-4 h-4"></i></button><button :aria-label="'编辑上游 ' + row.server.name" title="编辑上游" @click="editServer(row.server)" class="p-2 text-slate-400 hover:text-blue-600"><i data-lucide="edit-3" class="w-4 h-4"></i></button><button @click="reconnectServer(row.server.id || row.server.index)" class="p-2 text-slate-400 hover:text-green-600"><i data-lucide="refresh-cw" class="w-4 h-4"></i></button><button @click="deleteServer(row.server.id || row.server.index)" class="p-2 text-slate-400 hover:text-red-600"><i data-lucide="trash-2" class="w-4 h-4"></i></button></div></td>
           </tr>
         </tbody>
       </table>
@@ -306,43 +309,77 @@
     </div>
 
     <!-- Settings -->
-    <div v-if="currentPage === 'settings'" class="card p-4 md:p-8 space-y-6 max-w-2xl">
+    <div v-if="currentPage === 'settings'" class="card max-w-3xl p-4 sm:p-6 lg:p-8 space-y-6">
       <div v-if="settingsLoadState === 'loading'" class="text-sm text-slate-400" role="status">正在加载设置...</div>
       <div v-else-if="settingsLoadState === 'error'" role="alert" class="p-3 text-amber-700 bg-amber-50 border border-amber-200 rounded-lg">设置加载失败：{{ settingsError }} <button @click="refreshSettings()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
-        <div class="space-y-4"><h3 class="text-xs font-bold text-slate-400 uppercase tracking-widest">系统设置</h3>
-          <div><label class="block text-sm font-medium mb-1">系统名称</label><input type="text" v-model="settings.serverName" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
-          <div>
-            <label for="resource-profile" class="block text-sm font-medium mb-1">资源模式</label>
-            <select id="resource-profile" v-model="settings.resourceProfile" class="w-full px-4 py-2 border rounded-lg outline-none">
-              <option value="standard">标准（默认）</option>
-              <option value="low">低配</option>
-            </select>
-            <p class="mt-1 text-xs text-slate-500">修改后需重启。低配模式减少内存和并发，大库可能只显示部分结果。</p>
+      <template v-else>
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div class="space-y-4"><h3 class="text-xs font-bold text-slate-500 uppercase tracking-widest">系统设置</h3>
+            <div><label class="block text-sm font-medium mb-1">系统名称</label><input type="text" v-model="settings.serverName" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            <div>
+              <label for="resource-profile" class="block text-sm font-medium mb-1">资源模式</label>
+              <select id="resource-profile" v-model="settings.resourceProfile" class="w-full px-4 py-2 border rounded-lg outline-none">
+                <option value="standard">标准（默认）</option>
+                <option value="low">低配</option>
+              </select>
+              <p class="mt-1 text-xs text-slate-500">修改后需重启。低配模式减少内存和并发，大库可能只显示部分结果。</p>
+            </div>
           </div>
-          <div><label class="block text-sm font-medium mb-1">默认播放模式</label><select v-model="settings.playbackMode" class="w-full px-4 py-2 border rounded-lg outline-none"><option value="proxy">代理模式 (Proxy)</option><option value="redirect">直连模式 (302)</option></select><p v-if="settings.playbackMode === 'redirect'" class="mt-1 text-xs text-amber-600 bg-amber-50 border border-amber-200 rounded p-2">⚠ <b>直连播放模式的安全风险：</b>直连播放模式会把上游账号凭据写入 302 跳转链接，<b>任何能播放的用户都可从中提取凭据</b>并绕过本代理直连上游（相当于上游管理员权限）。请为该上游使用<b>专用的受限账号</b>（仅授予必要的媒体库播放权限、不授予管理权限，不要复用上游管理员账号），或改用代理模式。</p></div>
-          <div><label class="block text-sm font-medium mb-1">Web 大缓存（测试中）</label><select v-model="settings.dualCache" class="w-full px-4 py-2 border rounded-lg outline-none"><option :value="false">关闭（默认，基准播放，缓存约 2s）</option><option :value="true">开启（300MB / 120s 大缓存）</option></select><p class="mt-1 text-xs text-slate-400">关闭时为默认行为，较成熟，但缓存仅有 2 秒，对网络环境要求较高；开启后启用大缓存（300MB / 120 秒），对用户侧设备性能要求较高。该功能处于测试中，遇到问题请回退关闭。</p></div>
+          <div class="space-y-4"><h3 class="text-xs font-bold text-slate-500 uppercase tracking-widest">管理员账户</h3>
+            <div><label class="block text-sm font-medium mb-1">管理用户名</label><input type="text" v-model="settings.adminUsername" maxlength="50" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            <div><label class="block text-sm font-medium mb-1">修改密码</label><input type="password" v-model="settings.adminPassword" autocomplete="new-password" minlength="8" maxlength="128" placeholder="留空则不修改（8–128 字符）" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            <div v-if="settings.adminPassword || (settings.adminUsername && settings.adminUsername !== adminUsernameOriginal)"><label class="block text-sm font-medium mb-1">当前密码（验证）</label><input type="password" v-model="settings.currentPassword" autocomplete="current-password" placeholder="修改用户名或密码时，请输入当前密码以确认" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"><p class="mt-1 text-xs text-slate-400">修改管理员用户名或密码都需要当前密码；用户名未改动且密码留空时无需填写。</p></div>
+          </div>
         </div>
-        <div class="space-y-4"><h3 class="text-xs font-bold text-slate-400 uppercase tracking-widest">管理员账户</h3>
-          <div><label class="block text-sm font-medium mb-1">管理用户名</label><input type="text" v-model="settings.adminUsername" maxlength="50" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
-          <div><label class="block text-sm font-medium mb-1">修改密码</label><input type="password" v-model="settings.adminPassword" autocomplete="new-password" minlength="8" maxlength="128" placeholder="留空则不修改（8–128 字符）" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
-          <div v-if="settings.adminPassword || (settings.adminUsername && settings.adminUsername !== adminUsernameOriginal)"><label class="block text-sm font-medium mb-1">当前密码（验证）</label><input type="password" v-model="settings.currentPassword" autocomplete="current-password" placeholder="修改用户名或密码时，请输入当前密码以确认" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"><p class="mt-1 text-xs text-slate-400">修改管理员用户名或密码都需要当前密码；用户名未改动且密码留空时无需填写。</p></div>
+        <section aria-labelledby="global-playback-title" class="space-y-4 border-t border-slate-200 pt-5">
+          <div>
+            <h3 id="global-playback-title" class="font-semibold text-slate-800">播放与图片</h3>
+            <p class="mt-1 text-sm text-slate-600">每台上游可单独设置播放模式和图片加载方式。选择“继承全局”的项目会随这里的设置更新。</p>
+          </div>
+          <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <div class="min-w-0">
+              <label for="global-playback-mode" class="block text-sm font-medium mb-1">默认播放模式</label>
+              <select id="global-playback-mode" v-model="settings.playbackMode" aria-describedby="global-playback-mode-help" class="h-11 w-full rounded-lg border border-slate-300 bg-white px-3 outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
+                <option value="proxy">中转模式</option>
+                <option value="direct">直连模式</option>
+                <option value="redirect">302 重定向模式</option>
+              </select>
+            </div>
+            <div>
+              <span id="global-proxy-images-help" class="block text-sm font-medium mb-1">直连和 302 模式下的图片</span>
+              <label for="global-proxy-images" class="flex min-h-11 items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 cursor-pointer focus-within:ring-2 focus-within:ring-blue-500">
+                <input id="global-proxy-images" type="checkbox" v-model="settings.proxyImages" aria-describedby="global-proxy-images-help global-playback-mode-help" class="h-4 w-4 shrink-0 accent-blue-600">
+                <span>由 EIO 转发<span class="text-sm text-slate-500">（默认关闭）</span></span>
+              </label>
+            </div>
+          </div>
+          <playback-help id="global-playback-mode-help" :mode="settings.playbackMode" :proxy-images="settings.proxyImages"></playback-help>
+          <div class="grid grid-cols-1 gap-2 lg:grid-cols-2 lg:gap-4 lg:items-end">
+            <div class="min-w-0">
+              <label for="global-dual-cache" class="block text-sm font-medium mb-1">Web 大缓存（测试中）</label>
+              <select id="global-dual-cache" v-model="settings.dualCache" aria-describedby="global-dual-cache-help" class="h-11 w-full rounded-lg border border-slate-300 bg-white px-3 outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
+                <option :value="false">关闭（默认，约 2 秒）</option>
+                <option :value="true">开启（300 MB / 120 秒）</option>
+              </select>
+            </div>
+            <p id="global-dual-cache-help" class="text-xs leading-relaxed text-slate-500">默认缓存较小，对网络稳定性要求较高。大缓存更依赖播放设备的性能，遇到问题时可关闭。</p>
+          </div>
+        </section>
+        <div class="space-y-4 border-t border-slate-200 pt-5">
+          <h3 class="text-xs font-bold text-slate-500 uppercase tracking-widest">超时设置</h3>
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div><label class="block text-sm font-medium mb-1">API 请求超时 (ms)</label><input type="number" v-model.number="settings.timeouts.api" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            <div><label class="block text-sm font-medium mb-1">全局请求超时 (ms)</label><input type="number" v-model.number="settings.timeouts.global" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            <div><label class="block text-sm font-medium mb-1">登录超时 (ms)</label><input type="number" v-model.number="settings.timeouts.login" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            <div><label class="block text-sm font-medium mb-1">健康检查超时 (ms)</label><input type="number" v-model.number="settings.timeouts.healthCheck" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            <div><label class="block text-sm font-medium mb-1">健康检查间隔 (ms)</label><input type="number" v-model.number="settings.timeouts.healthInterval" min="5000" step="5000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            <div><label class="block text-sm font-medium mb-1">搜索聚合宽恕期 (ms) <span class="text-slate-400 font-normal">0=禁用</span></label><input type="number" v-model.number="settings.timeouts.searchGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            <div><label class="block text-sm font-medium mb-1">元数据获取宽恕期 (ms) <span class="text-slate-400 font-normal">0=禁用</span></label><input type="number" v-model.number="settings.timeouts.metadataGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            <div><label class="block text-sm font-medium mb-1">最新添加宽恕期 (ms) <span class="text-slate-400 font-normal">0=禁用</span></label><input type="number" v-model.number="settings.timeouts.latestGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+          </div>
         </div>
-      </div>
-      <div class="space-y-4">
-        <h3 class="text-xs font-bold text-slate-400 uppercase tracking-widest">超时设置</h3>
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div><label class="block text-sm font-medium mb-1">API 请求超时 (ms)</label><input type="number" v-model.number="settings.timeouts.api" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
-          <div><label class="block text-sm font-medium mb-1">全局请求超时 (ms)</label><input type="number" v-model.number="settings.timeouts.global" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
-          <div><label class="block text-sm font-medium mb-1">登录超时 (ms)</label><input type="number" v-model.number="settings.timeouts.login" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
-          <div><label class="block text-sm font-medium mb-1">健康检查超时 (ms)</label><input type="number" v-model.number="settings.timeouts.healthCheck" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
-          <div><label class="block text-sm font-medium mb-1">健康检查间隔 (ms)</label><input type="number" v-model.number="settings.timeouts.healthInterval" min="5000" step="5000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
-          <div><label class="block text-sm font-medium mb-1">搜索聚合宽恕期 (ms) <span class="text-slate-400 font-normal">0=禁用</span></label><input type="number" v-model.number="settings.timeouts.searchGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
-          <div><label class="block text-sm font-medium mb-1">元数据获取宽恕期 (ms) <span class="text-slate-400 font-normal">0=禁用</span></label><input type="number" v-model.number="settings.timeouts.metadataGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
-          <div><label class="block text-sm font-medium mb-1">最新添加宽恕期 (ms) <span class="text-slate-400 font-normal">0=禁用</span></label><input type="number" v-model.number="settings.timeouts.latestGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
-        </div>
-      </div>
-      <div class="pt-4 flex items-center space-x-4"><button @click="saveSettings" :disabled="!settingsLoadedOnce || settingsLoadState === 'loading'" class="btn-primary px-8 py-2.5 rounded-xl font-bold disabled:opacity-50 disabled:cursor-not-allowed">保存修改</button><span v-if="saveSuccess" class="text-green-600 text-sm flex items-center space-x-1"><i data-lucide="check-circle" class="w-4 h-4"></i><span>保存成功！</span></span></div>
+        <div class="flex flex-wrap items-center gap-3"><button @click="saveSettings" :disabled="!settingsLoadedOnce || settingsLoadState !== 'loaded'" class="btn-primary px-8 py-2.5 rounded-xl font-bold disabled:opacity-50 disabled:cursor-not-allowed">保存修改</button><span v-if="saveSuccess" role="status" class="text-green-600 text-sm flex items-center space-x-1"><i data-lucide="check-circle" class="w-4 h-4"></i><span>保存成功！</span></span></div>
+      </template>
     </div>
 
     <!-- Themes -->
@@ -513,52 +550,150 @@
   </div>
 
   <!-- Server Modal -->
-  <div v-if="showModal" class="fixed inset-0 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center z-[500] p-4">
-    <div class="card w-full max-w-lg p-4 md:p-8 space-y-6 animate-in zoom-in duration-200 max-h-[90vh] overflow-y-auto">
-      <div class="flex justify-between items-center text-xl font-bold"><h3>{{ editIndex === null ? '添加上游服务器' : '编辑服务器' }}</h3><button @click="showModal = false" class="text-slate-400"><i data-lucide="x" class="w-6 h-6"></i></button></div>
-      <div class="space-y-4">
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div class="sm:col-span-2"><label class="text-sm font-medium">服务器名称</label><input type="text" v-model="serverForm.name" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
-          <div class="sm:col-span-2"><label class="text-sm font-medium">地址 (URL)</label><input type="text" v-model="serverForm.url" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
-          <div class="sm:col-span-2"><label class="text-sm font-medium">推流地址（每行一个，可留空）</label><textarea v-model="serverForm.streamingUrlsText" rows="2" placeholder="https://stream.example.com&#10;https://backup.example.com（备用线路）" class="w-full px-4 py-2 border rounded-lg outline-none font-mono text-sm"></textarea><p class="mt-1 text-xs text-slate-400">第 1 个为主线路，其余为备用线路；留空 = 与地址相同。所有线路必须指向同一台 Emby 服务器。代理模式会在主线路连接失败时自动切换备用线路；直连模式按线路健康状态选择。</p></div>
-          <div><label class="text-sm font-medium">认证方式</label><select v-model="serverForm.authType" class="w-full px-4 py-2 border rounded-lg outline-none"><option value="password">用户名/密码</option><option value="apiKey">API Key</option></select></div>
-          <div><label class="text-sm font-medium">播放模式</label><select v-model="serverForm.playbackMode" class="w-full px-4 py-2 border rounded-lg outline-none"><option v-if="editID === null || !serverForm.playbackMode" value="">继承全局设置</option><option value="proxy">代理模式</option><option value="redirect">直连模式</option></select><p v-if="(serverForm.playbackMode || settings.playbackMode) === 'redirect'" class="mt-1 text-xs text-amber-600 bg-amber-50 border border-amber-200 rounded p-2">⚠ <b>直连播放模式的安全风险：</b>直连播放模式会把上游账号凭据写入 302 跳转链接，<b>任何能播放的用户都可从中提取凭据</b>并绕过本代理直连上游（相当于上游管理员权限）。请为该上游使用<b>专用的受限账号</b>（仅授予必要的媒体库播放权限、不授予管理权限，不要复用上游管理员账号），或改用代理模式。</p></div>
-          <div><label class="text-sm font-medium">客户端身份</label><select v-model="serverForm.spoofClient" class="w-full px-4 py-2 border rounded-lg outline-none"><option value="passthrough">透传真实客户端</option><option value="custom">自定义</option><option value="resident">常驻 UA</option></select><p class="mt-1 text-xs text-slate-400">透传模式使用管理员用真实客户端登录本代理时捕获的身份；尚未捕获时会延迟登录，直到真实客户端登录一次。常驻 UA 使用 UA 管理页保存的固定身份。</p></div>
-          <div v-if="serverForm.spoofClient === 'resident'" class="sm:col-span-2 border border-blue-100 rounded-xl p-4 bg-blue-50/40">
-            <label class="text-sm font-medium">选择常驻 UA</label>
-            <select v-model="serverForm.uaProfileId" class="w-full px-4 py-2 border rounded-lg outline-none">
-              <option value="">请选择</option>
-              <option v-for="r in uaResident" :key="r.id" :value="r.id">{{ residentOptionLabel(r) }}</option>
-            </select>
-            <p v-if="!uaResident.length" class="mt-1 text-xs text-red-500">还没有常驻 UA。请先到「<a href="#" class="underline" @click.prevent="navigateTo('ua'); showModal = false">UA 管理</a>」保存一条。</p>
-            <p v-else-if="selectedResidentMissing()" class="mt-1 text-xs text-red-500">当前绑定的常驻 UA 已不存在，请重新选择。</p>
-            <p v-else-if="selectedResidentIsOld()" class="mt-1 text-xs text-amber-600">该常驻 UA 采集已超过 30 天，版本可能较旧，建议采集最新客户端 UA。</p>
-            <p v-if="(serverForm.playbackMode || settings.playbackMode) === 'redirect'" class="mt-1 text-xs text-amber-600">直连模式会把播放地址交给客户端，最终媒体请求由客户端自身发起，代理无法替它强制使用常驻 UA；常驻身份仅作用于代理侧的登录与 API 请求。</p>
+  <dialog v-if="showModal" aria-labelledby="server-title" @vue:mounted="$event.el.showModal()" @vue:before-unmount="$event.el.close()" @cancel="showModal = false"
+    class="card m-auto w-[calc(100%-1rem)] max-w-2xl max-h-[calc(100%-1rem)] sm:max-h-[90%] open:flex flex-col overflow-hidden text-slate-800 backdrop:bg-slate-900/40 backdrop:backdrop-blur-sm">
+    <header class="flex shrink-0 items-center justify-between gap-2 border-b px-4 sm:px-6 py-2 sm:py-3">
+      <h3 id="server-title" class="text-lg font-bold">{{ editID === null ? '添加上游服务器' : '编辑上游服务器' }}</h3>
+      <button type="button" aria-label="关闭" @click="showModal = false" class="-mr-2 h-10 w-10 rounded-lg text-2xl text-slate-500 hover:bg-slate-100">&times;</button>
+    </header>
+    <div class="min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-6 space-y-5">
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div>
+          <label for="server-name" class="block text-sm font-medium mb-1">服务器名称</label>
+          <input id="server-name" type="text" v-model="serverForm.name" class="w-full px-3 py-2 border rounded-lg outline-none focus:ring-2 focus:ring-blue-500">
+        </div>
+        <div>
+          <label for="server-url" class="block text-sm font-medium mb-1">上游地址 (URL)</label>
+          <input id="server-url" type="text" v-model="serverForm.url" class="w-full px-3 py-2 border rounded-lg outline-none focus:ring-2 focus:ring-blue-500">
+        </div>
+        <div>
+          <label for="server-auth" class="block text-sm font-medium mb-1">认证方式</label>
+          <select id="server-auth" v-model="serverForm.authType" class="h-11 w-full px-3 border rounded-lg bg-white outline-none focus:ring-2 focus:ring-blue-500">
+            <option value="password">用户名和密码</option>
+            <option value="apiKey">API Key</option>
+          </select>
+        </div>
+        <div>
+          <label for="server-client" class="block text-sm font-medium mb-1">客户端身份</label>
+          <select id="server-client" v-model="serverForm.spoofClient" class="h-11 w-full px-3 border rounded-lg bg-white outline-none focus:ring-2 focus:ring-blue-500">
+            <option value="passthrough">透传真实客户端</option>
+            <option value="custom">自定义</option>
+            <option value="resident">常驻 UA</option>
+          </select>
+        </div>
+        <template v-if="serverForm.authType === 'password'">
+          <div>
+            <label for="server-username" class="block text-sm font-medium mb-1">用户名 <span class="text-red-500">*</span></label>
+            <input id="server-username" type="text" v-model="serverForm.username" class="w-full px-3 py-2 border rounded-lg outline-none focus:ring-2 focus:ring-blue-500">
           </div>
-          <div><label class="text-sm font-medium">跟随上游重定向</label><select v-model="serverForm.followRedirects" class="w-full px-4 py-2 border rounded-lg outline-none"><option :value="true">跟随（默认）</option><option :value="false">不跟随</option></select><p class="mt-1 text-xs text-slate-400">上游返回 301/302/303/307/308 时是否自动跟到新地址。选择「不跟随」后按上游错误处理，不会把上游的重定向地址交给客户端。</p></div>
-          <div><label class="text-sm font-medium">播放 302 直通</label><select v-model="serverForm.directRedirect" class="w-full px-4 py-2 border rounded-lg outline-none"><option :value="false">关闭（默认）</option><option :value="true">开启</option></select><p class="mt-1 text-xs text-slate-400">代理模式下，上游对播放流返回 302 跳转（STRM 网盘直链）时把跳转地址交给播放器直连，媒体流量不经本代理。开启后「跟随上游重定向」对流请求不再生效。</p></div>
-          <div><label class="text-sm font-medium">合并查询分页扫描</label><select v-model="serverForm.pagedScan" class="w-full px-4 py-2 border rounded-lg outline-none"><option :value="false">单次拉取（默认）</option><option :value="true">200 分页</option></select><p class="mt-1 text-xs text-slate-400">跨服合并条目查询的拉取方式。默认单次 Limit=5000；「200 分页」改为每次 Limit=200 翻页拉满 5000，适合拒绝大 Limit 请求的上游（如魔改 Emby）。</p></div>
-          <div><label class="text-sm font-medium">使用网络代理</label><select v-model="serverForm.proxyId" class="w-full px-4 py-2 border rounded-lg outline-none"><option :value="null">不使用</option><option v-for="p in proxyList" :key="p.id" :value="p.id">{{ p.name }}</option></select></div>
-          <div class="flex items-center space-x-2 sm:pt-6"><input type="checkbox" v-model="serverForm.priorityMetadata" class="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"><label class="text-sm font-bold text-purple-600">元数据优先</label></div>
-          <div><label class="text-sm font-medium">最大同时播放数</label><input type="number" v-model.number="serverForm.maxConcurrent" min="0" step="1" placeholder="0=不限制" class="w-full px-4 py-2 border rounded-lg outline-none"><p class="mt-1 text-xs text-slate-400">0 表示不限制；仅对普通用户生效</p></div>
+          <div>
+            <label for="server-password" class="block text-sm font-medium mb-1">密码</label>
+            <input id="server-password" type="password" v-model="serverForm.password" :placeholder="editID === null ? '未设置密码可留空' : '留空保留原密码'" class="w-full px-3 py-2 border rounded-lg outline-none focus:ring-2 focus:ring-blue-500">
+            <label v-if="editID !== null" class="mt-2 flex items-center gap-2 text-xs text-slate-600"><input type="checkbox" v-model="serverForm.clearPassword" class="w-4 h-4 accent-blue-600">清除已保存的密码</label>
+          </div>
+        </template>
+        <div v-else class="sm:col-span-2">
+          <label for="server-api-key" class="block text-sm font-medium mb-1">API Key</label>
+          <input id="server-api-key" type="text" v-model="serverForm.apiKey" class="w-full px-3 py-2 border rounded-lg outline-none focus:ring-2 focus:ring-blue-500">
         </div>
-        <div v-if="serverForm.spoofClient === 'custom'" class="grid grid-cols-1 sm:grid-cols-2 gap-4 border border-blue-100 rounded-xl p-4 bg-blue-50/40">
-          <div class="sm:col-span-2"><p class="text-xs font-semibold text-blue-600 mb-2">自定义客户端标识</p></div>
-          <div class="sm:col-span-2"><label class="text-sm font-medium">User-Agent <span class="text-red-500">*</span></label><input type="text" v-model="serverForm.customUserAgent" placeholder="MyClient/1.0 (Windows; Win64; x64)" class="w-full px-4 py-2 border rounded-lg outline-none"><p class="mt-1 text-xs text-slate-400">必填：自定义模式必须提供自己的 User-Agent。</p></div>
-          <div><label class="text-sm font-medium">X-Emby-Client</label><input type="text" v-model="serverForm.customClient" placeholder="MyClient" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
-          <div><label class="text-sm font-medium">X-Emby-Client-Version</label><input type="text" v-model="serverForm.customClientVersion" placeholder="1.0.0" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
-          <div><label class="text-sm font-medium">X-Emby-Device-Name</label><input type="text" v-model="serverForm.customDeviceName" placeholder="My Device" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
-          <div><label class="text-sm font-medium">X-Emby-Device-Id</label><input type="text" v-model="serverForm.customDeviceId" placeholder="my-device-001" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
+        <p v-if="serverForm.spoofClient === 'passthrough'" class="sm:col-span-2 text-xs leading-relaxed text-slate-500">透传使用管理员通过真实客户端登录 EIO 时的身份。首次获取身份前，EIO 会暂缓登录上游。</p>
+        <div v-if="serverForm.spoofClient === 'resident'" class="sm:col-span-2 min-w-0 border border-blue-100 rounded-xl p-4 bg-blue-50/40">
+          <label for="server-resident" class="block text-sm font-medium mb-1">选择常驻 UA</label>
+          <select id="server-resident" v-model="serverForm.uaProfileId" class="h-11 w-full px-3 border rounded-lg bg-white outline-none focus:ring-2 focus:ring-blue-500">
+            <option value="">请选择</option>
+            <option v-for="r in uaResident" :key="r.id" :value="r.id">{{ residentOptionLabel(r) }}</option>
+          </select>
+          <p v-if="!uaResident.length" class="mt-1 text-xs text-red-500">还没有常驻 UA。请先到「<a href="#" class="underline" @click.prevent="navigateTo('ua'); showModal = false">UA 管理</a>」保存一条。</p>
+          <p v-else-if="selectedResidentMissing()" class="mt-1 text-xs text-red-500">当前绑定的常驻 UA 已不存在，请重新选择。</p>
+          <p v-else-if="selectedResidentIsOld()" class="mt-1 text-xs text-amber-600">该常驻 UA 采集已超过 30 天，版本可能较旧，建议采集最新客户端 UA。</p>
         </div>
-        <div v-if="serverForm.authType === 'password'" class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div><label class="text-sm font-medium">用户名 <span class="text-red-500">*</span></label><input type="text" v-model="serverForm.username" class="w-full px-4 py-2 border rounded-lg outline-none"><p class="mt-1 text-xs text-slate-400">必填：上游 Emby 账号。</p></div>
-          <div><label class="text-sm font-medium">密码</label><input type="password" v-model="serverForm.password" placeholder="可留空" class="w-full px-4 py-2 border rounded-lg outline-none"><p class="mt-1 text-xs text-slate-400">选填：上游账号未设置密码时留空。</p><label v-if="editID" class="mt-2 flex items-center space-x-2 text-xs text-slate-500"><input type="checkbox" v-model="serverForm.clearPassword" class="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"><span>清除已保存的密码</span></label></div>
-        </div>
-        <div v-else><label class="text-sm font-medium">API Key</label><input type="text" v-model="serverForm.apiKey" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
       </div>
-      <div class="flex justify-end space-x-3 pt-4"><button @click="showModal = false" class="px-6 py-2.5 rounded-xl text-slate-600 hover:bg-slate-100">取消</button><button @click="saveServer" :disabled="serverForm.spoofClient === 'resident' && !(uaResident || []).length" class="btn-primary px-8 py-2.5 rounded-xl font-bold shadow-lg shadow-blue-500/20 disabled:opacity-50 disabled:cursor-not-allowed">保存设置</button></div>
+      <div v-if="serverForm.spoofClient === 'custom'" class="grid grid-cols-1 sm:grid-cols-2 gap-4 border border-blue-100 rounded-xl p-4 bg-blue-50/40">
+        <div class="sm:col-span-2"><p class="text-xs font-semibold text-blue-600 mb-2">自定义客户端标识</p></div>
+        <div class="sm:col-span-2"><label class="text-sm font-medium">User-Agent <span class="text-red-500">*</span></label><input type="text" v-model="serverForm.customUserAgent" placeholder="MyClient/1.0 (Windows; Win64; x64)" class="w-full px-4 py-2 border rounded-lg outline-none"><p class="mt-1 text-xs text-slate-400">必填：自定义模式必须提供自己的 User-Agent。</p></div>
+        <div><label class="text-sm font-medium">X-Emby-Client</label><input type="text" v-model="serverForm.customClient" placeholder="MyClient" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
+        <div><label class="text-sm font-medium">X-Emby-Client-Version</label><input type="text" v-model="serverForm.customClientVersion" placeholder="1.0.0" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
+        <div><label class="text-sm font-medium">X-Emby-Device-Name</label><input type="text" v-model="serverForm.customDeviceName" placeholder="My Device" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
+        <div><label class="text-sm font-medium">X-Emby-Device-Id</label><input type="text" v-model="serverForm.customDeviceId" placeholder="my-device-001" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
+      </div>
+      <section aria-labelledby="server-playback-title" class="space-y-3 border-t border-slate-200 pt-4">
+        <h4 id="server-playback-title" class="font-semibold">播放与图片</h4>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div class="min-w-0">
+            <label for="server-playback-mode" class="block text-sm font-medium mb-1">播放模式</label>
+            <select id="server-playback-mode" v-model="serverForm.playbackMode" aria-describedby="server-playback-mode-help" class="h-11 w-full rounded-lg border border-slate-300 bg-white px-3 outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
+              <option value="">继承全局{{ settingsLoadState === 'loaded' ? '（' + playbackModeLabel(settings.playbackMode) + '）' : '' }}</option>
+              <option value="proxy">中转模式</option>
+              <option value="direct">直连模式</option>
+              <option value="redirect">302 重定向模式</option>
+            </select>
+          </div>
+          <div class="min-w-0">
+            <label for="server-proxy-images-mode" class="block text-sm font-medium mb-1">直连和 302 模式下的图片</label>
+            <select id="server-proxy-images-mode" v-model="serverForm.proxyImagesMode" aria-describedby="server-playback-mode-help" class="h-11 w-full rounded-lg border border-slate-300 bg-white px-3 outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
+              <option value="inherit">继承全局{{ settingsLoadState === 'loaded' ? (settings.proxyImages ? '（EIO 转发）' : '（直接加载）') : '' }}</option>
+              <option value="proxy">由 EIO 转发</option>
+              <option value="direct">从上游直接加载</option>
+            </select>
+          </div>
+        </div>
+        <p v-if="settingsLoadState === 'loading'" role="status" class="text-sm text-slate-500">正在读取全局设置…</p>
+        <p v-else-if="settingsLoadState === 'error'" role="alert" class="text-sm text-amber-800">无法读取全局设置，暂时无法预览继承的项目。<button type="button" @click="refreshSettings(refreshSignal())" class="text-blue-700 underline">重试</button></p>
+        <playback-help id="server-playback-mode-help" :mode="serverPlaybackMode" :proxy-images="serverProxyImages"></playback-help>
+      </section>
+
+      <details class="rounded-xl border border-slate-200">
+        <summary class="cursor-pointer px-3 py-3 sm:px-4 font-semibold text-slate-800 rounded-xl focus-visible:ring-2 focus-visible:ring-blue-500">
+          高级连接设置
+          <span class="block sm:inline sm:ml-2 text-xs font-normal text-slate-500">推流线路、网络代理、跟随跳转</span>
+        </summary>
+        <div class="space-y-4 border-t p-3 sm:p-4">
+          <div>
+            <label for="server-streaming-urls" class="block text-sm font-medium mb-1">推流地址（每行一个，可留空）</label>
+            <textarea id="server-streaming-urls" v-model="serverForm.streamingUrlsText" rows="2" placeholder="https://stream.example.com&#10;https://backup.example.com" aria-describedby="server-streaming-help" class="block w-full px-3 py-2 border rounded-lg outline-none font-mono text-sm focus:ring-2 focus:ring-blue-500"></textarea>
+            <p id="server-streaming-help" class="mt-1 text-xs leading-relaxed text-slate-600">留空时使用上游地址。第一条是主线路，其余是备用线路。所有线路需指向同一台 Emby 服务器。</p>
+          </div>
+          <div>
+            <label for="server-network-proxy" class="block text-sm font-medium mb-1">EIO 连接上游时使用的网络代理</label>
+            <select id="server-network-proxy" v-model="serverForm.proxyId" aria-describedby="server-network-proxy-help" class="h-11 w-full px-3 border rounded-lg bg-white outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
+              <option :value="null">不使用</option>
+              <option v-for="p in proxyList" :key="p.id" :value="p.id">{{ p.name }}</option>
+            </select>
+            <p id="server-network-proxy-help" class="mt-1 text-xs leading-relaxed text-slate-600">只供 EIO 连接上游时使用。播放器直接访问上游或 CDN 时不会使用这个代理。</p>
+          </div>
+          <div>
+            <label for="server-follow-redirects" class="block text-sm font-medium mb-1">EIO 是否跟随上游跳转</label>
+            <select id="server-follow-redirects" v-model="serverForm.followRedirects" aria-describedby="server-follow-redirects-help" class="h-11 w-full px-3 border rounded-lg bg-white outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
+              <option :value="true">跟随（默认）</option>
+              <option :value="false">不跟随</option>
+            </select>
+            <p id="server-follow-redirects-help" class="mt-1 text-xs leading-relaxed text-slate-600">控制 EIO 请求上游接口、转发媒体或图片时是否跟随跳转。关闭后，遇到跳转的请求可能失败。此项不控制播放器的跳转。<strong>302 模式始终会查找媒体地址，即使选了“不跟随”。</strong></p>
+          </div>
+        </div>
+      </details>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div>
+          <label for="server-paged-scan" class="block text-sm font-medium mb-1">合并查询分页扫描</label>
+          <select id="server-paged-scan" v-model="serverForm.pagedScan" class="h-11 w-full px-3 border rounded-lg bg-white outline-none focus:ring-2 focus:ring-blue-500">
+            <option :value="false">单次拉取（默认）</option>
+            <option :value="true">每页 200 条</option>
+          </select>
+          <p class="mt-1 text-xs leading-relaxed text-slate-500">跨服合并时默认一次拉取最多 5000 条。上游拒绝大批量查询时，可改为每页 200 条，合计最多 5000 条。</p>
+        </div>
+        <div>
+          <label for="server-max-concurrent" class="block text-sm font-medium mb-1">最大同时播放数</label>
+          <input id="server-max-concurrent" type="number" v-model.number="serverForm.maxConcurrent" min="0" step="1" placeholder="0 表示不限制" class="h-11 w-full px-3 border rounded-lg outline-none focus:ring-2 focus:ring-blue-500">
+          <p class="mt-1 text-xs leading-relaxed text-slate-500">仅限制普通用户，填 0 表示不限制。</p>
+        </div>
+        <label class="flex items-center gap-2 text-sm font-medium cursor-pointer"><input type="checkbox" v-model="serverForm.priorityMetadata" class="w-4 h-4 accent-blue-600">优先使用此上游的元数据</label>
+      </div>
     </div>
-  </div>
+    <footer class="flex shrink-0 justify-end gap-3 border-t px-4 sm:px-6 py-3">
+      <button type="button" @click="showModal = false" class="flex-1 sm:flex-none px-4 sm:px-6 py-2.5 rounded-xl text-slate-600 hover:bg-slate-100">取消</button>
+      <button type="button" @click="saveServer" :disabled="serverForm.spoofClient === 'resident' && !(uaResident || []).length" class="btn-primary flex-1 sm:flex-none px-4 sm:px-8 py-2.5 rounded-xl font-bold disabled:opacity-50 disabled:cursor-not-allowed">保存设置</button>
+    </footer>
+  </dialog>
 
   <!-- User Modal -->
   <div v-if="showUserModal" class="fixed inset-0 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center z-[500] p-4">
@@ -568,8 +703,8 @@
         <div><label class="text-sm font-medium">用户名</label><input type="text" v-model="userForm.username" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
         <div><label class="text-sm font-medium">密码</label><input type="password" v-model="userForm.password" minlength="8" maxlength="128" :placeholder="editUserId ? '留空不修改' : '8–128 字符'" class="w-full px-4 py-2 border rounded-lg outline-none"><p class="mt-1 text-xs text-slate-400">长度需为 8–128 字符{{ editUserId ? '；留空表示不修改' : '' }}。</p></div>
         <div>
-          <label class="text-sm font-medium">内容分级上限</label>
-          <select v-model.number="userForm.maxParentalRating" class="w-full px-4 py-2 border rounded-lg outline-none">
+          <label for="user-max-rating" class="text-sm font-medium">内容分级上限</label>
+          <select id="user-max-rating" v-model.number="userForm.maxParentalRating" class="w-full px-4 py-2 border rounded-lg outline-none">
             <option :value="0">不限制</option>
             <option :value="1">1 · 幼儿（G / TV-Y）</option>
             <option :value="3">3 · 儿童（TV-Y7）</option>
@@ -581,9 +716,15 @@
             <option :value="10">10 · 限制级（NC-17）</option>
             <option :value="15">15 · 全部（含 XXX）</option>
           </select>
-          <p class="mt-1 text-xs text-slate-400">超过该分级的影片和剧集不会显示给此用户（0 = 不限制）。</p>
+          <p class="mt-1 text-xs text-slate-400">高于上限的影片和剧集不显示，也不能通过 EIO 播放。与上限相同的内容可以观看。</p>
         </div>
-        <div class="flex items-center space-x-2"><input type="checkbox" v-model="userForm.blockUnratedItems" class="w-4 h-4 rounded border-slate-300 text-blue-600"><label class="text-sm font-medium">拦截未分级内容</label></div>
+        <div class="space-y-2">
+          <label class="flex items-center gap-2 text-sm font-medium cursor-pointer"><input id="user-block-unrated" type="checkbox" v-model="userForm.blockUnratedItems" class="w-4 h-4 rounded border-slate-300 text-blue-600">拦截未分级内容</label>
+          <div v-if="userForm.maxParentalRating > 0 || userForm.blockUnratedItems" class="rounded-lg bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900">
+            <p>无法识别的分级会隐藏。通过检查的内容按上游设置播放，图片也按各自的设置加载。</p>
+            <p class="mt-1">直连或 302 可能把可复用的上游令牌交给播放器。EIO 无法限制用户直接访问上游。需要严格限制时，请在上游也设置分级，或选择中转。</p>
+          </div>
+        </div>
         <div v-if="editUserId" class="flex items-center space-x-2"><input type="checkbox" v-model="userForm.enabled" class="w-4 h-4 rounded border-slate-300 text-blue-600"><label class="text-sm font-medium">启用</label></div>
         <div><label class="text-sm font-medium block mb-2">允许访问的服务器</label>
           <p class="text-xs text-slate-400 mb-2">不勾选任何服务器表示允许访问全部</p>
@@ -787,6 +928,24 @@
     </div>
   </div>
 </div>
+
+<!-- 全局和单台上游共用同一份说明。传入的是当前选择生效后的结果。 -->
+<template id="playback-help">
+  <div aria-live="polite" aria-atomic="true" class="space-y-3 text-sm leading-relaxed">
+    <div v-if="mode" class="rounded-lg bg-blue-50 px-3 py-2.5 text-slate-700 space-y-1">
+      <p v-if="mode === 'proxy'">EIO 从上游读取视频、音频和字幕，再转发给播放器。播放设备只需连接 EIO。</p>
+      <p v-else-if="mode === 'direct'">点播放后，EIO 立即让播放器连接上游。后续跳转由播放器处理，视频不经过 EIO。</p>
+      <p v-else-if="mode === 'redirect'">EIO 先向上游查找直链，再用 302 交给播放器。若上游直接返回视频，就把当前上游地址交给播放器。外部链接后续的跳转由播放器处理。</p>
+      <p v-if="mode === 'proxy'" class="font-medium text-blue-900">中转模式始终由 EIO 转发图片。图片设置只在直连和 302 模式下生效。</p>
+      <p v-else-if="proxyImages != null" class="font-medium text-blue-900">{{ proxyImages ? '图片由 EIO 转发。' : '登录后，播放器从上游或 CDN 加载图片。匿名请求仍由 EIO 转发。' }}</p>
+      <p v-if="mode !== 'proxy' && proxyImages === false" class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-amber-900"><strong class="block">图片直连风险</strong>图片从上游直接加载时，图片地址中可能包含上游访问令牌，登录用户浏览海报即可拿到，并可能绕过 EIO 直接访问上游。不确定时请选「由 EIO 转发」。</p>
+    </div>
+    <template v-if="mode === 'direct' || mode === 'redirect'">
+      <p class="text-slate-600">设备需能访问上游或 CDN。通过内容分级检查后，播放器按所选模式播放。严格模式下的网页播放仍由 EIO 中转。</p>
+      <p class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-amber-900"><strong class="block">上游账号风险</strong>播放器能看到播放地址，其中可能包含可复用的上游访问令牌。拿到令牌的人可能绕过 EIO 直接访问上游。建议使用权限受限的上游账号。</p>
+    </template>
+  </div>
+</template>
 
 <script src="vendor/vue.global.prod.js"></script>
 <script src="vendor/lucide.min.js"></script>

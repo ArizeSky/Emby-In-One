@@ -461,6 +461,28 @@ func (a *App) imageSourceUsable(reqCtx *RequestContext, authenticated bool, serv
 	return true
 }
 
+// Public images are readable anonymously, but only authenticated users may
+// receive a handoff URL, which can contain the upstream account's credential.
+func (a *App) imageHandoffEnabled(r *http.Request, client *UpstreamClient) bool {
+	if a == nil || r == nil || a.ConfigStore == nil || client == nil {
+		return false
+	}
+	reqCtx := requestContextFrom(r.Context())
+	if reqCtx == nil || reqCtx.ProxyUser == nil {
+		return false
+	}
+	cfg := a.ConfigStore.Snapshot()
+	if effectiveProxyImages(cfg.Playback.ProxyImages, client.ConfigSnapshot().ProxyImages) {
+		return false
+	}
+	switch a.playbackModeForRequest(r, client) {
+	case "direct", "redirect":
+		return true
+	default:
+		return false
+	}
+}
+
 func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 	reqCtx := requestContextFrom(r.Context())
 	// Distinguish "no credentials" from "credentials present but invalid or
@@ -528,7 +550,7 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		seen[key] = true
 		candidates = append(candidates, imageCandidate{serverID: serverID, originalID: originalID})
 	}
-	tag := r.URL.Query().Get("tag")
+	tag := queryValue(r.URL.Query(), "tag")
 	tagOwner := imageCandidate{}
 	hasTagOwner := false
 	if tag != "" {
@@ -600,9 +622,25 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		if !hasTagOwner || candidate != tagOwner {
 			// A tag belongs to its recorded source only. Reusing it on another
 			// copy can turn a valid fallback into a stale 404 or validator hit.
-			imageQuery.Del("tag")
+			deleteQueryValues(imageQuery, "tag")
 		} else {
+			setQueryValue(imageQuery, "tag", tag)
 			transport = conditional
+		}
+		// In direct and redirect playback modes an image can use the same
+		// upstream handoff as media. Keep conditional requests on the existing
+		// EIO path so the tag owner, validators and fallback representation stay
+		// bound exactly as before. HEAD also stays on that path and never causes
+		// a GET on behalf of a client that only requested response headers.
+		if r.Method != http.MethodHead && len(conditional) == 0 && a.imageHandoffEnabled(r, client) {
+			if upstreamURL, buildErr := client.BuildURL(imagePath, imageQuery, true, reqCtx); buildErr == nil && validHandoffTarget(r, client, upstreamURL) {
+				if location, handoffErr := a.resolveUpstreamHandoffURL(r.Context(), r, client, upstreamURL); handoffErr == nil && validHandoffTarget(r, client, location) {
+					w.Header().Set("Cache-Control", "no-store")
+					w.Header().Set("Location", location)
+					w.WriteHeader(http.StatusFound)
+					return
+				}
+			}
 		}
 		var err error
 		// The image handler follows redirects itself, so it pins one identity for
