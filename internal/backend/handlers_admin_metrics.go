@@ -53,6 +53,7 @@ func (a *App) handleAdminMetrics(w http.ResponseWriter, r *http.Request) {
 	if running == "" {
 		running = standardProfile
 	}
+	playing, _ := a.PlaybackLimiter.Snapshot()
 	limits := a.limits()
 	browse := a.catalogBrowse.Stats()
 	snapshotEntries, snapshotBytes := a.catalogSnapshots.usage()
@@ -77,10 +78,12 @@ func (a *App) handleAdminMetrics(w http.ResponseWriter, r *http.Request) {
 			"browse":    cacheUsage(browse.Entries, browse.Bytes, limits.browseBytes),
 		},
 		"profile": map[string]any{
-			"running":      running,
-			"saved":        cfg.Server.ResourceProfile,
-			"recommendLow": recommendLowProfile(cfg.Server, running, host),
+			"running":    running,
+			"saved":      cfg.Server.ResourceProfile,
+			"lowReasons": lowProfileReasons(cfg.Server, running, host),
 		},
+		"canRestart": a.canRestart(),
+		"playing":    len(playing),
 	})
 }
 
@@ -88,14 +91,22 @@ func cacheUsage(entries int, bytes, maxBytes int64) map[string]any {
 	return map[string]any{"entries": entries, "bytes": bytes, "maxBytes": maxBytes}
 }
 
-// recommendLowProfile only advises. Two cores with enough memory run the
-// standard profile well, and an unknown memory size is no reason to advise.
-func recommendLowProfile(server ServerConfig, running string, host hostSample) bool {
+// lowProfileReasons names what the machine is short of: "cpu", "memory", or
+// nothing when the low profile is not worth recommending. It only advises. Two
+// cores with enough memory run the standard profile well, and an unknown memory
+// size is no reason to advise.
+func lowProfileReasons(server ServerConfig, running string, host hostSample) []string {
+	reasons := []string{}
 	if server.ResourceHintDismissed || server.ResourceProfile == lowProfile || running == lowProfile {
-		return false
+		return reasons
 	}
-	smallMemory := host.Limits.memory > 0 && host.Limits.memory <= lowProfileHintMemory
-	return smallMemory || host.ProcessCores < 2
+	if host.ProcessCores < 2 {
+		reasons = append(reasons, "cpu")
+	}
+	if host.Limits.memory > 0 && host.Limits.memory <= lowProfileHintMemory {
+		reasons = append(reasons, "memory")
+	}
+	return reasons
 }
 
 // databaseBytes includes the write-ahead log, which holds committed data until

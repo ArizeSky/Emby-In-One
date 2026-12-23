@@ -18,6 +18,8 @@
   // Two samples further apart than this (hidden tab, page left, lost requests)
   // are not joined by a line and not used for a rate.
   var GAP_MS = 4 * REFRESH_MS;
+  // How long the panel waits for the new process before it reports a problem.
+  var RESTART_WAIT_MS = 60000;
   var CHART_W = 300;
   var CHART_H = 64;
   var CHART_PAD = 2;
@@ -36,7 +38,9 @@
   function newState() {
     return {
       loadedOnce: false, error: '', sample: null, points: [], hover: null,
-      detailsOpen: false, saving: false, actionError: '', generation: 0
+      detailsOpen: false, saving: false, actionError: '', generation: 0,
+      // While a restart runs: the startedAt of the process being replaced.
+      restartingFrom: '', restartDeadline: 0, notice: ''
     };
   }
 
@@ -111,6 +115,10 @@
     });
     state.points = state.points.filter(function (p) { return p.t < point.t && p.t >= point.t - WINDOW_MS; }).concat(point);
     state.sample = sample;
+    if (state.restartingFrom && state.restartingFrom !== sample.startedAt) {
+      state.restartingFrom = '';
+      state.notice = '重启完成，当前按「' + profileName(sample.profile && sample.profile.running) + '」模式运行。';
+    }
   }
 
   // --- charts ---------------------------------------------------------------
@@ -238,6 +246,7 @@
     if (!state || !state.sample || !state.points.length) return null;
     var sample = state.sample;
     var profile = sample.profile || {};
+    var reasons = Array.isArray(profile.lowReasons) ? profile.lowReasons : [];
     var point = hoveredPoint(state);
     var newest = state.points[state.points.length - 1];
     return {
@@ -245,7 +254,10 @@
       details: state.detailsOpen ? buildDetails(sample) : [],
       cursor: point ? round((1 - (newest.t - point.t) / WINDOW_MS) * CHART_W) : null,
       moment: point && point !== newest ? Math.round((newest.t - point.t) / 1000) + ' 秒前' : '',
-      recommendLow: profile.recommendLow === true,
+      lackCPU: reasons.indexOf('cpu') >= 0,
+      lackMemory: reasons.indexOf('memory') >= 0,
+      recommendLow: reasons.length > 0,
+      canRestart: sample.canRestart === true,
       machine: cores(sample.process.cores) + '、' + (sample.system.memory.limit > 0 ? bytes(sample.system.memory.limit) + ' 内存' : '内存大小未知'),
       pendingRestart: profile.saved && profile.running && profile.saved !== profile.running
         ? '资源模式已改为「' + profileName(profile.saved) + '」，重启后生效；当前仍按「' + profileName(profile.running) + '」运行。' : ''
@@ -260,6 +272,12 @@
     r.timer = null;
     if (r.controller) r.controller.abort();
     r.controller = null;
+  }
+
+  function restartOverdue(state) {
+    if (Date.now() < state.restartDeadline) return false;
+    state.restartingFrom = '';
+    return true;
   }
 
   // refresh(state, { api }) starts polling; options.api is admin.js's
@@ -286,6 +304,8 @@
         if (generation !== state.generation) return;
         apply(state, sample);
         state.error = '';
+        // Still the old process: it may never have stopped.
+        if (state.restartingFrom && restartOverdue(state)) state.actionError = '程序没有按预期重启，请重试或手动重启';
         state.loadedOnce = true;
       })
       .catch(function (error) {
@@ -294,9 +314,12 @@
           // Signed out in another tab: api() has no token left to end this
           // session with, and retrying cannot succeed.
           leave(state);
+          state.restartingFrom = '';
           state.error = '登录已失效，请刷新页面重新登录';
           return;
         }
+        // Expected while the program is down; polling goes on either way.
+        if (state.restartingFrom && !restartOverdue(state)) return;
         state.error = '性能数据获取失败：' + ((error && error.message) || '未知错误') + '（自动重试中）';
       })
       .then(function () {
@@ -328,34 +351,78 @@
     for (var key in fresh) if (key !== 'generation') state[key] = fresh[key];
   }
 
-  // choose(state, 'low' | 'keep', { api }) stores the answer to the low-resource
-  // recommendation on the server, so no other browser asks again. Nothing
-  // changes at runtime: a profile only takes effect at the next start.
-  function choose(state, answer, options) {
-    if (!state || state.saving || !options) return Promise.resolve();
+  // A restart cuts off running playback, so somebody watching needs a yes.
+  function confirmRestart(state, options) {
+    var playing = state.sample && state.sample.playing;
+    return !(playing > 0) || !options.confirm ||
+      options.confirm('当前有 ' + playing + ' 个播放正在进行，重启可能会中断它们。确定现在重启？');
+  }
+
+  function put(options, body) {
+    return options.api('/admin/api/settings', { method: 'PUT', body: JSON.stringify(body) });
+  }
+
+  // run guards one button action: no double clicks, and nothing is sent or
+  // written back after a logout. work gets a check for that and resolves to the
+  // startedAt of the process it asked to restart, if any.
+  function run(state, work) {
     var r = rt(state);
     var action = r.action = {};
     state.saving = true;
     state.actionError = '';
-    var body = answer === 'low' ? { resourceProfile: 'low' } : { resourceHintDismissed: true };
-    return Promise.resolve()
-      .then(function () { return options.api('/admin/api/settings', { method: 'PUT', body: JSON.stringify(body) }); })
-      .then(function () {
-        if (r.action !== action) return;
-        state.saving = false;
-        // A poll sent before the save would show the recommendation once more;
-        // starting a new one drops it.
-        if (r.active) return refresh(state, r.options);
-      }, function (error) {
-        if (r.action !== action) return;
-        state.saving = false;
-        state.actionError = '保存失败：' + ((error && error.message) || '未知错误');
+    state.notice = '';
+    return Promise.resolve().then(function () {
+      return work(function () { return r.action === action; });
+    }).then(function (from) { return { from: from || '' }; }, function (error) {
+      return { from: '', message: ((error && error.prefix) || '保存失败：') + ((error && error.message) || '未知错误') };
+    }).then(function (result) {
+      if (r.action !== action) return;
+      state.saving = false;
+      state.actionError = result.message || '';
+      if (result.from) {
+        state.error = '';
+        state.restartingFrom = result.from;
+        state.restartDeadline = Date.now() + RESTART_WAIT_MS;
+      }
+      // A poll sent before the action would show the old answer once more;
+      // starting a new one drops it.
+      if (r.active) return refresh(state, r.options);
+    });
+  }
+
+  function requestRestart(state, options, prefix) {
+    var from = state.sample.startedAt;
+    return options.api('/admin/api/restart', { method: 'POST' }).then(function () {
+      return from;
+    }, function (error) {
+      throw { prefix: prefix, message: error && error.message };
+    });
+  }
+
+  // choose(state, 'low' | 'keep', { api, confirm }) stores the answer to the
+  // low-resource recommendation on the server, so no other browser asks again.
+  // The profile only takes effect at the next start, so 'low' also restarts the
+  // program where that is possible.
+  function choose(state, answer, options) {
+    if (!state || state.saving || !state.sample) return Promise.resolve();
+    if (answer !== 'low') return run(state, function () { return put(options, { resourceHintDismissed: true }); });
+    var restarts = state.sample.canRestart === true;
+    if (restarts && !confirmRestart(state, options)) return Promise.resolve();
+    return run(state, function (alive) {
+      return put(options, { resourceProfile: 'low' }).then(function () {
+        if (restarts && alive()) return requestRestart(state, options, '设置已保存，但重启失败：');
       });
+    });
+  }
+
+  function restart(state, options) {
+    if (!state || state.saving || !state.sample || !confirmRestart(state, options)) return Promise.resolve();
+    return run(state, function () { return requestRestart(state, options, '重启失败：'); });
   }
 
   root.EIOAdminMetrics = {
-    REFRESH_MS: REFRESH_MS, WINDOW_MS: WINDOW_MS, CHART_W: CHART_W, CHART_H: CHART_H,
-    newState: newState, refresh: refresh, leave: leave, reset: reset, choose: choose,
+    REFRESH_MS: REFRESH_MS, RESTART_WAIT_MS: RESTART_WAIT_MS, WINDOW_MS: WINDOW_MS, CHART_W: CHART_W, CHART_H: CHART_H,
+    newState: newState, refresh: refresh, leave: leave, reset: reset, choose: choose, restart: restart,
     view: view, hover: hover, unhover: unhover
   };
 })(typeof window !== 'undefined' ? window : globalThis);

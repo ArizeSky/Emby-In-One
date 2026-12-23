@@ -6,9 +6,7 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/signal"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -16,6 +14,7 @@ import (
 type App struct {
 	profile         resourceProfile
 	metrics         appMetrics
+	restart         restartControl
 	catalogSlots    chan struct{}
 	Version         string
 	ConfigStore     *ConfigStore
@@ -256,6 +255,7 @@ func NewApp() (*App, error) {
 
 	app := &App{
 		metrics:              appMetrics{startedAt: time.Now()},
+		restart:              restartControl{ch: make(chan struct{}, 1)},
 		ConfigStore:          configStore,
 		Logger:               logger,
 		IDStore:              idStore,
@@ -519,17 +519,17 @@ func (a *App) Run() error {
 		}
 	}()
 
-	// Graceful shutdown on SIGINT/SIGTERM
-	shutdownCh := make(chan os.Signal, 1)
-	signal.Notify(shutdownCh, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(shutdownCh)
+	// Graceful shutdown on SIGINT/SIGTERM or a restart from the admin panel.
+	shutdownCh, finish := a.watchShutdown()
 
 	a.Logger.Infof("Go Emby-in-One listening on port %d", cfg.Server.Port)
 	lifecycle := make(chan struct{})
-	return serveHTTPWithShutdown(server, shutdownCh, lifecycle, handlerCancel, shutdownDrainTimeout, func() {
+	err := serveHTTPWithShutdown(server, shutdownCh, lifecycle, handlerCancel, shutdownDrainTimeout, func() {
 		if a.evictCancel != nil {
 			a.evictCancel()
 		}
 		a.Upstream.stopHealthChecks()
 	}, a.Logger)
+	finish(err == nil)
+	return err
 }

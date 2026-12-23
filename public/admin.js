@@ -554,13 +554,14 @@ createApp({
       return themeModule.refreshThemes(this.themeAdmin, { api: (path, opts) => this.api(path, opts) });
     },
     // --- 实时性能（逻辑在 admin-metrics.js） --------------------------------
-    metricsOptions() { return { api: (path, opts) => this.api(path, opts) }; },
+    metricsOptions() { return { api: (path, opts) => this.api(path, opts), confirm: message => confirm(message) }; },
     metricsRefresh() { return metricsModule ? metricsModule.refresh(this.metricsPanel, this.metricsOptions()) : Promise.resolve(); },
     metricsLeave() { if (metricsModule) metricsModule.leave(this.metricsPanel); },
     metricsReset() { if (metricsModule) metricsModule.reset(this.metricsPanel); },
     metricsHover(event) { if (metricsModule) metricsModule.hover(this.metricsPanel, event); },
     metricsUnhover() { if (metricsModule) metricsModule.unhover(this.metricsPanel); },
     metricsChoose(answer) { return metricsModule ? metricsModule.choose(this.metricsPanel, answer, this.metricsOptions()) : Promise.resolve(); },
+    metricsRestart() { return metricsModule ? metricsModule.restart(this.metricsPanel, this.metricsOptions()) : Promise.resolve(); },
     // --- 当前播放（只读，逻辑在 admin-playback.js） ------------------------
     playbackRefresh() {
       if (!playbackModule || !this.playbackPanel) return Promise.resolve();

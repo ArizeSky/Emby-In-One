@@ -48,6 +48,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if closeErr != nil {
 		_, _ = io.WriteString(stderr, "close: "+closeErr.Error()+"\n")
+	}
+	// A close error is reported above but does not cancel a restart: exec releases
+	// every handle the failed close left open, and exiting here would leave an
+	// unsupervised instance down.
+	if app.RestartRequested() {
+		// Returns only on failure. The non-zero exit then lets a supervisor try.
+		_, _ = io.WriteString(stderr, "restart: "+backend.RestartProcess().Error()+"\n")
+		return 1
+	}
+	if closeErr != nil {
 		return 1
 	}
 	return 0

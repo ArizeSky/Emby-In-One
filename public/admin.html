@@ -123,16 +123,27 @@
           <h3 id="metrics-title" class="font-bold">实时性能</h3>
           <span class="text-xs text-slate-500">{{ metricsView && metricsView.moment ? '指针处：' + metricsView.moment : '最近 5 分钟，每 2 秒更新，仅在打开本页时采集' }}</span>
         </div>
+        <div v-if="metricsPanel.restartingFrom" role="status" class="p-3 text-sm text-blue-600 bg-blue-50 rounded-lg">正在重启，通常需要十几秒。完成后本页会自动恢复。</div>
+        <template v-else>
+        <div v-if="metricsPanel.notice" role="status" class="p-3 text-sm text-green-700 bg-green-50 rounded-lg">{{ metricsPanel.notice }}</div>
+        <div v-if="metricsPanel.actionError" role="alert" class="p-3 text-sm text-red-600 bg-red-50 rounded-lg">{{ metricsPanel.actionError }}</div>
         <div v-if="metricsView && metricsView.recommendLow" class="p-3 text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-lg space-y-2">
-          <p><b>建议使用低配模式。</b>检测到可用资源为 {{ metricsView.machine }}。低配模式会减少缓存和并发，降低内存不足的风险；代价是首页和大媒体库首次加载可能更慢，部分结果可能不完整。</p>
+          <p><b>建议使用低配模式。</b>检测到可用资源为 {{ metricsView.machine }}。</p>
+          <div v-if="metricsView.lackCPU"><p class="font-medium">CPU 偏少，可能出现：</p>
+            <ul class="list-disc pl-5"><li>首页、搜索和大媒体库加载变慢</li><li>多人同时使用，或有人在加载大媒体库时，其他人的页面响应变慢，经本机转发的视频可能卡顿</li></ul>
+          </div>
+          <div v-if="metricsView.lackMemory"><p class="font-medium">内存偏少，可能出现：</p>
+            <ul class="list-disc pl-5"><li>媒体库较大或上游较多时，首次打开首页内存会明显上涨</li><li>内存耗尽时，程序可能被系统强制结束，正在播放的视频会中断</li><li>如果系统启用了交换分区（swap），整台机器可能明显变慢</li></ul>
+          </div>
+          <p>低配模式会减少缓存和并发，可以减轻上述情况，但不能完全避免。代价是大媒体库可能需要多次加载才完整，未看集数更常显示为未知。</p>
           <div class="flex flex-wrap gap-2">
-            <button type="button" @click="metricsChoose('low')" :disabled="metricsPanel.saving" class="btn-primary px-3 py-1 rounded-lg disabled:opacity-50">启用低配模式</button>
+            <button type="button" @click="metricsChoose('low')" :disabled="metricsPanel.saving" class="btn-primary px-3 py-1 rounded-lg disabled:opacity-50">{{ metricsView.canRestart ? '启用低配模式并重启' : '启用低配模式' }}</button>
             <button type="button" @click="metricsChoose('keep')" :disabled="metricsPanel.saving" class="px-3 py-1 border border-amber-200 bg-white rounded-lg disabled:opacity-50">保持标准模式</button>
           </div>
-          <p class="text-xs">启用后需要重启才会生效。之后可在「全局设置」中更改。</p>
-          <p v-if="metricsPanel.actionError" role="alert" class="text-red-600">{{ metricsPanel.actionError }}</p>
+          <p class="text-xs">{{ metricsView.canRestart ? '点击启用后，程序会自动重启并生效，通常需要十几秒，期间正在播放的视频会中断。' : '点击启用只保存设置，需要手动重启程序后生效。' }}以后可在「全局设置」中更改。</p>
         </div>
-        <div v-if="metricsView && metricsView.pendingRestart" role="status" class="p-3 text-sm text-blue-600 bg-blue-50 rounded-lg">{{ metricsView.pendingRestart }}</div>
+        <div v-if="metricsView && metricsView.pendingRestart" role="status" class="p-3 text-sm text-blue-600 bg-blue-50 rounded-lg flex flex-wrap items-center gap-2"><span>{{ metricsView.pendingRestart }}</span><button v-if="metricsView.canRestart" type="button" @click="metricsRestart" :disabled="metricsPanel.saving" class="btn-primary px-3 py-1 rounded-lg disabled:opacity-50">立即重启</button></div>
+        </template>
         <div v-if="metricsPanel.error" role="alert" class="p-3 text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-lg">{{ metricsPanel.error }}</div>
         <div v-if="!metricsView && !metricsPanel.error" class="text-sm text-slate-400" role="status">正在读取性能数据...</div>
         <template v-if="metricsView">
@@ -362,7 +373,7 @@
               <option value="standard">标准（默认）</option>
               <option value="low">低配</option>
             </select>
-            <p class="mt-1 text-xs text-slate-500">修改后需重启。低配模式减少内存和并发，大库可能只显示部分结果。</p>
+            <p class="mt-1 text-xs text-slate-500">修改后需重启，保存后可在「系统概览」点击「立即重启」。低配模式减少内存和并发，大库可能只显示部分结果。</p>
           </div>
           <div><label class="block text-sm font-medium mb-1">默认播放模式</label><select v-model="settings.playbackMode" class="w-full px-4 py-2 border rounded-lg outline-none"><option value="proxy">代理模式 (Proxy)</option><option value="redirect">直连模式 (302)</option></select><p v-if="settings.playbackMode === 'redirect'" class="mt-1 text-xs text-amber-600 bg-amber-50 border border-amber-200 rounded p-2">⚠ <b>直连播放模式的安全风险：</b>直连播放模式会把上游账号凭据写入 302 跳转链接，<b>任何能播放的用户都可从中提取凭据</b>并绕过本代理直连上游（相当于上游管理员权限）。请为该上游使用<b>专用的受限账号</b>（仅授予必要的媒体库播放权限、不授予管理权限，不要复用上游管理员账号），或改用代理模式。</p></div>
           <div><label class="block text-sm font-medium mb-1">Web 大缓存（测试中）</label><select v-model="settings.dualCache" class="w-full px-4 py-2 border rounded-lg outline-none"><option :value="false">关闭（默认，基准播放，缓存约 2s）</option><option :value="true">开启（300MB / 120s 大缓存）</option></select><p class="mt-1 text-xs text-slate-400">关闭时为默认行为，较成熟，但缓存仅有 2 秒，对网络环境要求较高；开启后启用大缓存（300MB / 120 秒），对用户侧设备性能要求较高。该功能处于测试中，遇到问题请回退关闭。</p></div>

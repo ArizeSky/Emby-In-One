@@ -413,9 +413,11 @@ Data is collected only while the page is open. It is not written to the database
 
 Choose low-resource mode in the admin panel or set `resourceProfile: low` under `server` in the configuration file. The default is `standard`. **Restart after changing this setting.**
 
-In standard mode, the overview page recommends low-resource mode when at most 2 GB of memory or fewer than 2 CPU cores are available. The program never switches on its own, and the recommendation disappears once you enable low-resource mode or choose to keep standard mode.
+In standard mode, the overview page recommends low-resource mode when at most 2 GB of memory or fewer than 2 CPU cores are available. The program never switches on its own, and the recommendation disappears once you choose "enable and restart" or keep standard mode.
 
-This mode targets machines with 1–2 CPU cores and 1–2 GB of RAM. It reduces cache sizes, scan windows and concurrency. Cold home loads and large library browsing may take longer. Fewer cache hits can increase upstream requests. Unplayed counts may more often be unknown. Partial totals are lower bounds. Scans can resume only while their snapshots remain cached, and very large listings may stay incomplete. For large libraries across multiple upstreams, we still recommend at least 2 cores and 4 GB of RAM.
+After changing the resource mode in the global settings, use "Restart now" (立即重启) on the overview page. The program finishes open requests (waiting up to about 10 seconds) and then starts itself again. Running playback is interrupted; logins are kept. This works with systemd, Docker and when the program is run directly; on Windows, restart it manually.
+
+This mode targets machines with 1–2 CPU cores and 1–2 GB of RAM. It reduces cache sizes, scan windows and concurrency. Large libraries may need several loads before they are complete. Fewer cache hits can increase upstream requests. Unplayed counts may more often be unknown. Partial totals are lower bounds. Scans can resume only while their snapshots remain cached, and very large listings may stay incomplete. For large libraries across multiple upstreams, we still recommend at least 2 cores and 4 GB of RAM.
 
 Low-resource mode allows two concurrent metadata lookups per request. Queue time counts toward the global timeout for libraries, categories and search hints. Continue Watching prioritizes batch lookups. If the request budget runs out, confirmed items are returned with `X-EIO-Incomplete-Reason: metadata-budget`.
 
