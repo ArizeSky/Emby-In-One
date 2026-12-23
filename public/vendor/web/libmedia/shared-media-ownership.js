@@ -55,7 +55,7 @@
   var KIND = 'eio-shared-media-ownership/v1';
   var TOKEN_BRAND = 'EioSharedMediaOwnership.token';
   var TICKET_BRAND = 'EioSharedMediaOwnership.ticket';
-  var MAGIC = 0x534d4f31; /* "SMO1" */
+  var MAGIC = 0x534d4f32; /* SMO2: same API, incompatible shared header. */
 
   /* Entry FLAGS word. FLAGS=0 is a normal FFmpeg sample bound to real wasm32
    * data/buffer pointers. FLAGS=1 marks an owned-resource record whose backing
@@ -97,7 +97,9 @@
     COUNT_CLOSING: 13,
     ID_COUNTER: 14,
     INIT: 15,
-    NOTIFY_SEQ: 16
+    NOTIFY_SEQ: 16,
+    /* 17..20 belong to the release registry actor probes. */
+    KEY_END: 21
   });
 
   var E = Object.freeze({
@@ -323,17 +325,17 @@
   }
 
   /* Monotonic CAS loop with no retry budget. Nothing in this module ever lowers
-   * PEAK, and a failed compare-exchange returns the peer's newly installed peak,
+   * PEAK or KEY_END, and a failed compare-exchange returns the peer's newly installed peak,
    * which is used as the expected value of the next attempt. Each failure
    * therefore strictly increases the observed peak, and peak is bounded by the
-   * capacity (<= MAX_CAPACITY_BYTES), so the loop makes finite monotonic
+   * byte capacity or the slot count, so the loop makes finite monotonic
    * progress and cannot silently drop a real peak the way a fixed retry budget
    * could. This is not a budget-based busy poll: it only repeats when a peer
    * actually published a higher peak. */
-  function raisePeak(view, value) {
-    var peak = Atomics.load(view, H.PEAK);
+  function raisePeak(view, value, word) {
+    var peak = Atomics.load(view, word);
     while (peak < value) {
-      var observed = Atomics.compareExchange(view, H.PEAK, peak, value);
+      var observed = Atomics.compareExchange(view, word, peak, value);
       if (observed === peak) return;
       peak = observed;
     }
@@ -422,12 +424,18 @@
     return 'stale-token';
   }
 
+  function keyScanEnd(view, spec) {
+    var end = Atomics.load(view, H.KEY_END);
+    if (end < 0 || end > spec.maxEntries) return spec.maxEntries;
+    return end;
+  }
+
   /* Key collision check for bind(). Every already BOUND/CLOSING/COMMITTING
    * record with the same key conflicts. A BINDING record with the same key
    * also conflicts conservatively: two concurrent binders may both lose, but
    * they must never both publish the same live key. */
   function findKeyCollision(view, spec, ownOffset, data, buffer) {
-    for (var index = 0; index < spec.maxEntries; index += 1) {
+    for (var index = 0, end = keyScanEnd(view, spec); index < end; index += 1) {
       var offset = entryOffset(spec, index);
       if (offset === ownOffset) continue;
       var state = Atomics.load(view, offset + E.STATE);
@@ -568,7 +576,7 @@
     /* Use the held value captured by the successful charge CAS. Loading HELD
      * here would let a peer free between charge and peak raise hide the peak.
      * Capacity failures happen before any charge and cannot change peak. */
-    raisePeak(view, charged.heldAfterCharge);
+    raisePeak(view, charged.heldAfterCharge, H.PEAK);
     Atomics.store(view, offset + E.ID, id);
     Atomics.store(view, offset + E.DATA, 0);
     Atomics.store(view, offset + E.BUFFER, 0);
@@ -628,6 +636,12 @@
       return failure('stale-token', 'reservation id/bytes/generation changed (ABA); bind refused');
     }
 
+    // Publish the exclusive scan bound before either pointer. A competing
+    // binder that read an older bound already published its own key, so this
+    // binder will check it. Never shrink on free or roll back on a collision.
+    // Owned resources never carry pointer keys. SMO2 excludes older writers
+    // that could publish beyond this bound without advancing it.
+    raisePeak(view, (offset - spec.entriesOffset) / ENTRY_WORDS + 1, H.KEY_END);
     Atomics.store(view, offset + E.DATA, payload.data | 0);
     Atomics.store(view, offset + E.BUFFER, payload.buffer | 0);
 
@@ -918,7 +932,7 @@
     for (var round = 0; round < PREPARE_SCAN_ROUNDS; round += 1) {
       var found = -1;
       var closing = false;
-      for (var index = 0; index < spec.maxEntries; index += 1) {
+      for (var index = 0, end = keyScanEnd(view, spec); index < end; index += 1) {
         var offset = entryOffset(spec, index);
         var state = Atomics.load(view, offset + E.STATE);
         if (state !== STATE.BOUND && state !== STATE.CLOSING && state !== STATE.COMMITTING) {
@@ -1018,7 +1032,7 @@
     if (!keyCheck.ok) {
       return { ok: false, code: keyCheck.code, message: keyCheck.message, found: false };
     }
-    for (var index = 0; index < spec.maxEntries; index += 1) {
+    for (var index = 0, end = keyScanEnd(view, spec); index < end; index += 1) {
       var offset = entryOffset(spec, index);
       var state = Atomics.load(view, offset + E.STATE);
       if (state !== STATE.BINDING && state !== STATE.BOUND &&
@@ -1122,12 +1136,14 @@
       throw codedError('invalid-descriptor', 'descriptor geometry does not match its SharedArrayBuffer');
     }
     var view = new Int32Array(sab);
+    var keyEnd = Atomics.load(view, H.KEY_END);
     if (Atomics.load(view, H.MAGIC) !== MAGIC ||
         Atomics.load(view, H.VERSION) !== VERSION ||
         Atomics.load(view, H.INIT) !== 1 ||
         (Atomics.load(view, H.CAPACITY) >>> 0) !== spec.capacityBytes ||
         Atomics.load(view, H.MAX_ENTRIES) !== spec.maxEntries ||
-        Atomics.load(view, H.TOTAL_WORDS) !== spec.totalWords) {
+        Atomics.load(view, H.TOTAL_WORDS) !== spec.totalWords ||
+        keyEnd < 0 || keyEnd > spec.maxEntries) {
       throw codedError('invalid-descriptor', 'shared ownership header is not initialized or is inconsistent');
     }
     return new Controller(spec, view);

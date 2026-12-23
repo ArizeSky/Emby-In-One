@@ -4,7 +4,7 @@
 
   const base = '/web/vendor/web/';
   const chunks = [
-    'shared-media-ownership.js?v=eio-structure-2',
+    'shared-media-ownership.js?v=eio-mse-output-2',
     'shared-media-domain.js?v=eio-native-clock-2',
     'owned-media-resources.js?v=eio-structure-2',
     'shared-media-release-registry.js?v=eio-structure-2',
@@ -45,7 +45,7 @@
     libmedia() {
       if (typeof root.AVPlayer === 'function') return Promise.resolve();
       return libmedia ||= Promise.all(chunks.map(path => loadScript('libmedia/' + path)))
-        .then(() => loadScript('libmedia/avplayer.js?v=eio-hls-retry-2', () => typeof root.AVPlayer === 'function'))
+        .then(() => loadScript('libmedia/avplayer.js?v=eio-mse-output-2', () => typeof root.AVPlayer === 'function'))
         .catch(error => { libmedia = null; throw error; });
     },
     ass() {
