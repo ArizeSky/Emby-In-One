@@ -62,7 +62,13 @@
         started=true;
         startup.epoch=owner.snapshot().epoch;
       }
-      if(!owner)return callback(...args);
+      if(!owner){
+        // Appending after endOfStream() reopens the same source and fires
+        // sourceopen again; its SourceBuffers already exist.
+        if(started)return;
+        started=true;
+        return callback(...args);
+      }
       const failed=error=>{
         if(task.mediaSource!==source||task.eioSourceStartup!==startup||owner.snapshot().retired||owner.snapshot().closed||owner.snapshot().epoch!==startup.epoch)return;
         const code=error&&typeof error.code==='string'&&/^(?:EIO_[A-Z0-9_]+|capacity-exceeded|busy|entries-exhausted)$/.test(error.code)?error.code:'EIO_MSE_STARTUP_FAILED';
