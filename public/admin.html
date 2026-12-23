@@ -287,15 +287,17 @@
 
     <!-- UA Management -->
     <div v-if="currentPage === 'ua'" class="space-y-4">
-      <div class="flex items-center space-x-1 bg-white border rounded-lg p-1 w-max">
-        <button @click="uaTab = 'resident'" :class="uaTab === 'resident' ? 'bg-blue-600 text-white' : 'text-slate-600 hover:bg-slate-100'" class="px-4 py-1.5 rounded text-sm font-bold">常驻 UA</button>
-        <button @click="uaTab = 'recent'" :class="uaTab === 'recent' ? 'bg-blue-600 text-white' : 'text-slate-600 hover:bg-slate-100'" class="px-4 py-1.5 rounded text-sm font-bold">最近采集</button>
+      <div class="flex items-center space-x-3">
+        <div class="flex items-center space-x-1 bg-white border rounded-lg p-1 w-max">
+          <button @click="uaTab = 'resident'" :class="uaTab === 'resident' ? 'bg-blue-600 text-white' : 'text-slate-600 hover:bg-slate-100'" class="px-4 py-1.5 rounded text-sm font-bold">常驻 UA</button>
+          <button @click="uaTab = 'recent'" :class="uaTab === 'recent' ? 'bg-blue-600 text-white' : 'text-slate-600 hover:bg-slate-100'" class="px-4 py-1.5 rounded text-sm font-bold">最近采集</button>
+        </div>
+        <span v-if="uaLoadedOnce && uaLoading" role="status" class="text-xs text-slate-400">正在刷新…</span>
       </div>
       <div v-if="!uaLoadedOnce && uaLoading" class="card p-8 text-center text-slate-400 italic">正在加载 UA 列表...</div>
       <div v-else-if="!uaLoadedOnce && uaError" role="alert" class="card p-8 text-center text-red-500">{{ uaError }} <button @click="retryUAs" class="ml-2 text-blue-600 hover:underline">重试</button></div>
       <div v-else-if="!uaLoadedOnce" class="card p-8 text-center text-slate-400 italic">准备加载 UA 列表...</div>
       <template v-else>
-        <div v-if="uaLoading" role="status" class="text-xs text-slate-400">正在刷新 UA 列表…</div>
         <div v-if="uaError" role="alert" class="card p-3 text-red-700 bg-red-50 border border-red-100 text-sm">{{ uaError }} <button @click="retryUAs" class="ml-2 text-blue-600 hover:underline">重试</button></div>
         <div v-if="uaTab === 'resident'" class="space-y-4">
           <div v-if="uaResident.length === 0" class="card p-12 text-center text-slate-400 italic">暂无常驻 UA。首次用真实客户端以管理员账号登录本代理后会自动生成一条，或在「最近采集」中手动保存。</div>
@@ -362,10 +364,9 @@
 
     <!-- Settings -->
     <div v-if="currentPage === 'settings'" class="card p-4 md:p-8 space-y-6 max-w-2xl">
-      <div v-if="settingsLoadState === 'loading'" class="text-sm text-slate-400" role="status">正在加载设置...</div>
-      <div v-else-if="settingsLoadState === 'error'" role="alert" class="p-3 text-amber-700 bg-amber-50 border border-amber-200 rounded-lg">设置加载失败：{{ settingsError }} <button @click="refreshSettings()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
+      <div v-if="settingsLoadState === 'error'" role="alert" class="p-3 text-amber-700 bg-amber-50 border border-amber-200 rounded-lg">设置加载失败：{{ settingsError }} <button @click="refreshSettings()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
       <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
-        <div class="space-y-4"><h3 class="text-xs font-bold text-slate-400 uppercase tracking-widest">系统设置</h3>
+        <div class="space-y-4"><h3 class="text-xs font-bold text-slate-400 uppercase tracking-widest">系统设置<span v-if="settingsLoadState === 'loading'" role="status" class="ml-2 font-normal">正在加载…</span></h3>
           <div><label class="block text-sm font-medium mb-1">系统名称</label><input type="text" v-model="settings.serverName" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
           <div>
             <label for="resource-profile" class="block text-sm font-medium mb-1">资源模式</label>
