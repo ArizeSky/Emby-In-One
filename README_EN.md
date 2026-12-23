@@ -3,7 +3,7 @@
 > **Current stable: V1.4.4**
 
 [![License: GPL v3](https://img.shields.io/github/license/ArizeSky/Emby-In-One?color=blue)](LICENSE)
-[![Go](https://img.shields.io/badge/Go-1.23+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.27.5+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![SQLite](https://img.shields.io/badge/SQLite-3-003B57?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
 [![Docker](https://img.shields.io/badge/Docker-20.10+-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
 [![GitHub Release](https://img.shields.io/github/v/release/ArizeSky/Emby-In-One?color=green)](https://github.com/ArizeSky/Emby-In-One/releases)
@@ -161,7 +161,9 @@ This route compiles on the local machine. Allow enough build resources and acces
 
 ### Method 4: Run Go Source (For Developers)
 
-Requires Go 1.23+ and a C toolchain for SQLite's CGO support (on Debian/Ubuntu, install the C toolchain with `sudo apt install build-essential`).
+Requires Go 1.27.5+ and a C toolchain for SQLite's CGO support (on Debian/Ubuntu, install the C toolchain with `sudo apt install build-essential`).
+
+Docker source builds use Go from the builder image. For direct builds, an older Go installation can download the required toolchain with `GOTOOLCHAIN=auto`. If offline or the download fails, install Go 1.27.5 or later first and verify with `go version` in the project directory.
 
 ```bash
 mkdir -p config data
@@ -321,7 +323,7 @@ Then visit `https://media.example.com/web` (Web client) and `https://media.examp
 - The managed installers require Linux and root. Windows and macOS can run Compose manually with Docker Desktop for development and testing.
 
 **Go Source Build:**
-- Go 1.23+
+- Go 1.27.5+
 - C Toolchain (CGO used for SQLite): Debian/Ubuntu run `apt install build-essential`
 
 ---

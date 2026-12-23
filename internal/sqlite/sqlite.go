@@ -13,6 +13,10 @@ package sqlite
 #cgo linux CFLAGS: -D_GNU_SOURCE
 #include <stdlib.h>
 #include "../../third_party/sqlite/sqlite3.c"
+// Bump this guard with the external amalgamation to invalidate the Go build cache.
+#if SQLITE_VERSION_NUMBER != 3055000
+#error "SQLite amalgamation version mismatch"
+#endif
 static int bind_text_transient(sqlite3_stmt* stmt, int idx, const char* value) {
     return sqlite3_bind_text(stmt, idx, value, -1, SQLITE_TRANSIENT);
 }

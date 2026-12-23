@@ -3,7 +3,7 @@
 > **当前稳定版：V1.4.4**
 
 [![License: GPL v3](https://img.shields.io/github/license/ArizeSky/Emby-In-One?color=blue)](LICENSE)
-[![Go](https://img.shields.io/badge/Go-1.23+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.27.5+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![SQLite](https://img.shields.io/badge/SQLite-3-003B57?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
 [![Docker](https://img.shields.io/badge/Docker-20.10+-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
 [![GitHub Release](https://img.shields.io/github/v/release/ArizeSky/Emby-In-One?color=green)](https://github.com/ArizeSky/Emby-In-One/releases)
@@ -161,7 +161,9 @@ sudo bash install.sh --mode source
 
 ### 方式四：Go 源码运行（适合开发者）
 
-需要 Go 1.23+ 和 C 编译链，SQLite 使用 CGO（Debian/Ubuntu 可运行 `sudo apt install build-essential` 安装 C 编译链）。
+需要 Go 1.27.5+ 和 C 编译链，SQLite 使用 CGO（Debian/Ubuntu 可运行 `sudo apt install build-essential` 安装 C 编译链）。
+
+Docker 源码安装使用构建镜像内的 Go，宿主机无需安装 Go。直接运行源码时，较旧的 Go 可通过 `GOTOOLCHAIN=auto` 下载工具链。离线或下载失败时，请预装 Go 1.27.5 或更高版本，再在项目目录运行 `go version` 确认。
 
 ```bash
 mkdir -p config data
@@ -329,7 +331,7 @@ sudo nginx -t && sudo systemctl reload nginx
 - 托管安装脚本需要 Linux 和 root。Windows、macOS 可用 Docker Desktop 手工运行 Compose，用于开发测试。
 
 **Go 源码编译：**
-- Go 1.23+
+- Go 1.27.5+
 - C 编译链（CGO 用于 SQLite）：Debian/Ubuntu 运行 `apt install build-essential`
 
 ---
