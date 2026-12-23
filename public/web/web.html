@@ -8,14 +8,14 @@
 <script src="/web/web/theme-boot.js?v=v1.4.4"></script>
 <link rel="stylesheet" href="/web/vendor/inter.css?v=v1.4.4">
 <link rel="stylesheet" href="/web/vendor/tailwind.css?v=v1.4.4">
-<link rel="stylesheet" href="/web/web/ui.css?v=eio-polish-2">
+<link rel="stylesheet" href="/web/web/ui.css?v=eio-polish-3">
 <link rel="stylesheet" href="/web/web/ui-hero.css?v=eio-polish-3">
 <link rel="stylesheet" href="/web/web/ui-cards.css?v=eio-polish-4">
 <link rel="stylesheet" href="/web/web/ui-views.css?v=eio-polish-4">
 <link rel="stylesheet" href="/web/web/ui-mobile.css?v=eio-polish-6">
 <link rel="stylesheet" href="/web/web/detail-config.css?v=eio-polish-4">
 <link rel="stylesheet" href="/web/web/floating-panels.css?v=v1.4.4">
-<link rel="stylesheet" href="/web/web/home-library-rows.css?v=eio-polish-2">
+<link rel="stylesheet" href="/web/web/home-library-rows.css?v=eio-polish-3">
 <link rel="stylesheet" href="/web/web/player-progress.css?v=eio-chapters-1">
 <link rel="stylesheet" href="/web/web/pwa-install.css?v=v1.4.4">
 </head>
@@ -557,6 +557,7 @@
                       <button type="button" class="eio-btn eio-btn-ghost" @click="copyHandoffLink()">{{ handoff.copyLabel }}</button>
                     </div>
                     <p v-if="!handoff.schemes.length" class="eio-hint">当前平台不提供直接唤起，请复制链接后在本地播放器打开。</p>
+                    <p v-if="handoff.schemes.some(s => s.id==='mpv')" class="eio-hint">MPV 需 0.41 或更高版本；Windows 首次使用前请先运行一次 <code>mpv --register</code>，Linux 需自行关联 mpv:// 链接。</p>
                     <label class="eio-field eio-pop-link">
                       <span class="eio-label">临时链接（自动复制不可用时可全选复制）</span>
                       <input class="eio-input" type="text" readonly :value="handoff.link" aria-label="临时播放链接"
@@ -764,6 +765,7 @@
                   <p v-if="handoff.notice" class="eio-hint" role="status">{{ handoff.notice }}</p>
                   <p v-if="handoff.expiryText" class="eio-hint">{{ handoff.expiryText }}</p>
                   <p v-if="!handoff.schemes.length" class="eio-hint">当前平台不提供直接唤起，请复制链接后在本地播放器打开。</p>
+                  <p v-if="handoff.schemes.some(s => s.id==='mpv')" class="eio-hint">MPV 需 0.41 或更高版本；Windows 首次使用前请先运行一次 <code>mpv --register</code>，Linux 需自行关联 mpv:// 链接。</p>
                   <label class="eio-field">
                     <span class="eio-label">临时链接（自动复制不可用时可全选复制）</span>
                     <input class="eio-input" type="text" readonly :value="handoff.link" aria-label="临时播放链接"
@@ -1070,7 +1072,7 @@
 <script src="/web/web/player-experience.js?v=eio-episodes-1"></script>
 <script src="/web/web/playback-prefetch.js?v=eio-episodes-1"></script>
 <script src="/web/web/playback-session.js?v=eio-episodes-2"></script>
-<script src="/web/web/player-launch-schemes.js?v=eio-launch-schemes-3"></script>
+<script src="/web/web/player-launch-schemes.js?v=eio-launch-schemes-4"></script>
 <script src="/web/web/playback-handoff.js?v=v1.4.4"></script>
 <script src="/web/web/watch-room.js?v=eio-watch-stream-2"></script>
 <script src="/web/web/watch-room-ui.js?v=v1.4.4"></script>

@@ -35,8 +35,8 @@
  *     a response already being written is not interrupted;
  *   - copy with a selectable-link fallback, and the frozen multi-client launch
  *     table from `player-launch-schemes.js` (IINA / Infuse / VLC / PotPlayer /
- *     MPV, platform-scoped). Query-style schemes encode the absolute media
- *     address exactly once; path-style schemes keep it as issued. A scheme
+ *     MPV, platform-scoped). PotPlayer takes the absolute media address
+ *     as issued; every other scheme encodes it exactly once. A scheme
  *     outside that table is never built or launched.
  *
  * 语义约束（审查 F：已激活的外放链接仍需可撤销）：`OpenBefore` 是 pending TTL，

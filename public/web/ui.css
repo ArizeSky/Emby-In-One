@@ -384,6 +384,17 @@ html[data-eio-theme="light"] body.eio-web .eio-shell {
   .eio-topbar-right { display: none; }
 }
 
+/* Equal side columns keep the nav centred whatever the user name or the install
+   button adds; the columns only grow unevenly when the content would overlap. */
+@media (min-width: 768px) {
+  .eio-topbar-inner {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+  }
+  .eio-topbar-left { justify-self: start; }
+  .eio-topbar-right { justify-self: end; min-width: auto; }
+}
+
 /* ---- buttons & inputs ---- */
 .eio-btn {
   display: inline-flex;
