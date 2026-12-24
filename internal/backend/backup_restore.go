@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -35,6 +36,8 @@ type restoreState struct {
 	// Had lists the live files at the time of the swap. Undoing it removes
 	// only what the restore itself brought in.
 	Had []string `json:"had,omitempty"`
+	// Files lists what waits in restore/staged; without all of it nothing is swapped.
+	Files []string `json:"files,omitempty"`
 	// KeepPrevious keeps the replaced files: the command line makes no backup first.
 	KeepPrevious bool      `json:"keepPrevious,omitempty"`
 	BackupAt     time.Time `json:"backupAt"`
@@ -106,7 +109,13 @@ func (r restoreArea) schedule(stagedDir string, manifest *backupManifest, curren
 		return err
 	}
 	syncParentDir(r.root())
-	return r.save(&restoreState{Phase: restorePending, KeepPrevious: keepPrevious, BackupAt: manifest.CreatedAt, At: time.Now()})
+	var files []string
+	for _, name := range restoreItems {
+		if _, err := os.Lstat(r.path(restoreStaged, name)); err == nil {
+			files = append(files, name)
+		}
+	}
+	return r.save(&restoreState{Phase: restorePending, Files: files, KeepPrevious: keepPrevious, BackupAt: manifest.CreatedAt, At: time.Now()})
 }
 
 // cancel forgets a restore that has not started, and the result of the last one.
@@ -143,6 +152,12 @@ func (r restoreArea) begin() (bool, error) {
 }
 
 func (r restoreArea) swap(state *restoreState) error {
+	// Without its database the program would start with an empty one.
+	for _, name := range append([]string{backupConfigName, backupDatabaseName}, state.Files...) {
+		if _, err := os.Lstat(r.path(restoreStaged, name)); err != nil {
+			return fmt.Errorf("待恢复的文件不完整：%w", err)
+		}
+	}
 	if err := os.RemoveAll(r.path(restorePrevious)); err != nil {
 		return err
 	}
@@ -295,6 +310,12 @@ func StartApp() (*App, error) {
 	if err == nil && app.IDStore.DB() == nil {
 		err = errors.New("恢复的数据库无法打开")
 		_ = app.Close()
+	}
+	if err == nil {
+		// Only a program that can be reached has started. Run serves on this listener.
+		if app.listener, err = net.Listen("tcp", app.listenAddr()); err != nil {
+			_ = app.Close()
+		}
 	}
 	if err == nil {
 		if finishErr := area.finish(); finishErr != nil {

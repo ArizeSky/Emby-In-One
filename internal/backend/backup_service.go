@@ -21,6 +21,7 @@ const (
 	backupUploadRetries = 3
 	backupAutoRetries   = 3
 	backupAutoRetryWait = time.Hour
+	backupSaveRetryWait = 10 * time.Minute
 	backupStartupDelay  = 2 * time.Minute
 	backupScheduleTick  = 30 * time.Second
 )
@@ -50,9 +51,11 @@ type backupService struct {
 	tickets map[string]backupTicket
 
 	retryWait func(attempt int) time.Duration // between uploads of one run
+	holdUntil time.Time                       // no scheduled run before, after its state could not be saved
 }
 
 type backupJob struct {
+	ID         string    `json:"id"`
 	Kind       string    `json:"kind"` // backup, prepare, apply
 	Phase      string    `json:"phase"`
 	Running    bool      `json:"running"`
@@ -95,17 +98,17 @@ func (s *backupService) close() {
 	_ = os.RemoveAll(s.workDir)
 }
 
-// start runs fn as the single background job.
-func (s *backupService) start(kind string, fn func(ctx context.Context) error) error {
+// start runs fn as the single background job and returns the job's id.
+func (s *backupService) start(kind string, fn func(ctx context.Context) error) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return errors.New("服务正在关闭")
+		return "", errors.New("服务正在关闭")
 	}
 	if s.job != nil && s.job.Running {
-		return errBackupBusy
+		return "", errBackupBusy
 	}
-	job := &backupJob{Kind: kind, Running: true, StartedAt: time.Now()}
+	job := &backupJob{ID: randomHex(8), Kind: kind, Running: true, StartedAt: time.Now()}
 	s.job = job
 	s.wg.Go(func() {
 		err := fn(s.ctx)
@@ -118,7 +121,7 @@ func (s *backupService) start(kind string, fn func(ctx context.Context) error) e
 			s.app.Logger.Warnf("Backup job %s failed: %v", kind, err)
 		}
 	})
-	return nil
+	return job.ID, nil
 }
 
 func (s *backupService) phase(text string) {
@@ -164,7 +167,11 @@ func (s *backupService) target(settings backupSettings, name string) (backupTarg
 	proxyID := ""
 	switch name {
 	case backupTargetLocal:
-		return localBackupTarget{s.localDir(settings)}, nil
+		dir := s.localDir(settings)
+		if err := checkBackupDir(s.dataDir, dir); err != nil {
+			return nil, err
+		}
+		return localBackupTarget{dir}, nil
 	case backupTargetS3:
 		if err := validateBackupS3(settings.S3); err != nil {
 			return nil, err
@@ -197,12 +204,12 @@ func (s *backupService) target(settings backupSettings, name string) (backupTarg
 // --- creating ----------------------------------------------------------------
 
 // run creates one archive, stores it in the targets and records each result.
-// It returns the targets that failed.
-func (s *backupService) run(ctx context.Context, kind string, targets []string) (failed []string, err error) {
+// It returns the targets that failed. The caller chose the targets from settings,
+// so both must be the same version: encryption may have been switched off since.
+func (s *backupService) run(ctx context.Context, settings backupSettings, kind string, targets []string) (failed []string, err error) {
 	if len(targets) == 0 {
 		return nil, errBackupNoTarget
 	}
-	settings := s.store.settings()
 	started := time.Now()
 	record := func(target string, result backupResult) {
 		result.At = started
@@ -282,16 +289,19 @@ func fileDigest(ctx context.Context, file *os.File) (int64, string, error) {
 // storeIn uploads to one target with retries, confirms the stored size and then
 // removes scheduled backups beyond the configured number.
 func (s *backupService) storeIn(ctx context.Context, settings backupSettings, targetName, archive string, file *os.File, size int64, sum, kind string) error {
+	name := filepath.Base(archive)
+	if info, _ := parseBackupName(name); targetName != backupTargetLocal && !info.Encrypted {
+		return errors.New("未加密的备份不能上传到远程存储")
+	}
 	target, err := s.target(settings, targetName)
 	if err != nil {
 		return err
 	}
-	name := filepath.Base(archive)
 	var entries []backupEntry
 	for attempt := 1; ; attempt++ {
 		if err = target.Put(ctx, name, file, size, sum); err == nil {
 			if entries, err = target.List(ctx); err == nil {
-				err = confirmStoredBackup(entries, name, size)
+				err = confirmStoredBackup(ctx, target, entries, name, size, sum)
 			}
 		}
 		if err == nil || ctx.Err() != nil || attempt == backupUploadRetries || targetName == backupTargetLocal {
@@ -316,10 +326,15 @@ func (s *backupService) storeIn(ctx context.Context, settings backupSettings, ta
 	return nil
 }
 
-func confirmStoredBackup(entries []backupEntry, name string, size int64) error {
+// confirmStoredBackup checks the stored size. Where the server does not tell it,
+// the file is read back: old backups are only removed after this.
+func confirmStoredBackup(ctx context.Context, target backupTarget, entries []backupEntry, name string, size int64, sum string) error {
 	for _, entry := range entries {
 		if entry.Name == name {
-			if entry.Size >= 0 && entry.Size != size {
+			if entry.Size < 0 {
+				return confirmReadable(ctx, target, name, size, sum)
+			}
+			if entry.Size != size {
 				return errors.New("保存后的文件大小不一致")
 			}
 			return nil
@@ -391,26 +406,35 @@ func (s *backupService) runIfDue(now time.Time) {
 	for next := due; !retry && !next.After(now); next = nextBackupRun(settings.Schedule, due, time.Local) {
 		due = next
 	}
+	s.mu.Lock()
+	held := now.Before(s.holdUntil)
+	s.mu.Unlock()
+	if held {
+		return
+	}
 	// errBackupBusy leaves the state untouched, so the next tick tries again.
-	_ = s.start("backup", func(ctx context.Context) error {
+	_, _ = s.start("backup", func(ctx context.Context) error {
 		count := 0
 		if retry {
 			count = state.RetryCount
 		}
 		// Recorded before the work: a crash in the middle must not turn into a
-		// backup on every start.
-		if err := s.store.updateState(func(st *backupState) {
+		// backup on every start. When it cannot be recorded the run stays due.
+		if err := s.store.commitState(func(st *backupState) {
 			if !retry {
 				st.LastAuto = due
 			}
 			st.RetryAt, st.RetryTargets, st.RetryCount = time.Time{}, nil, 0
 		}); err != nil {
-			return err
+			s.mu.Lock()
+			s.holdUntil = now.Add(backupSaveRetryWait)
+			s.mu.Unlock()
+			return fmt.Errorf("无法保存备份状态，稍后重试：%w", err)
 		}
 		if len(targets) == 0 {
 			return nil
 		}
-		failed, err := s.run(ctx, backupKindAuto, targets)
+		failed, err := s.run(ctx, settings, backupKindAuto, targets)
 		// Includes a run cut short by a normal shutdown.
 		if len(failed) > 0 && count < backupAutoRetries {
 			_ = s.store.updateState(func(st *backupState) {

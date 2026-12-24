@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -148,6 +149,8 @@ func (s *backupStore) setSettings(next backupSettings) error {
 	return nil
 }
 
+// updateState keeps the change in memory even when it cannot be saved: a full
+// disk must not hide the failed backup it caused.
 func (s *backupStore) updateState(change func(*backupState)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -156,6 +159,56 @@ func (s *backupStore) updateState(change func(*backupState)) error {
 	}
 	change(&s.data.State)
 	return s.saveLocked()
+}
+
+// commitState makes the change only when it can also be saved. It must not
+// touch the results.
+func (s *backupStore) commitState(change func(*backupState)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	previous := s.data.State
+	change(&s.data.State)
+	if err := s.saveLocked(); err != nil {
+		s.data.State = previous
+		return err
+	}
+	return nil
+}
+
+// checkBackupDir refuses the directories the program itself empties or replaces:
+// backups kept there would be deleted, or packed into the next backup.
+func checkBackupDir(dataDir, dir string) error {
+	resolved := resolveBackupPath(dir)
+	for _, name := range []string{backupWorkDirName, restoreDirName, ThemeStoreDirName} {
+		rel, err := filepath.Rel(resolveBackupPath(filepath.Join(dataDir, name)), resolved)
+		if err == nil && filepath.IsLocal(rel) {
+			return fmt.Errorf("本机备份目录不能位于程序自用的 %s 目录中", name)
+		}
+	}
+	return nil
+}
+
+// resolveBackupPath follows the symbolic links of the part that exists.
+func resolveBackupPath(name string) string {
+	if abs, err := filepath.Abs(name); err == nil {
+		name = abs
+	}
+	rest := ""
+	for current := name; ; {
+		if real, err := filepath.EvalSymlinks(current); err == nil {
+			name = filepath.Join(real, rest)
+			break
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			break
+		}
+		current, rest = parent, filepath.Join(filepath.Base(current), rest)
+	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		name = strings.ToLower(name)
+	}
+	return name
 }
 
 // --- changes from the panel --------------------------------------------------
@@ -237,9 +290,29 @@ func mergeBackupS3(old, in backupS3Settings) (backupS3Settings, error) {
 		in.SecretAccessKey = old.SecretAccessKey
 	}
 	if !in.Enabled {
-		return in, nil
+		return in, checkUnusedBackupURL("S3", in.Endpoint)
 	}
 	return in, validateBackupS3(in)
+}
+
+// checkUnusedBackupURL checks the address of a switched-off location too: it is
+// stored and shown again, so it must not carry credentials.
+func checkUnusedBackupURL(label, raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if _, err := parseBackupURL(raw); err != nil {
+		return fmt.Errorf("%s：%w", label, err)
+	}
+	return nil
+}
+
+// shownBackupURL hides an address stored before it was checked.
+func shownBackupURL(raw string) string {
+	if checkUnusedBackupURL("", raw) != nil {
+		return ""
+	}
+	return raw
 }
 
 func validateBackupS3(cfg backupS3Settings) error {
@@ -269,7 +342,7 @@ func mergeBackupWebDAV(old, in backupWebDAVSettings) (backupWebDAVSettings, erro
 		}
 	}
 	if !in.Enabled {
-		return in, nil
+		return in, checkUnusedBackupURL("WebDAV", in.URL)
 	}
 	return in, validateBackupWebDAV(in)
 }

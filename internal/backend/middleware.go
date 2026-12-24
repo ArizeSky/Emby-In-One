@@ -109,10 +109,10 @@ func (a *App) loggingMiddleware(next http.Handler) http.Handler {
 		start := time.Now()
 		tokenSource := identifyTokenSource(r)
 		sc := &statusCapture{ResponseWriter: w, status: http.StatusOK}
-		a.Logger.Debugf("→ %s %s [auth:%s] [trace:%s]", r.Method, r.URL.Path, tokenSource, trace.id)
+		a.Logger.Debugf("→ %s %s [auth:%s] [trace:%s]", r.Method, loggedPath(r), tokenSource, trace.id)
 		next.ServeHTTP(sc, r)
 		ms := time.Since(start).Milliseconds()
-		msg := fmt.Sprintf("%s %s → %d (%dms) [auth:%s] [trace:%s]", r.Method, r.URL.Path, sc.status, ms, tokenSource, trace.id)
+		msg := fmt.Sprintf("%s %s → %d (%dms) [auth:%s] [trace:%s]", r.Method, loggedPath(r), sc.status, ms, tokenSource, trace.id)
 		switch {
 		case sc.status >= 500:
 			a.Logger.Errorf("%s", msg)
@@ -153,7 +153,17 @@ func (a *App) serveAdminAPIWithAudit(next http.Handler, w http.ResponseWriter, r
 		trace = requestTrace.id
 	}
 	a.Logger.Infof("admin %q: %s %s → %d (%dms) [trace:%s]",
-		actor, r.Method, r.URL.Path, sc.status, time.Since(start).Milliseconds(), trace)
+		actor, r.Method, loggedPath(r), sc.status, time.Since(start).Milliseconds(), trace)
+}
+
+// loggedPath hides the ticket in a backup download address: until it is used, it
+// is enough to fetch the archive.
+func loggedPath(r *http.Request) string {
+	const download = adminBackupPath + "/download/"
+	if at := strings.Index(r.URL.Path, download); at >= 0 {
+		return r.URL.Path[:at] + download + "***"
+	}
+	return r.URL.Path
 }
 
 func identifyTokenSource(r *http.Request) string {

@@ -405,6 +405,13 @@ func extractBackup(ctx context.Context, r io.Reader, dir string) (*backupManifes
 		if header.Typeflag != tar.TypeReg || !backupEntryAllowed(name) || len(seen) >= backupMaxFiles || manifest != nil {
 			return nil, fmt.Errorf("%w（意外的内容 %q）", errBackupCorrupt, name)
 		}
+		// A sparse file takes a few bytes here and any size on the disk. The
+		// program never writes one.
+		for key := range header.PAXRecords {
+			if strings.HasPrefix(key, "GNU.sparse.") {
+				return nil, fmt.Errorf("%w（意外的内容 %q）", errBackupCorrupt, name)
+			}
+		}
 		if name != backupDatabaseName && header.Size > backupSmallFileLimit {
 			return nil, fmt.Errorf("%w（%q 过大）", errBackupCorrupt, name)
 		}
@@ -432,13 +439,15 @@ func extractBackup(ctx context.Context, r io.Reader, dir string) (*backupManifes
 	if manifest.Format != backupFormat {
 		return nil, fmt.Errorf("备份格式版本 %d 不受支持，请先升级 Emby-In-One", manifest.Format)
 	}
-	if len(manifest.Files) != len(seen) {
-		return nil, errBackupCorrupt
-	}
+	// Every file must be listed exactly once.
 	for _, file := range manifest.Files {
-		if seen[file.Name] != file {
+		if found, ok := seen[file.Name]; !ok || found != file {
 			return nil, errBackupCorrupt
 		}
+		delete(seen, file.Name)
+	}
+	if len(seen) != 0 {
+		return nil, errBackupCorrupt
 	}
 	return manifest, nil
 }

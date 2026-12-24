@@ -42,6 +42,7 @@
       list: { target: 'local', loading: false, error: '', items: null },
       upload: null, // { name, percent }
       watching: '', // kind of the job whose result this page is waiting for
+      watchingJob: '', // and its id: after a restart, or with another panel open, the server may show a different job
       source: null, // what the last "prepare" read, to repeat it with a password
       dialog: null, // { kind: 'download' | 'password' | 'restore', … }
       restartingFrom: '', restartDeadline: 0
@@ -246,7 +247,14 @@
       loadList(state);
       return;
     }
-    if (!state.watching || !job || job.running) return;
+    if (!state.watching) return;
+    if (state.watchingJob && (!job || job.id !== state.watchingJob)) {
+      state.watching = '';
+      state.actionError = '无法确认这次操作的结果：程序已重新启动，或已开始其他任务。请查看各位置的备份状态。';
+      loadList(state);
+      return;
+    }
+    if (!job || job.running) return;
     var kind = state.watching;
     state.watching = '';
     if (kind === 'backup') {
@@ -281,7 +289,10 @@
         if (job.kind === 'apply') {
           state.restartingFrom = data.startedAt;
           state.restartDeadline = Date.now() + RESTART_WAIT_MS;
-        } else state.watching = job.kind;
+        } else {
+          state.watching = job.kind;
+          state.watchingJob = job.id || '';
+        }
       }
       if (data && data.staged && !state.dialog && !(data.job && data.job.running)) openRestore(state, data.staged);
     });
@@ -400,9 +411,10 @@
     var alive = guard(state);
     state.actionError = '';
     state.notice = '';
-    return send(state, 'POST', path, body).then(function () {
+    return send(state, 'POST', path, body).then(function (started) {
       if (!alive()) return;
       state.watching = kind;
+      state.watchingJob = started && started.job || '';
       return load(state);
     });
   }
@@ -559,13 +571,14 @@
     if (!dialog || dialog.busy) return Promise.resolve();
     state.dialog = null;
     // The unpacked copy holds credentials; do not leave it lying around.
-    return dialog.kind === 'restore' ? dismiss(state) : Promise.resolve();
+    return dialog.kind === 'restore' ? dismiss(state, dialog.id) : Promise.resolve();
   }
 
-  // dismiss cancels a restore that has not started, or clears the last result.
-  function dismiss(state) {
+  // dismiss drops the checked backup with this id. Without one it cancels a
+  // restore that waits for the next start, or clears the last result.
+  function dismiss(state, id) {
     var alive = guard(state);
-    return send(state, 'DELETE', '/restore').then(function () {
+    return send(state, 'DELETE', '/restore' + (id ? '?id=' + encodeURIComponent(id) : '')).then(function () {
       if (alive()) return load(state);
     }).catch(report(state, alive, '操作失败：'));
   }

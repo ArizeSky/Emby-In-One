@@ -122,8 +122,8 @@ func (t localBackupTarget) Delete(_ context.Context, name string) error {
 const backupStallTimeout = 2 * time.Minute
 
 type backupHTTP struct {
-	client *http.Client
-	stall  time.Duration
+	transport http.RoundTripper
+	stall     time.Duration
 }
 
 // newBackupHTTP connects directly or through the given proxy. It never falls
@@ -144,11 +144,9 @@ func newBackupHTTP(proxy *ProxyConfig) (*backupHTTP, error) {
 		}
 		transport.Proxy = http.ProxyURL(parsed)
 	}
-	return &backupHTTP{stall: backupStallTimeout, client: &http.Client{
-		Transport: transport,
-		// Following a redirect would hand the credentials to another address.
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}, nil
+	// No http.Client: following a redirect would hand the credentials to another
+	// address, and its errors quote the redirect, which may be a signed link.
+	return &backupHTTP{stall: backupStallTimeout, transport: transport}, nil
 }
 
 var errBackupStalled = errors.New("传输超时：长时间没有进展")
@@ -184,17 +182,12 @@ func (h *backupHTTP) do(req *http.Request) (*http.Response, error) {
 	if req.Body != nil && req.Body != http.NoBody {
 		req.Body = progressBody{progressReader{req.Body, progress}, req.Body.Close}
 	}
-	resp, err := h.client.Do(req)
+	resp, err := h.transport.RoundTrip(req)
 	if err != nil {
 		cause := context.Cause(ctx)
 		stop()
 		if errors.Is(cause, errBackupStalled) {
 			return nil, errBackupStalled
-		}
-		// The URL in *url.Error is dropped: it adds nothing and is user input.
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
-			err = urlErr.Err
 		}
 		return nil, fmt.Errorf("连接失败：%w", err)
 	}

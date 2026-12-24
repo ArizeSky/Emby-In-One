@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -82,14 +83,14 @@ func backupError(w http.ResponseWriter, status int, err error) {
 	writeJSON(w, status, map[string]any{"error": err.Error()})
 }
 
-func backupStarted(w http.ResponseWriter, err error) {
+func backupStarted(w http.ResponseWriter, job string, err error) {
 	switch {
 	case errors.Is(err, errBackupBusy):
 		backupError(w, http.StatusConflict, err)
 	case err != nil:
 		backupError(w, http.StatusServiceUnavailable, err)
 	default:
-		writeJSON(w, http.StatusAccepted, map[string]any{"success": true})
+		writeJSON(w, http.StatusAccepted, map[string]any{"success": true, "job": job})
 	}
 }
 
@@ -127,9 +128,9 @@ func (s *backupService) handleOverview(w http.ResponseWriter, _ *http.Request) {
 		"keep":       settings.Keep,
 		"encryption": map[string]any{"enabled": encrypted},
 		"local":      settings.Local,
-		"s3": map[string]any{"enabled": s3.Enabled, "endpoint": s3.Endpoint, "region": s3.Region, "bucket": s3.Bucket, "prefix": s3.Prefix,
+		"s3": map[string]any{"enabled": s3.Enabled, "endpoint": shownBackupURL(s3.Endpoint), "region": s3.Region, "bucket": s3.Bucket, "prefix": s3.Prefix,
 			"accessKeyId": s3.AccessKeyID, "secretSet": s3.SecretAccessKey != "", "pathStyle": s3.PathStyle, "proxyId": s3.ProxyID},
-		"webdav": map[string]any{"enabled": webdav.Enabled, "url": webdav.URL, "username": webdav.Username,
+		"webdav": map[string]any{"enabled": webdav.Enabled, "url": shownBackupURL(webdav.URL), "username": webdav.Username,
 			"passwordSet": webdav.Password != "", "proxyId": webdav.ProxyID},
 	}
 	proxies := []map[string]any{}
@@ -174,7 +175,18 @@ func (s *backupService) handleSettings(w http.ResponseWriter, r *http.Request) {
 	if !s.decode(w, r, &input) || !s.confirmed(w, input.CurrentPassword) {
 		return
 	}
+	// Serialised with deleting a proxy.
+	s.app.adminMutationMu.Lock()
+	defer s.app.adminMutationMu.Unlock()
 	next, err := mergeBackupSettings(s.store.settings(), input, time.Now())
+	if err == nil {
+		for _, name := range enabledBackupTargets(next) {
+			if _, targetErr := s.target(next, name); targetErr != nil {
+				err = fmt.Errorf("%s：%w", strings.TrimSpace(backupTargetLabel(name)), targetErr)
+				break
+			}
+		}
+	}
 	if err != nil {
 		backupError(w, http.StatusBadRequest, err)
 		return
@@ -254,10 +266,10 @@ func (s *backupService) tryTarget(ctx context.Context, target backupTarget) erro
 	}
 	entries, err := target.List(ctx)
 	if err == nil {
-		err = confirmStoredBackup(entries, name, size)
+		err = confirmStoredBackup(ctx, target, entries, name, size, sum)
 	}
 	if err == nil {
-		err = confirmReadable(ctx, target, name, sum)
+		err = confirmReadable(ctx, target, name, size, sum)
 	}
 	deleteErr := target.Delete(ctx, name)
 	if err != nil {
@@ -270,14 +282,14 @@ func (s *backupService) tryTarget(ctx context.Context, target backupTarget) erro
 }
 
 // confirmReadable finds the servers that store a backup but cannot return it.
-func confirmReadable(ctx context.Context, target backupTarget, name, sum string) error {
+func confirmReadable(ctx context.Context, target backupTarget, name string, size int64, sum string) error {
 	body, _, err := target.Open(ctx, name)
 	if err != nil {
 		return err
 	}
 	defer body.Close()
 	digest := sha256.New()
-	if _, err := io.Copy(digest, io.LimitReader(body, 1<<20)); err != nil {
+	if _, err := io.Copy(digest, io.LimitReader(contextReader{ctx, body}, size+1)); err != nil {
 		return err
 	}
 	if hex.EncodeToString(digest.Sum(nil)) != sum {
@@ -287,15 +299,17 @@ func confirmReadable(ctx context.Context, target backupTarget, name, sum string)
 }
 
 func (s *backupService) handleRun(w http.ResponseWriter, _ *http.Request) {
-	targets := enabledBackupTargets(s.store.settings())
+	settings := s.store.settings()
+	targets := enabledBackupTargets(settings)
 	if len(targets) == 0 {
 		backupError(w, http.StatusBadRequest, errBackupNoTarget)
 		return
 	}
-	backupStarted(w, s.start("backup", func(ctx context.Context) error {
-		_, err := s.run(ctx, backupKindManual, targets)
+	job, err := s.start("backup", func(ctx context.Context) error {
+		_, err := s.run(ctx, settings, backupKindManual, targets)
 		return err
-	}))
+	})
+	backupStarted(w, job, err)
 }
 
 // --- stored archives ---------------------------------------------------------
@@ -552,7 +566,7 @@ func (s *backupService) handlePrepare(w http.ResponseWriter, r *http.Request) {
 			return body, err
 		}
 	}
-	backupStarted(w, s.start("prepare", func(ctx context.Context) (retErr error) {
+	job, err := s.start("prepare", func(ctx context.Context) (retErr error) {
 		s.dropStaged()
 		s.phase("正在读取并检查备份")
 		body, err := open(ctx)
@@ -585,7 +599,8 @@ func (s *backupService) handlePrepare(w http.ResponseWriter, r *http.Request) {
 			_ = os.RemoveAll(filepath.Dir(used.path))
 		}
 		return nil
-	}))
+	})
+	backupStarted(w, job, err)
 }
 
 func (s *backupService) dropStaged() {
@@ -619,7 +634,7 @@ func (s *backupService) handleApply(w http.ResponseWriter, r *http.Request) {
 		backupError(w, http.StatusNotFound, errors.New("待恢复的备份已失效，请重新选择"))
 		return
 	}
-	backupStarted(w, s.start("apply", func(ctx context.Context) error {
+	job, err := s.start("apply", func(ctx context.Context) error {
 		// It may have been cancelled before this job held the slot. From here on
 		// cancelling is refused.
 		s.mu.Lock()
@@ -628,7 +643,7 @@ func (s *backupService) handleApply(w http.ResponseWriter, r *http.Request) {
 		if !valid {
 			return errors.New("待恢复的备份已失效，请重新选择")
 		}
-		if _, err := s.run(ctx, backupKindPreRestore, []string{backupTargetLocal}); err != nil {
+		if _, err := s.run(ctx, s.store.settings(), backupKindPreRestore, []string{backupTargetLocal}); err != nil {
 			return fmt.Errorf("恢复前备份当前数据失败，未做任何改动：%w", err)
 		}
 		s.phase("正在准备重启")
@@ -647,13 +662,17 @@ func (s *backupService) handleApply(w http.ResponseWriter, r *http.Request) {
 			s.app.requestRestart("to restore a backup")
 		}
 		return nil
-	}))
+	})
+	backupStarted(w, job, err)
 }
 
-func (s *backupService) handleCancel(w http.ResponseWriter, _ *http.Request) {
+// handleCancel drops the checked backup with the given id. Without one it cancels
+// the restore waiting for the next start, or clears the last result.
+func (s *backupService) handleCancel(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
 	s.mu.Lock()
 	running := s.job != nil && s.job.Running
-	if !running {
+	if !running && s.staged != nil && s.staged.id == id {
 		s.dropStagedLocked()
 	}
 	s.mu.Unlock()
@@ -661,9 +680,11 @@ func (s *backupService) handleCancel(w http.ResponseWriter, _ *http.Request) {
 		backupError(w, http.StatusConflict, errBackupBusy)
 		return
 	}
-	if err := s.area().cancel(); err != nil {
-		backupError(w, http.StatusConflict, err)
-		return
+	if id == "" {
+		if err := s.area().cancel(); err != nil {
+			backupError(w, http.StatusConflict, err)
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }

@@ -133,7 +133,9 @@ type App struct {
 	// teardown and records its error, later calls return that same result instead
 	// of re-running the shutdown against already-closed stores.
 	closeOnce sync.Once
-	closeErr  error
+	// listener is already open after a restore; otherwise Run opens its own.
+	listener net.Listener
+	closeErr error
 	// evictCtx/evictCancel own the periodic stream-state/limiter eviction loop.
 	// They are created with the App (not inside Run) so Close can stop the loop
 	// with the same ownership discipline regardless of whether Run ever started,
@@ -350,6 +352,9 @@ func (a *App) Close() error {
 // closeAll performs the ordered teardown once; Close makes it idempotent.
 func (a *App) closeAll() error {
 	var closeErr error
+	if a.listener != nil {
+		_ = a.listener.Close() // already closed when Run has served on it
+	}
 	// A running backup reads the database: end it first.
 	a.Backup.close()
 	// Cancel targeted login jobs first and wait for them: they hold client
@@ -433,6 +438,7 @@ func serveHTTPWithShutdown(
 	drainTimeout time.Duration,
 	onShutdownRequest func(),
 	logger *Logger,
+	listener net.Listener, // nil: opened here from server.Addr
 ) error {
 	shutdownDone := make(chan struct{})
 	go func() {
@@ -457,7 +463,12 @@ func serveHTTPWithShutdown(
 			_ = server.Close()
 		}
 	}()
-	err := server.ListenAndServe()
+	var err error
+	if listener != nil {
+		err = server.Serve(listener)
+	} else {
+		err = server.ListenAndServe()
+	}
 	if errors.Is(err, http.ErrServerClosed) {
 		// The Shutdown goroutine signalled the close: Run returns only after
 		// the drain (or the forced close) is finished.
@@ -471,6 +482,10 @@ func serveHTTPWithShutdown(
 	return err
 }
 
+func (a *App) listenAddr() string {
+	return ":" + intToString(a.ConfigStore.Snapshot().Server.Port)
+}
+
 func (a *App) Run() error {
 	cfg := a.ConfigStore.Snapshot()
 	// The base request context: a drain expiry cancels it, ending in-flight
@@ -478,7 +493,7 @@ func (a *App) Run() error {
 	handlerCtx, handlerCancel := context.WithCancel(context.Background())
 	defer handlerCancel()
 	server := &http.Server{
-		Addr:              ":" + intToString(cfg.Server.Port),
+		Addr:              a.listenAddr(),
 		Handler:           a.Handler(),
 		BaseContext:       func(net.Listener) context.Context { return handlerCtx },
 		ReadHeaderTimeout: 10 * time.Second,
@@ -543,7 +558,7 @@ func (a *App) Run() error {
 			a.evictCancel()
 		}
 		a.Upstream.stopHealthChecks()
-	}, a.Logger)
+	}, a.Logger, a.listener)
 	finish(err == nil)
 	return err
 }

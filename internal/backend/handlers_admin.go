@@ -536,6 +536,12 @@ func (a *App) handleAdminProxiesDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "以下上游正在使用该代理，请先为其更换代理或改为不使用：" + strings.Join(names, "、"), "conflict": true})
 		return
 	}
+	if a.Backup != nil {
+		if s := a.Backup.store.settings(); s.S3.Enabled && s.S3.ProxyID == id || s.WebDAV.Enabled && s.WebDAV.ProxyID == id {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "备份的保存位置正在使用该代理，请先在「备份与恢复」中更换代理或改为不使用", "conflict": true})
+			return
+		}
+	}
 	next := make([]ProxyConfig, 0, len(cfg.Proxies))
 	for _, proxy := range cfg.Proxies {
 		if proxy.ID != id {
