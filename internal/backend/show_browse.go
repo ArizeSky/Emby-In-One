@@ -1,6 +1,10 @@
 package backend
 
-import "net/http"
+import (
+	"context"
+	"net/http"
+	"time"
+)
 
 // serveShowBrowse looks up continuation pages before it resolves or scans an
 // upstream. The concrete series path is part of the round's query identity.
@@ -17,6 +21,9 @@ func (a *App) serveShowBrowse(w http.ResponseWriter, r *http.Request, collect fu
 		Limit:      limit,
 		RelatedIDs: related,
 		Build: func() ([]map[string]any, bool, bool) {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 60*time.Second)
+			defer cancel()
+			r = r.WithContext(ctx)
 			reqCtx := requestContextFrom(r.Context())
 			resolved, status := a.resolveRouteForRequest(reqCtx, r.PathValue("seriesId"))
 			if status != 0 || resolved == nil {

@@ -100,6 +100,17 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	if listing.Build == nil {
 		return false
 	}
+	// Episode discovery can add a server to the ParentId family. Bind each
+	// build attempt and any waiting first page to the current copies, so the
+	// published view matches the one computed on the next page.
+	refreshContainerView := func() {
+		if len(listing.ViewServers) == 0 || len(listing.RelatedIDs) != 1 {
+			return
+		}
+		if parentID := itemsCatalogParentID(identity); parentID != "" && parentID == listing.RelatedIDs[0] {
+			request.View = a.browseContentViewDigest(a.browseContainerViewServers(reqCtx, parentID))
+		}
+	}
 	// A first page (no round id, offset 0) is a new round: every request starts
 	// one, which is exactly how an explicit refresh is expressed. Two concurrent
 	// creations of the *same* identity must not collect the listing twice, so the
@@ -118,6 +129,7 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 			a.writeCatalogBrowseBusy(w, "follower-failed")
 			return true
 		}
+		refreshContainerView()
 		view, status := a.catalogBrowse.Lookup(roundID, request, start, limit)
 		if status != catalogBrowseOK {
 			writeCatalogBrowseError(w, status)
@@ -141,6 +153,7 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 			request.recordBuildAliasGeneration()
 		} else {
 			parents := a.browseAliasFamilyDigest(listing.RelatedIDs)
+			refreshContainerView()
 			request.BuildParentsCurrent = func() bool { return a.browseAliasFamilyDigest(listing.RelatedIDs) == parents }
 		}
 		items, incomplete, ok := listing.Build()

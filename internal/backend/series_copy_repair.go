@@ -210,6 +210,7 @@ func (a *App) recoverStaleSeason(ctx context.Context, reqCtx *RequestContext, in
 		return ""
 	}
 	batch := a.IDStore.beginWriteBatch()
+	defer func() { _ = batch.commit() }()
 	a.IDStore.registerResourceParent("season", inst.ServerID, match, inst.OriginalID, batch)
 	batch.AssociateAdditionalInstance(virtualSeason, match, inst.ServerID)
 	if batch.commit() != nil {

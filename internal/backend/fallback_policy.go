@@ -106,6 +106,11 @@ var userFallbackReadRoutes = []*regexp.Regexp{
 	regexp.MustCompile(`^/displaypreferences(?:/.*)?$`),
 	regexp.MustCompile(`^/videos/[^/]+(?:/.*)?$`),
 	regexp.MustCompile(`^/audio/[^/]+(?:/.*)?$`),
+	// The danmu plugin's per-item JSON endpoint is read-only. Keep it to one
+	// canonical item ID so the shared-account fallback cannot expose other
+	// plugin routes to ordinary users. Parental restrictions still deny it as
+	// an unknown fallback route.
+	regexp.MustCompile(`^/api/danmu/[a-f0-9]{32}$`),
 }
 
 // userFallbackPostRoutes are the playback event and capability reports Emby

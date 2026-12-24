@@ -24,13 +24,17 @@ type serverIDRemovalGroup struct {
 // transaction, which removes only members whose virtual ID lost every copy. A
 // temporarily offline server keeps its mappings and therefore keeps its members.
 func (s *IDStore) RemoveByServerID(serverID string) error {
+	s.waitForRebuild()
 	return s.removeServer(serverID, nil)
 }
 
 func (s *IDStore) removeServer(serverID string, inventory *episodeInventoryStore) error {
+	finishRebuildOperation := s.beginRebuildOperation()
+	defer finishRebuildOperation()
 	if serverID == "" {
 		return nil
 	}
+	s.waitForRebuild()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

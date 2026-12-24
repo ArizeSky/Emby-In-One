@@ -177,6 +177,7 @@ func (a *App) handleLocalNextUp(w http.ResponseWriter, r *http.Request, reqCtx *
 	// One commit for the page: the inner loop rewrites up to nextUpBatch
 	// episodes, and a commit per episode would fsync once per item.
 	writeBatch := a.IDStore.beginWriteBatch()
+	defer func() { _ = writeBatch.commit() }()
 	for start := 0; start < len(seriesList); start += nextUpBatch {
 		if !fullOrder && desiredEnd > 0 && len(nextUpItems) >= desiredEnd {
 			if start < len(seriesList) {

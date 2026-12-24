@@ -12,6 +12,10 @@ import (
 type sqliteDB struct {
 	conn *sqlite.Conn
 
+	// rebuildOwner is set once by IDStore before other stores are constructed.
+	// Stores use it to keep state operations outside an ID rebuild window.
+	rebuildOwner *IDStore
+
 	// mu serializes every statement issued on this handle. All stores share one
 	// SQLite connection, and both transactions and the cursor state of a
 	// stepping SELECT are connection-scoped: without mutual exclusion a read
@@ -49,6 +53,13 @@ type sqliteDB struct {
 	// It is latched for the lifetime of the process: only a restart can prove the
 	// connection is usable again.
 	poisonReason atomic.Pointer[string]
+}
+
+func (db *sqliteDB) beginRebuildOperation() func() {
+	if db == nil || db.rebuildOwner == nil {
+		return func() {}
+	}
+	return db.rebuildOwner.beginRebuildOperation()
 }
 
 // errDatabaseStateUnknown is returned once a failed rollback has poisoned this

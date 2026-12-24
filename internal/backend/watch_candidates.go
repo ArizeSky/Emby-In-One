@@ -9,6 +9,8 @@ package backend
 // its original position). handleLocalResume filters the returned page through
 // localResumePageState before the seenItem/seenSeries fold.
 func (ws *WatchStore) GetResumeCandidatePage(userID string, limit, offset int) ([]WatchProgress, error) {
+	finishRebuildOperation := ws.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	return ws.queryProgress(userID, `SELECT virtual_item_id, server_id, original_item_id, item_type,
 		series_virtual_id, series_original_id, series_name, parent_index_number, index_number,
 		name, production_year, provider_tmdb, position_ticks, runtime_ticks, played, is_favorite, last_played

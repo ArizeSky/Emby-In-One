@@ -37,6 +37,8 @@ var (
 
 // handleHideFromResume answers POST /Users/{userId}/Items/{itemId}/HideFromResume.
 func (a *App) handleHideFromResume(w http.ResponseWriter, r *http.Request) {
+	finishRebuildOperation := a.IDStore.beginRebuildOperation()
+	defer finishRebuildOperation()
 	query := r.URL.Query()
 	payload, err := decodeOptionalJSON(r)
 	if err != nil {

@@ -127,6 +127,9 @@ func episodeMatch(a, b dedupFacts) bool {
 		return false
 	}
 	if matched, conflict := providerIdentityMatch(a, b); matched {
+		if len(a.episodeSignatures) != 0 && len(b.episodeSignatures) != 0 {
+			return episodeSignaturesMatch(a.episodeSignatures, b.episodeSignatures)
+		}
 		return true
 	} else if conflict {
 		return false

@@ -117,6 +117,14 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// A filtered episode list still belongs to its season or series. The
+	// container scanner translates both ParentId and batch IDs per copy.
+	if itemsCatalogParentID(query) != "" && isEpisodeListing(query) {
+		a.serveItemsContainerListing(w, r, catalogRootListing{
+			Query: query, RoundID: roundID, Start: browseStart, Limit: browseLimit,
+		})
+		return
+	}
 	// A batch query has a closed candidate set. SearchTerm uses the bounded catalog
 	// scanner instead, so the client page is never forwarded to each upstream.
 	//
@@ -262,6 +270,22 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 	a.serveItemsListing(w, r, catalogBrowseListing{Path: "/Items", Query: query, Identity: identity, RoundID: roundID, Start: browseStart, Limit: browseLimit, Build: build})
 }
 
+func isEpisodeListing(query url.Values) bool {
+	for key, values := range query {
+		if !strings.EqualFold(key, "IncludeItemTypes") {
+			continue
+		}
+		for _, value := range values {
+			for _, itemType := range strings.Split(value, ",") {
+				if strings.EqualFold(strings.TrimSpace(itemType), "Episode") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 	query := cloneValues(r.URL.Query())
 	// Our own paging state: consumed here, never forwarded to an upstream.
@@ -294,6 +318,11 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			a.writeRouteAccessError(w, http.StatusNotFound)
 			return
 		}
+		build := a.buildUserContainerBrowse(w, r, parentID, query)
+		if isEpisodeListing(query) {
+			// Use the same physical parents and episode identities as /Items.
+			build = a.buildItemsContainerBrowse(w, r, parentID, query)
+		}
 		a.serveItemsListing(w, r, catalogBrowseListing{
 			Path:        "/Users/{user}/Items",
 			Query:       query,
@@ -302,7 +331,7 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			Limit:       browseLimit,
 			ViewServers: a.browseContainerViewServers(requestContextFrom(r.Context()), parentID),
 			RelatedIDs:  []string{parentID},
-			Build:       a.buildUserContainerBrowse(w, r, parentID, query),
+			Build:       build,
 		})
 		return
 	}
@@ -563,7 +592,17 @@ func (a *App) handleItemByID(w http.ResponseWriter, r *http.Request) {
 	}
 	query := cloneValues(r.URL.Query())
 	deleteQueryValues(query, waitAllSourcesParam)
-	payload, err := resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Items/"+resolved.OriginalID, query, nil)
+	// Some Emby servers expose item detail only under the authenticated user.
+	// Treat a missing route as a compatibility issue before demoting this copy.
+	userID := resolved.Client.clientUserID()
+	if userID != "" {
+		setQueryValue(query, "UserId", userID)
+	}
+	path := "/Items/" + url.PathEscape(resolved.OriginalID)
+	payload, err := resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, path, query, nil)
+	if resp, ok := asUpstreamResponseError(err); ok && userID != "" && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed) {
+		payload, err = resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Users/"+url.PathEscape(userID)+path, query, nil)
+	}
 	a.noteItemDetailResult(resolved.ServerID, resolved.OriginalID, err)
 	if err != nil {
 		a.writeUpstreamReadFailure(w, r, err)

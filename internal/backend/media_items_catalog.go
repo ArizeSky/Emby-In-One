@@ -30,6 +30,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -220,6 +221,15 @@ func (a *App) buildItemsContainerBrowse(w http.ResponseWriter, r *http.Request, 
 				})
 			}
 			results, incomplete = a.runCatalogFetchTasks(r.Context(), reqCtx, clients, tasks, nil)
+		}
+		if requestAbandoned(r.Context()) {
+			return nil, false, false
+		}
+		if isEpisodeListing(requested) && (!localFilter || !filter.positive()) && incomplete && !slices.ContainsFunc(results, func(result upstreamItemsResult) bool {
+			return result.Complete || len(result.Items) > 0
+		}) {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Failed to load episode candidates"})
+			return nil, false, false
 		}
 
 		merged, items, incompleteOut, ok := a.finalizeCatalogRootCandidates(r, results, incomplete, false)

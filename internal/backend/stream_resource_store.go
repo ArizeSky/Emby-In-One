@@ -85,6 +85,20 @@ type streamResourceStore struct {
 func newStreamResourceStore() *streamResourceStore {
 	return &streamResourceStore{entries: map[string]*streamResourceEntry{}, sessions: map[resourceSessionKey]*resourceSession{}, max: maxStreamResourceEntries, now: time.Now}
 }
+
+// clear removes all registered handles and session groups so stale virtual IDs
+// (e.g. after an ID mapping rebuild) cannot be matched against new mappings.
+func (s *streamResourceStore) clear() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries = make(map[string]*streamResourceEntry)
+	s.sessions = make(map[resourceSessionKey]*resourceSession)
+	s.manifestCount = 0
+}
+
 func (s *streamResourceStore) removeLocked(id string) {
 	e := s.entries[id]
 	if e == nil {
