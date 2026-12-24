@@ -32,6 +32,9 @@ func (a *App) serveShowBrowse(w http.ResponseWriter, r *http.Request, collect fu
 				return nil, false, false
 			}
 			items, state := collect(r, resolved)
+			if !a.pagePersistenceOK(w, state.persistErr) {
+				return nil, false, false
+			}
 			if state.incomplete && !state.confirmed {
 				writeJSON(w, http.StatusBadGateway, map[string]any{"kind": "show-list-unavailable", "message": "No upstream could confirm the show list; please retry"})
 				return nil, false, false

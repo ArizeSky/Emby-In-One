@@ -34,6 +34,9 @@ func (m metadataLookup) get(ctx context.Context, path string, query url.Values) 
 	if m.takeBudget == nil || !m.takeBudget() {
 		return nil, errMetadataBudget
 	}
+	if query.Has("Ids") {
+		return m.client.getListJSON(ctx, m.reqCtx, m.app.Identity, path, query)
+	}
 	return m.client.RequestJSON(ctx, m.reqCtx, m.app.Identity, http.MethodGet, path, query, nil)
 }
 

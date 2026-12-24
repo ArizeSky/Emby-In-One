@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 )
 
 type upstreamDeletion struct {
@@ -170,6 +171,14 @@ func (a *App) writeDeletionFailure(w http.ResponseWriter, d upstreamDeletion, st
 	writeJSON(w, http.StatusServiceUnavailable, body)
 }
 
+// Older journal rows may contain a noncanonical index. Stable IDs are opaque.
+func canonicalDeletionIndex(key string) string {
+	if index, err := strconv.Atoi(key); err == nil && index >= 0 {
+		return strconv.Itoa(index)
+	}
+	return key
+}
+
 func (a *App) handleAdminUpstreamDelete(w http.ResponseWriter, r *http.Request) {
 	cfg := a.ConfigStore.Snapshot()
 	pending, err := a.pendingUpstreamDeletions()
@@ -181,11 +190,18 @@ func (a *App) handleAdminUpstreamDelete(w http.ResponseWriter, r *http.Request) 
 	if key == "" {
 		key = r.PathValue("index")
 	}
+	index, existing, ok := parsePathUpstream(r, &cfg)
+	requestKey := key
+	stable := ok && existing.ID == key
+	if !stable {
+		requestKey = canonicalDeletionIndex(key)
+	}
 	op := r.URL.Query().Get("operationId")
 	// A retry always addresses the old operation. Never reinterpret a stale
 	// operation ID or shifted array index as permission to delete a new node.
 	for _, d := range pending {
-		if d.serverID != key && d.requestKey != key {
+		sameIndex := !stable && d.requestKey != d.serverID && canonicalDeletionIndex(d.requestKey) == requestKey
+		if d.serverID != key && !sameIndex {
 			continue
 		}
 		if op != "" && op != d.operationID {
@@ -195,7 +211,7 @@ func (a *App) handleAdminUpstreamDelete(w http.ResponseWriter, r *http.Request) 
 			// A legacy numeric path key can now address a different server. The
 			// pending journal row still belongs to the old server, so do not
 			// clear it or delete anything; point the caller at the old operation.
-			if _, existing, ok := parsePathUpstream(r, &cfg); ok && existing.ID != d.serverID {
+			if ok && existing.ID != d.serverID {
 				body := map[string]any{"error": "该路径当前指向另一个服务器，旧删除操作仍需重试", "retryable": true}
 				if d.operationID != "" {
 					body["operationId"] = d.operationID
@@ -220,12 +236,11 @@ func (a *App) handleAdminUpstreamDelete(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "删除操作已结束或不匹配"})
 		return
 	}
-	index, existing, ok := parsePathUpstream(r, &cfg)
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Server not found"})
 		return
 	}
-	d := upstreamDeletion{serverID: existing.ID, operationID: randomHex(16), requestKey: key}
+	d := upstreamDeletion{serverID: existing.ID, operationID: randomHex(16), requestKey: requestKey}
 	if err := d.record(a.IDStore.DB()); err != nil {
 		a.writeDeletionFailure(w, upstreamDeletion{}, "record deletion")
 		return

@@ -52,6 +52,23 @@ func totalRecordCount(payload any) (int, bool) {
 	return numericInt(raw)
 }
 
+// A zero total may mean the upstream omitted the count. A client window
+// also permits a nonzero offset and a total larger than the returned page.
+func incompleteItemWindow(block map[string]any, rows int, windowed bool) bool {
+	matches := func(key string, want int) bool {
+		raw, exists := block[key]
+		if !exists {
+			return true
+		}
+		n, ok := numericInt(raw)
+		if value, isNumber := raw.(float64); isNumber && value != float64(n) {
+			return false
+		}
+		return ok && (n == 0 || n == want || windowed && n > want)
+	}
+	return payloadMarksIncomplete(block) || !matches("StartIndex", 0) || !matches("TotalRecordCount", rows)
+}
+
 // isBadRequestError reports whether err is a structured upstream 400, the only
 // signal that justifies the pagedScan window fallback (plan §6.2 item 3). It
 // never string-matches the error text.

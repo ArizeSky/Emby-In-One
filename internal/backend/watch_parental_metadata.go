@@ -62,7 +62,11 @@ func (a *App) fetchWatchMetadata(r *http.Request, reqCtx *RequestContext, groups
 					requested[id] = true
 				}
 				var rows []map[string]any
-				for _, item := range asItems(payload) {
+				items := asItems(payload)
+				if block, ok := payload.(map[string]any); ok && incompleteItemWindow(block, len(items), false) {
+					incomplete.Store(true)
+				}
+				for _, item := range items {
 					id, _ := item["Id"].(string)
 					if requested[id] {
 						rows = append(rows, item)

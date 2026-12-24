@@ -303,14 +303,18 @@ func (a *App) mergeRoundRobinIdentityFacts(results []upstreamItemsResult, client
 // type-scoped strong provider IDs, strict name+year fallback, or a trusted
 // episode-series identity plus season/episode coordinates.
 func (a *App) mergeRoundRobinItemsWithOptions(results []upstreamItemsResult, clientUserID string, opts mergeOptions) []map[string]any {
-	cfg := a.ConfigStore.Snapshot()
 	// Every item of a merged list mints its own mappings, and the loop rewrites
 	// them one item at a time. Collect them in one batch so a page costs one
 	// commit instead of one per item (and one per ID inside it).
 	batch := a.IDStore.beginWriteBatch()
+	defer batch.commit()
+	return a.mergeRoundRobinItemsInto(results, clientUserID, opts, batch)
+}
+
+func (a *App) mergeRoundRobinItemsInto(results []upstreamItemsResult, clientUserID string, opts mergeOptions, batch *idWriteBatch) []map[string]any {
+	cfg := a.ConfigStore.Snapshot()
 	batch.deferred = opts.deferPersist
 	batch.pageScoped = opts.deferPersist
-	defer batch.commit()
 	merged := make([]map[string]any, 0)
 	seenProviders := map[string][]*dedupSeenEntry{}
 	seenName := map[string][]*dedupSeenEntry{}

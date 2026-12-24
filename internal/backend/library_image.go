@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"sort"
 	"strconv"
+	"sync/atomic"
 	"time"
 )
 
@@ -63,14 +64,47 @@ func (a *App) fanOutRequest(r *http.Request) (*http.Request, context.CancelFunc)
 	return r.WithContext(ctx), cancel
 }
 
-// finishLowProfileFanOut reports whether the handler should continue writing a
-// response. In the low profile an abandoned request stops silently while an
-// expired global budget keeps the collected results and marks them incomplete.
-func (a *App) finishLowProfileFanOut(w http.ResponseWriter, r, fanOutR *http.Request) bool {
+type libraryFanOut struct {
+	incomplete atomic.Bool
+	windowed   bool
+}
+
+func newLibraryFanOut(r *http.Request) *libraryFanOut {
+	query := r.URL.Query()
+	return &libraryFanOut{windowed: queryKey(query, "Limit") != "" || queryKey(query, "StartIndex") != ""}
+}
+
+func (f *libraryFanOut) items(payload any, err error, hints bool) []map[string]any {
+	if err != nil {
+		f.incomplete.Store(true)
+		return nil
+	}
+	raw, ok := payload.([]any)
+	block, object := payload.(map[string]any)
+	if object {
+		raw, ok = block["Items"].([]any)
+		if !ok {
+			raw, ok = block["items"].([]any)
+		}
+		if hints {
+			if values, found := block["SearchHints"].([]any); found && (len(values) > 0 || !ok) {
+				raw, ok = values, true
+			}
+		}
+	}
+	items := asItems(raw)
+	if !ok || len(items) != len(raw) || incompleteItemWindow(block, len(items), f.windowed) {
+		f.incomplete.Store(true)
+	}
+	return items
+}
+
+// Write the header only after all workers have returned.
+func (f *libraryFanOut) finish(w http.ResponseWriter, r, fanOutR *http.Request) bool {
 	if requestAbandoned(r.Context()) {
 		return false
 	}
-	if a.catalogSlots != nil && fanOutR.Context().Err() == context.DeadlineExceeded {
+	if f.incomplete.Load() || fanOutR.Context().Err() == context.DeadlineExceeded {
 		markIncompleteResultsHeader(w)
 	}
 	return true
@@ -81,6 +115,7 @@ func (a *App) handleLibraryNamedArray(w http.ResponseWriter, r *http.Request, up
 	defer a.retryForbiddenOnActivity(reqCtx)
 	onlineClients := a.allowedClients(reqCtx)
 	cfg := a.ConfigStore.Snapshot()
+	fan := newLibraryFanOut(r)
 	fanOutR, cancel := a.fanOutRequest(r)
 	defer cancel()
 	multiSource := len(onlineClients) > 1
@@ -89,11 +124,8 @@ func (a *App) handleLibraryNamedArray(w http.ResponseWriter, r *http.Request, up
 	clientUserID := a.clientFacingUserIDFor(r)
 
 	groups := fanOutClients(fanOutR.Context(), a, onlineClients, func(c *UpstreamClient) []map[string]any {
-		payload, err := c.RequestJSON(fanOutR.Context(), reqCtx, a.Identity, http.MethodGet, upstreamPath, cloneValues(r.URL.Query()), nil)
-		if err != nil {
-			return nil
-		}
-		items := asItems(payload)
+		payload, err := c.getListJSON(fanOutR.Context(), reqCtx, a.Identity, upstreamPath, cloneValues(r.URL.Query()))
+		items := fan.items(payload, err, false)
 		items = filterHiddenLibraryItems(items, c.ID, hidden)
 		for _, item := range items {
 			rewriteResponseIDsInto(item, c.ID, a.IDStore, cfg.Server.ID, clientUserID, batch)
@@ -105,10 +137,12 @@ func (a *App) handleLibraryNamedArray(w http.ResponseWriter, r *http.Request, up
 		}
 		return items
 	})
-	if !a.finishLowProfileFanOut(w, r, fanOutR) {
+	if !fan.finish(w, r, fanOutR) {
 		return
 	}
-	batch.commit()
+	if !a.pagePersistenceOK(w, batch.commit()) {
+		return
+	}
 	writeJSON(w, http.StatusOK, flattenItems(groups))
 }
 
@@ -117,6 +151,7 @@ func (a *App) handleLibraryMediaFolders(w http.ResponseWriter, r *http.Request) 
 	defer a.retryForbiddenOnActivity(reqCtx)
 	clients := a.allowedClients(reqCtx)
 	cfg := a.ConfigStore.Snapshot()
+	fan := newLibraryFanOut(r)
 	fanOutR, cancel := a.fanOutRequest(r)
 	defer cancel()
 	hidden := a.hiddenLibrariesFor(reqCtx)
@@ -124,21 +159,20 @@ func (a *App) handleLibraryMediaFolders(w http.ResponseWriter, r *http.Request) 
 	clientUserID := a.clientFacingUserIDFor(r)
 
 	groups := fanOutClients(fanOutR.Context(), a, clients, func(c *UpstreamClient) []map[string]any {
-		payload, err := c.RequestJSON(fanOutR.Context(), reqCtx, a.Identity, http.MethodGet, "/Library/MediaFolders", cloneValues(r.URL.Query()), nil)
-		if err != nil {
-			return nil
-		}
-		items := asItems(payload)
+		payload, err := c.getListJSON(fanOutR.Context(), reqCtx, a.Identity, "/Library/MediaFolders", cloneValues(r.URL.Query()))
+		items := fan.items(payload, err, false)
 		items = filterHiddenLibraryItems(items, c.ID, hidden)
 		for _, item := range items {
 			rewriteResponseIDsInto(item, c.ID, a.IDStore, cfg.Server.ID, clientUserID, batch)
 		}
 		return items
 	})
-	if !a.finishLowProfileFanOut(w, r, fanOutR) {
+	if !fan.finish(w, r, fanOutR) {
 		return
 	}
-	batch.commit()
+	if !a.pagePersistenceOK(w, batch.commit()) {
+		return
+	}
 	results := flattenItems(groups)
 	a.writeItemsResponse(w, map[string]any{"Items": toAnySlice(results), "TotalRecordCount": len(results), "StartIndex": 0}, incompleteResultsMarked(w))
 }
@@ -152,6 +186,7 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 	defer a.retryForbiddenOnActivity(reqCtx)
 	clients := a.allowedClients(reqCtx)
 	cfg := a.ConfigStore.Snapshot()
+	fan := newLibraryFanOut(r)
 	fanOutR, cancel := a.fanOutRequest(r)
 	defer cancel()
 	batch := a.IDStore.beginWriteBatch()
@@ -164,7 +199,11 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 		// upstream cannot resolve the id and the genre/studio tab renders empty.
 		if pid := firstQueryValue(query, "ParentId", "parentId", "parentid"); pid != "" {
 			resolvedParent, status := a.resolveRouteForRequest(reqCtx, pid)
-			if status != 0 || resolvedParent.ServerID != c.ID {
+			if status != 0 {
+				fan.incomplete.Store(true)
+				return nil
+			}
+			if resolvedParent.ServerID != c.ID {
 				return nil
 			}
 			query.Set("ParentId", resolvedParent.OriginalID)
@@ -173,25 +212,28 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 		}
 		if hasBatchIDQuery(query) {
 			translated := translateBatchIDQueryForServer(query, c.ID, a.IDStore)
-			if translated.Err != nil || translated.Empty {
+			if translated.Err != nil {
+				fan.incomplete.Store(true)
+				return nil
+			}
+			if translated.Empty {
 				return nil
 			}
 			query = translated.Query
 		}
-		payload, err := c.RequestJSON(fanOutR.Context(), reqCtx, a.Identity, http.MethodGet, "/"+endpoint, query, nil)
-		if err != nil {
-			return nil
-		}
-		items := asItems(payload)
+		payload, err := c.getListJSON(fanOutR.Context(), reqCtx, a.Identity, "/"+endpoint, query)
+		items := fan.items(payload, err, false)
 		for _, item := range items {
 			rewriteResponseIDsInto(item, c.ID, a.IDStore, cfg.Server.ID, clientUserID, batch)
 		}
 		return items
 	})
-	if !a.finishLowProfileFanOut(w, r, fanOutR) {
+	if !fan.finish(w, r, fanOutR) {
 		return
 	}
-	batch.commit()
+	if !a.pagePersistenceOK(w, batch.commit()) {
+		return
+	}
 	results := flattenItems(groups)
 	a.writeItemsResponse(w, map[string]any{"Items": toAnySlice(results), "TotalRecordCount": len(results), "StartIndex": 0}, incompleteResultsMarked(w))
 }
@@ -285,12 +327,10 @@ func (a *App) collectShowSeasons(r *http.Request, resolved *routeResolution) ([]
 		entry.Item["Id"] = preservedID
 		items = append(items, entry.Item)
 	}
-	// Unconfirmed parent facts leave the list partial: copies are not guessed
-	// together, and the incomplete-results marker says so.
-	if !seriesResolution.ParentFactsComplete {
+	if seriesResolution.showListIncomplete() {
 		availability.incomplete = true
 	}
-	batch.commit()
+	availability.persistErr = batch.commit()
 	return items, availability
 }
 
@@ -386,12 +426,10 @@ func (a *App) collectShowEpisodes(r *http.Request, resolved *routeResolution) ([
 		entry.Item["Id"] = preservedID
 		items = append(items, entry.Item)
 	}
-	// Unconfirmed parent facts leave the list partial: copies are not guessed
-	// together, and the incomplete-results marker says so.
-	if !seriesResolution.ParentFactsComplete {
+	if seriesResolution.showListIncomplete() {
 		availability.incomplete = true
 	}
-	batch.commit()
+	availability.persistErr = batch.commit()
 	return items, availability
 }
 
@@ -399,6 +437,7 @@ func (a *App) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 	reqCtx := requestContextFrom(r.Context())
 	defer a.retryForbiddenOnActivity(reqCtx)
 	clients := a.allowedClients(reqCtx)
+	fan := newLibraryFanOut(r)
 	fanOutR, cancel := a.fanOutRequest(r)
 	defer cancel()
 
@@ -406,22 +445,15 @@ func (a *App) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 	perClient := fanOutClients(fanOutR.Context(), a, clients, func(c *UpstreamClient) *upstreamItemsResult {
 		query := cloneValues(r.URL.Query())
 		query.Set("UserId", c.clientUserID())
-		payload, err := c.RequestJSON(fanOutR.Context(), reqCtx, a.Identity, http.MethodGet, "/Search/Hints", query, nil)
-		if err != nil {
+		payload, err := c.getListJSON(fanOutR.Context(), reqCtx, a.Identity, "/Search/Hints", query)
+		items := fan.items(payload, err, true)
+		if items == nil {
 			return nil
-		}
-		block, ok := payload.(map[string]any)
-		if !ok {
-			return nil
-		}
-		items := asItems(map[string]any{"Items": block["SearchHints"]})
-		if len(items) == 0 {
-			items = asItems(payload)
 		}
 		return &upstreamItemsResult{ServerID: c.ID, Items: items}
 	})
 
-	if !a.finishLowProfileFanOut(w, r, fanOutR) {
+	if !fan.finish(w, r, fanOutR) {
 		return
 	}
 	collected := make([]upstreamItemsResult, 0, len(perClient))
@@ -431,7 +463,11 @@ func (a *App) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	collected = a.parentalVisibleResults(r, collected)
-	merged := a.mergeRoundRobinItems(collected, a.clientFacingUserIDFor(r))
+	batch := a.IDStore.beginWriteBatch()
+	merged := a.mergeRoundRobinItemsInto(collected, a.clientFacingUserIDFor(r), mergeOptions{}, batch)
+	if !a.pagePersistenceOK(w, batch.commit()) {
+		return
+	}
 
 	if !a.strictSanitizedUserDataItems(w, r, merged) {
 		return

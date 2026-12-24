@@ -639,6 +639,14 @@ func (c *UpstreamClient) loginWithHeaders(ctx context.Context, reqCtx *RequestCo
 }
 
 func (c *UpstreamClient) RequestJSON(ctx context.Context, reqCtx *RequestContext, identity *ClientIdentityService, method, path string, params url.Values, body any) (any, error) {
+	return c.requestJSON(ctx, reqCtx, identity, method, path, params, body, false)
+}
+
+func (c *UpstreamClient) getListJSON(ctx context.Context, reqCtx *RequestContext, identity *ClientIdentityService, path string, params url.Values) (any, error) {
+	return c.requestJSON(ctx, reqCtx, identity, http.MethodGet, path, params, nil, true)
+}
+
+func (c *UpstreamClient) requestJSON(ctx context.Context, reqCtx *RequestContext, identity *ClientIdentityService, method, path string, params url.Values, body any, list bool) (any, error) {
 	// Opt in at the JSON consumer so raw responses can share the connection pool.
 	headers := c.requestHeaders(reqCtx, identity)
 	if method != http.MethodHead && headers.Get("Range") == "" {
@@ -678,6 +686,15 @@ func (c *UpstreamClient) RequestJSON(ctx context.Context, reqCtx *RequestContext
 		// Consume the footer to check the checksum and release the connection.
 		if _, err := io.Copy(io.Discard, compressed); err != nil {
 			return nil, err
+		}
+	}
+	// A bare array can signal partial results only through its header.
+	if list && strings.EqualFold(resp.Header.Get("X-EIO-Results-Incomplete"), "true") {
+		switch block := decoded.(type) {
+		case map[string]any:
+			block["EioIncompleteResults"] = true
+		case []any:
+			decoded = map[string]any{"Items": block, "EioIncompleteResults": true}
 		}
 	}
 	return decoded, nil

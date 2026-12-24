@@ -94,6 +94,7 @@ func (a *App) fetchShowPages(ctx context.Context, reqCtx *RequestContext, inst s
 }
 
 type showListAvailability struct {
+	persistErr error
 	confirmed  bool
 	incomplete bool
 	// episodeSources records, per physical series scanned for episodes, whether

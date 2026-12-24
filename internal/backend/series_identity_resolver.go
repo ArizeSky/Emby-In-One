@@ -225,6 +225,19 @@ func (r *seriesIdentityResolver) resolution() seriesIdentityResolution {
 	}
 }
 
+func (s seriesIdentityResolution) showListIncomplete() bool {
+	if !s.ParentFactsComplete {
+		return true
+	}
+	switch s.Reason {
+	case seriesResolutionReasonUpstream, seriesResolutionReasonTruncated, seriesResolutionReasonBudget:
+		return !s.DiscoveryComplete
+	default:
+		// A series without provider IDs has no provider search to finish.
+		return false
+	}
+}
+
 func (r *seriesIdentityResolver) reason() string {
 	switch {
 	case r.budgetExhausted:
@@ -738,7 +751,7 @@ func (r *seriesIdentityResolver) discoverSeriesFamily(target *seriesIdentityMemb
 			return false
 		}
 		(*attempts)++
-		payload, err := peer.RequestJSON(r.ctx, r.reqCtx, r.app.Identity, http.MethodGet, "/Users/"+peer.clientUserID()+"/Items", query, nil)
+		payload, err := peer.getListJSON(r.ctx, r.reqCtx, r.app.Identity, "/Users/"+peer.clientUserID()+"/Items", query)
 		if err != nil {
 			r.noteDiscoveryIncomplete(seriesResolutionReasonUpstream)
 			r.storeIncompleteDiscoveryEvidence(digest, []*UpstreamClient{peer}, seriesResolutionReasonUpstream)
@@ -795,8 +808,8 @@ func (r *seriesIdentityResolver) registerDiscoveredCopies(target *seriesIdentity
 	}
 	items := asItems(raw)
 	conclusive := len(raw) == len(items) && len(items) < seriesIdentityDiscoveryPageSize
-	if total, hasTotal := totalRecordCount(payload); hasTotal && total != len(items) {
-		conclusive = false
+	if incompleteItemWindow(block, len(items), false) {
+		return "", false
 	}
 
 	copyID := ""

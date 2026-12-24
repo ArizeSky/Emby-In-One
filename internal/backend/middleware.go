@@ -55,6 +55,14 @@ const maxRequestBodySize = 2 << 20 // 2 MB
 
 func (a *App) bodyLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Probe only the separators: net/url applies its configured parameter
+		// limit before parsing values. Keep tolerating malformed individual pairs.
+		if raw := r.URL.RawQuery; raw != "" {
+			if _, err := url.ParseQuery(strings.Repeat("&", strings.Count(raw, "&"))); err != nil {
+				http.Error(w, "Too many query parameters", http.StatusBadRequest)
+				return
+			}
+		}
 		if r.Body != nil && r.ContentLength != 0 {
 			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
 		}

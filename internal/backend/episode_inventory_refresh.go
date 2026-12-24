@@ -456,11 +456,11 @@ func (s *IDStore) inventoryIDsDurableLocked(serverID string, entries []episodeIn
 }
 
 // publishScannedEpisodeInventory publishes one physical series' complete episode
-// scan. It runs on the request's own goroutine under ctx and adds exactly one
+// scan. When the shared request budget permits it, add one
 // bounded ancestor read that proves the series' library attribution; the caller
 // already fetched the whole episode list (design 6.3). It returns whether a
 // complete inventory was published and, when not, the bounded reason.
-func (a *App) publishScannedEpisodeInventory(ctx context.Context, inst seriesInstance, query url.Values, rows []map[string]any) (bool, string) {
+func (a *App) publishScannedEpisodeInventory(ctx context.Context, inst seriesInstance, query url.Values, rows []map[string]any, budget *catalogRequestBudget) (bool, string) {
 	if a == nil || a.EpisodeInventory == nil {
 		return false, "store-unavailable"
 	}
@@ -483,7 +483,11 @@ func (a *App) publishScannedEpisodeInventory(ctx context.Context, inst seriesIns
 	// One bounded ancestor read proves which library this generation belongs to.
 	// Its failure never blocks the publish: the generation is stored unverified and
 	// the count side answers unknown instead of guessing "not hidden".
-	libraryIDs, libraryVerified := a.resolveSeriesLibraryAncestry(ctx, inst.Client, inst.OriginalID)
+	var libraryIDs []string
+	var libraryVerified bool
+	if budget.tryAcquire() {
+		libraryIDs, libraryVerified = a.resolveSeriesLibraryAncestry(ctx, inst.Client, inst.OriginalID)
+	}
 	if _, err := a.publishEpisodeInventory(episodeInventoryPublish{
 		Key:             key,
 		RefreshEpoch:    epoch,

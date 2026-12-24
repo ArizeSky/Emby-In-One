@@ -63,19 +63,63 @@ func (s *IDStore) persistEmitted(value any) error {
 	batch := s.beginWriteBatch()
 	s.mu.RLock()
 	seen := make(map[string]bool)
-	visitPayloadStrings(reflect.ValueOf(value), batch.collectPageImages, func(id string) {
-		entry := s.virtualToOriginal[id]
-		if entry != nil && !seen[id] {
+	var queue []string
+	add := func(id string) {
+		if !seen[id] && s.virtualToOriginal[id] != nil {
 			seen[id] = true
-			if !entry.persisted || s.hasPendingInstancesLocked(entry) {
-				batch.enqueue(idBatchRow{virtualID: id})
-			}
-			batch.collectPageRelations(s.serverIDLocked(entry.server), entry.OriginalID)
-			for _, copy := range entry.others {
-				batch.collectPageRelations(s.serverIDLocked(copy.server), copy.OriginalID)
-			}
+			queue = append(queue, id)
 		}
-	})
+	}
+	visitPayloadStrings(reflect.ValueOf(value), batch.collectPageImages, add)
+	// Index colliding original IDs once per page. Only a shared server and
+	// original ID proves an alias, and each physical key needs its edges once.
+	type pair struct {
+		server   serverNumber
+		original string
+	}
+	holders := make(map[pair][]string)
+	indexed := make(map[string]bool)
+	scanned := make(map[string]bool)
+	visit := func(server serverNumber, original string) {
+		if ids := s.originalIDToVirtual[original]; len(ids) > 1 {
+			if !scanned[original] {
+				scanned[original] = true
+				for _, id := range ids {
+					e := s.virtualToOriginal[id]
+					if e == nil || indexed[id] {
+						continue
+					}
+					indexed[id] = true
+					key := pair{e.server, e.OriginalID}
+					holders[key] = append(holders[key], id)
+					for _, other := range e.others {
+						key = pair{other.server, other.OriginalID}
+						holders[key] = append(holders[key], id)
+					}
+				}
+			}
+			key := pair{server, original}
+			if len(holders[key]) == 0 {
+				return
+			}
+			for _, id := range holders[key] {
+				add(id)
+			}
+			delete(holders, key)
+		}
+		batch.collectPageRelations(s.serverIDLocked(server), original)
+	}
+	for i := 0; i < len(queue); i++ {
+		id := queue[i]
+		entry := s.virtualToOriginal[id]
+		if !entry.persisted || s.hasPendingInstancesLocked(entry) {
+			batch.enqueue(idBatchRow{virtualID: id})
+		}
+		visit(entry.server, entry.OriginalID)
+		for _, other := range entry.others {
+			visit(other.server, other.OriginalID)
+		}
+	}
 	s.mu.RUnlock()
 	return batch.commit()
 }
@@ -105,7 +149,11 @@ func visitPayloadStrings(v reflect.Value, images func(map[string]any), visit fun
 }
 
 func (a *App) persistPageOrUnavailable(w http.ResponseWriter, page any) bool {
-	if err := a.IDStore.persistEmitted(page); err != nil {
+	return a.pagePersistenceOK(w, a.IDStore.persistEmitted(page))
+}
+
+func (a *App) pagePersistenceOK(w http.ResponseWriter, err error) bool {
+	if err != nil {
 		w.Header().Del("X-EIO-Results-Incomplete")
 		a.writeCatalogBrowseBusy(w, "page-mapping-persistence")
 		return false
