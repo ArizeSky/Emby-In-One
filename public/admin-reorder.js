@@ -44,7 +44,7 @@
 
   // True when the caller must not apply this list now.
   function hold(state, list) {
-    if (drag && drag.active) { drag.pending = { list: list }; return true; }
+    if (drag) { drag.pending = { list: list }; return true; }
     return !!(state && state.saving);
   }
 
@@ -52,7 +52,7 @@
     if (drag || !state || state.saving || !ctx.enabled() || event.button || event.isPrimary === false) return;
     var row = event.currentTarget.closest('li');
     drag = {
-      ctx: ctx, state: state, from: index, to: index, row: row, list: row.parentElement,
+      ctx: ctx, state: state, id: ctx.list()[index]?.id, from: index, to: index, row: row, list: row.parentElement,
       scroller: row.closest('main'), pointerId: event.pointerId, startY: event.clientY, y: event.clientY,
       active: false, pending: null, frame: 0
     };
@@ -151,8 +151,11 @@
     if (!drag.active || drag.to === drag.from) { cancel(); return; }
     var seen = drag.row.getBoundingClientRect().top;
     var done = finish();
-    // A list held back by the drag is not applied: the save ends with a refresh,
-    // and the server compares the ID when the order changed meanwhile.
+    if (!done.ctx.enabled() || !done.id || done.ctx.list()[done.from]?.id !== done.id) {
+      if (done.pending) done.ctx.setList(done.pending.list);
+      else done.ctx.refresh();
+      return;
+    }
     move(done.state, done.from, done.to, done.ctx);
     done.ctx.nextTick(function () { settle(done.row, seen); });
   }
@@ -185,7 +188,7 @@
     ctx.setList(moved(before, from, to));
     var error = null;
     try {
-      var body = { fromIndex: from, toIndex: to };
+      var body = { fromIndex: from, toIndex: to, expectedIds: before.map(server => server.id) };
       if (row.id) body.id = row.id;
       await ctx.api('/admin/api/upstream/reorder', { method: 'POST', body: JSON.stringify(body) });
     } catch (e) { error = e; }

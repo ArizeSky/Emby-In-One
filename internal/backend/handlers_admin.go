@@ -435,15 +435,29 @@ func (a *App) handleAdminUpstreamUpdate(w http.ResponseWriter, r *http.Request) 
 
 func (a *App) handleAdminUpstreamReorder(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ID        json.RawMessage `json:"id"`
-		FromIndex int             `json:"fromIndex"`
-		ToIndex   int             `json:"toIndex"`
+		ID          json.RawMessage `json:"id"`
+		FromIndex   int             `json:"fromIndex"`
+		ToIndex     int             `json:"toIndex"`
+		ExpectedIDs []string        `json:"expectedIds"`
 	}
 	if err := decodeStrictAdminJSON(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
 	}
 	cfg := a.ConfigStore.Snapshot()
+	if body.ExpectedIDs != nil {
+		matches := len(body.ExpectedIDs) == len(cfg.Upstream)
+		for i, server := range cfg.Upstream {
+			if !matches || body.ExpectedIDs[i] != server.ID {
+				matches = false
+				break
+			}
+		}
+		if !matches {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "服务器列表已变化，请刷新后重试"})
+			return
+		}
+	}
 	if body.ID != nil {
 		var id string
 		if err := json.Unmarshal(body.ID, &id); err != nil {
