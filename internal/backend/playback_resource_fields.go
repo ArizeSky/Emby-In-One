@@ -22,18 +22,17 @@ func (a *App) captureStrictPlaybackFields(r *http.Request, source map[string]any
 	if req == nil || req.PlaybackNegotiation == nil {
 		return nil
 	}
+	version := mediaSourceVersionOf(source)
 	// capture reports whether the field is absent or bound.
 	capture := func(target map[string]any, key string) bool {
 		raw := playbackStringField(target, key)
 		if raw == "" {
 			return true
 		}
-		plan := planPlaybackDirectStream(source, raw, client, original)
+		plan := planPlaybackDirectStream(source, raw, client, original, version)
 		if plan.resourceURL == "" {
 			delete(target, key)
-			if a.Logger != nil {
-				a.Logger.Warnf("playback_field_dropped trace=%s server=%s original=%s field=%s reason=playback-unbound-url address=%s", playbackTraceID(r), client.ID, original, key, describeUnboundPlaybackURL(raw, original))
-			}
+			a.logDroppedPlaybackField(r, client, original, key, raw)
 			return false
 		}
 		req.PlaybackNegotiation.fields = append(req.PlaybackNegotiation.fields, playbackResourceField{target: target, key: key, plan: plan, attempt: playbackStringField(source, "EioAttemptId"), capability: playbackStringField(source, "EioPlaybackToken")})
@@ -42,7 +41,7 @@ func (a *App) captureStrictPlaybackFields(r *http.Request, source map[string]any
 	// TranscodingUrl and DeliveryUrl are the same kind of client-visible resource
 	// DTO address as Path/DirectStreamUrl: planPlaybackDirectStream validates the
 	// exact upstream target through the single client-URL decision. A URL that
-	// cannot be bound inside this item's own stream route on this upstream is
+	// cannot be bound to this item or this version of it on this upstream is
 	// never emitted or guessed: that one field is removed and the media itself
 	// stays playable. Only a source with no other way to play is refused.
 	if !capture(source, "TranscodingUrl") && source["SupportsDirectPlay"] == false && source["SupportsDirectStream"] == false {
@@ -52,6 +51,13 @@ func (a *App) captureStrictPlaybackFields(r *http.Request, source map[string]any
 		capture(stream, "DeliveryUrl")
 	}
 	return nil
+}
+
+func (a *App) logDroppedPlaybackField(r *http.Request, client *UpstreamClient, original, field, raw string) {
+	if a.Logger == nil || client == nil {
+		return
+	}
+	a.Logger.Warnf("playback_field_dropped trace=%s server=%s original=%s field=%s reason=playback-unbound-url address=%s", playbackTraceID(r), client.ID, original, field, describeUnboundPlaybackURL(raw, original))
 }
 
 // describeUnboundPlaybackURL classifies a refused address for the log. It never
@@ -72,7 +78,14 @@ func describeUnboundPlaybackURL(raw, original string) string {
 			}
 			return "unexpected-path"
 		}
-		return "other-item"
+		if index+1 < len(parts) {
+			kind := "other-item"
+			if parsed.Host != "" {
+				kind = "other-item-absolute"
+			}
+			return kind + " item_id=" + describeItemIDShape(parts[index+1])
+		}
+		return "unexpected-path"
 	}
 	return "not-a-stream-route"
 }

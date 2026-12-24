@@ -183,6 +183,7 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, raw := range asItems(map[string]any{"Items": data["MediaSources"]}) {
 			mediaSource := cloneCatalogRawMap(raw)
+			version := mediaSourceVersionOf(raw)
 			annotateMediaSource(mediaSource, inst.Client)
 			if err := a.captureStrictPlaybackFields(r, mediaSource, inst.Client, inst.OriginalID); err != nil {
 				if index != requiredIndex && len(instances) > 1 {
@@ -207,11 +208,15 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 				// Keep the upstream URL's own path and required query parameters by
 				// binding it to an opaque resource handle; only URLs this proxy can
 				// map onto the item's own stream route are accepted (playback_url.go).
-				// Purpose: client media address; proof: same-item/same-server route
+				// Purpose: client media address; proof: same-version/same-server route
 				// plus the PlaybackInfo provenance; failure: the field is dropped and
 				// EioDirectStreamUnavailable marks the source, so the client cannot
 				// fall back to a fabricated extension route.
-				directStreams = append(directStreams, planPlaybackDirectStream(mediaSource, directURL, inst.Client, inst.OriginalID))
+				plan := planPlaybackDirectStream(mediaSource, directURL, inst.Client, inst.OriginalID, version)
+				if plan.resourceURL == "" {
+					a.logDroppedPlaybackField(r, inst.Client, inst.OriginalID, directStreamField, directURL)
+				}
+				directStreams = append(directStreams, plan)
 			}
 			if transcodingURL, ok := mediaSource["TranscodingUrl"].(string); ok && transcodingURL != "" {
 				delete(mediaSource, "TranscodingUrl")
@@ -256,7 +261,7 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 					// the HTTP-protocol Path field. Proof: the identical controlled
 					// planner. Failure: an unproven Path is only removed (it is not a
 					// media fallback, so it never sets EioDirectStreamUnavailable).
-					plan := planPlaybackDirectStream(mediaSource, msPath, inst.Client, inst.OriginalID)
+					plan := planPlaybackDirectStream(mediaSource, msPath, inst.Client, inst.OriginalID, version)
 					plan.field = playbackPathField
 					directStreams = append(directStreams, plan)
 				}

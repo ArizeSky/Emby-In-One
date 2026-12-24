@@ -751,7 +751,7 @@
         if (!directStreamUrl) {
           throw identity.createError('playback-url-missing',
             playSrc.value.EioDirectStreamUnavailable === true
-              ? '上游未提供可安全代理的直连流地址'
+              ? '此版本的播放地址无法确认属于当前视频，已停止播放，请换一个版本'
               : '播放服务未返回严格的直连流地址，已拒绝回退旧版路径',
             false);
         }

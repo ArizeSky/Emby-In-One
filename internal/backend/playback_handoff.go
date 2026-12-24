@@ -500,11 +500,11 @@ func planHandoffStream(source map[string]any, client *UpstreamClient, originalIt
 	}
 	var plan playbackDirectStream
 	if directURL := playbackStringField(source, "DirectStreamUrl"); directURL != "" {
-		plan = planPlaybackDirectStream(source, directURL, client, originalItemID)
+		plan = planPlaybackDirectStream(source, directURL, client, originalItemID, mediaSourceVersionOf(source))
 	} else if playbackBoolField(source, "SupportsDirectPlay") {
 		staticPath := "/Videos/" + originalItemID + "/stream." + container +
 			"?Static=true&MediaSourceId=" + url.QueryEscape(originalSourceID)
-		plan = planPlaybackDirectStream(source, staticPath, client, originalItemID)
+		plan = planPlaybackDirectStream(source, staticPath, client, originalItemID, mediaSourceVersionOf(source))
 	} else {
 		// Direct stream through the transcoder is not a single-file handoff.
 		return handoffStream{}, false

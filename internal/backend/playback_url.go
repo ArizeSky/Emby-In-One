@@ -80,7 +80,10 @@ func (p playbackDirectStream) clientField() string {
 
 // planPlaybackDirectStream validates an upstream DirectStreamUrl and prepares its
 // local rewrite. client is the upstream instance the MediaSource came from.
-func planPlaybackDirectStream(mediaSource map[string]any, directURL string, client *UpstreamClient, originalItemID string) playbackDirectStream {
+//
+// version carries the identity of the MediaSource as the upstream declared it
+// (see mediaSourceVersion); mediaSource itself may already hold virtual IDs.
+func planPlaybackDirectStream(mediaSource map[string]any, directURL string, client *UpstreamClient, originalItemID string, version mediaSourceVersion) playbackDirectStream {
 	plan := playbackDirectStream{
 		mediaSource: mediaSource,
 		originalID:  originalItemID,
@@ -90,7 +93,7 @@ func planPlaybackDirectStream(mediaSource map[string]any, directURL string, clie
 	if client != nil {
 		plan.serverID = client.ID
 	}
-	resourceURL, root, ok := resolveDirectStreamResourceURL(directURL, client, originalItemID)
+	resourceURL, root, ok := resolveDirectStreamResourceURL(directURL, client, originalItemID, version)
 	if !ok {
 		return plan
 	}
@@ -103,8 +106,9 @@ func planPlaybackDirectStream(mediaSource map[string]any, directURL string, clie
 	// DirectStreamUrl from media_playback.go, DeliveryUrl (and TranscodingUrl)
 	// from playback_resource_fields.go. Purpose: a media address inside a
 	// MediaSource. Proof: resolveDirectStreamResourceURL only accepts an address
-	// inside this item's own /Videos|/Audio/{originalID}/ route on this fixed
-	// upstream, and provenance binds that exact URL to the validated PlaybackInfo
+	// inside the /Videos|/Audio/{id}/ route of this item, or of the version this
+	// very MediaSource declares (playback_version.go), on this fixed upstream,
+	// and provenance binds that exact URL to the validated PlaybackInfo
 	// answer. Failure: this field emits no URL and the caller drops it — a
 	// rejected DirectStreamUrl also sets EioDirectStreamUnavailable, a rejected
 	// HTTP Path is only removed because it is never a fallback target.
@@ -173,10 +177,11 @@ func sanitizeStreamExtension(value string) string {
 //     configured origins, so an upstream answer can never turn this proxy into an
 //     arbitrary-URL fetcher.
 //
-// The path must stay inside the item's own /Videos|/Audio/{originalID}/ stream
-// route: the resource handle is re-authorized against that item and its rating,
-// so a URL that addresses a different item must not be bound to this one.
-func resolveDirectStreamResourceURL(raw string, client *UpstreamClient, originalItemID string) (string, string, bool) {
+// The path must stay inside the /Videos|/Audio/{id}/ stream route of the item, or
+// of the version the MediaSource itself declares: the resource handle is
+// re-authorized against that item and its rating, so a URL that addresses an
+// unrelated item must not be bound to this one.
+func resolveDirectStreamResourceURL(raw string, client *UpstreamClient, originalItemID string, version mediaSourceVersion) (string, string, bool) {
 	if client == nil || originalItemID == "" {
 		return "", "", false
 	}
@@ -193,7 +198,7 @@ func resolveDirectStreamResourceURL(raw string, client *UpstreamClient, original
 		if parsed.Host == "" || parsed.User != nil || !client.isSelfURL(raw) {
 			return "", "", false
 		}
-		return validatedDirectStreamTarget(parsed, originalItemID, client)
+		return validatedDirectStreamTarget(parsed, originalItemID, client, version)
 	case "":
 		if parsed.Host != "" || parsed.User != nil {
 			// Protocol-relative ("//host/path") and userinfo forms are not
@@ -204,7 +209,7 @@ func resolveDirectStreamResourceURL(raw string, client *UpstreamClient, original
 		if !ok {
 			return "", "", false
 		}
-		return validatedDirectStreamTarget(resolved, originalItemID, client)
+		return validatedDirectStreamTarget(resolved, originalItemID, client, version)
 	default:
 		return "", "", false
 	}
@@ -252,7 +257,7 @@ func resolveRelativeDirectStreamURL(parsed *url.URL, client *UpstreamClient) (*u
 // and reject every other one. The bare /Videos|/Audio route is also accepted,
 // because a relative URL is joined onto the stream base and may already carry
 // its prefix or not depending on how the upstream answered.
-func validatedDirectStreamTarget(target *url.URL, originalItemID string, client *UpstreamClient) (string, string, bool) {
+func validatedDirectStreamTarget(target *url.URL, originalItemID string, client *UpstreamClient, version mediaSourceVersion) (string, string, bool) {
 	if target == nil || originalItemID == "" {
 		return "", "", false
 	}
@@ -283,7 +288,7 @@ func validatedDirectStreamTarget(target *url.URL, originalItemID string, client 
 		return "", "", false
 	}
 	itemID, err := url.PathUnescape(segments[2])
-	if err != nil || itemID != originalItemID {
+	if err != nil || (itemID != originalItemID && !version.addresses(itemID, segments[3:], target.RawQuery)) {
 		return "", "", false
 	}
 	for _, segment := range segments[3:] {
