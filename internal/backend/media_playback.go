@@ -204,47 +204,72 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 				virtualMSID = batch.GetOrCreateVirtualID(originalMSID, inst.ServerID)
 				mediaSource["Id"] = virtualMSID
 			}
+			playbackMode := a.playbackModeForRequest(r, inst.Client)
+			// Keep the strict web fallback and relay negotiation unchanged. In
+			// particular a raw HTTP Path must not break the strict fallback.
+			if playbackMode != "proxy" && playbackStringField(mediaSource, directStreamField) == "" {
+				if sourceURL := nativePlaybackSourceURL(mediaSource, inst.OriginalID, originalMSID); sourceURL != "" {
+					mediaSource[directStreamField] = sourceURL
+				}
+			}
 			if directURL, ok := mediaSource["DirectStreamUrl"].(string); ok && directURL != "" {
-				// Keep the upstream URL's own path and required query parameters by
-				// binding it to an opaque resource handle; only URLs this proxy can
-				// map onto the item's own stream route are accepted (playback_url.go).
-				// Purpose: client media address; proof: same-version/same-server route
-				// plus the PlaybackInfo provenance; failure: the field is dropped and
-				// EioDirectStreamUnavailable marks the source, so the client cannot
-				// fall back to a fabricated extension route.
-				plan := planPlaybackDirectStream(mediaSource, directURL, inst.Client, inst.OriginalID, version)
+				plan := planPlaybackStreamForMode(r, mediaSource, directURL, inst.Client, inst.OriginalID, playbackMode, version)
 				if plan.resourceURL == "" {
 					a.logDroppedPlaybackField(r, inst.Client, inst.OriginalID, directStreamField, directURL, version)
 				}
+				if plan.handoff != relayResource {
+					plan.session = playbackStringField(data, "PlaySessionId")
+					plan.reservedServer = resolved.ServerID
+				}
+				if a.Logger != nil {
+					outcome := "relay"
+					switch {
+					case plan.resourceURL == "":
+						outcome = "rejected-url"
+					case plan.handoff == upstreamHandoff:
+						outcome = "upstream"
+					case plan.handoff == externalHandoff:
+						outcome = "external"
+					}
+					a.Logger.Infof("playback_plan trace=%s server=%s mode=%s target=%s", playbackTraceID(r), inst.ServerID, playbackMode, outcome)
+				}
 				directStreams = append(directStreams, plan)
+			} else if a.Logger != nil && playbackMode != "proxy" {
+				a.Logger.Infof("playback_plan trace=%s server=%s mode=%s target=missing-direct-url transcode=%t", playbackTraceID(r), inst.ServerID, playbackMode, playbackStringField(mediaSource, "TranscodingUrl") != "")
 			}
-			if reqCtx == nil || reqCtx.PlaybackNegotiation == nil {
+			if playbackMode == "proxy" && (reqCtx == nil || reqCtx.PlaybackNegotiation == nil) {
 				directStreams = append(directStreams, takeVersionResourceFields(mediaSource, inst.Client, inst.OriginalID, version)...)
 			}
 			if transcodingURL, ok := mediaSource["TranscodingUrl"].(string); ok && transcodingURL != "" {
-				delete(mediaSource, "TranscodingUrl")
-				parsed, err := url.Parse(transcodingURL)
-				if err == nil {
-					if parsed.Scheme == "" {
-						parsed, _ = url.Parse(inst.Client.StreamBaseURL + transcodingURL)
+				if playbackMode != "proxy" {
+					plan := planPlaybackStreamForMode(r, mediaSource, transcodingURL, inst.Client, inst.OriginalID, playbackMode, version)
+					plan.field = transcodingField
+					directStreams = append(directStreams, plan)
+				} else {
+					delete(mediaSource, "TranscodingUrl")
+					parsed, err := url.Parse(transcodingURL)
+					if err == nil {
+						if parsed.Scheme == "" {
+							parsed, _ = url.Parse(inst.Client.StreamBaseURL + transcodingURL)
+						}
+						proxyPath := parsed.Path
+						// Emby serves transcoding manifests from a lowercase
+						// /videos/ root while direct-stream URLs use /Videos/;
+						// the item id swap must catch both spellings so the
+						// client-facing URL always carries the virtual id this
+						// proxy can route.
+						proxyPath = replacePathItemID(proxyPath, "videos", inst.OriginalID, r.PathValue("itemId"))
+						proxyPath = replacePathItemID(proxyPath, "audio", inst.OriginalID, r.PathValue("itemId"))
+						queryValues := parsed.Query()
+						stripProxyCredentialQuery(queryValues)
+						if originalMSID != "" {
+							setQueryValue(queryValues, "MediaSourceId", virtualMSID)
+						}
+						if reqCtx != nil && reqCtx.ProxyToken != "" {
+							setQueryValue(queryValues, "api_key", reqCtx.ProxyToken)
+						}
+						mediaSource["TranscodingUrl"] = proxyPath + "?" + queryValues.Encode()
 					}
-					proxyPath := parsed.Path
-					// Emby serves transcoding manifests from a lowercase
-					// /videos/ root while direct-stream URLs use /Videos/;
-					// the item id swap must catch both spellings so the
-					// client-facing URL always carries the virtual id this
-					// proxy can route.
-					proxyPath = replacePathItemID(proxyPath, "videos", inst.OriginalID, r.PathValue("itemId"))
-					proxyPath = replacePathItemID(proxyPath, "audio", inst.OriginalID, r.PathValue("itemId"))
-					queryValues := parsed.Query()
-					stripProxyCredentialQuery(queryValues)
-					if originalMSID != "" {
-						setQueryValue(queryValues, "MediaSourceId", virtualMSID)
-					}
-					if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyToken != "" {
-						setQueryValue(queryValues, "api_key", reqCtx.ProxyToken)
-					}
-					mediaSource["TranscodingUrl"] = proxyPath + "?" + queryValues.Encode()
 				}
 			}
 			// An HTTP-protocol upstream may put an absolute stream address in
@@ -258,22 +283,34 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 			// HTTP Path at commit and a restricted viewer loses it in
 			// privacyPlaybackMediaSources, so only the ordinary pass-through path
 			// needs a plan here.
-			if protocol, _ := mediaSource["Protocol"].(string); protocol == "Http" && !isUserRestricted(r) && (reqCtx == nil || reqCtx.PlaybackNegotiation == nil) {
+			if protocol, _ := mediaSource["Protocol"].(string); strings.EqualFold(protocol, "Http") && !isUserRestricted(r) && (reqCtx == nil || reqCtx.PlaybackNegotiation == nil) {
 				if msPath, ok := mediaSource["Path"].(string); ok && msPath != "" {
 					// Purpose: the same client media address as DirectStreamUrl, in
 					// the HTTP-protocol Path field. Proof: the identical controlled
 					// planner. Failure: an unproven Path is only removed (it is not a
 					// media fallback, so it never sets EioDirectStreamUnavailable).
-					plan := planPlaybackDirectStream(mediaSource, msPath, inst.Client, inst.OriginalID, version)
+					plan := planPlaybackStreamForMode(r, mediaSource, msPath, inst.Client, inst.OriginalID, playbackMode, version)
 					plan.field = playbackPathField
 					directStreams = append(directStreams, plan)
+				}
+			}
+			if playbackMode != "proxy" {
+				for _, stream := range asItems(map[string]any{"Items": mediaSource["MediaStreams"]}) {
+					if deliveryURL := playbackStringField(stream, subtitleDeliveryField); deliveryURL != "" {
+						plan := planPlaybackStreamForMode(r, mediaSource, deliveryURL, inst.Client, inst.OriginalID, playbackMode, version)
+						plan.target = stream
+						plan.field = subtitleDeliveryField
+						directStreams = append(directStreams, plan)
+					}
 				}
 			}
 			token := ""
 			if reqCtx != nil {
 				token = reqCtx.ProxyToken
 			}
-			rewriteMediaSourceSubtitles(mediaSource, inst.OriginalID, r.PathValue("itemId"), originalMSID, virtualMSID, token)
+			if playbackMode == "proxy" {
+				rewriteMediaSourceSubtitles(mediaSource, inst.OriginalID, r.PathValue("itemId"), originalMSID, virtualMSID, token)
+			}
 			allMediaSources = append(allMediaSources, mediaSource)
 		}
 	}
@@ -373,7 +410,49 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	for _, mediaSource := range allMediaSources {
 		base["MediaSources"] = append(base["MediaSources"].([]any), mediaSource)
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, base)
+}
+
+// nativePlaybackSourceURL uses an HTTP source's Path when present, or supplies
+// the standard Emby direct-play endpoint when an upstream only advertises
+// direct-play support and leaves DirectStreamUrl empty. IDs remain upstream-
+// native because this URL addresses that server.
+func nativePlaybackSourceURL(source map[string]any, originalItemID, originalSourceID string) string {
+	if strings.EqualFold(playbackStringField(source, "Protocol"), "Http") {
+		if raw := playbackStringField(source, "Path"); raw != "" {
+			return raw
+		}
+	}
+	if playbackBoolField(source, "IsLiveStream") || playbackStringField(source, "LiveStreamId") != "" {
+		return ""
+	}
+	switch strings.ToLower(playbackStringField(source, "Protocol")) {
+	case "hls", "dash":
+		return ""
+	}
+	if !playbackBoolField(source, "SupportsDirectPlay") || originalItemID == "" || originalSourceID == "" {
+		return ""
+	}
+	root := playbackSourceRouteRoot(source)
+	query := url.Values{"Static": {"true"}, "MediaSourceId": {originalSourceID}}
+	return "/" + root + "/" + url.PathEscape(originalItemID) + "/stream." + directStreamContainer("", source) + "?" + query.Encode()
+}
+
+func playbackSourceRouteRoot(source map[string]any) string {
+	hasAudio, hasVideo := false, false
+	for _, stream := range asItems(map[string]any{"Items": source["MediaStreams"]}) {
+		switch strings.ToLower(playbackStringField(stream, "Type")) {
+		case "audio":
+			hasAudio = true
+		case "video":
+			hasVideo = true
+		}
+	}
+	if strings.EqualFold(playbackStringField(source, "MediaType"), "Audio") || (hasAudio && !hasVideo) {
+		return "Audio"
+	}
+	return "Videos"
 }
 
 // replacePathItemID swaps the item id segment of a /Videos/{id}/ or /Audio/{id}/

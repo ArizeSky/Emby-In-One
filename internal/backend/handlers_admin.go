@@ -14,18 +14,22 @@ import (
 )
 
 type adminUpstreamInput struct {
-	Name                      *string               `json:"name"`
-	URL                       *string               `json:"url"`
-	Username                  *string               `json:"username"`
-	Password                  *string               `json:"password"`
-	APIKey                    *string               `json:"apiKey"`
-	AuthType                  *string               `json:"authType"`
-	PlaybackMode              *string               `json:"playbackMode"`
+	Name            *string `json:"name"`
+	URL             *string `json:"url"`
+	Username        *string `json:"username"`
+	Password        *string `json:"password"`
+	APIKey          *string `json:"apiKey"`
+	AuthType        *string `json:"authType"`
+	PlaybackMode    *string `json:"playbackMode"`
+	ProxyImagesMode *string `json:"proxyImagesMode"`
+	// ProxyImages is the effective read-only value included in upstream list rows.
+	// Accept it when a client echoes the row, but persist only proxyImagesMode.
+	ProxyImages               *bool                 `json:"proxyImages"`
 	SpoofClient               *string               `json:"spoofClient"`
 	FollowRedirects           *bool                 `json:"followRedirects"`
+	DirectRedirect            *bool                 `json:"directRedirect"` // Legacy alias for playbackMode=redirect.
 	ProxyID                   *string               `json:"proxyId"`
 	PriorityMetadata          *bool                 `json:"priorityMetadata"`
-	DirectRedirect            *bool                 `json:"directRedirect"`
 	PagedScan                 *bool                 `json:"pagedScan"`
 	CustomUserAgent           *string               `json:"customUserAgent"`
 	CustomClient              *string               `json:"customClient"`
@@ -61,7 +65,9 @@ type adminSettingsInput struct {
 	ResourceHintDismissed *bool                      `json:"resourceHintDismissed"`
 	ServerName            *string                    `json:"serverName"`
 	PlaybackMode          *string                    `json:"playbackMode"`
+	ProxyImages           *bool                      `json:"proxyImages"`
 	DualCache             *bool                      `json:"dualCache"`
+	LogLevel              *string                    `json:"logLevel"`
 	AdminUsername         *string                    `json:"adminUsername"`
 	AdminPassword         *string                    `json:"adminPassword"`
 	CurrentPassword       *string                    `json:"currentPassword"`
@@ -184,11 +190,12 @@ func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 			"loginRetryNextAt":     retry.nextTime(),
 			"aggregationEnabled":   !upstream.AggregationDisabled,
 			"playbackMode":         upstream.PlaybackMode,
+			"proxyImagesMode":      upstreamProxyImagesMode(upstream.ProxyImages),
+			"proxyImages":          effectiveProxyImages(cfg.Playback.ProxyImages, upstream.ProxyImages),
 			"spoofClient":          upstream.SpoofClient,
 			"followRedirects":      upstream.FollowRedirects,
 			"proxyId":              valueOrNil(upstream.ProxyID),
 			"priorityMetadata":     upstream.PriorityMetadata,
-			"directRedirect":       upstream.DirectRedirect,
 			"pagedScan":            upstream.PagedScan,
 			"customUserAgent":      upstream.CustomUserAgent,
 			"customClient":         upstream.CustomClient,
@@ -218,6 +225,12 @@ func (a *App) handleAdminUpstreamCreate(w http.ResponseWriter, r *http.Request) 
 	if err := decodeStrictAdminJSON(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
+	}
+	if body.ProxyImagesMode != nil {
+		if err := validateProxyImagesMode(*body.ProxyImagesMode); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
 	}
 
 	cfg := a.ConfigStore.Snapshot()
@@ -332,6 +345,12 @@ func (a *App) handleAdminUpstreamUpdate(w http.ResponseWriter, r *http.Request) 
 	if err := decodeStrictAdminJSON(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
+	}
+	if body.ProxyImagesMode != nil {
+		if err := validateProxyImagesMode(*body.ProxyImagesMode); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
 	}
 
 	draft := *existing
@@ -634,7 +653,9 @@ func (a *App) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 		"resourceProfile": cfg.Server.ResourceProfile,
 		"port":            cfg.Server.Port,
 		"playbackMode":    cfg.Playback.Mode,
+		"proxyImages":     cfg.Playback.ProxyImages,
 		"dualCache":       cfg.Playback.DualCacheEnabled,
+		"logLevel":        cfg.Logging.Level,
 		"adminUsername":   cfg.Admin.Username,
 		"timeouts": map[string]any{
 			"api":                 cfg.Timeouts.API,
@@ -692,6 +713,17 @@ func (a *App) handleAdminSettingsUpdate(w http.ResponseWriter, r *http.Request) 
 	}
 	if body.DualCache != nil {
 		nextCfg.Playback.DualCacheEnabled = *body.DualCache
+	}
+	if body.ProxyImages != nil {
+		nextCfg.Playback.ProxyImages = *body.ProxyImages
+	}
+	if body.LogLevel != nil {
+		level := strings.ToLower(strings.TrimSpace(*body.LogLevel))
+		if err := validateLogLevel(level); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		nextCfg.Logging.Level = level
 	}
 	if body.AdminUsername != nil && strings.TrimSpace(*body.AdminUsername) != "" {
 		username := strings.TrimSpace(*body.AdminUsername)
@@ -773,6 +805,9 @@ func (a *App) handleAdminSettingsUpdate(w http.ResponseWriter, r *http.Request) 
 	if err := a.commitConfigSettingsOnly(nextCfg); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
+	}
+	if a.Logger != nil && nextCfg.Logging.Level != cfg.Logging.Level {
+		a.Logger.SetLevel(nextCfg.Logging.Level)
 	}
 	if passwordChanged {
 		if err := a.Auth.RevokeAllTokens(); err != nil {

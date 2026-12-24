@@ -135,7 +135,16 @@ func (p *resourceQueryProvenance) matches(target *url.URL) bool {
 	if !p.attested() || target == nil {
 		return false
 	}
-	return p.rawURL == target.String() && p.origin == canonicalURLOrigin(target)
+	if p.rawURL == target.String() && p.origin == canonicalURLOrigin(target) {
+		return true
+	}
+	// url.Parse canonicalizes scheme casing ("HTTPS://") while ParseQuery/re-encoding
+	// elsewhere may reformat percent-encoding; accept the canonical form of the
+	// registered URL while keeping its origin and original bytes unchanged for delivery.
+	if parsed, err := url.Parse(p.rawURL); err == nil && parsed != nil {
+		return parsed.String() == target.String() && p.origin == canonicalURLOrigin(target)
+	}
+	return false
 }
 
 func (p *resourceQueryProvenance) knowsPrivate(value string) bool {

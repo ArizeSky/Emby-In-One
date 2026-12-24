@@ -16,10 +16,8 @@ import (
 //
 // The rewrite below keeps the *semantics* of the upstream URL by registering the
 // validated upstream URL as an opaque resource handle in StreamResources and
-// handing the client only this proxy's own route. Nothing about the upstream
-// host, path or credentials reaches the client, and the handle is re-authorized
-// on every request exactly like the HLS resource handles (see
-// serveStreamResource). The client-visible URL keeps a short extension hint so
+// handing the client a relative URL. On the media request, EIO rechecks
+// access and either streams the bytes or sends a 302. The extension hint lets
 // clients that sniff the container (and the web player's HLS check) still see
 // .m3u8/.mp4 instead of an extension-less opaque id.
 //
@@ -50,9 +48,12 @@ const directStreamField = "DirectStreamUrl"
 // is collected while the PlaybackInfo response is assembled and applied after
 // the whole candidate set is known, so registration is atomic.
 type playbackDirectStream struct {
-	mediaSource map[string]any
-	serverID    string
-	originalID  string
+	mediaSource             map[string]any
+	target                  map[string]any
+	serverID                string
+	originalID              string
+	handoff                 streamHandoff
+	session, reservedServer string
 	// field is the MediaSource key the client-visible URL replaces. Empty means
 	// DirectStreamUrl; playbackPathField marks an HTTP-protocol Path mapping.
 	field string
@@ -76,6 +77,13 @@ func (p playbackDirectStream) clientField() string {
 		return p.field
 	}
 	return directStreamField
+}
+
+func (p playbackDirectStream) clientTarget() map[string]any {
+	if p.target != nil {
+		return p.target
+	}
+	return p.mediaSource
 }
 
 // planPlaybackDirectStream validates an upstream DirectStreamUrl and prepares its
@@ -128,6 +136,50 @@ func planPlaybackDirectStream(mediaSource map[string]any, directURL string, clie
 	plan.resourceURL = resourceURL
 	plan.routeRoot = root
 	plan.provenance = provenance
+	return plan
+}
+
+// A validated stream on this item can be relayed or handed off. An absolute
+// external URL issued directly by PlaybackInfo can only be handed to the
+// player, byte-for-byte. Do not reinterpret a rejected local path as a CDN.
+func planPlaybackStreamForMode(r *http.Request, source map[string]any, raw string, client *UpstreamClient, originalID, mode string, versions ...mediaSourceVersion) playbackDirectStream {
+	var version mediaSourceVersion
+	if len(versions) > 0 {
+		version = versions[0]
+	} else {
+		version = mediaSourceVersionOf(source)
+	}
+	plan := planPlaybackDirectStream(source, raw, client, originalID, version)
+	if (mode != "direct" && mode != "redirect") || client == nil || originalID == "" {
+		return plan
+	}
+	if plan.resourceURL != "" {
+		if validHandoffTarget(r, client, plan.resourceURL) {
+			plan.handoff = upstreamHandoff
+		} else {
+			plan.resourceURL = ""
+		}
+		return plan
+	}
+	if !validHandoffTarget(r, client, raw) || client.isSelfURL(raw) {
+		return plan
+	}
+	req := requestContextFrom(r.Context())
+	token := client.authSnapshot().AccessToken
+	if handoffLocationCredentialIssue(raw, req, token) != "" {
+		return plan
+	}
+	provenance := newResourceQueryProvenance(resourceQueryProvenancePlaybackInfo, raw, resourceQueryPrivateTokens(req, token)...)
+	decision := decideClientResource(clientResourceRequest{
+		Purpose: clientResourceForMediaRedirect, Authorized: true, Client: client,
+		ProxyHost: r.Host, ResourceURI: raw, Target: parseClientResourceTarget(raw), Provenance: provenance,
+	})
+	if decision.Outcome == clientResourceExactURL {
+		plan.resourceURL = decision.URL
+		plan.routeRoot = playbackSourceRouteRoot(source)
+		plan.provenance = provenance
+		plan.handoff = externalHandoff
+	}
 	return plan
 }
 
@@ -428,12 +480,6 @@ func (a *App) directStreamTimelineSession(plan playbackDirectStream, virtualItem
 // DirectStreamUrl rewrite keeps its fallback marker, an HTTP Path rewrite just
 // loses the field.
 func (a *App) applyPlaybackDirectStreams(w http.ResponseWriter, virtualItemID, proxyToken, timelineSession, userID string, plans []playbackDirectStream) bool {
-	if userID == "" {
-		for _, plan := range plans {
-			dropPlaybackDirectStream(plan)
-		}
-		return true
-	}
 	for _, plan := range plans {
 		// Never trust an upstream-supplied marker: only this function decides
 		// whether the URL was rejected. A Path plan is not a media fallback and
@@ -448,6 +494,10 @@ func (a *App) applyPlaybackDirectStreams(w http.ResponseWriter, virtualItemID, p
 		if plan.resourceURL == "" {
 			continue
 		}
+		if userID == "" {
+			dropPlaybackDirectStream(plan)
+			continue
+		}
 		entries = append(entries, streamResourceEntry{
 			UserID:          userID,
 			VirtualItemID:   virtualItemID,
@@ -455,6 +505,9 @@ func (a *App) applyPlaybackDirectStreams(w http.ResponseWriter, virtualItemID, p
 			OriginalID:      plan.originalID,
 			SourceID:        playbackStringField(plan.mediaSource, "Id"),
 			PlaybackMedia:   plan.clientField() != subtitleDeliveryField,
+			Handoff:         plan.handoff,
+			ReservedServer:  plan.reservedServer,
+			NativeSession:   plan.session,
 			ResourceURL:     plan.resourceURL,
 			Provenance:      plan.provenance.withKnownPrivate(proxyToken),
 			AttemptID:       playbackStringField(plan.mediaSource, "EioAttemptId"),
@@ -477,7 +530,7 @@ func (a *App) applyPlaybackDirectStreams(w http.ResponseWriter, virtualItemID, p
 	}
 	for i, plan := range plans {
 		if id, ok := handles[i]; ok {
-			plan.mediaSource[plan.clientField()] = streamResourceClientURL(plan.routeRoot, virtualItemID, id, plan.container, proxyToken)
+			plan.clientTarget()[plan.clientField()] = streamResourceClientURL(plan.routeRoot, virtualItemID, id, plan.container, proxyToken)
 			continue
 		}
 		dropPlaybackDirectStream(plan)
@@ -485,12 +538,75 @@ func (a *App) applyPlaybackDirectStreams(w http.ResponseWriter, virtualItemID, p
 	return true
 }
 
+// clientFacingPlaybackURL retains the upstream's validated stream query and
+// adds authentication only on configured origins for authorized handoffs.
+func clientFacingPlaybackURL(client *UpstreamClient, raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed == nil || parsed.User != nil || parsed.Hostname() == "" || parsed.Fragment != "" || client == nil || client.classifyOutboundTarget(parsed) == outboundTargetRejected {
+		return ""
+	}
+	if !client.isSelfURL(parsed.String()) {
+		return raw
+	}
+	query, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil {
+		return ""
+	}
+	if hasPlaybackAuthQuery(query) {
+		return raw
+	}
+	if clientResourceHasTargetSignature(parsed) {
+		// A signed upstream URL may already be self-authenticating. Adding the
+		// shared token would invalidate its signature.
+		return raw
+	}
+	token := client.authSnapshot().AccessToken
+	if token == "" {
+		return ""
+	}
+	if hasPlaybackAuthQueryKey(query) {
+		query, changed := rewriteRawQueryCredentials(parsed.RawQuery, token)
+		if changed {
+			parsed.RawQuery = query
+			return parsed.String()
+		}
+		return ""
+	}
+	separator := "?"
+	if strings.Contains(raw, "?") {
+		separator = "&"
+	}
+	return raw + separator + "api_key=" + url.QueryEscape(token)
+}
+
+func hasPlaybackAuthQueryKey(query url.Values) bool {
+	for key := range query {
+		if isProxyCredentialQueryKey(key) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPlaybackAuthQuery(query url.Values) bool {
+	for key, values := range query {
+		if isProxyCredentialQueryKey(key) {
+			for _, value := range values {
+				if strings.TrimSpace(value) != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // dropPlaybackDirectStream removes an unplayable upstream stream field. A
 // rejected DirectStreamUrl also sets the fail-closed marker the web client needs;
 // an HTTP Path that could not be proven to address this item's stream is only
 // removed, because it is never used as a fallback target.
 func dropPlaybackDirectStream(plan playbackDirectStream) {
-	delete(plan.mediaSource, plan.clientField())
+	delete(plan.clientTarget(), plan.clientField())
 	if plan.clientField() == directStreamField {
 		plan.mediaSource[playbackDirectStreamUnavailableKey] = true
 	}

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -215,11 +216,19 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 		}
 		return
 	}
+	if entry.AttemptID == "" && entry.ReservedServer != "" && entry.ReservedServer != entry.ServerID && entry.PlaybackMedia && r.Method == http.MethodGet {
+		if !a.switchPlaybackSlot(w, r, entry.ServerID, entry.ReservedServer, virtualItemID) {
+			return
+		}
+	}
 	if !a.StreamResources.touch(opaqueID) {
 		w.WriteHeader(http.StatusGone)
 		return
 	}
-	if r.Method == http.MethodGet && a.StreamResources.observePlayback(opaqueID) {
+	observe := func() {
+		if r.Method != http.MethodGet || !a.StreamResources.observePlayback(opaqueID) {
+			return
+		}
 		sourceID := entry.SourceID
 		if source := a.IDStore.ResolveVirtualID(sourceID); source != nil && source.ServerID == entry.ServerID {
 			sourceID = source.OriginalID
@@ -229,13 +238,44 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 	if reqCtx != nil {
 		reqCtx.ResourceQueryProvenance = entry.Provenance.withKnownPrivate(reqCtx.ProxyToken, reqCtx.PlaybackCredential)
 	}
+	resourceTarget := entry.ResourceURL
+	if entry.Handoff != relayResource {
+		// An older URL must not override a live change to relay-only playback.
+		// A client-only CDN URL must never turn into a server-side fetch.
+		mode := a.playbackModeForRequest(r, client)
+		if entry.AttemptID == "" && mode != "proxy" {
+			target := entry.ResourceURL
+			resourceTarget = target
+			if entry.Handoff == upstreamHandoff && entry.PlaybackMedia {
+				target = nativePlaybackRequestURL(entry, r.URL.Query())
+				resourceTarget = target
+				if target != entry.ResourceURL && entry.Provenance != nil {
+					reqCtx.ResourceQueryProvenance = newResourceQueryProvenance(resourceQueryProvenancePlaybackInfo, target, reqCtx.ResourceQueryProvenance.private...)
+				}
+			}
+			handled, proxyFallback := a.writePlaybackHandoffOrProxy(w, r, client, target, mode, entry.Handoff)
+			if handled {
+				observe()
+			}
+			if !proxyFallback {
+				return
+			}
+			// Redirect mode would expose the upstream credential in a
+			// self-source Location; fall through and proxy the resource.
+		}
+		if entry.Handoff == externalHandoff || !client.isSelfURL(entry.ResourceURL) {
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusConflict, map[string]any{"kind": "playback-renegotiation-required"})
+			return
+		}
+	}
 	// The controlled resource fetch gets the same cancelable child context as the
 	// native stream exit: the parent request cancels the upstream body, and the
 	// copy layer's per-read idle guard can abort one blocked read through the
 	// shared cancel func.
 	resourceCtx, cancelResource := context.WithCancel(r.Context())
 	defer cancelResource()
-	resp, err := a.fetchResourceFollowingRedirects(r.WithContext(resourceCtx), client, entry.ResourceURL)
+	resp, err := a.fetchResourceFollowingRedirects(r.WithContext(resourceCtx), client, resourceTarget)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return
@@ -253,12 +293,15 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 	}
 	defer resp.Body.Close()
 	if isRedirectStatus(resp.StatusCode) {
-		// fetchResourceFollowingRedirects already used the approved server-side
-		// follow for every hop; a still-unresolved redirect is a protocol failure.
+		// A remaining redirect either exceeded the hop bound or is disabled by
+		// the upstream's followRedirects setting.
 		// The upstream Location — and any HTML body that restates it with the
 		// shared credential — never reaches the client from a controlled route.
-		writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Failed to follow upstream redirect"})
+		writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream redirect not followed (followRedirects is off or redirect limit reached)"})
 		return
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		observe()
 	}
 	contentType := resp.Header.Get("Content-Type")
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 && isPlaylistResponse(contentType, entry.ResourceURL) {
@@ -268,7 +311,7 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 			// so the upstream length/validators/cache policy do not describe the
 			// bytes GET returns.
 			copyStreamResponseHeaders(w, resp)
-			for _, name := range []string{"Content-Length", "ETag", "Last-Modified", "Cache-Control"} {
+			for _, name := range []string{"Content-Length", "ETag", "Last-Modified"} {
 				w.Header().Del(name)
 			}
 			w.WriteHeader(resp.StatusCode)
@@ -364,9 +407,9 @@ func (c *UpstreamClient) fetchResourceRedirectTargetWithProvenance(ctx context.C
 	})
 }
 
-// fetchResourceFollowingRedirects follows bounded redirects and only attaches
-// upstream credential headers on trusted hops. Explicit media URL delegation
-// remains single-hop. Range headers are preserved.
+// fetchResourceFollowingRedirects follows bounded redirects when the upstream
+// has followRedirects enabled and only attaches upstream credential headers on
+// trusted hops. Range headers are preserved.
 func (a *App) fetchResourceFollowingRedirects(r *http.Request, client *UpstreamClient, rawURL string) (*http.Response, error) {
 	headers := client.identityHeaders(requestContextFrom(r.Context()), a.Identity)
 	for key, values := range streamRequestHeaders(r) {
@@ -384,7 +427,7 @@ func (a *App) fetchResourceFollowingRedirects(r *http.Request, client *UpstreamC
 	if err != nil {
 		return nil, err
 	}
-	for hop := 0; isRedirectStatus(resp.StatusCode) && hop < maxStreamRedirectHops; hop++ {
+	for hop := 0; client.ConfigSnapshot().FollowRedirects && isRedirectStatus(resp.StatusCode) && hop < maxStreamRedirectHops; hop++ {
 		location := resp.Header.Get("Location")
 		if location == "" {
 			break
@@ -412,4 +455,38 @@ func (a *App) fetchResourceFollowingRedirects(r *http.Request, client *UpstreamC
 		resp.Request = resp.Request.WithContext(context.WithValue(resp.Request.Context(), requestContextKey{}, &copyCtx))
 	}
 	return resp, nil
+}
+
+// Preserve the negotiated route and IDs. Only accept numeric playback controls
+// selected after negotiation. The client cannot change the source or credential.
+func nativePlaybackRequestURL(entry streamResourceEntry, query url.Values) string {
+	target := parseClientResourceTarget(entry.ResourceURL)
+	if target == nil || !managedEmbyResourcePath(target.Path) || clientResourceHasTargetSignature(target) {
+		return entry.ResourceURL
+	}
+	values, err := url.ParseQuery(target.RawQuery)
+	if err != nil {
+		return entry.ResourceURL
+	}
+	changed := false
+	for _, name := range []string{"StartTimeTicks", "AudioStreamIndex", "SubtitleStreamIndex"} {
+		raw := queryValue(query, name)
+		if raw == "" {
+			continue
+		}
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err == nil && (n >= 0 || n == -1 && name != "StartTimeTicks") {
+			setQueryValue(values, name, raw)
+			changed = true
+		}
+	}
+	if entry.NativeSession != "" && queryValue(query, "PlaySessionId") != "" && queryValue(values, "PlaySessionId") == "" {
+		setQueryValue(values, "PlaySessionId", entry.NativeSession)
+		changed = true
+	}
+	if !changed {
+		return entry.ResourceURL
+	}
+	target.RawQuery = values.Encode()
+	return target.String()
 }
