@@ -12,110 +12,106 @@
 <link rel="stylesheet" href="vendor/inter.css">
 <link rel="stylesheet" href="vendor/tailwind.css">
 </head>
-<body class="min-h-screen">
+<body class="admin-panel min-h-screen">
 <div id="app" v-cloak class="flex min-h-screen">
   <!-- Login -->
-  <div v-if="!isLoggedIn" class="fixed inset-0 bg-slate-50 flex items-center justify-center z-[1000]">
+  <div v-if="!isLoggedIn" class="login-page">
     <div class="card w-full max-w-sm p-8 space-y-6 text-center mx-4">
-      <div class="inline-flex items-center justify-center w-16 h-16 rounded-2xl bg-blue-600 text-white mb-2">
-        <i data-lucide="layers" class="w-8 h-8"></i>
-      </div>
-      <h1 class="text-2xl font-bold">Emby-in-One</h1>
+      <div class="brand-mark"><i data-lucide="layers" class="w-8 h-8"></i></div>
+      <div><h1 class="text-2xl font-bold">Emby-in-One</h1><p class="mt-2 text-sm text-slate-500">登录管理面板</p></div>
       <div class="space-y-4 text-left">
         <div v-if="loginError" class="p-3 text-sm text-red-600 bg-red-50 rounded-lg border border-red-100">{{ loginError }}</div>
         <div>
-          <label class="block text-sm font-medium mb-1">用户名</label>
-          <input type="text" v-model="loginForm.user" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+          <label for="login-user" class="block text-sm font-medium mb-1">用户名</label>
+          <input type="text" id="login-user" autocomplete="username" v-model="loginForm.user" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
         </div>
         <div>
-          <label class="block text-sm font-medium mb-1">密码</label>
-          <input type="password" v-model="loginForm.pass" @keyup.enter="doLogin" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+          <label for="login-pass" class="block text-sm font-medium mb-1">密码</label>
+          <input type="password" id="login-pass" autocomplete="current-password" v-model="loginForm.pass" @keyup.enter="doLogin" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
         </div>
         <button @click="doLogin" class="w-full btn-primary py-2.5 rounded-lg font-medium">登录</button>
       </div>
     </div>
   </div>
 
-  <!-- Mobile Top Bar -->
-  <div v-if="isLoggedIn" class="md:hidden fixed top-0 left-0 right-0 h-14 bg-white border-b border-slate-200 flex items-center px-4 z-[700]">
-    <button @click="showSidebar = true" class="p-2 -ml-2 text-slate-600 hover:text-blue-600">
-      <i data-lucide="menu" class="w-6 h-6"></i>
-    </button>
-    <div class="ml-2 flex items-center space-x-2">
-      <div class="w-7 h-7 rounded-lg bg-blue-600 flex items-center justify-center text-white"><i data-lucide="layers" class="w-4 h-4"></i></div>
-      <span class="font-bold">Emby-in-One</span>
-    </div>
+  <div v-if="isLoggedIn" class="mobile-bar md:hidden">
+    <button ref="menuButton" @click="showSidebar = true; $nextTick(() => $refs.closeMenu.focus())" :aria-expanded="showSidebar" aria-controls="panel-nav" aria-label="打开导航"><i data-lucide="menu"></i></button>
+    <span class="brand-mark"><i data-lucide="layers"></i></span> Emby-in-One
   </div>
-
-  <!-- Mobile Sidebar Backdrop -->
-  <div v-if="isLoggedIn && showSidebar" @click="showSidebar = false" class="fixed inset-0 bg-black/30 z-[790] md:hidden"></div>
-
-  <!-- Sidebar -->
-  <aside v-if="isLoggedIn"
-    :class="showSidebar ? 'fixed inset-y-0 left-0 z-[800] flex' : 'hidden md:flex'"
-    class="w-64 bg-white border-r border-slate-200 flex-col shrink-0">
-    <div class="p-6 font-bold text-lg flex items-center space-x-3">
-      <div class="w-8 h-8 rounded-lg bg-blue-600 flex items-center justify-center text-white"><i data-lucide="layers" class="w-5 h-5"></i></div>
-      <span>Emby-in-One</span>
+  <div v-if="isLoggedIn && showSidebar" @click="showSidebar = false" class="fixed inset-0 bg-slate-900/40 z-40 md:hidden"></div>
+  <aside v-if="isLoggedIn" id="panel-nav" :class="showSidebar ? 'flex' : 'hidden md:flex'" @keydown.esc="showSidebar = false; $refs.menuButton.focus()">
+    <div class="panel-brand">
+      <span class="brand-mark"><i data-lucide="layers"></i></span> Emby-in-One
+      <button class="md:hidden ml-auto p-2" ref="closeMenu" aria-label="关闭导航" @click="showSidebar = false; $refs.menuButton.focus()"><i data-lucide="x" class="w-5 h-5"></i></button>
     </div>
-    <!-- Client Info Card -->
-    <div class="mx-4 mb-2 p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs">
-      <div class="flex items-center space-x-2 mb-1 text-slate-500 font-medium">
-        <i data-lucide="smartphone" class="w-3.5 h-3.5"></i>
-        <span>已捕获客户端</span>
-      </div>
-      <div v-if="clientInfo">
-        <div class="font-mono text-slate-700 break-all leading-snug cursor-pointer hover:text-blue-600 transition-colors"
-          :title="'点击复制 UA'"
-          @click="copyClientUA">{{ clientInfo.userAgent || '—' }}</div>
-        <div class="mt-1 text-slate-400 space-y-0.5">
-          <div v-if="clientInfo.client">客户端: {{ clientInfo.client }}<span v-if="clientInfo.clientVersion"> {{ clientInfo.clientVersion }}</span></div>
-          <div v-if="clientInfo.deviceName">设备: {{ clientInfo.deviceName }}</div>
-          <div v-if="clientInfo.capturedAt">时间: {{ new Date(clientInfo.capturedAt).toLocaleString() }}</div>
-        </div>
-      </div>
-      <div v-else class="text-slate-400 italic">等待客户端登录...</div>
-    </div>
-    <nav class="flex-1 px-4 space-y-1 mt-4">
-      <a href="#" v-for="p in pages" :key="p.id" @click.prevent="navigateTo(p.id)" :class="{ active: currentPage === p.id }"
-        class="sidebar-link flex items-center space-x-3 px-4 py-3 rounded-xl transition-all text-slate-600 hover:bg-slate-50">
-        <i :data-lucide="p.icon" class="w-5 h-5"></i>
-        <span class="font-medium">{{ p.name }}</span>
-      </a>
+    <nav aria-label="管理面板">
+      <template v-for="p in pages" :key="p.id">
+        <div v-if="p.section" class="nav-heading">{{ p.section }}</div>
+        <a href="#" @click.prevent="navigateTo(p.id)" :aria-current="currentPage === p.id ? 'page' : null"
+           :class="{ active: currentPage === p.id }" class="sidebar-link">
+          <i :data-lucide="p.icon"></i>{{ p.name }}
+        </a>
+      </template>
     </nav>
-    <div class="p-4 border-t space-y-4">
-      <button @click="logout" class="flex items-center space-x-3 px-4 py-3 w-full text-slate-500 hover:text-red-600 transition-all">
-        <i data-lucide="log-out" class="w-5 h-5"></i>
-        <span>退出登录</span>
-      </button>
-      <div class="px-4 text-[10px] text-slate-400 font-medium">
-        <div>Emby-In-One <span v-if="stats.version" class="text-slate-500">{{ stats.version }}</span></div>
-        <a href="https://github.com/ArizeSky/Emby-In-One" target="_blank" class="hover:text-blue-500 transition-colors">GitHub Repository</a>
+    <details class="client-box">
+      <summary>
+        <i data-lucide="smartphone"></i>
+        <span class="min-w-0"><span class="block text-xs text-slate-500">已捕获客户端</span>
+          <strong class="block truncate">{{ clientInfo?.client || clientInfo?.deviceName || (clientInfo?.userAgent ? '查看详情' : '等待客户端登录') }}</strong>
+        </span>
+        <i data-lucide="chevron-down" class="ml-auto"></i>
+      </summary>
+      <div v-if="clientInfo" class="pt-3 space-y-1 text-xs break-all">
+        <p v-if="clientInfo.clientVersion">版本 {{ clientInfo.clientVersion }}</p>
+        <p v-if="clientInfo.deviceName">设备 {{ clientInfo.deviceName }}</p>
+        <p v-if="clientInfo.capturedAt">{{ new Date(clientInfo.capturedAt).toLocaleString() }}</p>
+        <button v-if="clientInfo.userAgent" class="font-mono text-left text-blue-600" @click="copyClientUA" title="点击复制 UA">{{ clientInfo.userAgent }} <i data-lucide="copy" class="inline w-3.5 h-3.5"></i></button>
       </div>
+    </details>
+    <div class="panel-footer">
+      <a href="https://github.com/ArizeSky/Emby-In-One" target="_blank" rel="noopener noreferrer" title="GitHub 仓库"><i data-lucide="git-branch"></i>{{ stats.version || 'GitHub' }}</a>
+      <button @click="logout" class="hover:text-red-600"><i data-lucide="log-out"></i>退出登录</button>
     </div>
   </aside>
 
   <!-- Main -->
-  <main v-if="isLoggedIn" class="flex-1 p-4 md:p-8 pt-[4.5rem] md:pt-8 overflow-y-auto max-h-screen">
-    <header class="flex flex-wrap justify-between items-center mb-6 md:mb-8 gap-2">
-      <div><h2 class="text-xl md:text-2xl font-bold">{{ pageTitle }}</h2></div>
-      <div class="flex flex-wrap gap-2">
-        <button v-if="currentPage === 'servers'" @click="openAddServer" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">添加服务器</span></button>
-        <button v-if="currentPage === 'proxies'" @click="openAddProxy" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">添加代理</span></button>
-        <button v-if="currentPage === 'users'" @click="openAddUser" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">添加用户</span></button>
-        <button v-if="currentPage === 'playback' && playbackPanel" @click="playbackRefresh()" :disabled="playbackPanel.loading" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="refresh-cw" class="w-4 h-4"></i><span class="hidden sm:inline">刷新</span></button>
-        <button v-if="currentPage === 'logs'" @click="refreshLogs()" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="refresh-cw" class="w-4 h-4"></i><span class="hidden sm:inline">刷新</span></button>
-        <button v-if="currentPage === 'logs'" @click="downloadLogs" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="download" class="w-4 h-4"></i><span class="hidden sm:inline">下载日志</span></button>
-        <button v-if="currentPage === 'logs'" @click="clearLogs" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2 text-red-600 hover:bg-red-50"><i data-lucide="trash-2" class="w-4 h-4"></i><span class="hidden sm:inline">清空日志</span></button>
+  <main v-if="isLoggedIn" ref="mainPanel" class="min-w-0 flex-1 overflow-y-auto">
+    <header class="page-heading">
+      <div class="min-w-0">
+        <h2>{{ pageTitle }}</h2>
+        <p v-if="currentPage === 'dashboard'" role="status">
+          <span v-if="stats.serverName">{{ stats.serverName }} · </span>{{ statusLoading ? '正在刷新…' : statusTime ? '更新于 ' + statusTime : '' }}
+        </p>
+        <p v-else>{{ activePage?.summary }}</p>
+      </div>
+      <div class="page-actions">
+        <button v-if="currentPage === 'dashboard'" class="bg-white border" @click="refresh()" :disabled="statusLoading" aria-label="刷新概览" :aria-busy="statusLoading"><i data-lucide="refresh-cw"></i><span class="hidden sm:inline">刷新</span></button>
+        <a v-if="currentPage === 'dashboard'" class="btn-primary" href="/web/" target="_blank" rel="noopener">Web 客户端<i data-lucide="arrow-up-right"></i></a>
+        <button v-if="currentPage === 'servers'" aria-label="添加服务器" @click="openAddServer" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span>添加服务器</span></button>
+        <button v-if="currentPage === 'proxies'" aria-label="添加代理" @click="openAddProxy" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">添加代理</span></button>
+        <button v-if="currentPage === 'users'" aria-label="添加用户" @click="openAddUser" class="btn-primary px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="plus" class="w-4 h-4"></i><span class="hidden sm:inline">添加用户</span></button>
+        <button v-if="currentPage === 'playback' && playbackPanel" aria-label="刷新" @click="playbackRefresh()" :disabled="playbackPanel.loading" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="refresh-cw" class="w-4 h-4"></i><span class="hidden sm:inline">刷新</span></button>
+        <button v-if="currentPage === 'logs'" aria-label="刷新" @click="refreshLogs()" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="refresh-cw" class="w-4 h-4"></i><span class="hidden sm:inline">刷新</span></button>
+        <button v-if="currentPage === 'logs'" aria-label="下载日志" @click="downloadLogs" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="download" class="w-4 h-4"></i><span class="hidden sm:inline">下载日志</span></button>
+        <button v-if="currentPage === 'logs'" aria-label="清空日志" @click="clearLogs" class="bg-white border px-4 md:px-5 py-2 rounded-lg flex items-center space-x-2 text-red-600 hover:bg-red-50"><i data-lucide="trash-2" class="w-4 h-4"></i><span class="hidden sm:inline">清空日志</span></button>
       </div>
     </header>
 
     <!-- Dashboard -->
-    <div v-if="currentPage === 'dashboard'" class="space-y-6">
-      <div class="grid grid-cols-2 md:grid-cols-4 gap-4 md:gap-6">
-        <div v-for="s in dashStats" :key="s.label" class="card p-4 md:p-6 flex items-center space-x-3 md:space-x-4">
-          <div :class="s.bg" class="p-2.5 md:p-3 rounded-xl"><i :data-lucide="s.icon" class="w-5 h-5 md:w-6 md:h-6"></i></div>
-          <div><div class="text-xl md:text-2xl font-bold">{{ s.val }}</div><div class="text-xs md:text-sm text-slate-500">{{ s.label }}</div></div>
+    <div v-if="currentPage === 'dashboard'" class="space-y-5">
+      <div v-if="statusError" role="alert" class="rounded-xl bg-amber-50 text-amber-800 p-4">概览刷新失败，请重试。{{ statusTime ? '当前显示上次更新的数据。' : '' }}</div>
+      <div class="stat-grid">
+        <div class="card stat stat-online">
+          <div><span>在线节点</span><strong>{{ stats.upstreamOnline }}<small> / {{ stats.upstreamCount }}</small></strong></div>
+          <svg class="online-ring" viewBox="0 0 64 64" aria-hidden="true">
+            <circle cx="32" cy="32" r="28" fill="none" stroke="currentColor" stroke-opacity=".22" stroke-width="5"/>
+            <circle cx="32" cy="32" r="28" fill="none" stroke="currentColor" stroke-width="5" pathLength="100" :stroke-dasharray="onlinePercent + ' 100'" transform="rotate(-90 32 32)"/>
+            <text x="32" y="37" font-size="13" font-weight="600" text-anchor="middle" fill="currentColor">{{ stats.upstreamCount ? onlinePercent + '%' : '—' }}</text>
+          </svg>
+        </div>
+        <div v-for="s in dashStats" :key="s.label" class="card stat">
+          <div><span>{{ s.label }}</span><strong>{{ s.val }}</strong></div>
+          <span :class="s.bg" class="stat-icon"><i :data-lucide="s.icon"></i></span>
         </div>
       </div>
       <section v-if="metricsPanel" class="card p-4 md:p-6 space-y-4" aria-labelledby="metrics-title">
@@ -173,71 +169,130 @@
           </div>
         </template>
       </section>
-      <div class="card overflow-x-auto">
-        <table class="w-full min-w-[600px] text-left">
-          <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase"><tr><th class="px-6 py-4">服务器</th><th class="px-6 py-4">地址</th><th class="px-6 py-4">播放模式</th><th class="px-6 py-4">状态</th></tr></thead>
-          <tbody class="divide-y divide-slate-100">
-            <tr v-for="s in stats.upstream" :key="s.name" class="hover:bg-slate-50/50 transition-colors">
-              <td class="px-6 py-4 font-medium">{{ s.name }}</td><td class="px-6 py-4 text-slate-500 text-sm">{{ s.url }}</td>
-              <td class="px-6 py-4"><span class="px-2 py-1 bg-slate-100 rounded text-xs">{{ s.playbackMode }}</span></td>
-              <td class="px-6 py-4"><span :class="s.online ? 'text-green-600' : 'text-red-600'" class="flex items-center space-x-2"><span class="w-2 h-2 rounded-full" :class="s.online ? 'bg-green-500' : 'bg-red-500'"></span><span>{{ s.online ? '在线' : '离线' }}</span></span><div v-if="!s.online && s.loginRetryFailures" class="mt-1 text-xs text-slate-500">{{ loginRetryText(s) }}</div><span v-if="s.aggregationEnabled === false" class="aggregation-paused">已暂停聚合</span></td>
+      <section class="card">
+        <div class="list-tools">
+          <h3>节点状态 <span>{{ dashboardNodes.length }}</span></h3>
+          <div class="list-filters">
+            <label class="panel-search"><i data-lucide="search"></i><input type="search" v-model="nodeSearch" aria-label="搜索节点" placeholder="搜索名称或地址"></label>
+            <select v-model="nodeState" aria-label="节点状态"><option value="all">全部状态</option><option value="online">在线</option><option value="offline">离线</option></select>
+          </div>
+        </div>
+        <table class="w-full text-left node-list">
+          <thead><tr><th>服务器</th><th>地址</th><th>播放模式</th><th>状态</th></tr></thead>
+          <tbody>
+            <tr v-if="!dashboardNodes.length"><td colspan="4">{{ stats.upstream.length ? '没有匹配的节点，请调整筛选条件。' : '暂无节点，请在上游节点中添加服务器。' }}</td></tr>
+            <tr v-for="s in dashboardNodes" :key="s.id || s.name">
+              <td data-label="服务器"><span class="node-name"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M6 6.5h3m-3 11h3"/></svg>{{ s.name }}</span></td>
+              <td data-label="地址" class="text-slate-500">{{ s.url }}</td>
+              <td data-label="播放模式"><span class="route-badge" :data-mode="s.playbackMode || stats.playbackMode">{{ playbackModeLabel(s.playbackMode || stats.playbackMode) }}</span></td>
+              <td data-label="状态"><span class="status-badge" :class="{ offline: !s.online }">{{ s.online ? '在线' : '离线' }}</span><div v-if="!s.online && s.loginRetryFailures" class="mt-1 text-xs text-slate-500">{{ loginRetryText(s) }}</div><span v-if="s.aggregationEnabled === false" class="aggregation-paused">已暂停聚合</span></td>
             </tr>
           </tbody>
         </table>
-      </div>
+        <div class="list-footer"><button @click="navigateTo('servers')">管理上游节点 <i data-lucide="arrow-right"></i></button></div>
+      </section>
     </div>
 
     <!-- Servers -->
     <div v-if="currentPage === 'servers' && listErrors.upstream" role="alert" class="card p-4 text-amber-700 bg-amber-50 border border-amber-200">服务器列表加载失败：{{ listErrors.upstream }} <button @click="refreshServers()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
     <div v-if="currentPage === 'servers' && listErrors.proxies" role="alert" class="card p-4 text-amber-700 bg-amber-50 border border-amber-200">代理列表加载失败：{{ listErrors.proxies }} <button @click="refreshServers()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
-    <div v-if="currentPage === 'servers'" class="card p-4 flex flex-wrap items-center gap-2 text-sm">
-      <span class="text-slate-500">筛选</span>
-      <select v-model="activityFilter" class="px-2 py-1 border rounded-lg outline-none">
-        <option v-for="opt in activityFilterOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
-      </select>
-      <span class="text-slate-500">排序</span>
-      <select v-model="activitySort" class="px-2 py-1 border rounded-lg outline-none">
-        <option v-for="opt in activitySortOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
-      </select>
-      <span v-if="!activityReorderEnabled" class="text-xs text-amber-700">当前为派生筛选/排序视图：上下移动已禁用，编辑与保存仍按原服务器顺序，不会改写排序。</span>
-      <span class="text-xs text-slate-400">提醒仅基于本代理观测到的播放，不代表上游保活成功。</span>
-    </div>
-    <div v-if="currentPage === 'servers'" class="card overflow-x-auto">
-      <table class="w-full min-w-[700px] text-left border-collapse">
-        <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase"><tr><th class="px-6 py-4">顺序</th><th class="px-6 py-4">名称</th><th class="px-6 py-4">地址</th><th class="px-6 py-4">代理</th><th class="px-6 py-4">权重</th><th class="px-6 py-4">状态</th><th class="px-6 py-4" title="有效观看=同一可靠会话累计达到门槛且上游确认上报；不是保活成功保证">观看活动</th><th class="px-6 py-4">保活提醒</th><th class="px-6 py-4">操作</th></tr></thead>
-        <tbody class="divide-y divide-slate-100">
-          <tr v-if="activityRows.length === 0"><td colspan="9" class="px-6 p-8 text-center text-slate-400 italic">{{ listEmptyText('upstream', upstreamList.length ? '没有符合当前筛选条件的上游节点。' : '还没有添加上游节点。') }}</td></tr>
-          <tr v-for="row in activityRows" :key="row.server.id || row.server.index" class="hover:bg-slate-50/50">
-            <td class="px-6 py-4 flex flex-col space-y-1">
-              <button @click="reorder(row.index, row.index-1)" :disabled="!activityReorderEnabled || row.index===0" class="hover:text-blue-600 disabled:opacity-20" title="上移（仅在默认视图可用）"><i data-lucide="chevron-up" class="w-4 h-4"></i></button>
-              <button @click="reorder(row.index, row.index+1)" :disabled="!activityReorderEnabled || row.index===upstreamList.length-1" class="hover:text-blue-600 disabled:opacity-20" title="下移（仅在默认视图可用）"><i data-lucide="chevron-down" class="w-4 h-4"></i></button>
+    <section v-if="currentPage === 'servers'" class="upstream-directory" aria-label="上游列表">
+      <div class="upstream-filters">
+        <div class="upstream-tabs" role="group" aria-label="连接状态">
+          <button v-for="tab in serverTabs" :key="tab.id" :aria-pressed="serverState === tab.id" @click="serverState = tab.id">
+            {{ tab.label }} <span>{{ tab.count }}</span>
+          </button>
+        </div>
+        <div class="upstream-tools">
+          <label class="panel-search"><i data-lucide="search"></i><input type="search" v-model="serverSearch" aria-label="搜索上游" placeholder="搜索节点"></label>
+          <label class="upstream-select"><i data-lucide="bell"></i>
+            <select v-model="activityFilter" aria-label="筛选保活提醒">
+              <option v-for="opt in activityFilterOptions" :key="opt.value" :value="opt.value">{{ opt.value === 'all' ? '全部提醒' : opt.value === 'attention' ? '需要关注' : opt.label }}</option>
+            </select>
+          </label>
+          <label class="upstream-select"><i data-lucide="arrow-up-down"></i>
+            <select v-model="activitySort" aria-label="节点排序">
+              <option v-for="opt in activitySortOptions" :key="opt.value" :value="opt.value">{{ opt.value === 'default' ? '默认顺序' : '风险优先' }}</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      <div v-if="!activityReorderEnabled" class="upstream-reset">
+        <span>显示 {{ activityRows.length }} / {{ upstreamList.length }} 个节点，重置后可拖动排序。</span>
+        <button @click="resetServerView">重置筛选和排序</button>
+      </div>
+      <p v-if="!activityRows.length && !listErrors.upstream" class="py-12 px-5 text-center text-slate-500">
+        {{ listEmptyText('upstream', upstreamList.length ? '没有匹配的节点。' : '暂无节点，点击“添加服务器”开始配置。') }}
+      </p>
+      <span id="node-drag-help" class="sr-only">拖动调整顺序。也可按空格选中节点，用方向键调整位置，再按空格保存或 Esc 取消。</span>
+      <span role="status" class="sr-only">{{ reorderPending ? '正在保存节点顺序' : moveNotice }}</span>
+      <table v-if="activityRows.length" class="upstream-table" aria-label="上游节点" :aria-busy="reorderPending">
+        <thead>
+          <tr><th scope="col">序号</th><th scope="col">节点名称</th><th scope="col">地址</th><th scope="col">状态</th><th scope="col">播放</th><th scope="col">图片</th><th scope="col">聚合</th><th scope="col">保活提醒</th><th scope="col">操作</th></tr>
+        </thead>
+        <tbody v-for="row in activityRows" :key="row.key">
+          <tr class="upstream-line">
+            <td class="node-position">
+              <button type="button" class="node-grip" :disabled="!canMoveServer" aria-describedby="node-drag-help"
+                :aria-label="'拖动排序 ' + row.server.name + '，第 ' + (row.index + 1) + ' 位'" title="拖动排序"
+                @pointerdown="startMove($event, row)" @pointermove="trackMove" @pointerup="endMove(true, $event)"
+                @pointercancel="endMove(false, $event)" @lostpointercapture="endMove(false, $event)"
+                @keydown="keyMove($event, row)" @blur="endMove()" @contextmenu.prevent>
+                <i data-lucide="grip-vertical"></i><span class="node-index">{{ row.index + 1 }}</span>
+              </button>
             </td>
-            <td class="px-6 py-4 font-medium">{{ row.server.name }}</td>
-            <td class="px-6 py-4 text-slate-500 text-sm max-w-xs truncate">{{ row.server.url }}</td>
-            <td class="px-6 py-4 text-sm">{{ getProxyName(row.server.proxyId) }}</td>
-            <td class="px-6 py-4"><span v-if="row.server.priorityMetadata" class="px-2 py-0.5 bg-purple-100 text-purple-700 rounded text-xs font-bold">元数据优先</span><span v-if="row.server.directRedirect" class="ml-1 px-2 py-0.5 bg-emerald-100 text-emerald-700 rounded text-xs font-bold">302直通</span><span v-if="row.server.pagedScan" class="ml-1 px-2 py-0.5 bg-sky-100 text-sky-700 rounded text-xs font-bold">分页扫描</span></td>
-            <td class="px-6 py-4"><span :class="row.server.online ? 'bg-green-50 text-green-600' : 'bg-red-50 text-red-600'" class="px-2 py-1 rounded-full text-xs font-bold border">{{ row.server.online ? '在线' : '离线' }}</span><div v-if="!row.server.online && row.server.loginRetryFailures" class="mt-1 text-xs text-slate-500">{{ loginRetryText(row.server) }}</div><span v-if="row.server.aggregationEnabled === false" class="aggregation-paused">已暂停聚合</span></td>
-            <td class="px-6 py-4 text-sm">
-              <div>{{ activityObservedText(row.server, 'lastQualifiedAt') }}</div>
-              <div class="text-xs text-slate-400" :title="activityObservedTitle(row.server, 'lastQualifiedAt')">有效观看</div>
-              <div class="mt-1">{{ activityObservedText(row.server, 'lastActivityAt') }}</div>
-              <div class="text-xs text-slate-400" :title="activityObservedTitle(row.server, 'lastActivityAt')">最近活动（上游确认上报）</div>
+            <td class="upstream-name" :title="row.server.name">{{ row.server.name }}</td>
+            <td class="node-address" :title="row.server.url">{{ row.server.url }}</td>
+            <td class="node-status"><span class="status-badge" :class="{offline: !row.server.online}">{{ row.server.online ? '在线' : '离线' }}</span><div v-if="!row.server.online && row.server.loginRetryFailures" class="mt-1 text-xs text-slate-500">{{ loginRetryText(row.server) }}</div></td>
+            <td class="node-mode">
+              <span class="route-badge" :data-mode="row.mode" :title="row.server.playbackMode ? '单独配置' : '继承全局播放设置'"><template v-if="row.mode === 'redirect'">302<span class="redirect-label">重定向</span></template><template v-else>{{ row.mode ? playbackModeLabel(row.mode).replace('模式', '') : '继承全局' }}</template></span>
             </td>
-            <td class="px-6 py-4 text-sm" :title="activityServerTitle(row.server)">
-              <span :class="activityBadge(row.server).className" class="px-2 py-1 rounded-full text-xs font-bold border">{{ activityBadge(row.server).label }}</span>
-              <span v-if="activitySourceText(row.server)" class="ml-1 text-xs text-slate-500">{{ activitySourceText(row.server) }}</span>
-              <div class="text-xs text-slate-500 mt-1">{{ activityRemainingText(row.server) }}</div>
+            <td class="node-images" :title="row.mode === 'proxy' ? '中转模式始终转发图片' : row.server.proxyImagesMode === 'inherit' ? '继承全局图片设置' : '单独配置'">
+              <span>图片</span>{{ !row.mode ? '待确认' : row.mode === 'proxy' || row.server.proxyImages ? '中转' : '直连' }}
             </td>
-            <td class="px-6 py-4"><div class="flex items-center space-x-2 flex-nowrap"><span class="aggregation-control"><button type="button" class="aggregation-switch" role="switch" :aria-checked="row.server.aggregationEnabled !== false" :aria-label="(row.server.aggregationEnabled === false ? '开启聚合：' : '关闭聚合：') + row.server.name" :disabled="!!aggregationPending[row.server.id]" :class="{ 'is-enabled': row.server.aggregationEnabled !== false }" @click="setServerAggregation(row.server)"><span v-if="row.server.aggregationEnabled !== false" key="aggregation-on"><i data-lucide="toggle-right" class="w-5 h-5"></i></span><span v-else key="aggregation-off"><i data-lucide="toggle-left" class="w-5 h-5"></i></span></button><span role="tooltip" class="aggregation-tooltip">{{ aggregationPending[row.server.id] ? '保存中' : (row.server.aggregationEnabled === false ? '开启聚合' : '关闭聚合') }}</span></span><button @click="openActivity(row.server)" class="p-2 text-slate-400 hover:text-blue-600" title="保活提醒设置"><i data-lucide="settings" class="w-4 h-4"></i></button><button @click="editServer(row.server)" class="p-2 text-slate-400 hover:text-blue-600"><i data-lucide="edit-3" class="w-4 h-4"></i></button><button @click="reconnectServer(row.server.id || row.server.index)" class="p-2 text-slate-400 hover:text-green-600"><i data-lucide="refresh-cw" class="w-4 h-4"></i></button><button @click="deleteServer(row.server.id || row.server.index)" class="p-2 text-slate-400 hover:text-red-600"><i data-lucide="trash-2" class="w-4 h-4"></i></button></div></td>
+            <td class="node-aggregation">
+              <button type="button" class="aggregation-switch" role="switch" :aria-checked="row.server.aggregationEnabled !== false"
+                :aria-label="(row.server.aggregationEnabled === false ? '开启聚合：' : '关闭聚合：') + row.server.name"
+                :title="row.server.aggregationEnabled === false ? '开启聚合' : '暂停聚合'"
+                :disabled="!!aggregationPending[row.server.id]" @click="setServerAggregation(row.server)">
+                <span aria-hidden="true"></span><span>{{ aggregationPending[row.server.id] ? '保存中' : row.server.aggregationEnabled === false ? '已暂停' : '聚合' }}</span>
+              </button>
+            </td>
+            <td class="node-reminder">
+              <button class="retention-button" :data-state="row.state" @click="openActivity(row.server)"
+                :title="'保活提醒 · ' + activityRemainingText(row.server)" :aria-label="'保活提醒 ' + row.server.name + '，' + row.badge.label">
+                <i data-lucide="bell"></i>{{ row.badge.label }}
+              </button>
+            </td>
+            <td class="node-buttons"><div class="upstream-actions">
+              <button @click="editServer(row.server)" :aria-label="'编辑上游 ' + row.server.name" title="编辑上游"><i data-lucide="edit-3"></i></button>
+              <button @click="reconnectServer(row.server.id || row.server.index)" :aria-label="'重新连接 ' + row.server.name" title="重新连接"><i data-lucide="refresh-cw"></i></button>
+              <button class="expand-node" :aria-expanded="expandedServer === row.key" :aria-label="'节点详情 ' + row.server.name" title="节点详情"
+                @click="expandedServer = expandedServer === row.key ? null : row.key"><i data-lucide="chevron-down"></i></button>
+            </div></td>
           </tr>
+          <tr v-if="expandedServer === row.key" class="upstream-details"><td colspan="9">
+              <h4>{{ row.server.name }}</h4><p>{{ row.server.url }}</p>
+              <dl>
+                <div><dt>网络代理</dt><dd>{{ getProxyName(row.server.proxyId) }}</dd></div>
+                <div><dt>节点选项</dt><dd>{{ [row.server.priorityMetadata && '元数据优先', row.server.pagedScan && '分页扫描'].filter(Boolean).join(' · ') || '默认' }}</dd></div>
+                <div><dt>并发上限</dt><dd>{{ row.server.maxConcurrent || '不限' }}</dd></div>
+                <div><dt>有效观看</dt><dd :title="activityObservedTitle(row.server, 'lastQualifiedAt')">{{ activityObservedText(row.server, 'lastQualifiedAt') }}</dd></div>
+                <div><dt>最近活动</dt><dd :title="activityObservedTitle(row.server, 'lastActivityAt')">{{ activityObservedText(row.server, 'lastActivityAt') }}</dd></div>
+                <div><dt>保活提醒</dt><dd :title="activityServerTitle(row.server)">{{ row.badge.label }} · {{ activityRemainingText(row.server) }} {{ activitySourceText(row.server) }}</dd></div>
+              </dl>
+              <div class="upstream-detail-actions">
+                <button class="ml-auto text-red-600" :disabled="reorderPending" @click="deleteServer(row.server.id || row.server.index)">删除节点</button>
+              </div>
+          </td></tr>
         </tbody>
       </table>
-    </div>
+    </section>
 
     <!-- Current playback (read-only) -->
     <div v-if="currentPage === 'playback' && playbackPanel" class="space-y-4">
-      <div class="card p-4 flex flex-wrap items-center gap-3 text-sm text-slate-600">
-        <span class="flex-1">这里列出当前计入并发限制的播放名额（每个用户在每台服务器上占 1 个）。名额超过 {{ playbackPanel.heartbeatSeconds ? Math.round(playbackPanel.heartbeatSeconds / 60) : 3 }} 分钟没有心跳会自动过期。本页只读，不会释放或修改任何名额。</span>
+      <div class="card playback-intro p-4 flex flex-wrap items-center gap-3 text-sm text-slate-600">
+        <span class="flex-1">每个用户在同一台服务器上占 1 个名额。超过 {{ playbackPanel.heartbeatSeconds ? Math.round(playbackPanel.heartbeatSeconds / 60) : 3 }} 分钟没有心跳会自动过期。本页只读。</span>
         <label class="flex items-center space-x-2">
           <input type="checkbox" :checked="playbackPanel.autoRefresh" @change="playbackSetAuto($event.target.checked)">
           <span>每 10 秒自动刷新</span>
@@ -248,32 +303,36 @@
       <div v-if="!playbackPanel.loadedOnce && playbackPanel.loading" class="card p-8 text-center text-slate-400 italic">正在加载…</div>
       <template v-if="playbackPanel.loadedOnce">
         <div class="card overflow-x-auto">
-          <table class="w-full min-w-[600px] text-left border-collapse">
+          <h3 class="table-heading">节点并发用量</h3>
+          <table class="capacity-list w-full text-left">
             <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase"><tr><th class="px-6 py-4">服务器</th><th class="px-6 py-4">占用 / 上限</th></tr></thead>
             <tbody class="divide-y divide-slate-100">
               <tr v-if="playbackPanel.servers.length === 0"><td colspan="2" class="px-6 p-8 text-center text-slate-400 italic">没有配置上游服务器。</td></tr>
               <tr v-for="srv in playbackPanel.servers" :key="srv.serverId" class="hover:bg-slate-50/50">
                 <td class="px-6 py-4 font-medium">{{ playbackFmt('serverLabel', srv) }}</td>
-                <td class="px-6 py-4"><span :class="playbackFmt('atLimit', srv) ? 'bg-red-50 text-red-600' : 'bg-slate-100 text-slate-600'" class="px-2 py-1 rounded-full text-xs font-bold border">{{ playbackFmt('limitLabel', srv) }}</span><span v-if="playbackFmt('atLimit', srv)" class="ml-2 text-xs text-red-600">已满</span></td>
+                <td class="px-6 py-4">
+                  <progress v-if="srv.maxConcurrent > 0" :max="srv.maxConcurrent" :value="srv.active" :aria-label="playbackFmt('serverLabel', srv) + ' 名额占用'" :class="{ full: playbackFmt('atLimit', srv) }"></progress>
+                  <span :class="playbackFmt('atLimit', srv) ? 'bg-red-50 text-red-600' : 'bg-slate-100 text-slate-600'" class="px-2 py-1 rounded-full text-xs font-bold border">{{ playbackFmt('limitLabel', srv) }}</span><span v-if="playbackFmt('atLimit', srv)" class="ml-2 text-xs text-red-600">已满</span></td>
               </tr>
             </tbody>
           </table>
         </div>
         <div class="card overflow-x-auto">
-          <table class="w-full min-w-[820px] text-left border-collapse">
-            <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase"><tr><th class="px-6 py-4">用户</th><th class="px-6 py-4">服务器</th><th class="px-6 py-4">状态</th><th class="px-6 py-4">条目 ID</th><th class="px-6 py-4">最后心跳</th><th class="px-6 py-4">剩余有效期</th></tr></thead>
+          <h3 class="table-heading">占用明细 <span>{{ playbackPanel.units.length }}</span></h3>
+          <table class="w-full text-left session-list">
+            <thead><tr><th>用户</th><th>服务器</th><th>状态</th><th>条目 ID</th><th>最后心跳</th><th>剩余有效期</th></tr></thead>
             <tbody class="divide-y divide-slate-100">
               <tr v-if="playbackPanel.units.length === 0"><td colspan="6" class="px-6 p-8 text-center text-slate-400 italic">当前没有占用中的播放名额。</td></tr>
               <tr v-for="unit in playbackPanel.units" :key="unit.serverId + '/' + unit.userId" class="hover:bg-slate-50/50">
-                <td class="px-6 py-4 font-medium">{{ playbackFmt('userLabel', unit) }}</td>
-                <td class="px-6 py-4 text-sm">{{ playbackFmt('serverLabel', unit) }}</td>
-                <td class="px-6 py-4 text-sm">
+                <td data-label="用户" class="px-6 py-4 font-medium">{{ playbackFmt('userLabel', unit) }}</td>
+                <td data-label="服务器" class="px-6 py-4 text-sm">{{ playbackFmt('serverLabel', unit) }}</td>
+                <td data-label="状态" class="px-6 py-4 text-sm">
                   <span v-if="unit.session" :class="playbackFmt('stateMeta', unit.session.state).className" :title="playbackFmt('stateMeta', unit.session.state).hint" class="px-2 py-1 rounded-full text-xs font-bold border">{{ playbackFmt('stateMeta', unit.session.state).label }}</span>
                   <div v-if="unit.handoff" class="text-xs text-slate-500 mt-1">{{ playbackFmt('handoffLabel', unit.handoff) }}</div>
                 </td>
-                <td class="px-6 py-4 text-sm text-slate-500 max-w-xs truncate" :title="unit.session ? unit.session.itemId : ''">{{ unit.session && unit.session.itemId ? unit.session.itemId : '—' }}</td>
-                <td class="px-6 py-4 text-sm" :title="unit.session ? playbackFmt('localTime', unit.session.lastHeartbeatAt) : (unit.handoff ? playbackFmt('localTime', unit.handoff.lastActivityAt) : '')">{{ unit.session ? playbackFmt('ago', unit.session.lastHeartbeatAt, playbackPanel.serverNow) : (unit.handoff ? playbackFmt('ago', unit.handoff.lastActivityAt, playbackPanel.serverNow) : '—') }}</td>
-                <td class="px-6 py-4 text-sm">
+                <td data-label="条目 ID" class="px-6 py-4 text-sm text-slate-500 max-w-xs truncate" :title="unit.session ? unit.session.itemId : ''">{{ unit.session && unit.session.itemId ? unit.session.itemId : '—' }}</td>
+                <td data-label="最后心跳" class="px-6 py-4 text-sm" :title="unit.session ? playbackFmt('localTime', unit.session.lastHeartbeatAt) : (unit.handoff ? playbackFmt('localTime', unit.handoff.lastActivityAt) : '')">{{ unit.session ? playbackFmt('ago', unit.session.lastHeartbeatAt, playbackPanel.serverNow) : (unit.handoff ? playbackFmt('ago', unit.handoff.lastActivityAt, playbackPanel.serverNow) : '—') }}</td>
+                <td data-label="剩余有效期" class="px-6 py-4 text-sm">
                   <span v-if="unit.session">{{ playbackFmt('remaining', unit.session.expiresAt, playbackPanel.serverNow) }}</span>
                   <span v-else-if="unit.handoff && unit.handoff.expiresAt">{{ playbackFmt('remaining', unit.handoff.expiresAt, playbackPanel.serverNow) }}</span>
                   <span v-else-if="unit.handoff" class="text-slate-500">读取中</span>
@@ -288,9 +347,9 @@
     <!-- UA Management -->
     <div v-if="currentPage === 'ua'" class="space-y-4">
       <div class="flex items-center space-x-3">
-        <div class="flex items-center space-x-1 bg-white border rounded-lg p-1 w-max">
-          <button @click="uaTab = 'resident'" :class="uaTab === 'resident' ? 'bg-blue-600 text-white' : 'text-slate-600 hover:bg-slate-100'" class="px-4 py-1.5 rounded text-sm font-bold">常驻 UA</button>
-          <button @click="uaTab = 'recent'" :class="uaTab === 'recent' ? 'bg-blue-600 text-white' : 'text-slate-600 hover:bg-slate-100'" class="px-4 py-1.5 rounded text-sm font-bold">最近采集</button>
+        <div class="segments w-max" role="group" aria-label="UA 类型">
+          <button @click="uaTab = 'resident'" :aria-pressed="uaTab === 'resident'" class="px-4 py-1.5 rounded text-sm font-bold">常驻 UA</button>
+          <button @click="uaTab = 'recent'" :aria-pressed="uaTab === 'recent'" class="px-4 py-1.5 rounded text-sm font-bold">最近采集</button>
         </div>
         <span v-if="uaLoadedOnce && uaLoading" role="status" class="text-xs text-slate-400">正在刷新…</span>
       </div>
@@ -302,16 +361,16 @@
         <div v-if="uaTab === 'resident'" class="space-y-4">
           <div v-if="uaResident.length === 0" class="card p-12 text-center text-slate-400 italic">暂无常驻 UA。首次用真实客户端以管理员账号登录本代理后会自动生成一条，或在「最近采集」中手动保存。</div>
           <div v-else class="card overflow-x-auto">
-            <table class="w-full min-w-[820px] text-left border-collapse">
-              <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase"><tr><th class="px-4 py-3">名称</th><th class="px-4 py-3">客户端/设备</th><th class="px-4 py-3">UA 摘要</th><th class="px-4 py-3">采集时间</th><th class="px-4 py-3">绑定服务器</th><th class="px-4 py-3">操作</th></tr></thead>
+            <table class="w-full text-left wide-list">
+              <thead><tr><th>名称</th><th>客户端/设备</th><th>UA 摘要</th><th>采集时间</th><th>绑定服务器</th><th>操作</th></tr></thead>
               <tbody class="divide-y divide-slate-100">
                 <tr v-for="r in uaResident" :key="r.id" class="hover:bg-slate-50/50">
-                  <td class="px-4 py-3 font-medium">{{ r.name }} <span v-if="r.isOld" class="ml-1 text-xs text-amber-600 bg-amber-50 border border-amber-200 rounded px-1">较旧</span></td>
-                  <td class="px-4 py-3 text-sm text-slate-600">{{ uaClientLabel(r) }}<div class="text-xs text-slate-400">{{ r.deviceName || '—' }}</div></td>
-                  <td class="px-4 py-3 text-xs font-mono text-slate-500 max-w-[220px] truncate" :title="r.userAgent">{{ uaSummary(r) }}</td>
-                  <td class="px-4 py-3 text-sm text-slate-500">{{ formatUATime(r.identityCapturedAt) }}<div class="text-xs text-slate-400">{{ uaAgeText(r) }}</div></td>
-                  <td class="px-4 py-3 text-sm"><span v-if="(r.boundServers || []).length">{{ boundServerNames(r.boundServers) }}</span><span v-else class="text-slate-400">未绑定</span></td>
-                  <td class="px-4 py-3"><div class="flex space-x-1">
+                  <td data-label="名称" class="px-4 py-3 font-medium">{{ r.name }} <span v-if="r.isOld" class="ml-1 text-xs text-amber-600 bg-amber-50 border border-amber-200 rounded px-1">较旧</span></td>
+                  <td data-label="客户端/设备" class="px-4 py-3 text-sm text-slate-600">{{ uaClientLabel(r) }}<div class="text-xs text-slate-400">{{ r.deviceName || '—' }}</div></td>
+                  <td data-label="UA 摘要" class="px-4 py-3 text-xs font-mono text-slate-500 max-w-[220px] truncate" :title="r.userAgent">{{ uaSummary(r) }}</td>
+                  <td data-label="采集时间" class="px-4 py-3 text-sm text-slate-500">{{ formatUATime(r.identityCapturedAt) }}<div class="text-xs text-slate-400">{{ uaAgeText(r) }}</div></td>
+                  <td data-label="绑定服务器" class="px-4 py-3 text-sm"><span v-if="(r.boundServers || []).length">{{ boundServerNames(r.boundServers) }}</span><span v-else class="text-slate-400">未绑定</span></td>
+                  <td data-label="操作" class="px-4 py-3"><div class="flex space-x-1">
                     <button @click="openUADetail(r)" class="p-2 text-slate-400 hover:text-blue-600" title="详情"><i data-lucide="eye" class="w-4 h-4"></i></button>
                     <button @click="openRenameResident(r)" class="p-2 text-slate-400 hover:text-blue-600" title="重命名"><i data-lucide="edit-3" class="w-4 h-4"></i></button>
                     <button @click="openUAAssignments(r)" class="p-2 text-slate-400 hover:text-green-600" title="分配"><i data-lucide="share-2" class="w-4 h-4"></i></button>
@@ -327,15 +386,15 @@
         <div v-if="uaTab === 'recent'" class="space-y-4">
           <div v-if="uaRecent.length === 0" class="card p-12 text-center text-slate-400 italic">暂未采集到客户端身份。请用真实 Emby 客户端以管理员账号登录本代理。</div>
           <div v-else class="card overflow-x-auto">
-            <table class="w-full min-w-[720px] text-left border-collapse">
-              <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase"><tr><th class="px-4 py-3">客户端/设备</th><th class="px-4 py-3">UA 摘要</th><th class="px-4 py-3">最近采集</th><th class="px-4 py-3">是否常驻</th><th class="px-4 py-3">操作</th></tr></thead>
+            <table class="w-full text-left wide-list">
+              <thead><tr><th>客户端/设备</th><th>UA 摘要</th><th>最近采集</th><th>是否常驻</th><th>操作</th></tr></thead>
               <tbody class="divide-y divide-slate-100">
                 <tr v-for="rec in uaRecent" :key="rec.id" class="hover:bg-slate-50/50">
-                  <td class="px-4 py-3 text-sm text-slate-600">{{ uaClientLabel(rec) }}<div class="text-xs text-slate-400">{{ rec.deviceName || '—' }}</div></td>
-                  <td class="px-4 py-3 text-xs font-mono text-slate-500 max-w-[220px] truncate" :title="rec.userAgent">{{ uaSummary(rec) }}</td>
-                  <td class="px-4 py-3 text-sm text-slate-500">{{ formatUATime(rec.lastCapturedAt) }}</td>
-                  <td class="px-4 py-3 text-sm"><span v-if="rec.alreadyResidentId" class="text-green-600 font-bold">已常驻</span><span v-else class="text-slate-400">未常驻</span></td>
-                  <td class="px-4 py-3"><div class="flex space-x-1">
+                  <td data-label="客户端/设备" class="px-4 py-3 text-sm text-slate-600">{{ uaClientLabel(rec) }}<div class="text-xs text-slate-400">{{ rec.deviceName || '—' }}</div></td>
+                  <td data-label="UA 摘要" class="px-4 py-3 text-xs font-mono text-slate-500 max-w-[220px] truncate" :title="rec.userAgent">{{ uaSummary(rec) }}</td>
+                  <td data-label="最近采集" class="px-4 py-3 text-sm text-slate-500">{{ formatUATime(rec.lastCapturedAt) }}</td>
+                  <td data-label="是否常驻" class="px-4 py-3 text-sm"><span v-if="rec.alreadyResidentId" class="text-green-600 font-bold">已常驻</span><span v-else class="text-slate-400">未常驻</span></td>
+                  <td data-label="操作" class="px-4 py-3"><div class="flex space-x-1">
                     <button @click="openUADetail(rec)" class="p-2 text-slate-400 hover:text-blue-600" title="详情"><i data-lucide="eye" class="w-4 h-4"></i></button>
                     <button @click="openSaveResident(rec)" class="p-2 text-slate-400 hover:text-green-600" title="保存为常驻"><i data-lucide="bookmark-plus" class="w-4 h-4"></i></button>
                   </div></td>
@@ -351,144 +410,117 @@
     <div v-if="currentPage === 'proxies'" class="space-y-6">
       <div v-if="listErrors.proxies" role="alert" class="card p-4 text-amber-700 bg-amber-50 border border-amber-200">代理列表加载失败：{{ listErrors.proxies }} <button @click="refreshProxies()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
       <div v-else-if="proxyList.length === 0" class="card p-12 text-center text-slate-400 italic">{{ listEmptyText('proxies', '暂未添加网络代理') }}</div>
-      <div v-else class="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6">
-        <div v-for="p in proxyList" :key="p.id" class="card p-4 md:p-6 flex justify-between items-center">
-          <div class="min-w-0 flex-1 mr-3"><h4 class="font-bold text-lg">{{ p.name }}</h4><p class="text-sm text-slate-500 font-mono truncate">{{ p.url }}</p></div>
+      <div v-else class="proxy-grid">
+        <div v-for="p in proxyList" :key="p.id" class="card p-5 flex justify-between items-center gap-3">
+          <span class="stat-icon bg-teal-50 text-teal-600"><i data-lucide="shield"></i></span>
+          <div class="min-w-0 flex-1 mr-3"><h4 class="font-bold text-lg">{{ p.name }}</h4><p class="text-xs mt-1 text-slate-500 font-mono break-all">{{ p.url }}</p></div>
           <div class="flex items-center space-x-2 shrink-0">
             <button @click="testProxyCard(p)" :disabled="p.testing" class="p-3 text-blue-400 hover:bg-blue-50 rounded-xl transition-all" title="测试连通性"><i data-lucide="zap" class="w-5 h-5"></i></button>
-            <button @click="deleteProxy(p.id)" class="p-3 text-red-400 hover:bg-red-50 rounded-xl transition-all"><i data-lucide="trash-2" class="w-5 h-5"></i></button>
+            <button title="删除代理" @click="deleteProxy(p.id)" class="p-3 text-red-400 hover:bg-red-50 rounded-xl transition-all"><i data-lucide="trash-2" class="w-5 h-5"></i></button>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- Settings: topic cards that fill the page width. The save bar stays in view
-         and carries the loading notice, so neither shifts the form. -->
-    <div v-if="currentPage === 'settings'" class="space-y-4 md:space-y-6">
-      <div v-if="settingsLoadState === 'error'" role="alert" class="card p-4 text-amber-700 bg-amber-50 border border-amber-200">设置加载失败：{{ settingsError }} <button @click="refreshSettings()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
-      <div class="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-4 md:gap-6">
-        <section class="card p-4 md:p-6 space-y-4">
-          <div>
-            <h3 class="font-bold text-slate-800">基本</h3>
-            <p class="mt-1 text-sm text-slate-500">显示名称与资源占用</p>
-          </div>
-          <div>
-            <label for="setting-server-name" class="block text-sm font-medium mb-1">系统名称</label>
-            <input id="setting-server-name" type="text" v-model="settings.serverName" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
-          </div>
-          <div>
-            <label for="resource-profile" class="block text-sm font-medium mb-1">资源模式</label>
-            <select id="resource-profile" v-model="settings.resourceProfile" class="w-full px-4 py-2 border rounded-lg bg-white focus:ring-2 focus:ring-blue-500 outline-none">
-              <option value="standard">标准（默认）</option>
-              <option value="low">低配</option>
-            </select>
-            <p class="mt-1 text-xs text-slate-500">低配模式减少内存和并发，大库可能只显示部分结果。修改后需重启，保存后可在「系统概览」点击「立即重启」。</p>
-          </div>
-        </section>
-        <section class="card p-4 md:p-6 space-y-4">
-          <div>
-            <h3 class="font-bold text-slate-800">播放</h3>
-            <p class="mt-1 text-sm text-slate-500">播放线路与网页播放器缓存</p>
-          </div>
-          <div>
-            <label for="setting-playback-mode" class="block text-sm font-medium mb-1">默认播放模式</label>
-            <select id="setting-playback-mode" v-model="settings.playbackMode" class="w-full px-4 py-2 border rounded-lg bg-white focus:ring-2 focus:ring-blue-500 outline-none"><option value="proxy">代理模式 (Proxy)</option><option value="redirect">直连模式 (302)</option></select>
-            <p v-if="settings.playbackMode === 'redirect'" class="mt-1 text-xs text-amber-600 bg-amber-50 border border-amber-200 rounded p-2">⚠ <b>直连播放模式的安全风险：</b>直连播放模式会把上游账号凭据写入 302 跳转链接，<b>任何能播放的用户都可从中提取凭据</b>并绕过本代理直连上游（相当于上游管理员权限）。请为该上游使用<b>专用的受限账号</b>（仅授予必要的媒体库播放权限、不授予管理权限，不要复用上游管理员账号），或改用代理模式。</p>
-          </div>
-          <div>
-            <label for="setting-dual-cache" class="block text-sm font-medium mb-1">Web 大缓存（测试中）</label>
-            <select id="setting-dual-cache" v-model="settings.dualCache" class="w-full px-4 py-2 border rounded-lg bg-white focus:ring-2 focus:ring-blue-500 outline-none"><option :value="false">关闭（默认，缓存约 2 秒）</option><option :value="true">开启（300MB / 120 秒）</option></select>
-            <p class="mt-1 text-xs text-slate-500">关闭时较成熟，但对网络要求较高；开启后可缓冲更久，对观看设备的性能要求较高。遇到问题请关闭。</p>
-          </div>
-        </section>
-        <section class="card p-4 md:p-6 space-y-4 lg:col-span-2 xl:col-span-1">
-          <div>
-            <h3 class="font-bold text-slate-800">管理员账户</h3>
-            <p class="mt-1 text-sm text-slate-500">修改用户名或密码需要验证当前密码</p>
-          </div>
-          <div class="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-1 gap-4">
+    <!-- Settings -->
+    <div v-if="currentPage === 'settings'" class="panel-settings">
+      <div v-if="settingsLoadState === 'error'" role="alert" class="p-3 text-amber-700 bg-amber-50 border border-amber-200 rounded-lg">设置加载失败：{{ settingsError }} <button @click="refreshSettings()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          <div class="card space-y-4"><h3><i data-lucide="sliders-horizontal"></i>系统设置</h3>
+            <div><label for="settings-serverName" class="block text-sm font-medium mb-1">系统名称</label><input id="settings-serverName" type="text" v-model="settings.serverName" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
             <div>
-              <label for="setting-admin-username" class="block text-sm font-medium mb-1">管理用户名</label>
-              <input id="setting-admin-username" type="text" v-model="settings.adminUsername" maxlength="50" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+              <label for="resource-profile" class="block text-sm font-medium mb-1">资源模式</label>
+              <select id="resource-profile" v-model="settings.resourceProfile" class="w-full px-4 py-2 border rounded-lg outline-none">
+                <option value="standard">标准（默认）</option>
+                <option value="low">低配</option>
+              </select>
+              <p class="mt-1 text-xs text-slate-500">低配模式减少内存和并发，大库可能只显示部分结果。修改后需重启，保存后可在「系统概览」点击「立即重启」。</p>
             </div>
             <div>
-              <label for="setting-admin-password" class="block text-sm font-medium mb-1">修改密码</label>
-              <input id="setting-admin-password" type="password" v-model="settings.adminPassword" autocomplete="new-password" minlength="8" maxlength="128" placeholder="留空则不修改（8–128 字符）" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
-            </div>
-            <div v-if="settings.adminPassword || (settings.adminUsername && settings.adminUsername !== adminUsernameOriginal)">
-              <label for="setting-current-password" class="block text-sm font-medium mb-1">当前密码（验证）</label>
-              <input id="setting-current-password" type="password" v-model="settings.currentPassword" autocomplete="current-password" placeholder="请输入当前密码以确认" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
-            </div>
-          </div>
-        </section>
-      </div>
-      <section class="card p-4 md:p-6 space-y-4 md:space-y-6">
-        <div>
-            <h3 class="font-bold text-slate-800">超时与重试</h3>
-            <p class="mt-1 text-sm text-slate-500">上游网络较慢时可适当调大；清空某一项再保存，会保留它原来的值</p>
-          </div>
-        <div class="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-6">
-          <div class="space-y-4">
-            <h4 class="text-sm font-bold text-slate-600 pb-2 border-b border-slate-100">请求超时</h4>
-            <div>
-              <label for="timeout-api" class="block text-sm font-medium mb-1">API 请求超时<span class="ml-1 text-slate-400 font-normal">毫秒</span></label>
-              <input id="timeout-api" type="number" v-model.number="settings.timeouts.api" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
-              <p class="mt-1 text-xs text-slate-500">单次请求上游的最长等待时间</p>
-            </div>
-            <div>
-              <label for="timeout-global" class="block text-sm font-medium mb-1">全局请求超时<span class="ml-1 text-slate-400 font-normal">毫秒</span></label>
-              <input id="timeout-global" type="number" v-model.number="settings.timeouts.global" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
-              <p class="mt-1 text-xs text-slate-500">聚合多台服务器时的总等待上限</p>
-            </div>
-            <div>
-              <label for="timeout-login" class="block text-sm font-medium mb-1">登录超时<span class="ml-1 text-slate-400 font-normal">毫秒</span></label>
-              <input id="timeout-login" type="number" v-model.number="settings.timeouts.login" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
-              <p class="mt-1 text-xs text-slate-500">上游登录较慢时调大，超过即判为登录失败</p>
+              <label for="settings-logLevel" class="block text-sm font-medium mb-1">全局日志级别</label>
+              <select id="settings-logLevel" v-model="settings.logLevel" class="w-full px-4 py-2 border rounded-lg outline-none">
+                <option value="off">关闭</option>
+                <option value="error">错误</option>
+                <option value="warn">警告及以上</option>
+                <option value="info">信息及以上（默认）</option>
+                <option value="debug">调试（全部）</option>
+              </select>
+              <p class="mt-1 text-xs text-slate-500">保存后立即生效，同时控制控制台和日志文件。</p>
             </div>
           </div>
-          <div class="space-y-4">
-            <h4 class="text-sm font-bold text-slate-600 pb-2 border-b border-slate-100">健康检查与重试</h4>
-            <div>
-              <label for="timeout-health-check" class="block text-sm font-medium mb-1">健康检查超时<span class="ml-1 text-slate-400 font-normal">毫秒</span></label>
-              <input id="timeout-health-check" type="number" v-model.number="settings.timeouts.healthCheck" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
-              <p class="mt-1 text-xs text-slate-500">重新连接离线服务器时的等待时间</p>
-            </div>
-            <div>
-              <label for="timeout-health-interval" class="block text-sm font-medium mb-1">健康检查间隔<span class="ml-1 text-slate-400 font-normal">毫秒</span></label>
-              <input id="timeout-health-interval" type="number" v-model.number="settings.timeouts.healthInterval" min="5000" step="5000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
-              <p class="mt-1 text-xs text-slate-500">每隔多久检查一次上游状态</p>
-            </div>
-            <div>
-              <label for="timeout-retry-jitter" class="block text-sm font-medium mb-1">重试随机延迟<span class="ml-1 text-slate-400 font-normal">%</span></label>
-              <input id="timeout-retry-jitter" type="number" v-model.number="settings.timeouts.retryJitterPercent" min="0" max="50" step="1" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
-              <p class="mt-1 text-xs text-slate-500">失败重试时随机多等一段时间，避免固定节奏；最多多等 1 小时，0 为关闭</p>
-            </div>
-          </div>
-          <div class="space-y-4">
-            <h4 class="text-sm font-bold text-slate-600 pb-2 border-b border-slate-100">聚合宽恕期</h4>
-            <div>
-              <label for="grace-search" class="block text-sm font-medium mb-1">搜索与播放信息<span class="ml-1 text-slate-400 font-normal">毫秒</span></label>
-              <input id="grace-search" type="number" v-model.number="settings.timeouts.searchGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
-              <p class="mt-1 text-xs text-slate-500">收到首个结果后，再等其他服务器多久；0 为等待全部服务器</p>
-            </div>
-            <div>
-              <label for="grace-metadata" class="block text-sm font-medium mb-1">条目详情（元数据）<span class="ml-1 text-slate-400 font-normal">毫秒</span></label>
-              <input id="grace-metadata" type="number" v-model.number="settings.timeouts.metadataGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
-              <p class="mt-1 text-xs text-slate-500">打开详情页时，再等其他服务器的版本多久；0 为等待全部服务器</p>
-            </div>
-            <div>
-              <label for="grace-latest" class="block text-sm font-medium mb-1">最新添加<span class="ml-1 text-slate-400 font-normal">毫秒</span></label>
-              <input id="grace-latest" type="number" v-model.number="settings.timeouts.latestGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
-              <p class="mt-1 text-xs text-slate-500">首页「最新添加」加载慢时可设为正数；0 为等待全部服务器</p>
-            </div>
+          <div class="card space-y-4"><h3><i data-lucide="user"></i>管理员账户</h3>
+            <div><label for="settings-adminUsername" class="block text-sm font-medium mb-1">管理用户名</label><input id="settings-adminUsername" type="text" v-model="settings.adminUsername" maxlength="50" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            <div><label for="settings-adminPassword" class="block text-sm font-medium mb-1">修改密码</label><input id="settings-adminPassword" type="password" v-model="settings.adminPassword" autocomplete="new-password" minlength="8" maxlength="128" placeholder="留空则不修改（8–128 字符）" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            <div v-if="settings.adminPassword || (settings.adminUsername && settings.adminUsername !== adminUsernameOriginal)"><label for="settings-currentPassword" class="block text-sm font-medium mb-1">当前密码（验证）</label><input id="settings-currentPassword" type="password" v-model="settings.currentPassword" autocomplete="current-password" placeholder="修改用户名或密码时，请输入当前密码以确认" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"><p class="mt-1 text-xs text-slate-400">修改管理员用户名或密码都需要当前密码；用户名未改动且密码留空时无需填写。</p></div>
           </div>
         </div>
+        <section aria-labelledby="global-playback-title" class="card space-y-4">
+          <div>
+            <h3 id="global-playback-title"><i data-lucide="play-circle"></i>播放与图片</h3>
+            <p class="mt-1 text-sm text-slate-600">每台上游可单独设置播放模式和图片加载方式。选择“继承全局”的项目会随这里的设置更新。</p>
+          </div>
+          <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <div class="min-w-0">
+              <label for="global-playback-mode" class="block text-sm font-medium mb-1">默认播放模式</label>
+              <select id="global-playback-mode" v-model="settings.playbackMode" aria-describedby="global-playback-mode-help" class="h-11 w-full rounded-lg border border-slate-300 bg-white px-3 outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
+                <option value="proxy">中转模式</option>
+                <option value="direct">直连模式</option>
+                <option value="redirect">302 重定向模式</option>
+              </select>
+            </div>
+            <div>
+              <span id="global-proxy-images-help" class="block text-sm font-medium mb-1">直连和 302 模式下的图片</span>
+              <label for="global-proxy-images" class="flex min-h-11 items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 cursor-pointer focus-within:ring-2 focus-within:ring-blue-500">
+                <input id="global-proxy-images" type="checkbox" v-model="settings.proxyImages" aria-describedby="global-proxy-images-help global-playback-mode-help" class="h-4 w-4 shrink-0 accent-blue-600">
+                <span>由 EIO 转发<span class="text-sm text-slate-500">（默认开启）</span></span>
+              </label>
+            </div>
+          </div>
+          <playback-help id="global-playback-mode-help" :mode="settings.playbackMode" :proxy-images="settings.proxyImages"></playback-help>
+          <div class="grid grid-cols-1 gap-2 lg:grid-cols-2 lg:gap-4 lg:items-end">
+            <div class="min-w-0">
+              <label for="global-dual-cache" class="block text-sm font-medium mb-1">Web 大缓存（测试中）</label>
+              <select id="global-dual-cache" v-model="settings.dualCache" aria-describedby="global-dual-cache-help" class="h-11 w-full rounded-lg border border-slate-300 bg-white px-3 outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
+                <option :value="false">关闭（默认，约 2 秒）</option>
+                <option :value="true">开启（300 MB / 120 秒）</option>
+              </select>
+            </div>
+            <p id="global-dual-cache-help" class="text-xs leading-relaxed text-slate-500">默认缓存较小，对网络稳定性要求较高。大缓存更依赖播放设备的性能，遇到问题时可关闭。</p>
+          </div>
+        </section>
+        <div class="card space-y-4">
+          <h3><i data-lucide="clock"></i>超时与重试</h3>
+          <p class="text-sm text-slate-500">1,000 毫秒等于 1 秒。清空某一项再保存会保留原值；聚合宽恕期填 0 表示等待全部服务器。</p>
+          <div class="timeout-grid">
+            <div><label for="settings-timeouts-api" class="block text-sm font-medium mb-1">API 请求超时 (ms)</label><input id="settings-timeouts-api" type="number" v-model.number="settings.timeouts.api" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            <div><label for="settings-timeouts-global" class="block text-sm font-medium mb-1">全局请求超时 (ms)</label><input id="settings-timeouts-global" type="number" v-model.number="settings.timeouts.global" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            <div><label for="settings-timeouts-login" class="block text-sm font-medium mb-1">登录超时 (ms)</label><input id="settings-timeouts-login" type="number" v-model.number="settings.timeouts.login" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            <div><label for="settings-timeouts-healthCheck" class="block text-sm font-medium mb-1">健康检查超时 (ms)</label><input id="settings-timeouts-healthCheck" type="number" v-model.number="settings.timeouts.healthCheck" min="1000" step="1000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            <div><label for="settings-timeouts-healthInterval" class="block text-sm font-medium mb-1">健康检查间隔 (ms)</label><input id="settings-timeouts-healthInterval" type="number" v-model.number="settings.timeouts.healthInterval" min="5000" step="5000" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            <div><label for="settings-timeouts-retryJitterPercent" class="block text-sm font-medium mb-1">重试随机延迟 (%)</label><input id="settings-timeouts-retryJitterPercent" type="number" v-model.number="settings.timeouts.retryJitterPercent" min="0" max="50" step="1" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            <div><label for="settings-timeouts-searchGracePeriod" class="block text-sm font-medium mb-1">搜索与播放聚合宽恕期 (ms)</label><input id="settings-timeouts-searchGracePeriod" type="number" v-model.number="settings.timeouts.searchGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            <div><label for="settings-timeouts-metadataGracePeriod" class="block text-sm font-medium mb-1">元数据获取宽恕期 (ms)</label><input id="settings-timeouts-metadataGracePeriod" type="number" v-model.number="settings.timeouts.metadataGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+            <div><label for="settings-timeouts-latestGracePeriod" class="block text-sm font-medium mb-1">最新添加宽恕期 (ms)</label><input id="settings-timeouts-latestGracePeriod" type="number" v-model.number="settings.timeouts.latestGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
+          </div>
+        </div>
+      <section class="card p-4 md:p-5 flex flex-wrap items-center justify-between gap-4" aria-label="ID 映射维护">
+        <div>
+          <h3 class="font-semibold">ID 映射数据库</h3>
+          <p class="text-sm text-slate-500 mt-1">重建 ID 映射并创建备份；收藏、观看进度、偏好与本地列表会按物理条目重键保留，客户端旧缓存 ID 可能失效需刷新。</p>
+          <p v-if="mappingRebuildError" role="alert" class="text-sm text-red-600 mt-2">{{ mappingRebuildError }}</p>
+          <p v-else-if="mappingRebuildSuccess" role="status" class="text-sm text-green-700 mt-2">{{ mappingRebuildSuccess }}</p>
+        </div>
+        <button type="button" @click="rebuildIDMappings" :disabled="mappingRebuildPending || !stats.idMappings || !stats.idMappings.persistent"
+          class="bg-white border border-slate-300 px-4 py-2 rounded-lg text-sm font-medium hover:bg-slate-50 disabled:opacity-50">
+          {{ mappingRebuildPending ? '正在重建…' : '重建 ID 映射' }}
+        </button>
       </section>
-      <div class="card sticky -bottom-4 md:-bottom-8 z-10 px-4 md:px-6 py-3 flex items-center space-x-4">
-        <button @click="saveSettings" :disabled="!settingsLoadedOnce || settingsLoadState === 'loading'" class="btn-primary px-8 py-2.5 rounded-xl font-bold disabled:opacity-50 disabled:cursor-not-allowed">保存修改</button>
-        <span v-if="settingsLoadState === 'loading'" role="status" class="text-sm text-slate-400">正在加载…</span>
-        <span v-if="saveSuccess" role="status" class="text-green-600 text-sm flex items-center space-x-1"><i data-lucide="check-circle" class="w-4 h-4"></i><span>保存成功！</span></span>
-      </div>
+        <div class="save-bar">
+          <span class="mr-auto text-slate-500 text-xs">保存本页所有设置</span>
+          <span v-if="settingsLoadState === 'loading'" role="status" class="text-sm text-slate-400">正在加载…</span>
+          <button @click="saveSettings" :disabled="!settingsLoadedOnce || settingsLoadState === 'loading'" class="btn-primary px-8 py-2.5 rounded-xl font-bold disabled:opacity-50 disabled:cursor-not-allowed">保存修改</button>
+          <span v-if="saveSuccess" role="status" class="text-green-600 text-sm flex items-center space-x-1"><i data-lucide="check-circle" class="w-4 h-4"></i><span>保存成功！</span></span>
+        </div>
     </div>
 
     <!-- Themes -->
@@ -502,7 +534,7 @@
         主题服务当前不可用：无法读取主题目录。内置明暗主题仍然可用，/web 浏览界面不会因此白屏。
       </div>
       <template v-if="themeAdmin && themeAdmin.available">
-        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div class="theme-summary grid grid-cols-1 md:grid-cols-3 gap-4">
           <div class="card p-4">
             <div class="text-xs font-bold text-slate-400 uppercase tracking-widest">主题配额</div>
             <div class="mt-2 text-lg font-bold">{{ themeAdmin.quota.usedThemes }} / {{ themeAdmin.quota.maxThemes }}</div>
@@ -523,8 +555,8 @@
           <div class="font-bold mb-1">存储报告的问题</div>
           <div v-for="(problem, index) in themeAdmin.health.problems" :key="index">{{ problem }}</div>
         </div>
-        <div class="card p-4 text-sm text-slate-500 space-y-1">
-          <div class="font-bold text-slate-700">公开资源提示</div>
+        <div class="p-4 text-sm text-amber-900 bg-amber-50 rounded-xl space-y-1">
+          <div class="font-bold">公开资源提示</div>
           <p>已安装主题的 CSS、图片与预览页都是公开资源：无需登录即可访问，并且可能被浏览器长期缓存。</p>
           <p>请勿在主题包中放入私密照片、个人信息、凭据或任何不希望公开的内容。停用或删除主题只会把它从可选目录移除，不会撤回浏览器已经缓存的公开资源。</p>
         </div>
@@ -539,26 +571,26 @@
         <div v-if="themeAdmin.actionError" role="alert" class="card p-3 text-red-700 bg-red-50 border border-red-100 text-sm">{{ themeAdmin.actionError }}</div>
         <div v-if="!themeAdmin.loaded && themeAdmin.loading" class="card p-8 text-center text-slate-400 italic">正在加载主题目录...</div>
         <div v-else class="card overflow-x-auto">
-          <table class="w-full min-w-[820px] text-left border-collapse">
-            <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase"><tr><th class="px-4 py-3">主题</th><th class="px-4 py-3">状态</th><th class="px-4 py-3">版本</th><th class="px-4 py-3">包大小</th><th class="px-4 py-3">revision</th><th class="px-4 py-3">操作</th></tr></thead>
+          <table class="w-full text-left wide-list">
+            <thead><tr><th>主题</th><th>状态</th><th>版本</th><th>包大小</th><th>revision</th><th>操作</th></tr></thead>
             <tbody class="divide-y divide-slate-100">
               <tr v-for="t in themeAdmin.themes" :key="t.id" class="hover:bg-slate-50/50">
-                <td class="px-4 py-3">
+                <td data-label="主题" class="px-4 py-3">
                   <div class="font-medium">{{ t.name }} <span v-if="themeAdmin.site.themeId === t.id" class="ml-1 px-2 py-0.5 bg-blue-50 text-blue-600 border border-blue-100 rounded-full text-xs font-bold">站点默认</span></div>
                   <div class="text-xs text-slate-400 font-mono">{{ t.id }}</div>
                   <div v-if="t.author" class="text-xs text-slate-400">作者：{{ t.author }}</div>
                   <div v-if="t.description" class="text-xs text-slate-500">{{ t.description }}</div>
                   <div v-if="t.problem" class="text-xs text-red-600">{{ t.problem }}</div>
                 </td>
-                <td class="px-4 py-3"><span :class="themeStateClass(t)" class="px-2 py-1 rounded-full text-xs font-bold border">{{ themeStateText(t) }}</span></td>
-                <td class="px-4 py-3 text-sm text-slate-500">{{ t.version || '—' }}</td>
-                <td class="px-4 py-3 text-sm text-slate-500">{{ themeFormatBytes(t.packageBytes) }}</td>
-                <td class="px-4 py-3 text-sm text-slate-500">{{ t.revision }}</td>
-                <td class="px-4 py-3">
+                <td data-label="状态" class="px-4 py-3"><span :class="themeStateClass(t)" class="px-2 py-1 rounded-full text-xs font-bold border">{{ themeStateText(t) }}</span></td>
+                <td data-label="版本" class="px-4 py-3 text-sm text-slate-500">{{ t.version || '—' }}</td>
+                <td data-label="包大小" class="px-4 py-3 text-sm text-slate-500">{{ themeFormatBytes(t.packageBytes) }}</td>
+                <td data-label="revision" class="px-4 py-3 text-sm text-slate-500">{{ t.revision }}</td>
+                <td data-label="操作" class="px-4 py-3">
                   <div class="flex flex-wrap items-center gap-1">
                     <button v-if="!t.builtin" @click="themeOpenPreview(t, 'light')" :disabled="!t.previewLightUrl && !t.previewDarkUrl" class="p-2 text-slate-400 hover:text-blue-600 disabled:opacity-20" title="预览明暗主题"><i data-lucide="eye" class="w-4 h-4"></i></button>
                     <button v-if="!t.builtin" @click="themeOpenUpdate(t)" :disabled="themePending(t)" class="p-2 text-slate-400 hover:text-blue-600 disabled:opacity-20" title="用同 ID 主题包更新"><i data-lucide="upload" class="w-4 h-4"></i></button>
-                    <button v-if="!t.builtin" @click="themeToggle(t)" :disabled="themePending(t)" class="p-2 text-slate-400 hover:text-amber-600 disabled:opacity-20" :title="t.enabled ? '停用主题' : '启用主题'"><i :data-lucide="t.enabled ? 'toggle-right' : 'toggle-left'" class="w-4 h-4"></i></button>
+                    <button v-if="!t.builtin" @click="themeToggle(t)" :disabled="themePending(t)" class="p-2 text-slate-400 hover:text-amber-600 disabled:opacity-20" :title="t.enabled ? '停用主题' : '启用主题'"><span class="block" :key="t.enabled"><i :data-lucide="t.enabled ? 'toggle-right' : 'toggle-left'" class="w-4 h-4"></i></span></button>
                     <button v-if="themeAdmin.site.themeId !== t.id" @click="themeSetDefault(t)" :disabled="themePending(t) || (!t.builtin && (!t.enabled || !t.available))" class="p-2 text-slate-400 hover:text-green-600 disabled:opacity-20" title="设为站点默认主题"><i data-lucide="home" class="w-4 h-4"></i></button>
                     <button v-if="!t.builtin" @click="themeDelete(t)" :disabled="themePending(t)" class="p-2 text-slate-400 hover:text-red-600 disabled:opacity-20" title="删除主题"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
                   </div>
@@ -656,49 +688,71 @@
     <div v-if="currentPage === 'users'" class="space-y-6">
       <div v-if="listErrors.users" role="alert" class="card p-4 text-amber-700 bg-amber-50 border border-amber-200">用户列表加载失败：{{ listErrors.users }} <button @click="refreshUsers()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
       <div v-if="listErrors.upstream" role="alert" class="card p-4 text-amber-700 bg-amber-50 border border-amber-200">服务器列表加载失败：{{ listErrors.upstream }} <button @click="refreshUsers()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
-      <div class="card p-4 md:p-6 flex flex-wrap justify-between items-center gap-3">
-        <div>
+      <div class="card admin-user">
+        <span class="stat-icon bg-blue-50 text-blue-600"><i data-lucide="shield-check"></i></span>
+        <div class="flex-1">
           <h4 class="font-bold">管理员（我）</h4>
-          <p class="text-sm text-slate-500">配置自己 Emby 客户端首页显示的媒体库</p>
+          <p class="text-sm text-slate-500 mt-1">选择在我的 Emby 首页显示的媒体库</p>
         </div>
-        <button @click="openAdminHome" class="btn-primary px-4 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="layout-grid" class="w-4 h-4"></i><span>首页库显示</span></button>
+        <button @click="openAdminHome" class="border px-4 py-2 rounded-lg flex items-center space-x-2"><i data-lucide="layout-grid" class="w-4 h-4"></i><span>首页库显示</span></button>
       </div>
       <div v-if="!listErrors.users && userList.length === 0" class="card p-12 text-center text-slate-400 italic">{{ listEmptyText('users', '暂未添加普通用户') }}</div>
-      <div v-else-if="userList.length > 0" class="card overflow-x-auto">
-        <table class="w-full min-w-[600px] text-left border-collapse">
-          <thead class="bg-slate-50 text-slate-500 text-xs font-semibold uppercase"><tr><th class="px-6 py-4">用户名</th><th class="px-6 py-4">允许服务器</th><th class="px-6 py-4">状态</th><th class="px-6 py-4">创建时间</th><th class="px-6 py-4">操作</th></tr></thead>
-          <tbody class="divide-y divide-slate-100">
-            <tr v-for="u in userList" :key="u.id" class="hover:bg-slate-50/50">
-              <td class="px-6 py-4 font-medium">{{ u.username }}</td>
-              <td class="px-6 py-4 text-sm">
+      <section v-else-if="userList.length > 0" class="card">
+        <div class="list-tools">
+          <h3>普通用户 <span>{{ visibleUsers.length }}</span></h3>
+          <div class="list-filters">
+            <label class="panel-search"><i data-lucide="search"></i><input type="search" v-model="userSearch" aria-label="搜索用户名" placeholder="搜索用户名"></label>
+            <select v-model="userState" aria-label="账号状态"><option value="all">全部状态</option><option value="enabled">启用</option><option value="disabled">禁用</option></select>
+          </div>
+        </div>
+        <table class="w-full text-left user-list">
+          <thead><tr><th>用户名</th><th>允许服务器</th><th>内容分级上限</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead>
+          <tbody>
+            <tr v-if="!visibleUsers.length"><td colspan="6">没有匹配的用户，请调整筛选条件。</td></tr>
+            <tr v-for="u in visibleUsers" :key="u.id">
+              <td data-label="用户名"><span class="user-name"><span aria-hidden="true">{{ u.username.slice(0,1).toUpperCase() }}</span>{{ u.username }}</span></td>
+              <td data-label="允许服务器" class="px-6 py-4 text-sm">
                 <span v-if="!u.allowedServers || u.allowedServers.length === 0" class="text-green-600 font-bold">全部</span>
                 <span v-else class="text-slate-600">{{ (u.serverNames || []).join(', ') || u.allowedServers.join(', ') }}</span>
               </td>
-              <td class="px-6 py-4"><span :class="u.enabled ? 'bg-green-50 text-green-600' : 'bg-red-50 text-red-600'" class="px-2 py-1 rounded-full text-xs font-bold border">{{ u.enabled ? '启用' : '禁用' }}</span></td>
-              <td class="px-6 py-4 text-sm text-slate-500">{{ new Date(u.createdAt).toLocaleString() }}</td>
-              <td class="px-6 py-4"><div class="flex space-x-2">
-                <button @click="editUser(u)" class="p-2 text-slate-400 hover:text-blue-600"><i data-lucide="edit-3" class="w-4 h-4"></i></button>
-                <button @click="toggleUser(u)" class="p-2" :class="u.enabled ? 'text-slate-400 hover:text-amber-600' : 'text-slate-400 hover:text-green-600'"><i :data-lucide="u.enabled ? 'user-x' : 'user-check'" class="w-4 h-4"></i></button>
-                <button @click="deleteUser(u.id)" class="p-2 text-slate-400 hover:text-red-600"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
+              <td data-label="内容分级上限">{{ ratingLabel(u.maxParentalRating) }}<div v-if="u.blockUnratedItems" class="mt-1 text-xs text-amber-700">拦截未分级</div></td>
+              <td data-label="状态"><span class="status-badge" :class="{ offline: !u.enabled }">{{ u.enabled ? '启用' : '禁用' }}</span></td>
+              <td data-label="创建时间" class="text-sm text-slate-500" :title="new Date(u.createdAt).toLocaleString()">{{ new Date(u.createdAt).toLocaleDateString() }}<div class="text-xs">{{ new Date(u.createdAt).toLocaleTimeString() }}</div></td>
+              <td data-label="操作" class="px-6 py-4"><div class="flex space-x-2">
+                <button title="编辑用户" @click="editUser(u)" class="p-2 text-slate-400 hover:text-blue-600"><i data-lucide="edit-3" class="w-4 h-4"></i></button>
+                <button :title="u.enabled ? '禁用用户' : '启用用户'" @click="toggleUser(u)" class="p-2" :class="u.enabled ? 'text-slate-400 hover:text-amber-600' : 'text-slate-400 hover:text-green-600'"><span class="block" :key="u.enabled"><i :data-lucide="u.enabled ? 'user-x' : 'user-check'" class="w-4 h-4"></i></span></button>
+                <button title="删除用户" @click="deleteUser(u.id)" class="p-2 text-slate-400 hover:text-red-600"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
               </div></td>
             </tr>
           </tbody>
         </table>
-      </div>
+      </section>
     </div>
 
     <!-- Logs -->
     <div v-if="currentPage === 'logs'" class="space-y-4">
       <div v-if="listErrors.logs" role="alert" class="text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-3">日志加载失败：{{ listErrors.logs }} <button @click="refreshLogs()" class="ml-2 text-blue-600 hover:underline">重试</button></div>
-      <div class="flex flex-wrap items-center gap-2">
-        <div class="flex space-x-1 bg-white border rounded-lg p-1">
-          <button v-for="lv in ['ALL','ERROR','WARN','INFO','DEBUG']" :key="lv" @click="logLevelFilter = lv"
-            :class="logLevelFilter === lv ? 'bg-blue-600 text-white' : 'text-slate-600 hover:bg-slate-100'"
-            class="px-3 py-1 rounded text-xs font-bold transition-all">{{ lv }}</button>
+      <section class="card overflow-hidden">
+        <div class="list-tools log-filters">
+          <div class="segments" role="group" aria-label="日志级别">
+            <button v-for="(count, lv) in logCounts" :key="lv" @click="logLevelFilter = lv" :aria-pressed="logLevelFilter === lv">
+              {{ lv === 'ALL' ? '全部' : lv }} <span>{{ count }}</span>
+            </button>
+          </div>
+          <label class="panel-search"><i data-lucide="search"></i><input type="search" v-model="logSearch" aria-label="搜索日志" placeholder="搜索关键词或 Trace ID"></label>
         </div>
-        <input type="text" v-model="logSearch" placeholder="搜索日志..." class="px-4 py-2 border rounded-lg text-sm outline-none focus:ring-2 focus:ring-blue-500 w-full sm:w-64">
-      </div>
-      <div class="card overflow-hidden"><div class="log-container p-4 md:p-6 h-[70vh] overflow-y-auto" ref="logBox"><div v-for="(l, idx) in filteredLogs" :key="idx" class="mb-1"><span class="opacity-40">[{{ l.timestamp }}]</span><span :class="'level-' + l.level.toUpperCase()" class="mx-2">[{{ l.level.toUpperCase() }}]</span><span>{{ l.message }}</span></div></div></div>
+        <div class="log-container" ref="logBox" aria-label="日志内容" tabindex="0">
+          <p v-if="!filteredLogs.length" class="text-center py-12 text-slate-300">{{ isLoadingLogs ? '正在加载…' : logs.length ? '没有匹配的日志' : '暂无日志' }}</p>
+          <div v-for="(l, idx) in filteredLogs" :key="idx" class="log-line">
+            <time>{{ l.timestamp }}</time><span :class="'level-' + l.level.toUpperCase()">{{ l.level.toUpperCase() }}</span><span>{{ l.message }}<button v-if="traceOf(l.message)" class="trace-filter" @click="logSearch = traceOf(l.message); logLevelFilter = 'ALL'" title="跨级别查看同一请求">同一请求</button></span>
+          </div>
+        </div>
+        <div class="list-footer">
+          <span class="mr-auto text-slate-500" role="status">显示 {{ filteredLogs.length }} / {{ logs.length }} 条</span>
+          <button v-if="logSearch || logLevelFilter !== 'ALL'" @click="logSearch = ''; logLevelFilter = 'ALL'">重置筛选</button>
+          <button @click="scrollToLatest">跳到最新 <i data-lucide="arrow-down"></i></button>
+        </div>
+      </section>
     </div>
   </main>
 
@@ -853,63 +907,163 @@
   </div>
 
   <!-- Server Modal -->
-  <div v-if="showModal" class="fixed inset-0 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center z-[500] p-4">
-    <div class="card w-full max-w-lg p-4 md:p-8 space-y-6 animate-in zoom-in duration-200 max-h-[90vh] overflow-y-auto">
-      <div class="flex justify-between items-center text-xl font-bold"><h3>{{ editIndex === null ? '添加上游服务器' : '编辑服务器' }}</h3><button @click="showModal = false" class="text-slate-400"><i data-lucide="x" class="w-6 h-6"></i></button></div>
-      <div class="space-y-4">
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div class="sm:col-span-2"><label class="text-sm font-medium">服务器名称</label><input type="text" v-model="serverForm.name" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
-          <div class="sm:col-span-2"><label class="text-sm font-medium">地址 (URL)</label><input type="text" v-model="serverForm.url" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
-          <div class="sm:col-span-2"><label class="text-sm font-medium">推流地址（每行一个，可留空）</label><textarea v-model="serverForm.streamingUrlsText" rows="2" placeholder="https://stream.example.com&#10;https://backup.example.com（备用线路）" class="w-full px-4 py-2 border rounded-lg outline-none font-mono text-sm"></textarea><p class="mt-1 text-xs text-slate-400">第 1 个为主线路，其余为备用线路；留空 = 与地址相同。所有线路必须指向同一台 Emby 服务器。代理模式会在主线路连接失败时自动切换备用线路；直连模式按线路健康状态选择。</p></div>
-          <div><label class="text-sm font-medium">认证方式</label><select v-model="serverForm.authType" class="w-full px-4 py-2 border rounded-lg outline-none"><option value="password">用户名/密码</option><option value="apiKey">API Key</option></select></div>
-          <div><label class="text-sm font-medium">播放模式</label><select v-model="serverForm.playbackMode" class="w-full px-4 py-2 border rounded-lg outline-none"><option v-if="editID === null || !serverForm.playbackMode" value="">继承全局设置</option><option value="proxy">代理模式</option><option value="redirect">直连模式</option></select><p v-if="(serverForm.playbackMode || settings.playbackMode) === 'redirect'" class="mt-1 text-xs text-amber-600 bg-amber-50 border border-amber-200 rounded p-2">⚠ <b>直连播放模式的安全风险：</b>直连播放模式会把上游账号凭据写入 302 跳转链接，<b>任何能播放的用户都可从中提取凭据</b>并绕过本代理直连上游（相当于上游管理员权限）。请为该上游使用<b>专用的受限账号</b>（仅授予必要的媒体库播放权限、不授予管理权限，不要复用上游管理员账号），或改用代理模式。</p></div>
-          <div><label class="text-sm font-medium">客户端身份</label><select v-model="serverForm.spoofClient" class="w-full px-4 py-2 border rounded-lg outline-none"><option value="passthrough">透传真实客户端</option><option value="custom">自定义</option><option value="resident">常驻 UA</option></select><p class="mt-1 text-xs text-slate-400">透传模式使用管理员用真实客户端登录本代理时捕获的身份；尚未捕获时会延迟登录，直到真实客户端登录一次。常驻 UA 使用 UA 管理页保存的固定身份。</p></div>
-          <div v-if="serverForm.spoofClient === 'resident'" class="sm:col-span-2 border border-blue-100 rounded-xl p-4 bg-blue-50/40">
-            <label class="text-sm font-medium">选择常驻 UA</label>
-            <select v-model="serverForm.uaProfileId" class="w-full px-4 py-2 border rounded-lg outline-none">
-              <option value="">请选择</option>
-              <option v-for="r in uaResident" :key="r.id" :value="r.id">{{ residentOptionLabel(r) }}</option>
-            </select>
-            <p v-if="!uaResident.length" class="mt-1 text-xs text-red-500">还没有常驻 UA。请先到「<a href="#" class="underline" @click.prevent="navigateTo('ua'); showModal = false">UA 管理</a>」保存一条。</p>
-            <p v-else-if="selectedResidentMissing()" class="mt-1 text-xs text-red-500">当前绑定的常驻 UA 已不存在，请重新选择。</p>
-            <p v-else-if="selectedResidentIsOld()" class="mt-1 text-xs text-amber-600">该常驻 UA 采集已超过 30 天，版本可能较旧，建议采集最新客户端 UA。</p>
-            <p v-if="(serverForm.playbackMode || settings.playbackMode) === 'redirect'" class="mt-1 text-xs text-amber-600">直连模式会把播放地址交给客户端，最终媒体请求由客户端自身发起，代理无法替它强制使用常驻 UA；常驻身份仅作用于代理侧的登录与 API 请求。</p>
+  <dialog v-if="showModal" aria-labelledby="server-title" @vue:mounted="$event.el.showModal()" @vue:before-unmount="$event.el.close()" @cancel="showModal = false"
+    class="card m-auto w-[calc(100%-1rem)] max-w-2xl max-h-[calc(100%-1rem)] sm:max-h-[90%] open:flex flex-col overflow-hidden text-slate-800 backdrop:bg-slate-900/40 backdrop:backdrop-blur-sm">
+    <header class="flex shrink-0 items-center justify-between gap-2 border-b px-4 sm:px-6 py-2 sm:py-3">
+      <h3 id="server-title" class="text-lg font-bold">{{ editID === null ? '添加上游服务器' : '编辑上游服务器' }}</h3>
+      <button type="button" aria-label="关闭" @click="showModal = false" class="-mr-2 h-10 w-10 rounded-lg text-2xl text-slate-500 hover:bg-slate-100">&times;</button>
+    </header>
+    <div class="min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-6 space-y-5">
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div>
+          <label for="server-name" class="block text-sm font-medium mb-1">服务器名称</label>
+          <input id="server-name" type="text" v-model="serverForm.name" class="w-full px-3 py-2 border rounded-lg outline-none focus:ring-2 focus:ring-blue-500">
+        </div>
+        <div>
+          <label for="server-url" class="block text-sm font-medium mb-1">上游地址 (URL)</label>
+          <input id="server-url" type="text" v-model="serverForm.url" class="w-full px-3 py-2 border rounded-lg outline-none focus:ring-2 focus:ring-blue-500">
+        </div>
+        <div>
+          <label for="server-auth" class="block text-sm font-medium mb-1">认证方式</label>
+          <select id="server-auth" v-model="serverForm.authType" class="h-11 w-full px-3 border rounded-lg bg-white outline-none focus:ring-2 focus:ring-blue-500">
+            <option value="password">用户名和密码</option>
+            <option value="apiKey">API Key</option>
+          </select>
+        </div>
+        <div>
+          <label for="server-client" class="block text-sm font-medium mb-1">客户端身份</label>
+          <select id="server-client" v-model="serverForm.spoofClient" class="h-11 w-full px-3 border rounded-lg bg-white outline-none focus:ring-2 focus:ring-blue-500">
+            <option value="passthrough">透传真实客户端</option>
+            <option value="custom">自定义</option>
+            <option value="resident">常驻 UA</option>
+          </select>
+        </div>
+        <template v-if="serverForm.authType === 'password'">
+          <div>
+            <label for="server-username" class="block text-sm font-medium mb-1">用户名 <span class="text-red-500">*</span></label>
+            <input id="server-username" type="text" v-model="serverForm.username" class="w-full px-3 py-2 border rounded-lg outline-none focus:ring-2 focus:ring-blue-500">
           </div>
-          <div><label class="text-sm font-medium">跟随上游重定向</label><select v-model="serverForm.followRedirects" class="w-full px-4 py-2 border rounded-lg outline-none"><option :value="true">跟随（默认）</option><option :value="false">不跟随</option></select><p class="mt-1 text-xs text-slate-400">上游返回 301/302/303/307/308 时是否自动跟到新地址。选择「不跟随」后按上游错误处理，不会把上游的重定向地址交给客户端。</p></div>
-          <div><label class="text-sm font-medium">播放 302 直通</label><select v-model="serverForm.directRedirect" class="w-full px-4 py-2 border rounded-lg outline-none"><option :value="false">关闭（默认）</option><option :value="true">开启</option></select><p class="mt-1 text-xs text-slate-400">代理模式下，上游对播放流返回 302 跳转（STRM 网盘直链）时把跳转地址交给播放器直连，媒体流量不经本代理。开启后「跟随上游重定向」对流请求不再生效。</p></div>
-          <div><label class="text-sm font-medium">合并查询分页扫描</label><select v-model="serverForm.pagedScan" class="w-full px-4 py-2 border rounded-lg outline-none"><option :value="false">单次拉取（默认）</option><option :value="true">200 分页</option></select><p class="mt-1 text-xs text-slate-400">跨服合并条目查询的拉取方式。默认单次 Limit=5000；「200 分页」改为每次 Limit=200 翻页拉满 5000，适合拒绝大 Limit 请求的上游（如魔改 Emby）。</p></div>
-          <div><label class="text-sm font-medium">使用网络代理</label><select v-model="serverForm.proxyId" class="w-full px-4 py-2 border rounded-lg outline-none"><option :value="null">不使用</option><option v-for="p in proxyList" :key="p.id" :value="p.id">{{ p.name }}</option><option v-if="serverForm.proxyId && !proxyList.some(p => p.id === serverForm.proxyId)" :value="serverForm.proxyId">已删除的代理，请重新选择</option></select><p class="mt-1 text-xs text-slate-400">代理不可用时会停止连接该上游，不会改为直连。</p></div>
-          <div class="flex items-center space-x-2 sm:pt-6"><input type="checkbox" v-model="serverForm.priorityMetadata" class="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"><label class="text-sm font-bold text-purple-600">元数据优先</label></div>
-          <div><label class="text-sm font-medium">最大同时播放数</label><input type="number" v-model.number="serverForm.maxConcurrent" min="0" step="1" placeholder="0=不限制" class="w-full px-4 py-2 border rounded-lg outline-none"><p class="mt-1 text-xs text-slate-400">0 表示不限制；仅对普通用户生效</p></div>
+          <div>
+            <label for="server-password" class="block text-sm font-medium mb-1">密码</label>
+            <input id="server-password" type="password" v-model="serverForm.password" :placeholder="editID === null ? '未设置密码可留空' : '留空保留原密码'" class="w-full px-3 py-2 border rounded-lg outline-none focus:ring-2 focus:ring-blue-500">
+            <label v-if="editID !== null" class="mt-2 flex items-center gap-2 text-xs text-slate-600"><input type="checkbox" v-model="serverForm.clearPassword" class="w-4 h-4 accent-blue-600">清除已保存的密码</label>
+          </div>
+        </template>
+        <div v-else class="sm:col-span-2">
+          <label for="server-api-key" class="block text-sm font-medium mb-1">API Key</label>
+          <input id="server-api-key" type="text" v-model="serverForm.apiKey" class="w-full px-3 py-2 border rounded-lg outline-none focus:ring-2 focus:ring-blue-500">
         </div>
-        <div v-if="serverForm.spoofClient === 'custom'" class="grid grid-cols-1 sm:grid-cols-2 gap-4 border border-blue-100 rounded-xl p-4 bg-blue-50/40">
-          <div class="sm:col-span-2"><p class="text-xs font-semibold text-blue-600 mb-2">自定义客户端标识</p></div>
-          <div class="sm:col-span-2"><label class="text-sm font-medium">User-Agent <span class="text-red-500">*</span></label><input type="text" v-model="serverForm.customUserAgent" placeholder="MyClient/1.0 (Windows; Win64; x64)" class="w-full px-4 py-2 border rounded-lg outline-none"><p class="mt-1 text-xs text-slate-400">必填：自定义模式必须提供自己的 User-Agent。</p></div>
-          <div><label class="text-sm font-medium">X-Emby-Client</label><input type="text" v-model="serverForm.customClient" placeholder="MyClient" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
-          <div><label class="text-sm font-medium">X-Emby-Client-Version</label><input type="text" v-model="serverForm.customClientVersion" placeholder="1.0.0" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
-          <div><label class="text-sm font-medium">X-Emby-Device-Name</label><input type="text" v-model="serverForm.customDeviceName" placeholder="My Device" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
-          <div><label class="text-sm font-medium">X-Emby-Device-Id</label><input type="text" v-model="serverForm.customDeviceId" placeholder="my-device-001" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
+        <p v-if="serverForm.spoofClient === 'passthrough'" class="sm:col-span-2 text-xs leading-relaxed text-slate-500">透传使用管理员通过真实客户端登录 EIO 时的身份。首次获取身份前，EIO 会暂缓登录上游。</p>
+        <div v-if="serverForm.spoofClient === 'resident'" class="sm:col-span-2 min-w-0 border border-blue-100 rounded-xl p-4 bg-blue-50/40">
+          <label for="server-resident" class="block text-sm font-medium mb-1">选择常驻 UA</label>
+          <select id="server-resident" v-model="serverForm.uaProfileId" class="h-11 w-full px-3 border rounded-lg bg-white outline-none focus:ring-2 focus:ring-blue-500">
+            <option value="">请选择</option>
+            <option v-for="r in uaResident" :key="r.id" :value="r.id">{{ residentOptionLabel(r) }}</option>
+          </select>
+          <p v-if="!uaResident.length" class="mt-1 text-xs text-red-500">还没有常驻 UA。请先到「<a href="#" class="underline" @click.prevent="navigateTo('ua'); showModal = false">UA 管理</a>」保存一条。</p>
+          <p v-else-if="selectedResidentMissing()" class="mt-1 text-xs text-red-500">当前绑定的常驻 UA 已不存在，请重新选择。</p>
+          <p v-else-if="selectedResidentIsOld()" class="mt-1 text-xs text-amber-600">该常驻 UA 采集已超过 30 天，版本可能较旧，建议采集最新客户端 UA。</p>
         </div>
-        <div v-if="serverForm.authType === 'password'" class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div><label class="text-sm font-medium">用户名 <span class="text-red-500">*</span></label><input type="text" v-model="serverForm.username" class="w-full px-4 py-2 border rounded-lg outline-none"><p class="mt-1 text-xs text-slate-400">必填：上游 Emby 账号。</p></div>
-          <div><label class="text-sm font-medium">密码</label><input type="password" v-model="serverForm.password" placeholder="可留空" class="w-full px-4 py-2 border rounded-lg outline-none"><p class="mt-1 text-xs text-slate-400">选填：上游账号未设置密码时留空。</p><label v-if="editID" class="mt-2 flex items-center space-x-2 text-xs text-slate-500"><input type="checkbox" v-model="serverForm.clearPassword" class="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"><span>清除已保存的密码</span></label></div>
-        </div>
-        <div v-else><label class="text-sm font-medium">API Key</label><input type="text" v-model="serverForm.apiKey" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
       </div>
-      <div class="flex justify-end space-x-3 pt-4"><button @click="showModal = false" class="px-6 py-2.5 rounded-xl text-slate-600 hover:bg-slate-100">取消</button><button @click="saveServer" :disabled="serverForm.spoofClient === 'resident' && !(uaResident || []).length" class="btn-primary px-8 py-2.5 rounded-xl font-bold shadow-lg shadow-blue-500/20 disabled:opacity-50 disabled:cursor-not-allowed">保存设置</button></div>
+      <div v-if="serverForm.spoofClient === 'custom'" class="grid grid-cols-1 sm:grid-cols-2 gap-4 border border-blue-100 rounded-xl p-4 bg-blue-50/40">
+        <div class="sm:col-span-2"><p class="text-xs font-semibold text-blue-600 mb-2">自定义客户端标识</p></div>
+        <div class="sm:col-span-2"><label class="text-sm font-medium">User-Agent <span class="text-red-500">*</span></label><input type="text" v-model="serverForm.customUserAgent" placeholder="MyClient/1.0 (Windows; Win64; x64)" class="w-full px-4 py-2 border rounded-lg outline-none"><p class="mt-1 text-xs text-slate-400">必填：自定义模式必须提供自己的 User-Agent。</p></div>
+        <div><label class="text-sm font-medium">X-Emby-Client</label><input type="text" v-model="serverForm.customClient" placeholder="MyClient" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
+        <div><label class="text-sm font-medium">X-Emby-Client-Version</label><input type="text" v-model="serverForm.customClientVersion" placeholder="1.0.0" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
+        <div><label class="text-sm font-medium">X-Emby-Device-Name</label><input type="text" v-model="serverForm.customDeviceName" placeholder="My Device" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
+        <div><label class="text-sm font-medium">X-Emby-Device-Id</label><input type="text" v-model="serverForm.customDeviceId" placeholder="my-device-001" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
+      </div>
+      <section aria-labelledby="server-playback-title" class="space-y-3 border-t border-slate-200 pt-4">
+        <h4 id="server-playback-title" class="font-semibold">播放与图片</h4>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div class="min-w-0">
+            <label for="server-playback-mode" class="block text-sm font-medium mb-1">播放模式</label>
+            <select id="server-playback-mode" v-model="serverForm.playbackMode" aria-describedby="server-playback-mode-help" class="h-11 w-full rounded-lg border border-slate-300 bg-white px-3 outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
+              <option value="">继承全局{{ settingsLoadState === 'loaded' ? '（' + playbackModeLabel(settings.playbackMode) + '）' : '' }}</option>
+              <option value="proxy">中转模式</option>
+              <option value="direct">直连模式</option>
+              <option value="redirect">302 重定向模式</option>
+            </select>
+          </div>
+          <div class="min-w-0">
+            <label for="server-proxy-images-mode" class="block text-sm font-medium mb-1">直连和 302 模式下的图片</label>
+            <select id="server-proxy-images-mode" v-model="serverForm.proxyImagesMode" aria-describedby="server-playback-mode-help" class="h-11 w-full rounded-lg border border-slate-300 bg-white px-3 outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
+              <option value="inherit">继承全局{{ settingsLoadState === 'loaded' ? (settings.proxyImages ? '（EIO 转发）' : '（直接加载）') : '' }}</option>
+              <option value="proxy">由 EIO 转发</option>
+              <option value="direct">从上游直接加载</option>
+            </select>
+          </div>
+        </div>
+        <p v-if="settingsLoadState === 'loading'" role="status" class="text-sm text-slate-500">正在读取全局设置…</p>
+        <p v-else-if="settingsLoadState === 'error'" role="alert" class="text-sm text-amber-800">无法读取全局设置，暂时无法预览继承的项目。<button type="button" @click="refreshSettings(refreshSignal())" class="text-blue-700 underline">重试</button></p>
+        <playback-help id="server-playback-mode-help" :mode="serverPlaybackMode" :proxy-images="serverProxyImages"></playback-help>
+        <p v-if="serverPlaybackMode === 'redirect' && serverForm.spoofClient !== 'passthrough'" role="status" class="text-sm text-amber-800">部分直链会校验 User-Agent。固定 UA 与播放器不一致时，直链可能返回 403。建议将「客户端身份」改为「透传真实客户端」。</p>
+      </section>
+
+      <details class="rounded-xl border border-slate-200">
+        <summary class="cursor-pointer px-3 py-3 sm:px-4 font-semibold text-slate-800 rounded-xl focus-visible:ring-2 focus-visible:ring-blue-500">
+          高级连接设置
+          <span class="block sm:inline sm:ml-2 text-xs font-normal text-slate-500">推流线路、网络代理、跟随跳转</span>
+        </summary>
+        <div class="space-y-4 border-t p-3 sm:p-4">
+          <div>
+            <label for="server-streaming-urls" class="block text-sm font-medium mb-1">推流地址（每行一个，可留空）</label>
+            <textarea id="server-streaming-urls" v-model="serverForm.streamingUrlsText" rows="2" placeholder="https://stream.example.com&#10;https://backup.example.com" aria-describedby="server-streaming-help" class="block w-full px-3 py-2 border rounded-lg outline-none font-mono text-sm focus:ring-2 focus:ring-blue-500"></textarea>
+            <p id="server-streaming-help" class="mt-1 text-xs leading-relaxed text-slate-600">留空时使用上游地址。第一条是主线路，其余是备用线路。所有线路需指向同一台 Emby 服务器。</p>
+          </div>
+          <div>
+            <label for="server-network-proxy" class="block text-sm font-medium mb-1">EIO 连接上游时使用的网络代理</label>
+            <select id="server-network-proxy" v-model="serverForm.proxyId" aria-describedby="server-network-proxy-help" class="h-11 w-full px-3 border rounded-lg bg-white outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
+              <option :value="null">不使用</option>
+              <option v-for="p in proxyList" :key="p.id" :value="p.id">{{ p.name }}</option>
+              <option v-if="serverForm.proxyId && !proxyList.some(p => p.id === serverForm.proxyId)" :value="serverForm.proxyId">已删除的代理，请重新选择</option>
+            </select>
+            <p id="server-network-proxy-help" class="mt-1 text-xs leading-relaxed text-slate-600">只供 EIO 连接上游时使用，代理不可用时会停止连接该上游，不会改为直连。播放器直接访问上游或 CDN 时不会使用这个代理。</p>
+          </div>
+          <div>
+            <label for="server-follow-redirects" class="block text-sm font-medium mb-1">EIO 是否跟随上游跳转</label>
+            <select id="server-follow-redirects" v-model="serverForm.followRedirects" aria-describedby="server-follow-redirects-help" class="h-11 w-full px-3 border rounded-lg bg-white outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
+              <option :value="true">跟随（默认）</option>
+              <option :value="false">不跟随</option>
+            </select>
+            <p id="server-follow-redirects-help" class="mt-1 text-xs leading-relaxed text-slate-600">控制 EIO 请求上游接口、转发媒体或图片时是否跟随跳转。关闭后，遇到跳转的请求可能失败。此项不控制播放器的跳转。<strong>302 模式始终会查找媒体地址，即使选了“不跟随”。</strong></p>
+          </div>
+        </div>
+      </details>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div>
+          <label for="server-paged-scan" class="block text-sm font-medium mb-1">合并查询分页扫描</label>
+          <select id="server-paged-scan" v-model="serverForm.pagedScan" class="h-11 w-full px-3 border rounded-lg bg-white outline-none focus:ring-2 focus:ring-blue-500">
+            <option :value="false">单次拉取（默认）</option>
+            <option :value="true">每页 200 条</option>
+          </select>
+          <p class="mt-1 text-xs leading-relaxed text-slate-500">跨服合并时默认一次拉取最多 5000 条。上游拒绝大批量查询时，可改为每页 200 条，合计最多 5000 条。</p>
+        </div>
+        <div>
+          <label for="server-max-concurrent" class="block text-sm font-medium mb-1">最大同时播放数</label>
+          <input id="server-max-concurrent" type="number" v-model.number="serverForm.maxConcurrent" min="0" step="1" placeholder="0 表示不限制" class="h-11 w-full px-3 border rounded-lg outline-none focus:ring-2 focus:ring-blue-500">
+          <p class="mt-1 text-xs leading-relaxed text-slate-500">仅限制普通用户，填 0 表示不限制。</p>
+        </div>
+        <label class="flex items-center gap-2 text-sm font-medium cursor-pointer"><input type="checkbox" v-model="serverForm.priorityMetadata" class="w-4 h-4 accent-blue-600">优先使用此上游的元数据</label>
+      </div>
     </div>
-  </div>
+    <footer class="flex shrink-0 justify-end gap-3 border-t px-4 sm:px-6 py-3">
+      <button type="button" @click="showModal = false" class="flex-1 sm:flex-none px-4 sm:px-6 py-2.5 rounded-xl text-slate-600 hover:bg-slate-100">取消</button>
+      <button type="button" @click="saveServer" :disabled="serverForm.spoofClient === 'resident' && !(uaResident || []).length" class="btn-primary flex-1 sm:flex-none px-4 sm:px-8 py-2.5 rounded-xl font-bold disabled:opacity-50 disabled:cursor-not-allowed">保存设置</button>
+    </footer>
+  </dialog>
 
   <!-- User Modal -->
-  <div v-if="showUserModal" class="fixed inset-0 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center z-[500] p-4">
-    <div class="card w-full max-w-md p-4 md:p-8 space-y-6 animate-in zoom-in duration-200 max-h-[90vh] overflow-y-auto">
-      <div class="flex justify-between items-center text-xl font-bold"><h3>{{ editUserId ? '编辑用户' : '添加用户' }}</h3><button @click="showUserModal = false" class="text-slate-400"><i data-lucide="x" class="w-6 h-6"></i></button></div>
+  <dialog v-if="showUserModal" aria-labelledby="user-title" @vue:mounted="$event.el.showModal()" @vue:before-unmount="$event.el.close()" @cancel="showUserModal = false" class="user-editor panel-dialog">
+    <div class="card w-full max-w-md p-4 md:p-8 space-y-6 max-h-[90vh] overflow-y-auto">
+      <div class="flex justify-between items-center text-xl font-bold"><h3 id="user-title">{{ editUserId ? '编辑用户' : '添加用户' }}</h3><button aria-label="关闭" @click="showUserModal = false" class="text-slate-400"><i data-lucide="x" class="w-6 h-6"></i></button></div>
       <div class="space-y-4">
-        <div><label class="text-sm font-medium">用户名</label><input type="text" v-model="userForm.username" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
-        <div><label class="text-sm font-medium">密码</label><input type="password" v-model="userForm.password" minlength="8" maxlength="128" :placeholder="editUserId ? '留空不修改' : '8–128 字符'" class="w-full px-4 py-2 border rounded-lg outline-none"><p class="mt-1 text-xs text-slate-400">长度需为 8–128 字符{{ editUserId ? '；留空表示不修改' : '' }}。</p></div>
+        <div><label for="userForm-username" class="text-sm font-medium">用户名</label><input id="userForm-username" type="text" v-model="userForm.username" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
+        <div><label for="userForm-password" class="text-sm font-medium">密码</label><input id="userForm-password" type="password" v-model="userForm.password" minlength="8" maxlength="128" :placeholder="editUserId ? '留空不修改' : '8–128 字符'" class="w-full px-4 py-2 border rounded-lg outline-none"><p class="mt-1 text-xs text-slate-400">长度需为 8–128 字符{{ editUserId ? '；留空表示不修改' : '' }}。</p></div>
         <div>
-          <label class="text-sm font-medium">内容分级上限</label>
-          <select v-model.number="userForm.maxParentalRating" class="w-full px-4 py-2 border rounded-lg outline-none">
+          <label for="user-max-rating" class="text-sm font-medium">内容分级上限</label>
+          <select id="user-max-rating" v-model.number="userForm.maxParentalRating" class="w-full px-4 py-2 border rounded-lg outline-none">
             <option :value="0">不限制</option>
             <option :value="1">1 · 幼儿（G / TV-Y）</option>
             <option :value="3">3 · 儿童（TV-Y7）</option>
@@ -921,9 +1075,15 @@
             <option :value="10">10 · 限制级（NC-17）</option>
             <option :value="15">15 · 全部（含 XXX）</option>
           </select>
-          <p class="mt-1 text-xs text-slate-400">超过该分级的影片和剧集不会显示给此用户（0 = 不限制）。</p>
+          <p class="mt-1 text-xs text-slate-400">高于上限的影片和剧集不显示，也不能通过 EIO 播放。与上限相同的内容可以观看。</p>
         </div>
-        <div class="flex items-center space-x-2"><input type="checkbox" v-model="userForm.blockUnratedItems" class="w-4 h-4 rounded border-slate-300 text-blue-600"><label class="text-sm font-medium">拦截未分级内容</label></div>
+        <div class="space-y-2">
+          <label class="flex items-center gap-2 text-sm font-medium cursor-pointer"><input id="user-block-unrated" type="checkbox" v-model="userForm.blockUnratedItems" class="w-4 h-4 rounded border-slate-300 text-blue-600">拦截未分级内容</label>
+          <div v-if="userForm.maxParentalRating > 0 || userForm.blockUnratedItems" class="rounded-lg bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900">
+            <p>无法识别的分级会隐藏。通过检查的内容按上游设置播放，图片也按各自的设置加载。</p>
+            <p class="mt-1">直连或 302 可能把可复用的上游令牌交给播放器。EIO 无法限制用户直接访问上游。需要严格限制时，请在上游也设置分级，或选择中转。</p>
+          </div>
+        </div>
         <div v-if="editUserId" class="flex items-center space-x-2"><input type="checkbox" v-model="userForm.enabled" class="w-4 h-4 rounded border-slate-300 text-blue-600"><label class="text-sm font-medium">启用</label></div>
         <div><label class="text-sm font-medium block mb-2">允许访问的服务器</label>
           <p class="text-xs text-slate-400 mb-2">不勾选任何服务器表示允许访问全部</p>
@@ -941,9 +1101,9 @@
           <div v-if="userLibraryGroups.length === 0" class="text-sm text-slate-400 italic py-2">暂无已配置的上游服务器</div>
           <div v-else class="space-y-2 max-h-[60vh] overflow-y-auto">
             <div v-for="g in userLibraryGroups" :key="g.serverId" class="border border-slate-200 rounded-lg overflow-hidden">
-              <button type="button" @click="toggleLibraryGroup(g)" class="w-full flex items-center justify-between gap-2 px-3 py-2.5 text-left hover:bg-slate-50">
+              <button type="button" @click="toggleLibraryGroup(g)" :aria-expanded="g.expanded" class="library-toggle w-full flex items-center justify-between gap-2 px-3 py-2.5 text-left hover:bg-slate-50">
                 <span class="flex items-center gap-2 min-w-0">
-                  <i :data-lucide="g.expanded ? 'chevron-down' : 'chevron-right'" class="w-4 h-4 text-slate-400 shrink-0"></i>
+                  <i data-lucide="chevron-right" class="w-4 h-4 text-slate-400 shrink-0"></i>
                   <span :class="g.online ? 'bg-green-500' : 'bg-red-400'" class="w-2 h-2 rounded-full shrink-0"></span>
                   <span class="text-sm font-bold truncate">{{ g.name }}</span>
                   <span v-if="g.hiddenIds.length > 0" class="text-xs text-amber-600 bg-amber-50 border border-amber-200 rounded-full px-2 py-0.5 shrink-0">已隐藏 {{ g.hiddenIds.length }}</span>
@@ -970,12 +1130,12 @@
       </div>
       <div class="flex justify-end space-x-3 pt-4"><button @click="showUserModal = false" class="px-6 py-2.5 rounded-xl text-slate-600 hover:bg-slate-100">取消</button><button @click="saveUser" class="btn-primary px-8 py-2.5 rounded-xl font-bold shadow-lg shadow-blue-500/20">{{ editUserId ? '保存' : '创建' }}</button></div>
     </div>
-  </div>
+  </dialog>
 
   <!-- Admin Home Libraries Modal -->
   <div v-if="adminHomeOpen" class="fixed inset-0 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center z-[500] p-4">
-    <div class="card w-full max-w-lg p-4 md:p-8 space-y-6 animate-in zoom-in duration-200 max-h-[90vh] overflow-y-auto">
-      <div class="flex justify-between items-center text-xl font-bold"><h3>管理员首页库显示</h3><button @click="adminHomeOpen = false" class="text-slate-400"><i data-lucide="x" class="w-6 h-6"></i></button></div>
+    <div class="card w-full max-w-lg p-4 md:p-8 space-y-6 max-h-[90vh] overflow-y-auto">
+      <div class="flex justify-between items-center text-xl font-bold"><h3>管理员首页库显示</h3><button aria-label="关闭" @click="adminHomeOpen = false" class="text-slate-400"><i data-lucide="x" class="w-6 h-6"></i></button></div>
       <div class="space-y-4">
         <p class="text-xs text-slate-400">勾选 = 从自己的首页隐藏。隐藏仅影响首页库入口；搜索、最新添加、继续观看不受影响。</p>
         <div v-if="libraryGroupsLoading" class="text-sm text-slate-400 italic py-2">正在加载库列表...</div>
@@ -983,9 +1143,9 @@
         <div v-else-if="adminLibraryGroups.length === 0" class="text-sm text-slate-400 italic py-2">暂无已配置的上游服务器</div>
         <div v-else class="space-y-2 max-h-[60vh] overflow-y-auto">
           <div v-for="g in adminLibraryGroups" :key="g.serverId" class="border border-slate-200 rounded-lg overflow-hidden">
-            <button type="button" @click="toggleLibraryGroup(g)" class="w-full flex items-center justify-between gap-2 px-3 py-2.5 text-left hover:bg-slate-50">
+            <button type="button" @click="toggleLibraryGroup(g)" :aria-expanded="g.expanded" class="library-toggle w-full flex items-center justify-between gap-2 px-3 py-2.5 text-left hover:bg-slate-50">
               <span class="flex items-center gap-2 min-w-0">
-                <i :data-lucide="g.expanded ? 'chevron-down' : 'chevron-right'" class="w-4 h-4 text-slate-400 shrink-0"></i>
+                <i data-lucide="chevron-right" class="w-4 h-4 text-slate-400 shrink-0"></i>
                 <span :class="g.online ? 'bg-green-500' : 'bg-red-400'" class="w-2 h-2 rounded-full shrink-0"></span>
                 <span class="text-sm font-bold truncate">{{ g.name }}</span>
                 <span v-if="g.hiddenIds.length > 0" class="text-xs text-amber-600 bg-amber-50 border border-amber-200 rounded-full px-2 py-0.5 shrink-0">已隐藏 {{ g.hiddenIds.length }}</span>
@@ -1015,7 +1175,7 @@
 
   <!-- Proxy Modal -->
   <div v-if="showProxyModal" class="fixed inset-0 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center z-[500] p-4">
-    <div class="card w-full max-w-md p-4 md:p-8 space-y-6 animate-in zoom-in duration-200">
+    <div class="card w-full max-w-md p-4 md:p-8 space-y-6">
       <h3 class="text-xl font-bold">添加网络代理</h3>
       <div class="space-y-4">
         <div><label class="text-sm font-medium">代理显示名称</label><input type="text" v-model="proxyForm.name" placeholder="例如：日本代理" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
@@ -1033,7 +1193,7 @@
   <!-- UA Detail Modal -->
   <div v-if="uaDetail" class="fixed inset-0 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center z-[500] p-4">
     <div class="card w-full max-w-lg p-4 md:p-6 space-y-4 max-h-[90vh] overflow-y-auto">
-      <div class="flex justify-between items-center text-xl font-bold"><h3>客户端身份详情</h3><button @click="uaDetail = null" class="text-slate-400"><i data-lucide="x" class="w-6 h-6"></i></button></div>
+      <div class="flex justify-between items-center text-xl font-bold"><h3>客户端身份详情</h3><button aria-label="关闭" @click="uaDetail = null" class="text-slate-400"><i data-lucide="x" class="w-6 h-6"></i></button></div>
       <div class="space-y-2 text-sm">
         <div><span class="text-slate-400">名称：</span>{{ uaDetail.name || '（最近采集）' }}</div>
         <div><span class="text-slate-400">客户端：</span>{{ uaClientLabel(uaDetail) }}</div>
@@ -1089,9 +1249,9 @@
     </div>
   </div>
   <!-- Upstream Activity / Retention Dialog -->
-  <div v-if="activityDialog && activityDialog.open" class="fixed inset-0 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center z-[500] p-4">
+  <dialog v-if="activityDialog && activityDialog.open" aria-labelledby="retention-heading" @vue:mounted="$event.el.showModal()" @vue:before-unmount="$event.el.close()" @cancel="closeActivity()" class="retention-dialog panel-dialog">
     <div class="card w-full max-w-lg p-4 md:p-6 space-y-4 max-h-[90vh] overflow-y-auto">
-      <div class="flex justify-between items-center text-xl font-bold"><h3>观看活动与保活提醒：{{ activityDialog.serverName }}</h3><button @click="closeActivity" class="text-slate-400" title="关闭"><i data-lucide="x" class="w-6 h-6"></i></button></div>
+      <div class="flex justify-between items-center text-xl font-bold"><h3 id="retention-heading" class="flex items-center gap-2"><i data-lucide="bell" class="shrink-0 w-5 h-5 text-blue-600"></i>保活提醒 · {{ activityDialog.serverName }}</h3><button @click="closeActivity" class="text-slate-400" title="关闭"><i data-lucide="x" class="w-6 h-6"></i></button></div>
       <div v-if="activityDialog.loading" class="text-slate-400 italic p-4 text-center">加载中...</div>
       <div v-else-if="activityDialog.error" role="alert" class="p-3 rounded-lg bg-red-50 text-red-700 text-sm">{{ activityDialog.error }}<button @click="reloadActivity" class="ml-2 text-blue-600 underline">重试</button></div>
       <template v-else-if="activityDialog.form">
@@ -1103,19 +1263,19 @@
         <div class="space-y-2">
           <label class="flex items-center space-x-2 text-sm"><input type="checkbox" v-model="activityDialog.form.enabled" class="w-4 h-4 rounded border-slate-300 text-blue-600"> 启用保活提醒（默认关闭）</label>
           <div class="flex items-center space-x-2 text-sm">
-            <span class="text-slate-500">周期</span>
-            <input type="number" v-model="activityDialog.form.intervalValue" min="1" :max="activityDialog.form.intervalUnit === 'months' ? 120 : 3650" class="w-16 px-2 py-1 border rounded-lg outline-none">
-            <select v-model="activityDialog.form.intervalUnit" class="px-2 py-1 border rounded-lg outline-none">
-              <option value="days">天（UTC 固定 24 小时）</option>
+            <label for="activity-period" class="shrink-0 text-slate-500">周期</label>
+            <input type="number" id="activity-period" v-model="activityDialog.form.intervalValue" min="1" :max="activityDialog.form.intervalUnit === 'months' ? 120 : 3650" class="w-16 px-2 py-1 border rounded-lg outline-none">
+            <select aria-label="周期单位" v-model="activityDialog.form.intervalUnit" class="px-2 py-1 border rounded-lg outline-none">
+              <option value="days">天（24 小时）</option>
               <option value="months">UTC 自然月</option>
             </select>
           </div>
-          <div class="text-xs text-slate-400">自然月按 UTC 日历滚动计算（月末夹到目标月最后一天），不是“每个自然月内看一次”；时间按本地时区显示。</div>
-          <div class="flex items-center space-x-2 text-sm"><span class="text-slate-500">最低有效观看秒数</span><input type="number" v-model="activityDialog.form.minWatchSeconds" min="10" max="3600" class="w-16 px-2 py-1 border rounded-lg outline-none"></div>
-          <div class="text-sm"><label class="text-slate-500">人工参考日期（本地时间）</label><input type="datetime-local" v-model="activityDialog.form.manualReferenceLocal" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
-          <div class="text-xs text-slate-400">留空表示不使用人工参考，不会以当前时间自动填充。人工参考只影响提醒周期，不改写真实观测的有效观看时间，且不能晚于服务器当前时间。</div>
+          <div class="text-xs text-slate-400">按月时从参考日期起算，目标月没有对应日期则取月末。页面显示本地时间。</div>
+          <div class="flex items-center space-x-2 text-sm"><label for="activity-min" class="text-slate-500">最低有效观看秒数</label><input id="activity-min" type="number" v-model="activityDialog.form.minWatchSeconds" min="10" max="3600" class="w-16 px-2 py-1 border rounded-lg outline-none"></div>
+          <div class="text-sm"><label for="activity-date" class="text-slate-500">人工参考日期（本地时间）</label><input id="activity-date" type="datetime-local" v-model="activityDialog.form.manualReferenceLocal" class="w-full px-4 py-2 border rounded-lg outline-none"></div>
+          <div class="text-xs text-slate-400">选填，仅用于计算提醒时间，不能晚于服务器当前时间。留空时使用实际观看记录。</div>
         </div>
-        <p class="text-xs text-slate-400">最近活动与有效观看分开显示：最近活动是上游确认上报的播放事件；有效观看是同一可靠会话累计达到最低时长。提醒仅为本代理的本地观察，不保证上游账号保活成功，也不会自动播放。</p>
+        <p class="text-xs text-slate-400">上游确认播放事件后，EIO 记录最近活动。同一会话累计达到最低观看时长才计为有效观看。提醒不会自动播放，也不能保证上游账号保活成功。</p>
         <div v-if="activityDialog.saveError" role="alert" class="p-3 rounded-lg bg-red-50 text-red-700 text-sm">{{ activityDialog.saveError }}<button v-if="activityDialog.conflict" @click="reloadActivity" class="ml-2 text-blue-600 underline">刷新</button></div>
         <div v-if="activityDialog.savedNotice" role="status" class="p-3 rounded-lg bg-green-50 text-green-700 text-sm">{{ activityDialog.savedNotice }}</div>
         <div class="flex justify-end space-x-3 pt-2">
@@ -1125,8 +1285,26 @@
         </div>
       </template>
     </div>
-  </div>
+  </dialog>
 </div>
+
+<!-- 全局和单台上游共用同一份说明。传入的是当前选择生效后的结果。 -->
+<template id="playback-help">
+  <div aria-live="polite" aria-atomic="true" class="space-y-3 text-sm leading-relaxed">
+    <div v-if="mode" class="rounded-lg bg-blue-50 px-3 py-2.5 text-slate-700 space-y-1">
+      <p v-if="mode === 'proxy'">EIO 从上游读取视频、音频和字幕，再转发给播放器。播放设备只需连接 EIO。</p>
+      <p v-else-if="mode === 'direct'">点播放后，EIO 立即让播放器连接上游。后续跳转由播放器处理，视频不经过 EIO。</p>
+      <p v-else-if="mode === 'redirect'">EIO 先向上游查找直链，再用 302 交给播放器。若上游直接返回视频，就由 EIO 中转，避免把带凭据的上游地址交给播放器。外部链接后续的跳转由播放器处理。</p>
+      <p v-if="mode === 'proxy'" class="font-medium text-blue-900">中转模式始终由 EIO 转发图片。图片设置只在直连和 302 模式下生效。</p>
+      <p v-else-if="proxyImages != null" class="font-medium text-blue-900">{{ proxyImages ? '图片由 EIO 转发。' : '登录后，播放器从上游或 CDN 加载图片。匿名请求仍由 EIO 转发。' }}</p>
+      <p v-if="mode !== 'proxy' && proxyImages === false" class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-amber-900"><strong class="block">图片直连风险</strong>图片从上游直接加载时，图片地址中可能包含上游访问令牌，登录用户浏览海报即可拿到，并可能绕过 EIO 直接访问上游。不确定时请选「由 EIO 转发」。</p>
+    </div>
+    <template v-if="mode === 'direct' || mode === 'redirect'">
+      <p class="text-slate-600">设备需能访问上游或 CDN。通过内容分级检查后，播放器按所选模式播放。严格模式下的网页播放仍由 EIO 中转。</p>
+      <p v-if="mode === 'direct'" class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-amber-900"><strong class="block">上游账号风险</strong>播放器能看到播放地址，其中可能包含可复用的上游访问令牌。拿到令牌的人可能绕过 EIO 直接访问上游。建议使用权限受限的上游账号。</p>
+    </template>
+  </div>
+</template>
 
 <script src="vendor/vue.global.prod.js"></script>
 <script src="vendor/lucide.min.js"></script>

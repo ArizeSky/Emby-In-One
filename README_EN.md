@@ -55,7 +55,7 @@ Based on Go language, it implements a multi-server Emby aggregation proxy — me
 
 - **Multi-server aggregation** — Queries several Emby upstreams at once and merges libraries and search results, so a slow server does not hold up the rest; when an upstream goes offline, another online copy is used automatically.
 - **Smart deduplication** — The same movie or series appears once, keeps every source version, and shows metadata chosen by priority.
-- **Playback relay** — Media is relayed through this site by default, with HLS and Range support; `redirect` mode or handing STRM external links straight to the player are optional. See [Playback Mode Explained](#playback-mode-explained).
+- **Playback delivery** — Supports direct upstream playback, relay through EIO and 302 redirects after EIO resolves the media link. See [Playback Mode Explained](#playback-mode-explained).
 - **Client identity** — Talks to upstreams with the identity of the admin's real client, or a custom identity per upstream; upstreams are not logged in before an identity is captured, so no phantom devices appear.
 - **Proxy pool** — Each upstream can use its own HTTP/HTTPS proxy, with a one-click connectivity test.
 - **Stable sessions** — Logins to this site do not expire from inactivity, and expired upstream tokens are renewed automatically.
@@ -349,7 +349,8 @@ admin:
   password: "your-strong-password"    # A plaintext password is hashed with scrypt at startup
 
 playback:
-  mode: "proxy"          # "proxy" or "redirect", global default
+  mode: "proxy"          # "proxy", "direct", or "redirect", global default
+  proxyImages: true      # Images relay via EIO by default; false loads from upstream
   dualCache: false       # Web large cache (in testing): true enables the 300MB / 120-second large cache with active strict-MSE filling and replenishment; off keeps the mature default behaviour with only ~2s of buffering, which demands a stronger network; default off
   watchParty: false      # EIO web watch party: true enables room creation/joining and synchronized controls; default off
 
@@ -379,11 +380,11 @@ upstream:
   - name: "Server B"
     url: "https://emby-b.example.com"
     apiKey: "your-api-key"
-    playbackMode: "redirect"                   # Overrides global playback mode
+    playbackMode: "redirect"                   # Set to keep this mode; omit or leave empty to follow the global default
     spoofClient: "passthrough"                  # passthrough | custom | resident
     streamingUrls: ["https://cdn.example.com", "https://backup.example.com"]   # Streaming lines, ordered; the first is primary. A single line can use streamingUrl.
-    followRedirects: true                      # Follow upstream redirects; on by default
-    directRedirect: false                      # In proxy mode, hand eligible external playback redirects to the client; off by default
+    proxyImages: true                          # Relay images on this server. Omit to inherit
+    followRedirects: true                      # API and relay requests. 302 media lookup is automatic
     proxyId: null                              # Associate with proxy ID from proxy pool
     priorityMetadata: false                    # Prefer using this server's metadata when merging
     maxConcurrent: 3                           # Max concurrent playbacks, 0 means unlimited (affects regular users only)
@@ -399,7 +400,7 @@ upstream:
     customDeviceId: "your-custom-device-id"
 ```
 
-Settings saved in the admin panel (server name, playback switches and timeouts) apply immediately without a restart. The global "default playback mode" initializes newly added upstreams — see Playback Modes.
+The global default playback mode can be changed without a restart. Upstreams with no separate mode keep following the global setting, and later playback uses the new value. An upstream with its own selected mode keeps that choice.
 
 The "Web large cache (in testing)" switch also lives in the admin panel's global settings; saving applies it to new playback sessions immediately (a session already playing keeps its original path until it ends). When off, the default behaviour is more mature but buffers only about 2 seconds, which demands a stronger network; when on, the large cache (300MB / 120 seconds) raises requirements on client-side device performance. The feature is under testing — if you hit problems, turn it back off. Accounting coverage is not fully closed yet.
 
@@ -572,14 +573,23 @@ Authentication decision and fault tolerance logic:
 
 | Mode | Working Principle | Applicable Scenarios |
 |------|-------------------|----------------------|
-| `proxy` | Traffic is forwarded via the proxy server. Fragment URLs in HLS manifests (`.m3u8`) are rewritten as relative proxy paths. Supports Range requests, subtitles, and attachments. | Upstream lacks public IP; Need to hide upstream address from clients; Requires reverse proxy/public domain compatibility |
-| `redirect` | The client receives a 302 that points at this site's controlled media route; the media is still relayed by this site. | Emby clients that need a 302 response |
+| `proxy` (relay) | The player connects to EIO. EIO gets video, audio and images from upstream, then sends them to the player. | Keep all traffic through EIO, or the device cannot connect to upstream |
+| `direct` | After checking access, EIO immediately redirects the player to the upstream. The player follows any further redirects and downloads the media. | Devices that can reach the upstream directly |
+| `redirect` (302) | EIO looks up the media link first, then redirects the player. If the upstream responds with media directly, EIO falls back to relaying it instead of giving the player the credential-bearing upstream URL. | Resolve the upstream redirect chain before the device connects to a CDN |
 
-**Priority**: Single server `playbackMode` > Global `playback.mode` > `"proxy"` (default)
+**Playback entry.** Native clients can receive a relative `/Videos/…/eio-resource/…` URL in `PlaybackInfo` in all three modes. Check the response to the media GET and the next connection. Direct and redirect can both return a `302 Location`. Only redirect probes the upstream first. In relay mode, EIO serves the bytes and typically returns 206 for range requests.
 
-> **The global `playback.mode` initializes newly added upstreams.** In a hand-written config, an upstream that omits `playbackMode` inherits the global `playback.mode` at startup; the global default is `proxy`. To change an already configured node, pick the playback mode in that node's edit dialog.
+**Dynamic inheritance.** Leave the per-server playback mode empty to follow the global default. In direct and redirect modes, EIO relays images by default (`playback.proxyImages` defaults to `true` when unset). Set `playback.proxyImages` to `false` to have devices load images directly from upstream. Each server can set `proxyImages` to true or false, or inherit by omitting it or setting it to null. The admin API uses `proxyImagesMode` with `inherit`, `direct` and `proxy`. EIO always handles images in relay mode, anonymous images, HEAD and conditional requests. An image lookup failure falls back to relay.
 
-> **Playback 302 passthrough (`directRedirect`, off by default)** — In proxy mode, an external media link that the upstream issued for this fetch and that passes validation (for example a STRM netdisk link) can be handed to the player, which then connects to the external target directly. Strict web playback and users under a parental rating cap are still relayed by this site; hops this site must follow stay governed by `followRedirects`.
+**Upgrade note.** Older releases temporarily filled an omitted server mode from the global value at runtime; if an old config was saved after changing the global mode, a non-empty `playbackMode` cannot be distinguished from an explicit override. Non-empty values are therefore preserved as explicit to avoid silently changing behavior; choose **inherit** in the admin panel to clear an old override, after which an empty value follows the global mode dynamically.
+
+**Redirects.** EIO probes up to five hops on configured upstream and stream origins with GET and `Range: bytes=0-0`. It retries a 416 once without Range and closes the response body unread. The player receives the first external CDN URL unchanged and follows further redirects. Valid external signed URLs already issued in playback information can go straight to the player. Client HEAD requests never trigger a GET probe. The advanced `followRedirects` option controls ordinary API and relay requests. Media lookup in 302 mode is automatic.
+
+**Parental controls.** EIO filters titles above the user's limit from listings and allows titles at the limit. The block-unrated option controls confirmed missing ratings. Either restriction hides unrecognized ratings. Detail and playback requests check the actual source again, including previously issued EIO playback links. Allowed items use the configured playback and image routes.
+
+**Access and connectivity.** Regular users can also use either handoff after account and media access checks. Strict Web sessions stay on relay. The network proxy handles only EIO's outbound requests. Devices need access to the target and browsers may require CORS. A media or image URL can contain a reusable upstream token. Revoking EIO access may leave previously issued URLs valid. EIO can enforce parental checks only on requests it handles. For strict enforcement, apply equivalent restrictions to the upstream account or use relay mode.
+
+**Diagnostics.** Match each request by `X-Eio-Trace-Id`. Check `playback_plan` for playback information, `playback_delivery` for the media response and `playback_handoff_hop` for each probe. An `external-location` result confirms EIO found an external URL. Check the device for the subsequent CDN result. For a failed home screen library row, inspect `status` and `reason` in `items_latest`. Remove account details, URLs, signatures and tokens before sharing logs.
 
 An upstream can configure **multiple streaming lines** (`streamingUrls`, an ordered list): the first entry is the primary line, the rest are fallbacks. All lines must point to the same Emby server (multiple lines are multiple routes to one server, not mirrored servers — transcoding sessions live on the server itself, so switching lines across mirrors causes 404s).
 
@@ -600,13 +610,13 @@ An upstream can configure **multiple streaming lines** (`streamingUrls`, an orde
  >
  > **Current behavior**: In `custom` mode, the configured `User-Agent`, `X-Emby-Client`, `X-Emby-Client-Version`, `X-Emby-Device-Name`, and `X-Emby-Device-Id` are applied to upstream login, normal API requests, health checks, image proxying, and stream proxying. After saving in the admin panel, these values are persisted to the config file and correctly restored when editing the upstream again. `customUserAgent` is required — a custom identity without a User-Agent would degrade into a UA-less outbound request, which is exactly the behaviour that was removed.
 
- > **Redirect boundaries**: A login carrying saved upstream credentials cannot replay its body outside the current API origin (scheme, host and effective port). Upstreams requiring cross-origin authentication may therefore fail to log in. This restriction does not disable legitimate media GET/HEAD redirects. External targets in a proxied fetch chain receive only the public UA/transport headers, not private device or upstream authentication headers. An exact media redirect URL explicitly issued by a trusted upstream GET/HEAD response may retain its existing token and signed bytes. This single-hop URL delegation adds no external authentication and excludes local credentials, HTTPS downgrades, images and ordinary APIs. Resource URLs requiring credential edits fail explicitly and require renegotiation when signed material or uncertain parameter ownership prevents safe changes; the proxy does not guess which parameters to remove. Once the player receives an external link it is allowed to open directly, later requests use the player's own client identity.
+ > **Redirect boundaries**: A login carrying saved upstream credentials cannot replay its body outside the current API origin (scheme, host and effective port). Upstreams requiring cross-origin authentication may therefore fail to log in. This restriction does not disable legitimate media GET/HEAD redirects. External targets in a proxied fetch chain receive only the public UA/transport headers, not private device or upstream authentication headers. An exact media redirect URL explicitly issued by a trusted upstream GET/HEAD response may be followed by EIO with its signed bytes preserved. In proxied playback, EIO does not send the upstream URL or signed query to the player. Resource URLs requiring credential edits fail explicitly and require renegotiation when signed material or uncertain parameter ownership prevents safe changes; the proxy does not guess which parameters to remove.
 
 > **Strict Web playback identity**: `/web` creates a distinct attempt and playback capability for each candidate in every negotiation. Media, derived HLS resources, subtitles and session events share that candidate's immutable identity. Compatible upstream token refresh remains supported; account/identity/configuration incompatibility, revoked access, expiry or a process restart explicitly rejects old requests. The UI stops the old attempt and retries must negotiate again, never downgrade to ordinary-token playback. A playback capability cannot authenticate metadata/legacy APIs. It is bound to its originating local login session and becomes invalid when that session's parent token is revoked.
 >
 > Web follows each upstream's `spoofClient`: passthrough uses the existing capture resolution, custom uses configured values, and resident uses its assigned identity; no Hills version is hardcoded. DeviceProfile independently declares conservative Web playback capabilities, with transcoding dimensions in TranscodingProfile. Playing/Progress report actual playback state, and pause, resume, rate, volume, and track changes send prompt Progress updates. Unknown track indexes are omitted; Stopped uses its separate stop DTO.
 >
-> Strict Web playback is always relayed by this site, including when the upstream's Emby-client playback mode is `redirect`; native/legacy modes are unchanged. Registered resources use opaque URLs and retain original signed query bytes. Unknown ownership, or private credentials that cannot be removed without breaking a signature, fails explicitly. Stop and encoding cleanup each require their own upstream confirmation. Beginning cleanup closes admission to new playback operations; failures allow only bounded cleanup retries. Disabling aggregation still permits cleanup with a live server grant. Page unload is best-effort, not guaranteed delivery; bounded server capacity and TTL provide reclamation.
+> Strict Web playback is always relayed by this site, including when the upstream's Emby-client playback mode is `direct` or `redirect`; native/legacy modes are unchanged. Registered resources use opaque URLs and retain original signed query bytes. Unknown ownership, or private credentials that cannot be removed without breaking a signature, fails explicitly. Stop and encoding cleanup each require their own upstream confirmation. Beginning cleanup closes admission to new playback operations; failures allow only bounded cleanup retries. Disabling aggregation still permits cleanup with a live server grant. Page unload is best-effort, not guaranteed delivery; bounded server capacity and TTL provide reclamation.
 
 > **Emby client versions and subtitles**: Video, subtitles and session events stay bound to the selected physical item, including multiple versions on the same server. Verified historical aliases are folded in Continue Watching / Next Up; season and episode reads retain available results when a copy times out. Conflicting source IDs are rejected. Reopen playback after updating to refresh cached URLs.
 
@@ -774,24 +784,27 @@ Access `http://your-ip:8096/admin`, logging in with the admin credentials from t
 
 | Page | Functions |
 |------|-----------|
-| **System Overview** | Online server count, ID mapping count, storage engine (SQLite) |
-| **Upstream Nodes** | Add / edit / delete / reconnect servers, ordered with the up/down buttons in the default view; Supports configuring maximum concurrent playback (`maxConcurrent`); each row has an aggregation toggle, shows last activity / qualified watching and the retention-reminder state, and opens its own retention settings dialog |
+| **System Overview** | View the online percentage, default playback mode, ID mapping count and storage engine. Filter nodes by name, address or connection status. |
+| **Upstream Nodes** | Compare playback and image routes, drag the handle to reorder nodes, or select the bell to set a reminder. Add, edit or reconnect a server, switch aggregation on or off, and set its playback limit (`maxConcurrent`). Expand a row to see activity or delete a node. |
 | **Current Playback** | Read-only view of the playback units counted against the concurrency limit: per-server usage / limit, and for each unit the user, state (playing / reserved / switching / no session / external player), item ID, last heartbeat and remaining lifetime; refreshes every 10 seconds (can be turned off) |
 | **User Mgmt** | Create, edit, enable/disable, delete regular users, and configure accessible servers, the parental rating cap, blocking unrated items and hidden home libraries |
 | **Network Proxies** | HTTP/HTTPS proxy pool management, supports one-click connectivity testing; a proxy in use by an upstream cannot be deleted, and an upstream whose proxy is unusable stays offline instead of connecting directly |
 | **Global Settings** | System name, default playback mode, Web large cache, admin account, timeout & grace period configuration; changing the admin username or password requires the current password |
 | **Backup and Restore** | Manual and scheduled backups, destinations (local directory / S3 / WebDAV), encryption, download, upload and restore; see [Backup and Restore](#backup-and-restore) |
-| **Runtime Logs** | Real-time log viewing, supports level filtering (ERROR/WARN/INFO/DEBUG), keyword search, downloading raw log files, and clearing logs |
+| **Runtime Logs** | Filter the latest 500 entries by level, keyword or trace ID. Follow one request across log levels, download logs or clear the log. |
 
 > The admin panel sidebar displays the current running version number. For adding/editing `spoofClient: passthrough` upstreams (password or API key), if there is no captured client identity available, the admin API will still save the configuration but return a warning, keeping the upstream as offline until the admin logs in once with a real client and triggers automatic retry; a brand-new deployment can also switch to `custom` mode and define the identity explicitly.
 
 **Upstream aggregation switch**: each row in the upstream node list has an aggregation toggle (keyboard accessible). When off, the server keeps its configuration, online checks, manual reconnect, UA binding and history, but no longer participates in content aggregation for `/web` and Emby clients (libraries, search, latest, resume, next-up, cross-server copies, playback version lists, etc.), and admin content access is equally restricted; already-started playback progress/stop, `PlayingItems` delete and transcoding cleanup still work under authorization only. The switch takes effect immediately — no restart, no re-login, no full upstream reconnect. The persisted field is `aggregationDisabled` (default / `false` means aggregation is on), bound to the persistent server ID, unaffected by reordering or renaming.
 
-**Viewing activity and retention reminders (local observation, off by default)**: the upstream node list gains "Viewing activity" and "Retention reminder" columns, and each row can open its own retention settings dialog. Recent activity only counts playback events this proxy observed and successfully reported upstream (2xx); qualified watching requires the same reliable session to accumulate at least the minimum duration (60 seconds by default). The two are displayed separately, the reference is labelled "manual calibration" or "automatic observation", and the second-precise tooltip shows both local time and UTC; missing records read "no record yet" instead of 1970.
+**Viewing activity and retention reminders (off by default)**
+
+Select the bell to configure reminders. Expand a row to see activity and qualified viewing times. Recent activity requires a playback event acknowledged by the upstream. Qualified viewing also requires the minimum accumulated watch time in a single reliable session (60 seconds by default).
 
 - **Settings**: an enable switch, cycle unit (days / UTC calendar months), cycle value, minimum qualified-watching seconds, and a clearable manual reference date. Disabled by default with a 30-day default cycle. The manual reference is entered in local time and stored as UTC RFC3339; leaving it empty means no manual reference — it is never auto-filled with the current time and cannot be later than the server time.
 - **State and remaining time**: the server computes normal / warning / urgent / overdue from its own current time and the due date, plus disabled, unknown and unavailable. Green / yellow / orange / red and gray badges always carry Chinese text, so color is never the only signal. Remaining time is derived from the server's `serverNow` and due time; the browser clock never decides the state and there is no high-frequency polling.
-- **Filtering and sorting**: risk filtering and "sort by retention risk" only build a derived view — they never change the upstream list order and never call the reorder API. While that view is active the up/down buttons are disabled, and edit/reconnect/delete keep using the original server IDs and indexes. Inside the same risk tier rows are ordered by least remaining time first; disabled / unknown / unavailable are not reordered by remaining time.
+- **Reordering** In the default view, drag the handle on the left with a mouse or finger. Release to save. With a keyboard, focus the handle, press Space, use the arrow keys, then press Space to save or Escape to cancel. Reset any search, filters or risk sorting before dragging. Handles are disabled while saving.
+- **Risk sorting** Only the displayed order changes. Within a risk level, the shortest remaining time appears first.
 - **Requests and saving**: closing the dialog or switching it to another node cancels unfinished requests, so an old GET/PUT response cannot overwrite the new dialog. Duplicate submits are blocked while saving; save failures and conflicts (409) stay visible and a conflict requires a refresh; unavailable data can be refreshed but cannot be saved with a default revision.
 - **Limits**: a reminder is only a local observation by this proxy and **does not guarantee the upstream account stayed alive**; it never plays media automatically or performs scheduled keep-alive. Cycles use the UTC calendar (rolling calendar months, month-end clamped to the last day of the target month) while the UI shows local time. An account-scope change (for example a different upstream URL, username or API key) resets that node's statistics and manual reference; the old scope is never reused. The page never shows the account-scope digest, credentials or any user's viewing entries.
 
