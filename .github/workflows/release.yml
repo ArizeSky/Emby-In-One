@@ -20,9 +20,9 @@ jobs:
     if: github.repository == 'ArizeSky/Emby-In-One'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    container: golang:1.23-bookworm
+    container: golang:1.27.5-bookworm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Build and vet
@@ -37,7 +37,7 @@ jobs:
     needs: checks
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    container: golang:1.23-bookworm
+    container: golang:1.27.5-bookworm
     defaults:
       run:
         shell: bash
@@ -65,7 +65,7 @@ jobs:
             cc: riscv64-linux-gnu-gcc
             packages: gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install target C toolchain
@@ -93,7 +93,7 @@ jobs:
           file "$binary"
           file "$binary" | grep -q 'statically linked'
           if [ "$ARCH" = amd64 ]; then test "$("$binary" --version)" = "$VERSION"; fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: binary-${{ matrix.arch }}
           path: dist/
@@ -107,10 +107,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: binary-*
           path: dist
@@ -230,7 +230,7 @@ jobs:
             cat section.md
           } > release-notes.md
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-assets
           path: |
@@ -246,14 +246,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Require exact-source CI before publishing
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/wait-release-ci.py
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-assets
 
