@@ -678,8 +678,11 @@ func isMediaStreamRest(rest string) bool {
 		!strings.Contains(lower, "/subtitles/") && !strings.Contains(lower, "/attachments/")
 }
 
+// isPlaylistResponse accepts a route or a full URL as rest. Media types are
+// case-insensitive, and Emby itself answers "application/x-mpegURL".
 func isPlaylistResponse(contentType, rest string) bool {
-	return strings.Contains(contentType, "mpegurl") || strings.HasSuffix(strings.ToLower(rest), ".m3u8")
+	rest, _, _ = strings.Cut(rest, "?")
+	return strings.Contains(strings.ToLower(contentType), "mpegurl") || strings.HasSuffix(strings.ToLower(rest), ".m3u8")
 }
 
 // streamResponseHeaders are the upstream headers worth passing through. Chunked

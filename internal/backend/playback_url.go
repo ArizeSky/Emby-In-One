@@ -444,7 +444,7 @@ func (a *App) applyPlaybackDirectStreams(w http.ResponseWriter, virtualItemID, p
 			ServerID:        plan.serverID,
 			OriginalID:      plan.originalID,
 			SourceID:        playbackStringField(plan.mediaSource, "Id"),
-			PlaybackMedia:   true,
+			PlaybackMedia:   plan.clientField() != subtitleDeliveryField,
 			ResourceURL:     plan.resourceURL,
 			Provenance:      plan.provenance.withKnownPrivate(proxyToken),
 			AttemptID:       playbackStringField(plan.mediaSource, "EioAttemptId"),

@@ -218,6 +218,9 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 				}
 				directStreams = append(directStreams, plan)
 			}
+			if reqCtx == nil || reqCtx.PlaybackNegotiation == nil {
+				directStreams = append(directStreams, takeVersionResourceFields(mediaSource, inst.Client, inst.OriginalID, version)...)
+			}
 			if transcodingURL, ok := mediaSource["TranscodingUrl"].(string); ok && transcodingURL != "" {
 				delete(mediaSource, "TranscodingUrl")
 				parsed, err := url.Parse(transcodingURL)

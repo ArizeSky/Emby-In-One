@@ -55,6 +55,43 @@ func (v mediaSourceVersion) addresses(itemID string, rest []string, rawQuery str
 	return named || itemID == v.itemID || (v.sourceID != "" && itemID == strings.TrimPrefix(v.sourceID, "mediasource_"))
 }
 
+const (
+	transcodingField      = "TranscodingUrl"
+	subtitleDeliveryField = "DeliveryUrl"
+)
+
+// takeVersionResourceFields plans the transcoding and subtitle addresses that
+// name the version's own item ID, for clients outside strict negotiation. Their
+// ordinary rewrite swaps the requested item's ID for the virtual one and routes
+// back by it, which cannot express another upstream ID; these addresses become
+// controlled resources instead, so the upstream is asked for exactly the address
+// it issued. Each planned field is removed here and written back once the
+// resource is registered. Every other address is left to the ordinary rewrite.
+func takeVersionResourceFields(source map[string]any, client *UpstreamClient, originalItemID string, version mediaSourceVersion) []playbackDirectStream {
+	var plans []playbackDirectStream
+	take := func(target map[string]any, field string) {
+		raw := playbackStringField(target, field)
+		if raw == "" {
+			return
+		}
+		if _, _, own := resolveDirectStreamResourceURL(raw, client, originalItemID, mediaSourceVersion{}); own {
+			return
+		}
+		plan := planPlaybackDirectStream(target, raw, client, originalItemID, version)
+		if plan.resourceURL == "" {
+			return
+		}
+		plan.field = field
+		delete(target, field)
+		plans = append(plans, plan)
+	}
+	take(source, transcodingField)
+	for _, stream := range asItems(map[string]any{"Items": source["MediaStreams"]}) {
+		take(stream, subtitleDeliveryField)
+	}
+	return plans
+}
+
 // describeItemIDShape tells apart ID formats in the log without repeating one.
 func describeItemIDShape(id string) string {
 	kind := "digits"
