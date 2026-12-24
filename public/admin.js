@@ -80,6 +80,7 @@ createApp({
     ];},
     metricsView() { return metricsModule ? metricsModule.view(this.metricsPanel) : null; },
     backupView() { return backupModule ? backupModule.view(this.backupPanel) : null; },
+    backupDrawerOpen() { return !!(this.backupPanel && this.backupPanel.drawer && this.backupPanel.form && this.backupView); },
     filteredLogs() {
       return this.logs.filter(l => {
         if (this.logLevelFilter !== 'ALL' && l.level.toUpperCase() !== this.logLevelFilter) return false;

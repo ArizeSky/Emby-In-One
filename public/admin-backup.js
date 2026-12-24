@@ -7,6 +7,8 @@
  *  - the server runs one job at a time and owns its state. The page polls only
  *    while a job or a restart it is waiting for runs.
  *  - polling never touches the settings form, so typed text is not lost.
+ *  - the form is edited in a drawer, one topic at a time; closing it without
+ *    saving puts the stored settings back.
  *  - secrets are sent but never received: an empty field keeps the stored one.
  */
 (function (root) {
@@ -36,6 +38,7 @@
       generation: 0, loading: false, error: '', data: null, form: null, currentPassword: '',
       saving: false, saveError: '', notice: '', actionError: '',
       testing: '', tests: {},
+      drawer: '', // 'schedule' | 'encryption' | id of a location
       list: { target: 'local', loading: false, error: '', items: null },
       upload: null, // { name, percent }
       watching: '', // kind of the job whose result this page is waiting for
@@ -74,38 +77,56 @@
     return null;
   }
 
+  function remoteEnabled(form) { return form.s3.enabled || form.webdav.enabled; }
+
+  // address says where a location points, for the closed row.
+  function address(id, settings, data) {
+    if (id === 'local') return settings.local.dir || data.defaultDir;
+    if (id === 's3') return settings.s3.bucket ? settings.s3.bucket + '，' + settings.s3.endpoint : 'AWS S3、Cloudflare R2、MinIO、阿里云 OSS 等';
+    return settings.webdav.url || 'Nextcloud、坚果云、群晖、AList 等';
+  }
+
   function view(state) {
     var data = state && state.data;
     if (!data) return null;
     var settings = data.settings;
     var job = data.job;
     var running = !!(job && job.running);
-    var rows = [];
+    var schedule = settings.schedule;
+    var form = state.form;
+    var drawer = state.drawer;
+    var remote = !!form && remoteEnabled(form);
+    var rows = [
+      {
+        id: 'schedule', name: '定时备份', on: schedule.enabled,
+        text: schedule.enabled ? (schedule.everyDays === 1 ? '每天 ' : '每 ' + schedule.everyDays + ' 天，') + schedule.time + '，每个位置保留最近 ' + settings.keep + ' 份' : '目前只能手动备份'
+      },
+      { id: 'encryption', name: '加密', on: settings.encryption.enabled, text: settings.encryption.enabled ? '新备份使用密码加密' : '备份里有上游账号和密码，建议加密' }
+    ];
     TARGETS.forEach(function (target) {
       var result = (data.results || {})[target.id];
       var enabled = settings[target.id].enabled;
-      if (!enabled && !result) return;
-      var tone = !result ? 'none' : result.ok ? 'ok' : 'bad';
       rows.push({
-        id: target.id, name: target.name, tone: tone,
-        label: !result ? '还没有备份' : result.ok ? '成功' : '失败',
-        text: !result ? '' : when(result.at) + (result.ok ? '，' + bytes(result.size) : ''),
-        error: result && !result.ok ? result.error : '', disabled: !enabled
+        id: target.id, name: target.name, on: enabled, text: address(target.id, settings, data),
+        tone: result ? (result.ok ? 'ok' : 'bad') : '',
+        last: result ? '上次备份：' + when(result.at) + (result.ok ? ' 成功，' + bytes(result.size) : ' 失败，' + result.error) : ''
       });
     });
-    var schedule = settings.schedule;
     return {
       running: running,
       phase: running ? (job.phase || '正在处理') : '',
       blocked: running || !!state.restartingFrom || !!state.upload,
-      results: rows,
+      rows: rows,
       hasTarget: TARGETS.some(function (target) { return settings[target.id].enabled; }),
       next: !schedule.enabled ? '未开启定时备份' : data.next && new Date(data.next) > new Date() ? '下次定时备份：' + when(data.next) : '定时备份即将开始',
       retry: data.retryAt ? '上次有位置备份失败，将在 ' + when(data.retryAt) + ' 自动重试。' : '',
       database: bytes(data.databaseBytes),
       timezone: data.timezone,
       notice: restoreNotice(data),
-      remote: !!(state.form && (state.form.s3.enabled || state.form.webdav.enabled)),
+      drawerTitle: rows.filter(function (row) { return row.id === drawer; }).map(function (row) { return row.name; })[0] || '',
+      remote: remote,
+      // A remote location needs a backup password; ask for it right there.
+      askEncryption: !!form && (drawer === 'encryption' || !form.encryption.set && (drawer === 's3' || drawer === 'webdav') && form[drawer].enabled),
       // Files can be listed only where the saved settings point to.
       listTargets: TARGETS.filter(function (target) {
         return target.id === 'local' || (target.id === 's3' ? settings.s3.endpoint && settings.s3.bucket : settings.webdav.url);
@@ -211,6 +232,7 @@
       if (data.startedAt !== state.restartingFrom) {
         state.restartingFrom = '';
         state.watching = '';
+        state.drawer = '';
         state.form = newForm(data.settings);
         loadList(state);
         return;
@@ -284,11 +306,47 @@
   }
 
   // --- settings -------------------------------------------------------------
+  // focus runs after Vue has shown or removed the drawer.
+  function focus(id) {
+    Promise.resolve().then(function () {
+      var element = doc && doc.getElementById && doc.getElementById(id);
+      if (element) element.focus({ preventScroll: true });
+    });
+  }
+  function resetForm(state) {
+    state.form = newForm(state.data.settings);
+    state.currentPassword = '';
+    state.saveError = '';
+    state.tests = {};
+  }
+  function openDrawer(state, id) {
+    if (!state.data || !state.form || state.saving) return;
+    resetForm(state);
+    state.notice = '';
+    state.drawer = id;
+    focus('backup-drawer');
+  }
+  function closeDrawer(state) {
+    var r = rt(state);
+    if (!state.drawer || state.saving) return;
+    var changed = JSON.stringify(state.form) !== JSON.stringify(newForm(state.data.settings));
+    if (changed && r.options && r.options.confirm && !r.options.confirm('修改还没有保存，确定放弃？')) return;
+    var row = 'backup-row-' + state.drawer;
+    state.drawer = '';
+    resetForm(state);
+    focus(row);
+  }
+
   function save(state) {
     var form = state.form;
     if (!form || state.saving) return Promise.resolve();
     state.saveError = '';
     state.notice = '';
+    if (remoteEnabled(form)) form.encryption.enabled = true;
+    if (form.encryption.enabled && !form.encryption.set && !form.encryption.password) {
+      state.saveError = '请设置备份密码（至少 8 个字符）';
+      return Promise.resolve();
+    }
     if (form.encryption.enabled && form.encryption.password !== form.encryption.repeat) {
       state.saveError = '两次输入的备份密码不一致';
       return Promise.resolve();
@@ -308,6 +366,8 @@
     return send(state, 'PUT', '/settings', body).then(function () {
       if (!alive()) return;
       rt(state).rereadForm = true;
+      if (state.drawer) focus('backup-row-' + state.drawer);
+      state.drawer = '';
       state.currentPassword = '';
       state.tests = {};
       state.notice = '设置已保存。';
@@ -513,7 +573,7 @@
   root.EIOAdminBackup = {
     POLL_MS: POLL_MS, RESTART_WAIT_MS: RESTART_WAIT_MS,
     newState: newState, view: view, refresh: refresh, leave: leave, reset: leave,
-    save: save, test: test, run: run, loadList: loadList, remove: remove, restoreFrom: restoreFrom,
+    openDrawer: openDrawer, closeDrawer: closeDrawer, save: save, test: test, run: run, loadList: loadList, remove: remove, restoreFrom: restoreFrom,
     upload: upload, openDownload: openDownload, submitDialog: submitDialog, closeDialog: closeDialog,
     dismiss: dismiss, targetName: targetName
   };
