@@ -53,7 +53,7 @@
   <!-- Sidebar -->
   <aside v-if="isLoggedIn"
     :class="showSidebar ? 'fixed inset-y-0 left-0 z-[800] flex' : 'hidden md:flex'"
-    class="w-64 bg-white border-r border-slate-200 flex-col shrink-0">
+    class="w-64 bg-white border-r border-slate-200 flex-col shrink-0 overflow-y-auto md:sticky md:top-0 md:h-screen">
     <div class="p-6 font-bold text-lg flex items-center space-x-3">
       <div class="w-8 h-8 rounded-lg bg-blue-600 flex items-center justify-center text-white"><i data-lucide="layers" class="w-5 h-5"></i></div>
       <span>Emby-in-One</span>
@@ -112,10 +112,10 @@
 
     <!-- Dashboard -->
     <div v-if="currentPage === 'dashboard'" class="space-y-6">
-      <div class="grid grid-cols-2 md:grid-cols-4 gap-4 md:gap-6">
-        <div v-for="s in dashStats" :key="s.label" class="card p-4 md:p-6 flex items-center space-x-3 md:space-x-4">
-          <div :class="s.bg" class="p-2.5 md:p-3 rounded-xl"><i :data-lucide="s.icon" class="w-5 h-5 md:w-6 md:h-6"></i></div>
-          <div><div class="text-xl md:text-2xl font-bold">{{ s.val }}</div><div class="text-xs md:text-sm text-slate-500">{{ s.label }}</div></div>
+      <div class="grid grid-cols-2 xl:grid-cols-4 gap-4 md:gap-6">
+        <div v-for="s in dashStats" :key="s.label" class="card p-3 sm:p-4 md:p-6 flex items-center space-x-3 md:space-x-4">
+          <div :class="s.bg" class="p-2 sm:p-2.5 md:p-3 rounded-xl shrink-0"><i :data-lucide="s.icon" class="w-5 h-5 md:w-6 md:h-6"></i></div>
+          <div class="min-w-0"><div class="text-lg sm:text-xl md:text-2xl font-bold break-words">{{ s.val }}</div><div class="text-xs md:text-sm text-slate-500">{{ s.label }}</div></div>
         </div>
       </div>
       <section v-if="metricsPanel" class="card p-4 md:p-6 space-y-4" aria-labelledby="metrics-title">
