@@ -49,6 +49,9 @@ func (a *App) selectedPlaybackSource(w http.ResponseWriter, r *http.Request, res
 	}
 	itemID, ok := a.IDStore.ResourceItem(r.PathValue("itemId"), source, "source")
 	if !ok {
+		if a.Logger != nil {
+			a.Logger.Warnf("playback_refused trace=%s item=%s server=%s source=%s kind=source-not-in-item", playbackTraceID(r), r.PathValue("itemId"), source.ServerID, source.OriginalID)
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Selected version does not belong to this item"})
 		return nil, false
 	}

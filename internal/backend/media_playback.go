@@ -155,8 +155,12 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err != nil {
-			if reqCtx != nil && reqCtx.PlaybackNegotiation != nil {
-				if writePreparationError(w, err) {
+			// An unusable answer from one copy must not stop the others, unless
+			// it is the copy the user selected; local refusals (capacity, identity) still end the request.
+			status, _ := preparationErrorStatus(err)
+			sibling := index != requiredIndex && len(instances) > 1 && status == http.StatusBadGateway
+			if reqCtx != nil && reqCtx.PlaybackNegotiation != nil && !sibling {
+				if a.refusePlaybackInfo(w, r, inst.ServerID, inst.OriginalID, err) {
 					releaseSlot()
 					return
 				}
@@ -181,8 +185,11 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 			mediaSource := cloneCatalogRawMap(raw)
 			annotateMediaSource(mediaSource, inst.Client)
 			if err := a.captureStrictPlaybackFields(r, mediaSource, inst.Client, inst.OriginalID); err != nil {
+				if index != requiredIndex && len(instances) > 1 {
+					continue
+				}
 				releaseSlot()
-				writePreparationError(w, err)
+				a.refusePlaybackInfo(w, r, inst.ServerID, inst.OriginalID, err)
 				return
 			}
 			originalMSID, _ := mediaSource["Id"].(string)
@@ -336,14 +343,14 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	if reqCtx != nil && reqCtx.PlaybackNegotiation != nil {
 		if err := a.registerStrictPlaybackFields(r, allMediaSources); err != nil {
 			releaseSlot()
-			writePreparationError(w, err)
+			a.refusePlaybackInfo(w, r, resolved.ServerID, resolved.OriginalID, err)
 			return
 		}
 	}
 	allMediaSources = privacyPlaybackMediaSources(r, allMediaSources, r.PathValue("itemId"))
 	if err := a.commitPlaybackNegotiation(r, allMediaSources); err != nil {
 		releaseSlot()
-		if !writePreparationError(w, err) {
+		if !a.refusePlaybackInfo(w, r, resolved.ServerID, resolved.OriginalID, err) {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"kind": "playback-negotiation-failed"})
 		}
 		return
