@@ -151,12 +151,17 @@
     return (a.ParentIndexNumber ?? 0) - (b.ParentIndexNumber ?? 0)
       || (a.IndexNumber ?? 0) - (b.IndexNumber ?? 0) || String(a.Id).localeCompare(String(b.Id));
   }
+  // Some upstreams answer 0 for "no default", which is usually the video track.
+  // A declared default therefore counts only when it names a listed track of its
+  // own type; -1 leaves the choice to the player.
   function defaultAudio(source) {
-    return source?.DefaultAudioStreamIndex ?? source?.MediaStreams?.find(s => s.Type === 'Audio' && s.IsDefault)?.Index
-      ?? source?.MediaStreams?.find(s => s.Type === 'Audio')?.Index ?? -1;
+    const tracks = source?.MediaStreams?.filter(s => s.Type === 'Audio') || [];
+    return (tracks.find(s => s.Index === source.DefaultAudioStreamIndex) || tracks.find(s => s.IsDefault) || tracks[0])?.Index ?? -1;
   }
   function defaultSubtitle(source) {
-    return source?.DefaultSubtitleStreamIndex ?? source?.MediaStreams?.find(s => s.Type === 'Subtitle' && s.IsDefault)?.Index ?? -1;
+    const tracks = source?.MediaStreams?.filter(s => s.Type === 'Subtitle') || [];
+    if (source?.DefaultSubtitleStreamIndex === -1) return -1;
+    return (tracks.find(s => s.Index === source.DefaultSubtitleStreamIndex) || tracks.find(s => s.IsDefault))?.Index ?? -1;
   }
   function deviceProfile() {
     // Emby PlaybackInfoRequest / Dlna.DeviceProfile. Identity headers do not

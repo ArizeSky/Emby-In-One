@@ -218,11 +218,11 @@
         if (core && !this._recovering) this._requireHardware(core).catch(error => this._runtimeError(error));
       }, 5000);
       const subtitles = mediaSource.MediaStreams?.filter(s => s.Type === 'Subtitle') || [];
-      const index = options.subtitleIndex ?? mediaSource.DefaultSubtitleStreamIndex;
-      const selected = index == null ? subtitles.find(s => s.IsDefault)?.Index : index;
-      // Default subtitles use their own deadline and signal. They must never
-      // hold up a playable picture or turn a slow font/track fetch into a
-      // whole-page playback failure.
+      const declared = mediaSource.DefaultSubtitleStreamIndex;
+      const listed = declared === -1 || subtitles.some(s => s.Index === declared);
+      const selected = options.subtitleIndex ?? (listed ? declared : subtitles.find(s => s.IsDefault)?.Index);
+      // Default subtitles use their own deadline and signal: a slow font/track
+      // fetch must never hold up or fail a playable picture.
       if (selected != null) this._startDefaultSubtitle(selected);
       this._emitState({ loading: false });
     }
@@ -619,9 +619,8 @@
       const video = streams.find(s => s.Type === 'Video');
       const audio = streams.find(s => s.Type === 'Audio');
       const container = (this.mediaSource.Container || '').toLowerCase();
-      const defaultIndex = this.mediaSource.DefaultAudioStreamIndex ?? streams.find(s => s.Type === 'Audio' && s.IsDefault)?.Index ?? audio?.Index;
       if (this.options.audioIndex >= 0 && streams.filter(s => s.Type === 'Audio').length > 1) return false;
-      if (this.options.audioIndex >= 0 && this.options.audioIndex !== defaultIndex) return false;
+      if (this.options.audioIndex >= 0 && this.options.audioIndex !== audio?.Index) return false;
       return ['mp4', 'm4v'].includes(container) && ['h264', 'avc'].includes(video?.Codec?.toLowerCase())
         && (!audio || ['aac', 'mp3'].includes(audio.Codec?.toLowerCase()));
     }
@@ -802,9 +801,8 @@
       await this._requireHardware(core);
       if (!current()) return;
       if (this.options.audioIndex >= 0) {
-        // W09: never treat the requested index as applied just because the
-        // call returned. A boolean false leaves the preference untouched and
-        // surfaces a diagnostic audioError for the app/recovery path.
+        // W09: the call returning does not mean the index was applied. False
+        // keeps the preference and surfaces audioError for the app.
         const audioApplied = await this.selectAudio(this.options.audioIndex);
         if (!current()) return;
         if (!audioApplied && !core.isHls() && !this.audioError) this._audioUnavailable('音轨无法在本地引擎中应用');
@@ -981,10 +979,12 @@
       this._checkAlive();
       const core = this.core;
       const generation = this._engineGeneration;
-      // HLS audio is baked by the upstream request. The server may already
-      // have applied it, so false is not a client-side failure here.
+      // HLS audio is baked by the upstream request: false is no failure here.
       if (!core || core.isHls()) return false;
-      const stream = core.getStreams().find(s => s.mediaType?.toLowerCase() === 'audio' && s.index === index);
+      const tracks = core.getStreams().filter(s => s.mediaType?.toLowerCase() === 'audio');
+      // Upstream numbering may differ from the file: one listed and one real track are the same track.
+      const only = tracks.length === 1 && this.mediaSource.MediaStreams?.filter(s => s.Type === 'Audio').length === 1;
+      const stream = tracks.find(s => s.index === index) || (only ? tracks[0] : null);
       if (!stream) {
         this._audioUnavailable('音轨轨道不存在或无法应用');
         return false;
