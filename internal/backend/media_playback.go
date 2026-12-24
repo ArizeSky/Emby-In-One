@@ -80,8 +80,13 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	directStreams := []playbackDirectStream{}
 	maxR, blockUnrated := a.parentalPolicyFor(r)
 	restricted := maxR > 0 || blockUnrated
-	_, hasBodySelection := body["MediaSourceId"]
-	explicitSelected := hasBodySelection || queryValue(query, "MediaSourceId") != ""
+	selectedSource, _ := body["MediaSourceId"].(string)
+	if selectedSource == "" {
+		selectedSource = queryValue(query, "MediaSourceId")
+	}
+	explicitSelected := selectedSource != ""
+	var droppedSource error
+	pinnedDropped, pinnedAvailable := false, false
 	selectedServerID := resolved.ServerID
 	anyDenied := false
 	anyUnconfirmed := false
@@ -186,13 +191,21 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 			version := mediaSourceVersionOf(raw)
 			annotateMediaSource(mediaSource, inst.Client)
 			if err := a.captureStrictPlaybackFields(r, mediaSource, inst.Client, inst.OriginalID); err != nil {
-				if index != requiredIndex && len(instances) > 1 {
+				if index != requiredIndex || version.sourceID != selectedSource {
+					droppedSource = err
+					if index == requiredIndex {
+						pinnedDropped = true
+					}
 					continue
 				}
 				releaseSlot()
 				a.refusePlaybackInfo(w, r, inst.ServerID, inst.OriginalID, err)
 				return
 			}
+			if index == requiredIndex {
+				pinnedAvailable = true
+			}
+			delete(mediaSource, "ItemId")
 			originalMSID, _ := mediaSource["Id"].(string)
 			a.IDStore.registerResourceParent("source", inst.ServerID, originalMSID, inst.OriginalID, batch)
 			if session, _ := data["PlaySessionId"].(string); session != "" && originalMSID != "" {
@@ -225,26 +238,18 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 				delete(mediaSource, "TranscodingUrl")
 				parsed, err := url.Parse(transcodingURL)
 				if err == nil {
-					if parsed.Scheme == "" {
-						parsed, _ = url.Parse(inst.Client.StreamBaseURL + transcodingURL)
+					proxyPath := localTranscodePath(parsed, inst.Client, inst.OriginalID, r.PathValue("itemId"))
+					if proxyPath != "" {
+						queryValues := parsed.Query()
+						stripProxyCredentialQuery(queryValues)
+						if originalMSID != "" {
+							setQueryValue(queryValues, "MediaSourceId", virtualMSID)
+						}
+						if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyToken != "" {
+							setQueryValue(queryValues, "api_key", reqCtx.ProxyToken)
+						}
+						mediaSource["TranscodingUrl"] = proxyPath + "?" + queryValues.Encode()
 					}
-					proxyPath := parsed.Path
-					// Emby serves transcoding manifests from a lowercase
-					// /videos/ root while direct-stream URLs use /Videos/;
-					// the item id swap must catch both spellings so the
-					// client-facing URL always carries the virtual id this
-					// proxy can route.
-					proxyPath = replacePathItemID(proxyPath, "videos", inst.OriginalID, r.PathValue("itemId"))
-					proxyPath = replacePathItemID(proxyPath, "audio", inst.OriginalID, r.PathValue("itemId"))
-					queryValues := parsed.Query()
-					stripProxyCredentialQuery(queryValues)
-					if originalMSID != "" {
-						setQueryValue(queryValues, "MediaSourceId", virtualMSID)
-					}
-					if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyToken != "" {
-						setQueryValue(queryValues, "api_key", reqCtx.ProxyToken)
-					}
-					mediaSource["TranscodingUrl"] = proxyPath + "?" + queryValues.Encode()
 				}
 			}
 			// An HTTP-protocol upstream may put an absolute stream address in
@@ -275,6 +280,19 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 			}
 			rewriteMediaSourceSubtitles(mediaSource, inst.OriginalID, r.PathValue("itemId"), originalMSID, virtualMSID, token)
 			allMediaSources = append(allMediaSources, mediaSource)
+		}
+	}
+	if reqCtx != nil && reqCtx.PlaybackNegotiation != nil {
+		if len(allMediaSources) == 0 && droppedSource != nil {
+			releaseSlot()
+			a.refusePlaybackInfo(w, r, resolved.ServerID, resolved.OriginalID, droppedSource)
+			return
+		}
+		// A pinned copy may regenerate its source IDs between requests.
+		if requiredIndex >= 0 && pinnedDropped && !pinnedAvailable {
+			releaseSlot()
+			a.refusePlaybackInfo(w, r, resolved.ServerID, resolved.OriginalID, hopQueryError("playback-unbound-source"))
+			return
 		}
 	}
 	// Record which server served this virtual item so Sessions/Playing routes back correctly
@@ -376,32 +394,20 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, base)
 }
 
-// replacePathItemID swaps the item id segment of a /Videos/{id}/ or /Audio/{id}/
-// path, matching the stream root case-insensitively (Emby mixes /Videos/ and
-// /videos/ between its direct-stream and transcoding URLs). The rewritten path
-// always carries the canonical capitalised root, because this proxy's own
-// stream routes are registered as /Videos/ and /Audio/ — a lowercase root would
-// fall through to the fallback proxy and fail to resolve.
-func replacePathItemID(path, root, fromID, toID string) string {
-	if fromID == "" || toID == "" {
-		return path
+// Ordinary clients follow our own stream route, without the upstream deployment prefix.
+func localTranscodePath(target *url.URL, client *UpstreamClient, original, virtual string) string {
+	if !strings.HasPrefix(target.Path, "/") {
+		target.Path = "/" + target.Path
+		if target.RawPath != "" {
+			target.RawPath = "/" + target.RawPath
+		}
 	}
-	root = strings.ToLower(root)
-	canonical := strings.ToUpper(root[:1]) + root[1:]
-	lower := strings.ToLower(path)
-	idx := strings.Index(lower, "/"+root+"/")
-	if idx < 0 {
-		return path
+	_, root, ok := validatedDirectStreamTarget(target, original, client, mediaSourceVersion{})
+	if !ok {
+		return ""
 	}
-	idStart := idx + len(root) + 2
-	idEnd := strings.IndexByte(path[idStart:], '/')
-	if idEnd < 0 {
-		return path
-	}
-	if path[idStart:idStart+idEnd] != fromID {
-		return path
-	}
-	return path[:idx+1] + canonical + "/" + toID + path[idStart+idEnd:]
+	parts := stripBuiltInAPIPrefix(stripDirectStreamBasePath(strings.Split(target.EscapedPath(), "/"), client))
+	return "/" + root + "/" + url.PathEscape(virtual) + "/" + strings.Join(parts[3:], "/")
 }
 
 // maxPlaybackInfoBody bounds a PlaybackInfo request body; device profiles are
