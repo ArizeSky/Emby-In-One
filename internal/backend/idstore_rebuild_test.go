@@ -1,6 +1,9 @@
 package backend
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -162,4 +165,38 @@ func countRowsForTest(t *testing.T, db *sqliteDB, table string) int64 {
 		t.Fatalf("count %s: %v", table, err)
 	}
 	return count
+}
+
+func TestAdminIDMappingsRebuildResponse(t *testing.T) {
+	ids, err := NewIDStore(t.TempDir(), nil, "server-a", "server-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ids.Close() }()
+	virtualID := ids.GetOrCreateVirtualID("episode-a", "server-a")
+	ids.AssociateAdditionalInstance(virtualID, "episode-b", "server-b")
+
+	app := &App{IDStore: ids}
+	request := httptest.NewRequest(http.MethodPost, "/admin/api/id-mappings/rebuild", nil)
+	response := httptest.NewRecorder()
+	app.handleAdminIDMappingsRebuild(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	var payload struct {
+		Success           bool         `json:"success"`
+		BackupFile        string       `json:"backupFile"`
+		ClearedMappings   int64        `json:"clearedMappings"`
+		ClearedAdditional int64        `json:"clearedAdditional"`
+		IDMappings        IDStoreStats `json:"idMappings"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !payload.Success || payload.BackupFile == "" || payload.ClearedMappings != 1 || payload.ClearedAdditional != 1 {
+		t.Fatalf("unexpected rebuild response: %#v", payload)
+	}
+	if payload.IDMappings.MappingCount != 1 {
+		t.Fatalf("in-memory mapping stats changed: %#v", payload.IDMappings)
+	}
 }

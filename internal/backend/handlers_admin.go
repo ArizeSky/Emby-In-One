@@ -65,6 +65,7 @@ type adminSettingsInput struct {
 	PlaybackMode    *string                    `json:"playbackMode"`
 	ProxyImages     *bool                      `json:"proxyImages"`
 	DualCache       *bool                      `json:"dualCache"`
+	LogLevel        *string                    `json:"logLevel"`
 	AdminUsername   *string                    `json:"adminUsername"`
 	AdminPassword   *string                    `json:"adminPassword"`
 	CurrentPassword *string                    `json:"currentPassword"`
@@ -639,6 +640,7 @@ func (a *App) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 		"playbackMode":    cfg.Playback.Mode,
 		"proxyImages":     cfg.Playback.ProxyImages,
 		"dualCache":       cfg.Playback.DualCacheEnabled,
+		"logLevel":        cfg.Logging.Level,
 		"adminUsername":   cfg.Admin.Username,
 		"timeouts": map[string]any{
 			"api":                 cfg.Timeouts.API,
@@ -690,6 +692,14 @@ func (a *App) handleAdminSettingsUpdate(w http.ResponseWriter, r *http.Request) 
 	}
 	if body.ProxyImages != nil {
 		nextCfg.Playback.ProxyImages = *body.ProxyImages
+	}
+	if body.LogLevel != nil {
+		level := strings.ToLower(strings.TrimSpace(*body.LogLevel))
+		if err := validateLogLevel(level); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		nextCfg.Logging.Level = level
 	}
 	if body.AdminUsername != nil && strings.TrimSpace(*body.AdminUsername) != "" {
 		username := strings.TrimSpace(*body.AdminUsername)
@@ -762,6 +772,9 @@ func (a *App) handleAdminSettingsUpdate(w http.ResponseWriter, r *http.Request) 
 	if err := a.commitConfigSettingsOnly(nextCfg); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
+	}
+	if a.Logger != nil && nextCfg.Logging.Level != cfg.Logging.Level {
+		a.Logger.SetLevel(nextCfg.Logging.Level)
 	}
 	if passwordChanged {
 		if err := a.Auth.RevokeAllTokens(); err != nil {

@@ -16,6 +16,7 @@ type Config struct {
 	Server   ServerConfig
 	Admin    AdminConfig
 	Playback PlaybackConfig
+	Logging  LoggingConfig
 	Timeouts TimeoutsConfig
 	Proxies  []ProxyConfig
 	Upstream []UpstreamConfig
@@ -23,6 +24,11 @@ type Config struct {
 	// Keep an environment-dependent default out of the saved YAML.
 	dataDirDefaulted bool
 	proxyImagesSet   bool
+	loggingLevelSet  bool
+}
+
+type LoggingConfig struct {
+	Level string
 }
 
 type ServerConfig struct {
@@ -138,7 +144,10 @@ func DetectConfigPath() string {
 }
 
 func LoadConfigStore() (*ConfigStore, error) {
-	path := DetectConfigPath()
+	return loadConfigStore(DetectConfigPath())
+}
+
+func loadConfigStore(path string) (*ConfigStore, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -168,6 +177,12 @@ func LoadConfigStore() (*ConfigStore, error) {
 	}
 	if cfg.Playback.Mode == "" {
 		cfg.Playback.Mode = "proxy"
+	}
+	if cfg.Logging.Level == "" {
+		cfg.Logging.Level = "info"
+	}
+	if err := validateLogLevel(cfg.Logging.Level); err != nil {
+		return nil, fmt.Errorf("config: %w", err)
 	}
 	if !cfg.proxyImagesSet {
 		cfg.Playback.ProxyImages = true
@@ -479,7 +494,7 @@ func parseConfigYAML(raw string) (*Config, error) {
 				val = strings.TrimSpace(parts[1])
 			}
 			switch key {
-			case "server", "admin", "playback", "timeouts":
+			case "server", "admin", "playback", "logging", "timeouts":
 				section = key
 			case "proxies", "upstream":
 				section = key
@@ -673,6 +688,11 @@ func assignSectionField(cfg *Config, section, key, value string) error {
 		case "watchParty":
 			cfg.Playback.WatchPartyEnabled = parseBoolValue(value)
 		}
+	case "logging":
+		if key == "level" {
+			cfg.Logging.Level = strings.ToLower(strings.TrimSpace(parseStringValue(value)))
+			cfg.loggingLevelSet = true
+		}
 	case "timeouts":
 		switch key {
 		case "api":
@@ -696,6 +716,15 @@ func assignSectionField(cfg *Config, section, key, value string) error {
 		}
 	}
 	return nil
+}
+
+func validateLogLevel(level string) error {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "off", "error", "warn", "info", "debug":
+		return nil
+	default:
+		return fmt.Errorf("logging.level must be off, error, warn, info, or debug")
+	}
 }
 
 func assignListField(cfg *Config, listName string, index int, key, value string) error {
@@ -820,6 +849,8 @@ func renderConfigYAML(cfg *Config) string {
 	fmt.Fprintf(&b, "  proxyImages: %t\n", cfg.Playback.ProxyImages)
 	fmt.Fprintf(&b, "  dualCache: %t\n", cfg.Playback.DualCacheEnabled)
 	fmt.Fprintf(&b, "  watchParty: %t\n\n", cfg.Playback.WatchPartyEnabled)
+	b.WriteString("logging:\n")
+	fmt.Fprintf(&b, "  level: %s\n\n", yamlStr(cfg.Logging.Level))
 
 	b.WriteString("timeouts:\n")
 	fmt.Fprintf(&b, "  api: %d\n", cfg.Timeouts.API)

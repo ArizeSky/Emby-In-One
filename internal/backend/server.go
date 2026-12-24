@@ -146,7 +146,7 @@ func NewApp() (*App, error) {
 		return nil, err
 	}
 	cfg := configStore.Snapshot()
-	logger := NewLogger(LogConfig{DataDir: cfg.DataDir})
+	logger := NewLogger(LogConfig{Level: cfg.Logging.Level, FileLevel: cfg.Logging.Level, DataDir: cfg.DataDir})
 	logTimeoutNotice(logger, cfg.Timeouts)
 	profile := profileFor(cfg.Server.ResourceProfile)
 	if cfg.Server.ResourceProfile == lowProfile {
