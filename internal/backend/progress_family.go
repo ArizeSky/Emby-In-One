@@ -3,7 +3,9 @@ package backend
 // lockFamily pins the IDStore family through the local change. The lock
 // order is IDStore, tracker, WatchStore, SQLite.
 func (t *progressOwnerTracker) lockFamily() func() {
+	var finishRebuildOperation func()
 	if t.identities != nil {
+		finishRebuildOperation = t.identities.beginRebuildOperation()
 		t.identities.mu.RLock()
 	}
 	t.mu.Lock()
@@ -11,6 +13,9 @@ func (t *progressOwnerTracker) lockFamily() func() {
 		t.mu.Unlock()
 		if t.identities != nil {
 			t.identities.mu.RUnlock()
+		}
+		if finishRebuildOperation != nil {
+			finishRebuildOperation()
 		}
 	}
 }

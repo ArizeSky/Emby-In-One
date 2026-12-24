@@ -59,8 +59,9 @@ func catalogSortFields(query url.Values) ([]catalogSortField, error) {
 	for i, key := range keys {
 		normalized := strings.ToLower(strings.TrimSpace(key))
 		switch normalized {
-		case "name", "sortname", "productionyear", "year", "datecreated", "communityrating", "seriessortname", "random",
-			"datelastcontentadded", "datelastmediaadded", "premieredate", "runtime", "criticrating":
+		case "indexnumber", "parentindexnumber", "airedepisodeorder",
+			"name", "sortname", "productionyear", "year", "datecreated", "communityrating", "seriessortname", "random",
+			"datelastcontentadded", "datelastmediaadded", "premieredate", "runtime", "criticrating", "isfavoriteorliked", "album", "albumartist", "artist", "budget", "dateplayed", "playcount", "revenue":
 		default:
 			return nil, unsupportedCatalogSortKeyError{key: key}
 		}
@@ -141,6 +142,12 @@ func compareCatalogField(left, right map[string]any, key string) int {
 		return compareCatalogText(itemSortName(left), itemSortName(right))
 	case "seriessortname":
 		return compareCatalogText(itemText(left, "SeriesSortName"), itemText(right, "SeriesSortName"))
+	case "parentindexnumber":
+		return compareCatalogNumber(itemNumber(left, "ParentIndexNumber"), itemNumber(right, "ParentIndexNumber"))
+	case "airedepisodeorder":
+		return compareCatalogAiredEpisodeOrder(left, right)
+	case "indexnumber":
+		return compareCatalogNumber(itemNumber(left, "IndexNumber"), itemNumber(right, "IndexNumber"))
 	case "productionyear", "year":
 		return compareCatalogNumber(catalogYear(left), catalogYear(right))
 	case "communityrating":
@@ -159,6 +166,22 @@ func compareCatalogField(left, right map[string]any, key string) int {
 		return compareCatalogDates(catalogAddedDate(left, field), catalogAddedDate(right, field))
 	case "datecreated":
 		return compareCatalogDates(itemText(left, "DateCreated"), itemText(right, "DateCreated"))
+	case "album":
+		return compareCatalogText(itemText(left, "Album"), itemText(right, "Album"))
+	case "albumartist":
+		return compareCatalogText(itemText(left, "AlbumArtist"), itemText(right, "AlbumArtist"))
+	case "artist":
+		return compareCatalogText(catalogArtist(left), catalogArtist(right))
+	case "budget":
+		return compareCatalogNumber(itemNumber(left, "Budget"), itemNumber(right, "Budget"))
+	case "revenue":
+		return compareCatalogNumber(itemNumber(left, "Revenue"), itemNumber(right, "Revenue"))
+	case "playcount":
+		return compareCatalogNumber(catalogPlayCount(left), catalogPlayCount(right))
+	case "dateplayed":
+		return compareCatalogDates(resumeLastPlayedDate(left), resumeLastPlayedDate(right))
+	case "isfavoriteorliked":
+		return compareCatalogNumber(catalogFavorite(left), catalogFavorite(right))
 	case "random":
 		return compareCatalogText(itemID(left), itemID(right))
 	default:
@@ -178,6 +201,153 @@ func catalogYear(item map[string]any) float64 {
 		return itemNumber(item, "ProductionYear")
 	}
 	return itemNumber(item, "Year")
+}
+
+func catalogArtist(item map[string]any) string {
+	if artists, ok := item["Artists"].([]any); ok && len(artists) > 0 {
+		if artist, ok := artists[0].(string); ok {
+			return artist
+		}
+		if artist, ok := artists[0].(map[string]any); ok {
+			return itemText(artist, "Name")
+		}
+	}
+	if artists, ok := item["Artists"].([]string); ok && len(artists) > 0 {
+		return artists[0]
+	}
+	return itemText(item, "Artist")
+}
+
+func compareCatalogAiredEpisodeOrder(left, right map[string]any) int {
+	if !catalogHasAirOrderFields(left) && !catalogHasAirOrderFields(right) {
+		return compareCatalogEpisodeCoordinates(left, right)
+	}
+
+	leftSpecial := catalogEpisodeIsSpecial(left)
+	rightSpecial := catalogEpisodeIsSpecial(right)
+	switch {
+	case leftSpecial && rightSpecial:
+		return compareCatalogNumber(catalogSpecialEpisodeOrder(left), catalogSpecialEpisodeOrder(right))
+	case !leftSpecial && !rightSpecial:
+		return compareCatalogEpisodeCoordinates(left, right)
+	case !leftSpecial:
+		return compareCatalogEpisodeToSpecial(left, right)
+	default:
+		return -compareCatalogEpisodeToSpecial(right, left)
+	}
+}
+
+// SpecialEpisodeNumbers is optional on older servers and is omitted unless the
+// corresponding field is requested. If neither item carries it, the safe
+// fallback is the ordinary season/episode coordinates.
+func catalogHasAirOrderFields(item map[string]any) bool {
+	for _, key := range []string{"AirsAfterSeasonNumber", "AirsAfterEpisodeNumber", "AirsBeforeEpisodeNumber", "AirsBeforeSeasonNumber"} {
+		if _, ok := catalogOptionalNumber(item, key); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func catalogEpisodeIsSpecial(item map[string]any) bool {
+	return catalogHasAirOrderFields(item)
+}
+
+func catalogSpecialEpisodeOrder(item map[string]any) float64 {
+	season, _ := catalogFirstOptionalNumber(item, "AirsAfterSeasonNumber", "AirsBeforeSeasonNumber")
+	order := season * 1000000000
+	if _, ok := catalogOptionalNumber(item, "AirsAfterSeasonNumber"); ok {
+		order += 1000000
+	}
+	if episode, ok := catalogOptionalNumber(item, "AirsAfterEpisodeNumber"); ok {
+		order += episode * 1000
+	}
+	if episode, ok := catalogOptionalNumber(item, "AirsBeforeEpisodeNumber"); ok {
+		order += episode * 1000
+	}
+	if episode, ok := catalogOptionalNumber(item, "IndexNumber"); ok {
+		order += episode
+	}
+	return order
+}
+
+func compareCatalogEpisodeToSpecial(episode, special map[string]any) int {
+	episodeSeason := catalogNumberOrDefault(episode, "ParentIndexNumber", -1)
+	specialSeason, _ := catalogFirstOptionalNumber(special, "AirsAfterSeasonNumber", "AirsBeforeSeasonNumber")
+	if !catalogHasAirOrderFields(special) {
+		specialSeason = -1
+	}
+	if cmp := compareCatalogNumber(episodeSeason, specialSeason); cmp != 0 {
+		return cmp
+	}
+	if _, ok := catalogOptionalNumber(special, "AirsAfterSeasonNumber"); ok {
+		return -1
+	}
+	specialEpisode, ok := catalogOptionalNumber(special, "AirsBeforeEpisodeNumber")
+	if !ok {
+		return 1
+	}
+	episodeNumber, ok := catalogOptionalNumber(episode, "IndexNumber")
+	if !ok {
+		return 0
+	}
+	if episodeNumber == specialEpisode {
+		return 1
+	}
+	return compareCatalogNumber(episodeNumber, specialEpisode)
+}
+
+func compareCatalogEpisodeCoordinates(left, right map[string]any) int {
+	leftValue := catalogNumberOrDefault(left, "ParentIndexNumber", -1)*1000 + catalogNumberOrDefault(left, "IndexNumber", -1)
+	rightValue := catalogNumberOrDefault(right, "ParentIndexNumber", -1)*1000 + catalogNumberOrDefault(right, "IndexNumber", -1)
+	if cmp := compareCatalogNumber(leftValue, rightValue); cmp != 0 {
+		return cmp
+	}
+	leftDate, rightDate := itemText(left, "PremiereDate"), itemText(right, "PremiereDate")
+	if leftDate != "" && rightDate != "" {
+		return compareCatalogDates(leftDate, rightDate)
+	}
+	return 0
+}
+
+func catalogNumberOrDefault(item map[string]any, key string, fallback float64) float64 {
+	if value, ok := catalogOptionalNumber(item, key); ok {
+		return value
+	}
+	return fallback
+}
+
+func catalogFirstOptionalNumber(item map[string]any, keys ...string) (float64, bool) {
+	for _, key := range keys {
+		if value, ok := catalogOptionalNumber(item, key); ok {
+			return value, true
+		}
+	}
+	return 0, false
+}
+
+func catalogOptionalNumber(item map[string]any, key string) (float64, bool) {
+	if _, ok := item[key]; !ok {
+		return 0, false
+	}
+	switch typed := item[key].(type) {
+	case float64:
+		return typed, true
+	case float32:
+		return float64(typed), true
+	case int:
+		return float64(typed), true
+	case int32:
+		return float64(typed), true
+	case int64:
+		return float64(typed), true
+	case uint:
+		return float64(typed), true
+	case uint64:
+		return float64(typed), true
+	default:
+		return 0, false
+	}
 }
 
 func compareCatalogText(left, right string) int {
@@ -248,35 +418,70 @@ func addCatalogSortFields(values, requestedOrder url.Values) {
 		seen[strings.ToLower(field)] = true
 	}
 	for _, sortField := range fields {
-		var requested string
-		switch sortField.name {
-		case "name":
-			requested = "Name"
-		case "sortname":
-			requested = "SortName"
-		case "seriessortname":
-			requested = "SeriesSortName"
-		case "productionyear", "year":
-			requested = "ProductionYear"
-		case "datecreated", "datelastcontentadded", "datelastmediaadded":
-			// Neither last-added date is an Emby ItemFields option. Use it
-			// when supplied by the server and always ask for the fallback.
-			requested = "DateCreated"
-		case "premieredate":
-			requested = "PremiereDate"
-		case "runtime":
-			requested = "RunTimeTicks"
-		case "criticrating":
-			requested = "CriticRating"
-		case "communityrating":
-			requested = "CommunityRating"
-		}
-		if requested != "" && !seen[strings.ToLower(requested)] {
-			existing = append(existing, requested)
-			seen[strings.ToLower(requested)] = true
+		for _, requested := range catalogSortFieldRequests(sortField.name) {
+			if !seen[strings.ToLower(requested)] {
+				existing = append(existing, requested)
+				seen[strings.ToLower(requested)] = true
+			}
 		}
 	}
 	values.Set(key, strings.Join(existing, ","))
+	if catalogSortNeedsUserData(fields) {
+		setQueryValue(values, "EnableUserData", "true")
+	}
+}
+
+func catalogSortFieldRequests(name string) []string {
+	switch name {
+	case "indexnumber":
+		return []string{"IndexNumber"}
+	case "parentindexnumber":
+		return []string{"ParentIndexNumber"}
+	case "airedepisodeorder":
+		return []string{"ParentIndexNumber", "IndexNumber", "SpecialEpisodeNumbers", "PremiereDate"}
+	case "name":
+		return []string{"Name"}
+	case "sortname":
+		return []string{"SortName"}
+	case "seriessortname":
+		return []string{"SeriesSortName"}
+	case "productionyear", "year":
+		return []string{"ProductionYear"}
+	case "datecreated", "datelastcontentadded":
+		return []string{"DateCreated"}
+	case "datelastmediaadded":
+		return []string{"DateLastMediaAdded", "DateCreated"}
+	case "premieredate":
+		return []string{"PremiereDate"}
+	case "runtime":
+		return []string{"RunTimeTicks"}
+	case "criticrating":
+		return []string{"CriticRating"}
+	case "communityrating":
+		return []string{"CommunityRating"}
+	case "album":
+		return []string{"Album"}
+	case "albumartist":
+		return []string{"AlbumArtist"}
+	case "artist":
+		return []string{"Artists"}
+	case "budget":
+		return []string{"Budget"}
+	case "revenue":
+		return []string{"Revenue"}
+	default:
+		return nil
+	}
+}
+
+func catalogSortNeedsUserData(fields []catalogSortField) bool {
+	for _, field := range fields {
+		switch field.name {
+		case "dateplayed", "playcount", "isfavoriteorliked":
+			return true
+		}
+	}
+	return false
 }
 
 func sortResumeItemsByLastPlayed(items []map[string]any) {
@@ -312,4 +517,22 @@ func writeCatalogSortError(w http.ResponseWriter, err error) {
 		"message": "Invalid catalog sort order",
 		"code":    "InvalidSortOrder",
 	})
+}
+
+func catalogFavorite(item map[string]any) float64 {
+	// Match Emby's IsFavoriteOrLikeComparer: 0 for favorite/liked, 1 otherwise,
+	// so SortOrder=Ascending puts favorite/liked items first like upstream.
+	userData, _ := item["UserData"].(map[string]any)
+	if fav, _ := userData["IsFavorite"].(bool); fav {
+		return 0
+	}
+	if liked, _ := userData["Likes"].(bool); liked {
+		return 0
+	}
+	return 1
+}
+
+func catalogPlayCount(item map[string]any) float64 {
+	userData, _ := item["UserData"].(map[string]any)
+	return itemNumber(userData, "PlayCount")
 }

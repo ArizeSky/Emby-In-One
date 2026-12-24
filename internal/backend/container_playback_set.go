@@ -129,6 +129,8 @@ func (a *App) verifyContainerPlayed(w http.ResponseWriter, r *http.Request, reqC
 // covers the verified visible episode set of a container and the alias family of
 // the addressed item, so a client holding another alias sees the same decision.
 func (a *App) applyContainerPlayed(w http.ResponseWriter, userID, virtualItemID string, played bool, set containerPlaybackSet, datePlayed time.Time) bool {
+	finishRebuildOperation := a.IDStore.beginRebuildOperation()
+	defer finishRebuildOperation()
 	var err error
 	if set.Kind == "" {
 		err = a.WatchStore.MarkPlayedAt(userID, virtualItemID, played, datePlayed)

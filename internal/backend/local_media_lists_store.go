@@ -271,6 +271,8 @@ func (s *localMediaListsStore) Create(kind, ownerID, name, mediaType string, ite
 	if err := s.ensureAvailable(); err != nil {
 		return nil, err
 	}
+	finishRebuildOperation := s.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	if !validLocalMediaListKind(kind) {
 		return nil, fmt.Errorf("%w: unknown list kind", ErrLocalMediaListInvalid)
 	}
@@ -332,6 +334,8 @@ func (s *localMediaListsStore) Get(listID string) (*localMediaListSnapshot, erro
 	if err := s.ensureAvailable(); err != nil {
 		return nil, err
 	}
+	finishRebuildOperation := s.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	var snapshot *localMediaListSnapshot
 	err := s.db.withReadLock(func() error {
 		list, err := queryLocalMediaList(s.db, listID)
@@ -357,6 +361,8 @@ func (s *localMediaListsStore) GetList(listID string) (*localMediaList, error) {
 	if err := s.ensureAvailable(); err != nil {
 		return nil, err
 	}
+	finishRebuildOperation := s.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	var list *localMediaList
 	err := s.db.withReadLock(func() error {
 		found, err := queryLocalMediaList(s.db, listID)
@@ -393,6 +399,8 @@ func (s *localMediaListsStore) ListsByOwner(ownerID, kind string) ([]localMediaL
 	if err := s.ensureAvailable(); err != nil {
 		return nil, err
 	}
+	finishRebuildOperation := s.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	snapshots := []localMediaListSnapshot{}
 	err := s.db.withReadLock(func() error {
 		stmt, err := s.db.prepare(`
@@ -443,6 +451,8 @@ func (s *localMediaListsStore) SnapshotsOfKind(kind string) ([]localMediaListSna
 	if err := s.ensureAvailable(); err != nil {
 		return nil, err
 	}
+	finishRebuildOperation := s.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	if !validLocalMediaListKind(kind) {
 		return nil, fmt.Errorf("%w: unknown list kind", ErrLocalMediaListInvalid)
 	}
@@ -500,6 +510,8 @@ func (s *localMediaListsStore) AddEntries(listID, kind, ownerID string, expected
 	if err := s.ensureAvailable(); err != nil {
 		return 0, err
 	}
+	finishRebuildOperation := s.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	if !validLocalMediaListKind(kind) {
 		return 0, fmt.Errorf("%w: unknown list kind", ErrLocalMediaListInvalid)
 	}
@@ -561,6 +573,8 @@ func (s *localMediaListsStore) RemoveEntries(listID, kind, ownerID string, expec
 	if err := s.ensureAvailable(); err != nil {
 		return 0, err
 	}
+	finishRebuildOperation := s.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	if !validLocalMediaListKind(kind) {
 		return 0, fmt.Errorf("%w: unknown list kind", ErrLocalMediaListInvalid)
 	}
@@ -618,6 +632,8 @@ func (s *localMediaListsStore) MoveEntry(listID, kind, ownerID string, expectedR
 	if err := s.ensureAvailable(); err != nil {
 		return err
 	}
+	finishRebuildOperation := s.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	if !validLocalMediaListKind(kind) {
 		return fmt.Errorf("%w: unknown list kind", ErrLocalMediaListInvalid)
 	}
@@ -674,6 +690,8 @@ func (s *localMediaListsStore) Delete(listID, kind, ownerID string) error {
 	if err := s.ensureAvailable(); err != nil {
 		return err
 	}
+	finishRebuildOperation := s.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	if !validLocalMediaListKind(kind) {
 		return fmt.Errorf("%w: unknown list kind", ErrLocalMediaListInvalid)
 	}
@@ -695,6 +713,8 @@ func (s *localMediaListsStore) DeleteOwnerPlaylists(ownerID string) error {
 	if err := s.ensureAvailable(); err != nil {
 		return err
 	}
+	finishRebuildOperation := s.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	if strings.TrimSpace(ownerID) == "" {
 		return nil
 	}
@@ -721,6 +741,8 @@ func (s *localMediaListsStore) PruneMissingEntries(resolve func(virtualID string
 	if err := s.ensureAvailable(); err != nil {
 		return 0, err
 	}
+	finishRebuildOperation := s.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	if resolve == nil {
 		return 0, nil
 	}

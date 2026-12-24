@@ -183,6 +183,7 @@ func (a *App) handleUserViews(w http.ResponseWriter, r *http.Request) {
 	}
 	allViews := make([]map[string]any, 0)
 	batch := a.IDStore.beginWriteBatch()
+	defer func() { _ = batch.commit() }()
 	clientUserID := a.clientFacingUserIDFor(r)
 	for index, items := range collection.results {
 		c := onlineClients[index]

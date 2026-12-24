@@ -736,6 +736,8 @@ func (w *playingItemStopStatus) Write(data []byte) (int, error) {
 // DELETE carries no position, so it never invents one — only the ownership
 // bookkeeping runs.
 func (a *App) handleUserPlayingItemStop(w http.ResponseWriter, r *http.Request) {
+	finishRebuildOperation := a.IDStore.beginRebuildOperation()
+	defer finishRebuildOperation()
 	if binding, strict := strictPlaybackBindingFor(requestContextFrom(r.Context())); strict {
 		a.handleStrictUserPlayingItem(w, r, binding, false)
 		return
@@ -777,6 +779,8 @@ func (a *App) handleUserPlayingItem(w http.ResponseWriter, r *http.Request, meth
 }
 
 func (a *App) handleUserItemUserData(w http.ResponseWriter, r *http.Request) {
+	finishRebuildOperation := a.IDStore.beginRebuildOperation()
+	defer finishRebuildOperation()
 	virtualItemID := r.PathValue("itemId")
 	resolved, routeStatus := a.resolveRouteForRequest(requestContextFrom(r.Context()), virtualItemID)
 	if routeStatus != 0 {
@@ -832,6 +836,8 @@ func (a *App) handleUserItemUserData(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleFavoriteItemAdd(w http.ResponseWriter, r *http.Request) {
+	finishRebuildOperation := a.IDStore.beginRebuildOperation()
+	defer finishRebuildOperation()
 	virtualItemID := r.PathValue("itemId")
 	resolved, routeStatus := a.resolveRouteForRequest(requestContextFrom(r.Context()), virtualItemID)
 	if routeStatus != 0 {
@@ -873,6 +879,8 @@ func (a *App) handleFavoriteItemAdd(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleFavoriteItemRemove(w http.ResponseWriter, r *http.Request) {
+	finishRebuildOperation := a.IDStore.beginRebuildOperation()
+	defer finishRebuildOperation()
 	virtualItemID := r.PathValue("itemId")
 	resolved, routeStatus := a.resolveRouteForRequest(requestContextFrom(r.Context()), virtualItemID)
 	if routeStatus != 0 {

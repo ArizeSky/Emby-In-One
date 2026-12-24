@@ -47,10 +47,22 @@ type imageSourceEntry struct {
 const activeStreamTTL = 4 * time.Hour
 
 type IDStore struct {
-	mu         sync.RWMutex
-	db         *sqliteDB
-	persistent bool
-	logger     *Logger
+	mu sync.RWMutex
+	// rebuildSerial prevents two administrative rebuilds from interleaving
+	// their snapshots, epoch changes and post-reset compactions.
+	rebuildSerial sync.Mutex
+	// rebuildMu guards the rebuild barrier. A rebuild closes the gate for new
+	// batches and epochs out in-flight batches before replacing mapping indexes.
+	rebuildMu     sync.Mutex
+	rebuildCond   *sync.Cond
+	rebuildActive int
+	rebuilding    bool
+	rebuildEpoch  atomic.Uint64
+	db            *sqliteDB
+	dataDir       string
+	dbPath        string
+	persistent    bool
+	logger        *Logger
 
 	serverNumbers       map[string]serverNumber
 	serverIDs           []string
@@ -99,6 +111,8 @@ func newIDStoreWithProfile(dataDir string, logger *Logger, p resourceProfile, up
 	}
 
 	store := &IDStore{
+		dataDir:             dataDir,
+		dbPath:              filepath.Join(dataDir, "mappings.db"),
 		logger:              logger,
 		virtualToOriginal:   map[string]*idEntry{},
 		originalToVirtual:   map[string]string{},
@@ -107,12 +121,13 @@ func newIDStoreWithProfile(dataDir string, logger *Logger, p resourceProfile, up
 		imageSources:        map[string]imageSourceEntry{},
 		displaySources:      map[string]AdditionalInstance{},
 	}
+	store.rebuildCond = sync.NewCond(&store.rebuildMu)
 
 	store.displayLimit = p.display
 	if p.images < imageSourceMaxEntries {
 		store.imageOrder = newImageSourceOrder(p.images)
 	}
-	dbPath := filepath.Join(dataDir, "mappings.db")
+	dbPath := store.dbPath
 	// Pre-create the database (and its journal siblings) with owner-only mode so a
 	// permissive umask cannot leave a readable window before openSQLite runs.
 	if err := ensurePrivateDatabaseFile(dbPath); err != nil {
@@ -199,6 +214,7 @@ func newIDStoreWithProfile(dataDir string, logger *Logger, p resourceProfile, up
 		return nil, err
 	}
 	store.db = db
+	db.rebuildOwner = store
 	store.persistent = true
 	// The database holds user password hashes and per-user watch history. SQLite
 	// may create files with the process umask, and rollback-journal mode (used
@@ -343,6 +359,7 @@ type idWriteBatch struct {
 	store      *IDStore
 	deferred   bool
 	pageScoped bool // defer ownership and images as well as mappings
+	epoch      uint64
 
 	mu      sync.Mutex
 	pending []idBatchRow
@@ -361,7 +378,85 @@ type idWriteBatch struct {
 // caller must commit the batch on every path (begin + defer commit, or an
 // explicit commit before the response is written).
 func (s *IDStore) beginWriteBatch() *idWriteBatch {
-	return &idWriteBatch{store: s}
+	s.rebuildMu.Lock()
+	if s.rebuildCond == nil {
+		s.rebuildCond = sync.NewCond(&s.rebuildMu)
+	}
+	for s.rebuilding && s.rebuildActive == 0 {
+		s.rebuildCond.Wait()
+	}
+	s.rebuildActive++
+	epoch := s.rebuildEpoch.Load()
+	s.rebuildMu.Unlock()
+	return &idWriteBatch{store: s, epoch: epoch}
+}
+
+// beginRebuildOperation holds the rebuild barrier across a state-store operation.
+// Callers that also need the IDStore lock must acquire this lease first.
+func (s *IDStore) beginRebuildOperation() func() {
+	if s == nil {
+		return func() {}
+	}
+	s.rebuildMu.Lock()
+	if s.rebuildCond == nil {
+		s.rebuildCond = sync.NewCond(&s.rebuildMu)
+	}
+	for s.rebuilding && s.rebuildActive == 0 {
+		s.rebuildCond.Wait()
+	}
+	s.rebuildActive++
+	s.rebuildMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(s.finishWriteBatch)
+	}
+}
+
+func (s *IDStore) waitForRebuild() {
+	s.rebuildMu.Lock()
+	if s.rebuildCond == nil {
+		s.rebuildCond = sync.NewCond(&s.rebuildMu)
+	}
+	for s.rebuilding && s.rebuildActive == 0 {
+		s.rebuildCond.Wait()
+	}
+	s.rebuildMu.Unlock()
+}
+
+func (s *IDStore) enterRebuild() {
+	s.rebuildMu.Lock()
+	if s.rebuildCond == nil {
+		s.rebuildCond = sync.NewCond(&s.rebuildMu)
+	}
+	s.rebuilding = true
+	for s.rebuildActive > 0 {
+		s.rebuildCond.Wait()
+	}
+	s.rebuildMu.Unlock()
+}
+
+func (s *IDStore) leaveRebuild() {
+	s.rebuildMu.Lock()
+	s.rebuilding = false
+	if s.rebuildCond != nil {
+		s.rebuildCond.Broadcast()
+	}
+	s.rebuildMu.Unlock()
+}
+
+func (s *IDStore) finishWriteBatch() {
+	s.rebuildMu.Lock()
+	if s.rebuildActive > 0 {
+		s.rebuildActive--
+	}
+	if s.rebuildActive == 0 && s.rebuildCond != nil {
+		s.rebuildCond.Broadcast()
+	}
+	s.rebuildMu.Unlock()
+}
+
+func (s *IDStore) batchEpochCurrent(batch *idWriteBatch) bool {
+	return batch == nil || s.rebuildEpoch.Load() == batch.epoch
 }
 
 // GetOrCreateVirtualID is the batched form of IDStore.GetOrCreateVirtualID.
@@ -371,6 +466,9 @@ func (b *idWriteBatch) GetOrCreateVirtualID(originalID, serverID string) string 
 
 // AssociateAdditionalInstance is the batched form of the store method.
 func (b *idWriteBatch) AssociateAdditionalInstance(virtualID, originalID, serverID string) {
+	if b == nil || b.store == nil || !b.store.batchEpochCurrent(b) {
+		return
+	}
 	b.store.associateAdditionalInstance(virtualID, originalID, serverID, b)
 }
 
@@ -410,6 +508,10 @@ func (b *idWriteBatch) commit() error {
 		return nil
 	}
 	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil
+	}
 	pending := b.pending
 	relations := b.relations
 	b.pending = nil
@@ -418,10 +520,11 @@ func (b *idWriteBatch) commit() error {
 	b.images = nil
 	b.closed = true
 	b.mu.Unlock()
+	defer b.store.finishWriteBatch()
 	if len(pending) == 0 && len(relations) == 0 && len(images) == 0 {
 		return nil
 	}
-	return b.store.commitBatch(pending, relations, images)
+	return b.store.commitBatchAtEpoch(pending, relations, images, b.epoch)
 }
 
 // commitBatch persists the identities one batch touched from their live in-memory
@@ -441,8 +544,17 @@ func (b *idWriteBatch) commit() error {
 // concurrent RemoveByServerID from interleaving: whoever writes last sees the live
 // entry, and INSERT OR IGNORE keeps the overlapping writes idempotent.
 func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRow, images map[string]imageSourceRow) error {
+	return s.commitBatchAtEpoch(pending, relations, images, s.rebuildEpoch.Load())
+}
+
+func (s *IDStore) commitBatchAtEpoch(pending []idBatchRow, relations []resourceParentRow, images map[string]imageSourceRow, epoch uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.rebuildEpoch.Load() != epoch {
+		// The rebuild has already replaced both memory and SQLite. A late batch
+		// is stale by definition; dropping it is safer than replaying its rows.
+		return nil
+	}
 
 	touched := make([]string, 0, len(pending))
 	seen := make(map[string]bool, len(pending))
@@ -627,6 +739,12 @@ func (s *IDStore) getOrCreateVirtualID(originalID, serverID, kind string, batch 
 	if originalID == "" {
 		return originalID
 	}
+	if batch == nil {
+		s.waitForRebuild()
+	}
+	if !s.batchEpochCurrent(batch) {
+		return originalID
+	}
 	pair := AdditionalInstance{OriginalID: originalID, ServerID: serverID}
 	key := compositeKey(originalID, serverID)
 	s.mu.RLock()
@@ -640,6 +758,9 @@ func (s *IDStore) getOrCreateVirtualID(originalID, serverID, kind string, batch 
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.batchEpochCurrent(batch) {
+		return originalID
+	}
 	if existing, ok := s.originalToVirtual[key]; ok {
 		// A resource reference promotes a session mapping: the same upstream string
 		// is now an item ID a client may present after any restart, so the row must

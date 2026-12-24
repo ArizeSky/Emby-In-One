@@ -110,6 +110,8 @@ func (a *App) handleUserItemsResume(w http.ResponseWriter, r *http.Request) {
 // handleLocalResume serves bounded WatchStore candidate pages with enriched metadata.
 // Container scope and client pagination are applied before writing the response.
 func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *RequestContext) {
+	finishRebuildOperation := a.IDStore.beginRebuildOperation()
+	defer finishRebuildOperation()
 	timeout := time.Duration(a.ConfigStore.Snapshot().Timeouts.Global) * time.Millisecond
 	if timeout <= 0 {
 		timeout = 15 * time.Second
@@ -393,6 +395,7 @@ func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []
 	var result []map[string]any
 	// One commit for the whole resume page instead of one per rewritten item.
 	batch := a.IDStore.beginWriteBatch()
+	defer func() { _ = batch.commit() }()
 	for _, wp := range items {
 		metadata, ok := fetched[watchMetadataKey{wp.ServerID, wp.OriginalItemID}]
 		if !ok {

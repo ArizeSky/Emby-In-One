@@ -58,6 +58,8 @@ func (ws *WatchStore) SetHideFromResume(proxyUserID, virtualItemID string, hide 
 	if ws == nil {
 		return fmt.Errorf("watch store is nil")
 	}
+	finishRebuildOperation := ws.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	if proxyUserID == "" || virtualItemID == "" {
 		return fmt.Errorf("item preference requires a user and an item")
 	}
@@ -96,6 +98,8 @@ func (ws *WatchStore) GetItemPreferences(proxyUserID string, virtualItemIDs []st
 	if ws == nil || len(virtualItemIDs) == 0 {
 		return map[string]itemPreference{}, nil
 	}
+	finishRebuildOperation := ws.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	ws.mu.RLock()
 	defer ws.mu.RUnlock()
 	out := make(map[string]itemPreference, len(virtualItemIDs))

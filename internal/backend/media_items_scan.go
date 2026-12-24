@@ -44,6 +44,9 @@ func (a *App) fetchMergedItemsFromUpstream(ctx context.Context, reqCtx *RequestC
 
 	buildQuery := func(startIndex, window int) (url.Values, error) {
 		pageQuery := cloneValues(query)
+		if fields, sortErr := catalogSortFields(query); sortErr == nil && catalogSortNeedsUserData(fields) {
+			setQueryValue(pageQuery, "EnableUserData", "true")
+		}
 		prepareUpstreamCatalogRandom(pageQuery)
 		setQueryValue(pageQuery, "UserId", c.clientUserID())
 		if hasBatchIDQuery(pageQuery) {

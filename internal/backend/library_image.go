@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -24,12 +26,13 @@ func (a *App) registerLibraryAndImageRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /Library/SelectableRemoteLibraries", a.withContext(a.requireAuth(a.handleLibrarySelectableRemoteLibraries)))
 	mux.HandleFunc("GET /Library/MediaFolders", a.withContext(a.requireAuth(a.handleLibraryMediaFolders)))
 	mux.HandleFunc("GET /Items/Prefixes", a.withContext(a.requireAuth(a.handleItemsPrefixes)))
-	for _, endpoint := range []string{"Genres", "MusicGenres", "Studios", "Persons", "Artists", "Artists/AlbumArtists"} {
+	for _, endpoint := range []string{"Genres", "MusicGenres", "Studios", "Persons", "Artists", "Artists/AlbumArtists", "Years", "Tags", "OfficialRatings"} {
 		current := endpoint
 		mux.HandleFunc("GET /"+current, a.withContext(a.requireAuth(func(w http.ResponseWriter, r *http.Request) {
 			a.handleLibraryTaxonomy(w, r, current)
 		})))
 	}
+	mux.HandleFunc("GET /Shows/Upcoming", a.withContext(a.requireAuth(func(w http.ResponseWriter, r *http.Request) { a.handleLibraryTaxonomy(w, r, "Shows/Upcoming") })))
 	mux.HandleFunc("GET /Shows/{seriesId}/Seasons", gzipResponse(a.withContext(a.requireAuth(a.handleShowsSeasons))))
 	mux.HandleFunc("GET /Shows/{seriesId}/Episodes", gzipResponse(a.withContext(a.requireAuth(a.handleShowsEpisodes))))
 	mux.HandleFunc("GET /Search/Hints", gzipResponse(a.withContext(a.requireAuth(a.handleSearchHints))))
@@ -86,6 +89,7 @@ func (a *App) handleLibraryNamedArray(w http.ResponseWriter, r *http.Request, up
 	multiSource := len(onlineClients) > 1
 	hidden := a.hiddenLibrariesFor(reqCtx)
 	batch := a.IDStore.beginWriteBatch()
+	defer func() { _ = batch.commit() }()
 	clientUserID := a.clientFacingUserIDFor(r)
 
 	groups := fanOutClients(fanOutR.Context(), a, onlineClients, func(c *UpstreamClient) []map[string]any {
@@ -121,6 +125,7 @@ func (a *App) handleLibraryMediaFolders(w http.ResponseWriter, r *http.Request) 
 	defer cancel()
 	hidden := a.hiddenLibrariesFor(reqCtx)
 	batch := a.IDStore.beginWriteBatch()
+	defer func() { _ = batch.commit() }()
 	clientUserID := a.clientFacingUserIDFor(r)
 
 	groups := fanOutClients(fanOutR.Context(), a, clients, func(c *UpstreamClient) []map[string]any {
@@ -155,9 +160,26 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 	fanOutR, cancel := a.fanOutRequest(r)
 	defer cancel()
 	batch := a.IDStore.beginWriteBatch()
+	defer func() { _ = batch.commit() }()
 	clientUserID := a.clientFacingUserIDFor(r)
-	groups := fanOutClients(fanOutR.Context(), a, clients, func(c *UpstreamClient) []map[string]any {
-		query := cloneValues(r.URL.Query())
+
+	// Upstream window: fetch the prefix covering this page's StartIndex+Limit so
+	// merged pagination sees enough candidates without pulling unbounded lists.
+	clientQuery := cloneValues(r.URL.Query())
+	upstreamQuery := cloneValues(clientQuery)
+	deleteQueryValues(upstreamQuery, "StartIndex", "startindex")
+	if limit, ok := queryInt(clientQuery, "Limit"); ok && limit > 0 {
+		start := 0
+		if s, sok := queryInt(clientQuery, "StartIndex"); sok && s > 0 {
+			start = s
+		}
+		if window := start + limit; window < 5000 {
+			setQueryValue(upstreamQuery, "Limit", strconv.Itoa(window))
+		}
+	}
+
+	groups := fanOutClients(fanOutR.Context(), a, clients, func(c *UpstreamClient) []any {
+		query := cloneValues(upstreamQuery)
 		query.Set("UserId", c.clientUserID())
 		// Taxonomies scoped to a library arrive with a *virtual* ParentId. Translate it
 		// per upstream and skip servers that do not own that library, otherwise the
@@ -168,8 +190,7 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 				return nil
 			}
 			query.Set("ParentId", resolvedParent.OriginalID)
-			query.Del("parentId")
-			query.Del("parentid")
+			deleteQueryValues(query, "ParentId")
 		}
 		if hasBatchIDQuery(query) {
 			translated := translateBatchIDQueryForServer(query, c.ID, a.IDStore)
@@ -182,9 +203,23 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 		if err != nil {
 			return nil
 		}
-		items := asItems(payload)
-		for _, item := range items {
-			rewriteResponseIDsInto(item, c.ID, a.IDStore, cfg.Server.ID, clientUserID, batch)
+		// Years and OfficialRatings on Emby return scalar arrays; map into DTO-like
+		// objects for Years/OfficialRatings only when scalar, keeping object DTOs intact.
+		rawItems := taxonomyRawItems(payload)
+		items := make([]any, 0, len(rawItems))
+		for _, raw := range rawItems {
+			switch typed := raw.(type) {
+			case map[string]any:
+				item := cloneCatalogRawMap(typed)
+				rewriteResponseIDsInto(item, c.ID, a.IDStore, cfg.Server.ID, clientUserID, batch)
+				items = append(items, item)
+			case string:
+				if strings.TrimSpace(typed) != "" {
+					items = append(items, map[string]any{"Name": typed})
+				}
+			case float64, int, int64:
+				items = append(items, map[string]any{"Name": formatScalarText(typed)})
+			}
 		}
 		return items
 	})
@@ -192,8 +227,109 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 		return
 	}
 	batch.commit()
-	results := flattenItems(groups)
-	a.writeItemsResponse(w, map[string]any{"Items": toAnySlice(results), "TotalRecordCount": len(results), "StartIndex": 0}, incompleteResultsMarked(w))
+	// Merge and deduplicate across servers before paginating locally: taxonomies
+	// dedupe by Name, Shows/Upcoming dedupe by SeriesId/Id or Name+Year.
+	merged := make([]any, 0)
+	seenKey := make(map[string]bool)
+	for _, group := range groups {
+		for _, entry := range group {
+			key := taxonomyDedupeKey(endpoint, entry)
+			if key != "" {
+				if seenKey[key] {
+					continue
+				}
+				seenKey[key] = true
+			}
+			merged = append(merged, entry)
+		}
+	}
+	// Deterministic ordering across servers so StartIndex paging is stable.
+	sort.SliceStable(merged, func(i, j int) bool {
+		mi, _ := merged[i].(map[string]any)
+		mj, _ := merged[j].(map[string]any)
+		li, lj := itemText(mi, "Name"), itemText(mj, "Name")
+		if endpoint == "Years" {
+			return compareCatalogText(li, lj) > 0
+		}
+		if strings.EqualFold(li, lj) {
+			return itemID(mi) < itemID(mj)
+		}
+		return compareCatalogText(li, lj) < 0
+	})
+	page := paginateAnyItems(merged, clientQuery)
+	a.writeItemsResponse(w, page, incompleteResultsMarked(w))
+}
+
+func taxonomyRawItems(payload any) []any {
+	switch typed := payload.(type) {
+	case []any:
+		return typed
+	case map[string]any:
+		if raw, ok := typed["Items"]; ok {
+			return taxonomyRawItems(raw)
+		}
+		if raw, ok := typed["items"]; ok {
+			return taxonomyRawItems(raw)
+		}
+	}
+	return nil
+}
+
+func formatScalarText(v any) string {
+	switch n := v.(type) {
+	case float64:
+		return strconv.FormatFloat(n, 'f', -1, 64)
+	case int:
+		return strconv.Itoa(n)
+	case int64:
+		return strconv.FormatInt(n, 10)
+	default:
+		return fmt.Sprint(v)
+	}
+}
+
+func taxonomyDedupeKey(endpoint string, entry any) string {
+	m, ok := entry.(map[string]any)
+	if !ok {
+		return fmt.Sprint(entry)
+	}
+	if endpoint == "Shows/Upcoming" {
+		if id := itemID(m); id != "" {
+			return "id:" + id
+		}
+		return strings.ToLower(itemText(m, "Name")) + "|" + formatScalarText(m["ProductionYear"])
+	}
+	if name := strings.ToLower(strings.TrimSpace(itemText(m, "Name"))); name != "" {
+		return "name:" + name
+	}
+	if id := itemID(m); id != "" {
+		return "id:" + id
+	}
+	return ""
+}
+
+func paginateAnyItems(merged []any, query url.Values) map[string]any {
+	total := len(merged)
+	start := 0
+	if s := queryValue(query, "StartIndex"); s != "" {
+		if v, err := strconv.Atoi(s); err == nil && v >= 0 {
+			start = v
+		}
+	}
+	if start > len(merged) {
+		start = len(merged)
+	}
+	merged = merged[start:]
+	if lim := queryValue(query, "Limit"); lim != "" {
+		if v, err := strconv.Atoi(lim); err == nil && v >= 0 && v < len(merged) {
+			merged = merged[:v]
+		}
+	}
+	return map[string]any{
+		"Items":            merged,
+		"TotalRecordCount": total,
+		"StartIndex":       start,
+	}
 }
 func (a *App) handleShowsSeasons(w http.ResponseWriter, r *http.Request) {
 	a.serveShowBrowse(w, r, a.collectShowSeasons)
@@ -215,6 +351,7 @@ func (a *App) collectShowSeasons(r *http.Request, resolved *routeResolution) ([]
 	// one fsync behind every field of every row. The commit below still happens
 	// before the response.
 	batch := a.IDStore.beginWriteBatch()
+	defer func() { _ = batch.commit() }()
 	merged := map[int]*indexedItem{}
 	unknown := []indexedItem{}
 	identities := map[string]string{}
@@ -300,22 +437,33 @@ func (a *App) handleShowsEpisodes(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) collectShowEpisodes(r *http.Request, resolved *routeResolution) ([]map[string]any, showListAvailability) {
 	reqCtx := requestContextFrom(r.Context())
+	seriesID := r.PathValue("seriesId")
+	query := r.URL.Query()
+	budget := requestCatalogBudget(reqCtx)
+	// Yamby may send /Shows/{seasonId}/Episodes, with or without SeasonId.
+	// Keep the original path for paging and scope the upstream read to this season.
+	if parent := a.episodePathParent(r, resolved, budget); parent != "" {
+		setQueryValue(query, "SeasonId", seriesID)
+		seriesID = a.IDStore.GetOrCreateVirtualID(parent, resolved.ServerID)
+	}
 	// Complete the route series' identity before the candidate server set is
 	// collected: a copy only provider ids reveal would otherwise be missing from
 	// the episode merge (design §3.1).
-	seriesResolution := a.ensureSeriesRouteIdentity(r.Context(), reqCtx, r.PathValue("seriesId"), requestCatalogBudget(reqCtx))
-	if refreshed, status := a.resolveRouteForRequest(reqCtx, r.PathValue("seriesId")); status == 0 {
-		resolved = refreshed
+	seriesResolution := a.ensureSeriesRouteIdentity(r.Context(), reqCtx, seriesID, budget)
+	resolved, status := a.resolveRouteForRequest(reqCtx, seriesID)
+	if status != 0 || resolved == nil {
+		return nil, showListAvailability{incomplete: true}
 	}
 	instances := a.collectAllowedInstances(reqCtx, resolved)
 	cfg := a.ConfigStore.Snapshot()
 	// Same write unit as the seasons page: one commit for the whole list, issued
 	// before the response (see handleShowsSeasons).
 	batch := a.IDStore.beginWriteBatch()
+	defer func() { _ = batch.commit() }()
 	merged := map[string]*indexedItem{}
 	var unkeyed []indexedItem
 	identities := map[string]string{}
-	pages, availability := a.collectShowPages(r, instances, "Episodes", r.URL.Query())
+	pages, availability := a.collectShowPages(r, instances, "Episodes", query)
 	for _, page := range pages {
 		inst, rows := page.instance, page.rows
 		a.registerShowIdentities(rows, inst.ServerID, true, identities, batch)

@@ -143,6 +143,8 @@ func (ws *WatchStore) RecordProgress(p *WatchProgress) error {
 }
 
 func (ws *WatchStore) recordProgressWithAliases(p *WatchProgress, aliases []string) error {
+	finishRebuildOperation := ws.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	if p.Played {
 		// Resolve the alias family before taking the store lock: aliasFamily takes
 		// the read lock itself, and recordProgressCompleting runs with the write
@@ -164,6 +166,8 @@ func (ws *WatchStore) recordProgressWithAliases(p *WatchProgress, aliases []stri
 
 // UpdatePosition updates only the position (and optionally runtime) for an existing record.
 func (ws *WatchStore) UpdatePosition(proxyUserID, virtualItemID string, positionTicks, runtimeTicks int64) error {
+	finishRebuildOperation := ws.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 	now := time.Now().UnixMilli()
@@ -210,6 +214,8 @@ func (ws *WatchStore) aliasFamily(virtualItemID string) []string {
 // It is the one-item form of MarkPlayedAliases; both allocate a new clock revision
 // so a later explicit unplayed decision is never overruled by a stale alias true.
 func (ws *WatchStore) MarkPlayed(proxyUserID, virtualItemID string, played bool) error {
+	finishRebuildOperation := ws.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	return ws.MarkPlayedAliases(proxyUserID, ws.aliasFamily(virtualItemID), played)
 }
 
@@ -218,11 +224,15 @@ func (ws *WatchStore) MarkPlayed(proxyUserID, virtualItemID string, played bool)
 // last_played user data; the played_revision ordering clock is still allocated by
 // the store write, so a late-dated operation never reorders an event.
 func (ws *WatchStore) MarkPlayedAt(proxyUserID, virtualItemID string, played bool, at time.Time) error {
+	finishRebuildOperation := ws.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	return ws.MarkPlayedAliasesAt(proxyUserID, ws.aliasFamily(virtualItemID), played, at)
 }
 
 // SetFavorite sets the favorite status for a user+item.
 func (ws *WatchStore) SetFavorite(proxyUserID, virtualItemID string, favorite bool) error {
+	finishRebuildOperation := ws.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 	return ws.db.writeParams(`
@@ -235,6 +245,8 @@ func (ws *WatchStore) SetFavorite(proxyUserID, virtualItemID string, favorite bo
 // SetFavoriteAliases updates all verified public IDs in one transaction. In
 // particular, removing a favorite must clear the old alias that contributed it.
 func (ws *WatchStore) SetFavoriteAliases(userID string, aliases []string, favorite bool) error {
+	finishRebuildOperation := ws.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 	return ws.db.withWriteTx(func() error {
@@ -419,6 +431,8 @@ func (ws *WatchStore) GetNextUpForSeries(proxyUserID, seriesVirtualID string) (*
 // the per-item preference decisions. Both delete in one transaction so a failed
 // deletion never leaves one half of the user's record behind.
 func (ws *WatchStore) DeleteUser(proxyUserID string) error {
+	finishRebuildOperation := ws.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 	return ws.db.withWriteTx(func() error {
@@ -438,6 +452,8 @@ func (ws *WatchStore) DeleteServerData(serverID string) error {
 	if serverID == "" {
 		return nil
 	}
+	finishRebuildOperation := ws.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 	return ws.db.withWriteTx(func() error {
@@ -459,6 +475,8 @@ func (ws *WatchStore) queryProgress(proxyUserID, query string, args ...any) (row
 // played_revision. Both share one implementation so the lock and the read window
 // stay identical.
 func (ws *WatchStore) queryProgressWithRevision(proxyUserID string, withRevision bool, query string, args ...any) (rows []WatchProgress, err error) {
+	finishRebuildOperation := ws.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	ws.mu.RLock()
 	defer ws.mu.RUnlock()
 	err = ws.db.withReadLock(func() error {
@@ -545,6 +563,8 @@ const progressBatchIDs = 200
 // alias family of every candidate on the page, and reading them one at a time
 // turned a single request into one statement per candidate.
 func (ws *WatchStore) GetProgressBatch(proxyUserID string, virtualItemIDs []string) (map[string]WatchProgress, error) {
+	finishRebuildOperation := ws.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	out := make(map[string]WatchProgress, len(virtualItemIDs))
 	for start := 0; start < len(virtualItemIDs); start += progressBatchIDs {
 		end := min(start+progressBatchIDs, len(virtualItemIDs))
@@ -675,6 +695,8 @@ func (ws *WatchStore) MarkPlayedAliases(proxyUserID string, aliases []string, pl
 // last_played and nothing else, so favourites, positions and the played_revision
 // event order keep their existing meaning.
 func (ws *WatchStore) MarkPlayedAliasesAt(proxyUserID string, aliases []string, played bool, at time.Time) error {
+	finishRebuildOperation := ws.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	if len(aliases) == 0 {
 		return nil
 	}
