@@ -108,3 +108,44 @@ func describeItemIDShape(id string) string {
 	}
 	return kind + "-" + strconv.Itoa(len(id))
 }
+
+// addressShapeWords are route words that may appear in the log as they are.
+var addressShapeWords = map[string]bool{
+	"emby": true, "mediabrowser": true, "videos": true, "audio": true, "items": true, "download": true,
+	"file": true, "subtitles": true, "stream": true, "original": true, "master": true, "main": true, "hls": true,
+}
+
+// describeAddressShape renders the structure of a refused address so one log
+// line shows which rule refused it. Known route words, and which identity each
+// segment matches, are kept; every other value is reduced to its format.
+func describeAddressShape(raw, original string, version mediaSourceVersion) string {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "unparsable"
+	}
+	parts := strings.Split(parsed.EscapedPath(), "/")
+	for index, part := range parts {
+		value, _ := url.PathUnescape(part)
+		name, _, _ := strings.Cut(strings.ToLower(value), ".")
+		switch {
+		case value == "":
+		case value == original:
+			parts[index] = "{item}"
+		case value == version.itemID:
+			parts[index] = "{version-item}"
+		case value == version.sourceID:
+			parts[index] = "{source}"
+		case addressShapeWords[name]:
+			parts[index] = name
+		default:
+			parts[index] = "{" + describeItemIDShape(value) + "}"
+		}
+	}
+	source := "absent"
+	if id := queryValue(parsed.Query(), "MediaSourceId"); id == version.sourceID && id != "" {
+		source = "same"
+	} else if id != "" {
+		source = "other"
+	}
+	return strings.Join(parts, "/") + "?source=" + source
+}

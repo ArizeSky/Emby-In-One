@@ -32,7 +32,7 @@ func (a *App) captureStrictPlaybackFields(r *http.Request, source map[string]any
 		plan := planPlaybackDirectStream(source, raw, client, original, version)
 		if plan.resourceURL == "" {
 			delete(target, key)
-			a.logDroppedPlaybackField(r, client, original, key, raw)
+			a.logDroppedPlaybackField(r, client, original, key, raw, version)
 			return false
 		}
 		req.PlaybackNegotiation.fields = append(req.PlaybackNegotiation.fields, playbackResourceField{target: target, key: key, plan: plan, attempt: playbackStringField(source, "EioAttemptId"), capability: playbackStringField(source, "EioPlaybackToken")})
@@ -53,11 +53,11 @@ func (a *App) captureStrictPlaybackFields(r *http.Request, source map[string]any
 	return nil
 }
 
-func (a *App) logDroppedPlaybackField(r *http.Request, client *UpstreamClient, original, field, raw string) {
+func (a *App) logDroppedPlaybackField(r *http.Request, client *UpstreamClient, original, field, raw string, version mediaSourceVersion) {
 	if a.Logger == nil || client == nil {
 		return
 	}
-	a.Logger.Warnf("playback_field_dropped trace=%s server=%s original=%s field=%s reason=playback-unbound-url address=%s", playbackTraceID(r), client.ID, original, field, describeUnboundPlaybackURL(raw, original))
+	a.Logger.Warnf("playback_field_dropped trace=%s server=%s original=%s field=%s reason=playback-unbound-url address=%s shape=%s", playbackTraceID(r), client.ID, original, field, describeUnboundPlaybackURL(raw, original), describeAddressShape(raw, original, version))
 }
 
 // describeUnboundPlaybackURL classifies a refused address for the log. It never

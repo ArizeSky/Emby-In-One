@@ -214,7 +214,7 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 				// fall back to a fabricated extension route.
 				plan := planPlaybackDirectStream(mediaSource, directURL, inst.Client, inst.OriginalID, version)
 				if plan.resourceURL == "" {
-					a.logDroppedPlaybackField(r, inst.Client, inst.OriginalID, directStreamField, directURL)
+					a.logDroppedPlaybackField(r, inst.Client, inst.OriginalID, directStreamField, directURL, version)
 				}
 				directStreams = append(directStreams, plan)
 			}

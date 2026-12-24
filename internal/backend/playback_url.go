@@ -253,8 +253,7 @@ func resolveRelativeDirectStreamURL(parsed *url.URL, client *UpstreamClient) (*u
 // validatedDirectStreamTarget checks that an absolute upstream URL stays inside
 // the item's own stream route and returns it with the canonical stream root. A
 // configured deployment prefix (the path part of the API or stream base) is
-// stripped segment-wise; a hardcoded prefix would accept the wrong deployment
-// and reject every other one. The bare /Videos|/Audio route is also accepted,
+// stripped segment-wise, then Emby's own built-in API alias. The bare /Videos|/Audio route is also accepted,
 // because a relative URL is joined onto the stream base and may already carry
 // its prefix or not depending on how the upstream answered.
 func validatedDirectStreamTarget(target *url.URL, originalItemID string, client *UpstreamClient, version mediaSourceVersion) (string, string, bool) {
@@ -279,7 +278,7 @@ func validatedDirectStreamTarget(target *url.URL, originalItemID string, client 
 			return "", "", false
 		}
 	}
-	segments = stripDirectStreamBasePath(segments, client)
+	segments = stripBuiltInAPIPrefix(stripDirectStreamBasePath(segments, client))
 	if len(segments) < 4 || segments[0] != "" {
 		return "", "", false
 	}
@@ -299,6 +298,17 @@ func validatedDirectStreamTarget(target *url.URL, originalItemID string, client 
 	canonicalRoot := strings.ToUpper(root[:1]) + root[1:]
 	target.Fragment = ""
 	return target.String(), canonicalRoot, true
+}
+
+// stripBuiltInAPIPrefix removes the /emby or /mediabrowser alias under which
+// every Emby server also serves its whole API. An upstream may issue addresses
+// with it although the administrator configured the server without one. Only the
+// check ignores the alias; the address is still requested exactly as issued.
+func stripBuiltInAPIPrefix(segments []string) []string {
+	if len(segments) > 1 && (strings.EqualFold(segments[1], "emby") || strings.EqualFold(segments[1], "mediabrowser")) {
+		return append([]string{segments[0]}, segments[2:]...)
+	}
+	return segments
 }
 
 // stripDirectStreamBasePath removes the longest configured base-path prefix, so
