@@ -1086,6 +1086,7 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 			request.Header.Add(key, value)
 		}
 	}
+	suppressDefaultUserAgent(request.Header)
 	config := c.ConfigSnapshot()
 	// Every request carries the purpose it is sent for, because the redirect
 	// policy has to refuse a password-login body that would cross origins. The

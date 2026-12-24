@@ -248,25 +248,7 @@ func normalizeUpstream(upstream *UpstreamConfig, index int, cfg *Config) {
 	if upstream.SpoofClient == "" {
 		upstream.SpoofClient = "passthrough"
 	}
-	// Migrate legacy "official" spoofClient to "custom" with the original official profile values.
-	if upstream.SpoofClient == "official" {
-		upstream.SpoofClient = "custom"
-		if upstream.CustomUserAgent == "" {
-			upstream.CustomUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Emby/1.0.0"
-		}
-		if upstream.CustomClient == "" {
-			upstream.CustomClient = "Emby Web"
-		}
-		if upstream.CustomClientVersion == "" {
-			upstream.CustomClientVersion = "4.8.3.0"
-		}
-		if upstream.CustomDeviceName == "" {
-			upstream.CustomDeviceName = "Chrome Windows"
-		}
-		if upstream.CustomDeviceId == "" {
-			upstream.CustomDeviceId = "official-spoof-id"
-		}
-	}
+	migrateLegacyOfficialIdentity(upstream, cfg.Server.ID)
 	// The built-in "none" and "infuse" profiles no longer exist. Both migrate
 	// to passthrough, which waits for a real client identity instead of
 	// sending a fabricated one; any other unknown value coerces the same way

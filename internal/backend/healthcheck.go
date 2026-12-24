@@ -107,7 +107,7 @@ func (p *UpstreamPool) runHealthCheckCycle(ctx context.Context) {
 		// Probing offline upstreams' lines would mark them dead on a server that
 		// is merely logged out, and the login probe already covers the API base.
 		if client.IsOnline() {
-			client.probeStreamBases(ctx)
+			client.probeStreamBases(ctx, p.identityService())
 			continue
 		}
 		// Skip any upstream that cannot currently attempt an identity login:

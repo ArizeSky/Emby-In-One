@@ -583,7 +583,7 @@ Authentication decision and fault tolerance logic:
 
 An upstream can configure **multiple streaming lines** (`streamingUrls`, an ordered list): the first entry is the primary line, the rest are fallbacks. All lines must point to the same Emby server (multiple lines are multiple routes to one server, not mirrored servers — transcoding sessions live on the server itself, so switching lines across mirrors causes 404s).
 
-- **Streaming line failover**: the proxy tries available lines in configured order and switches to a fallback on a connect-level failure (refused / timeout / TLS error); any HTTP status the upstream returns is not a line failure. With multiple lines, the health check probes the lines that differ from the API address; a failure mark expires after 60 seconds, and when every line is marked failed the proxy returns to the configured order.
+- **Streaming line failover**: the proxy tries available lines in configured order and switches to a fallback on a connect-level failure (refused / timeout / TLS error); any HTTP status the upstream returns is not a line failure. With multiple lines, the health check probes the lines that differ from the API address with that upstream's client User-Agent (no probing until one is available); a failure mark expires after 60 seconds, and when every line is marked failed the proxy returns to the configured order.
 - When left empty the stream base equals `url` (the front-end address), same as a single `streamingUrl`.
 
 ### Client Identity Explained (`spoofClient`)
@@ -596,7 +596,7 @@ An upstream can configure **multiple streaming lines** (`streamingUrls`, an orde
  | `custom` | Custom value (required) | Custom value | Servers needing complete control over client markings |
 | `resident` | Fixed resident identity | Resident identity value | Servers that need multiple servers to share one stable, controllable identity |
 
- > **Note**: The `official` mode from V1.2 has been automatically migrated to `custom` in V1.3, using the original Emby Web official client's default values. As of V1.4.4 the built-in `none` (Emby Aggregator) and `infuse` (fabricated Infuse) modes are removed, and existing configurations migrate to `passthrough` automatically.
+ > **Note**: The `official` mode from V1.2 has been automatically migrated to `custom` in V1.3. As of V1.4.5, unmodified migrated defaults use the Hills Windows client identity, with a device name and device ID that are random per installation and upstream and stay the same afterwards. As of V1.4.4 the built-in `none` (Emby Aggregator) and `infuse` (fabricated Infuse) modes are removed, and existing configurations migrate to `passthrough` automatically.
  >
  > **Current behavior**: In `custom` mode, the configured `User-Agent`, `X-Emby-Client`, `X-Emby-Client-Version`, `X-Emby-Device-Name`, and `X-Emby-Device-Id` are applied to upstream login, normal API requests, health checks, image proxying, and stream proxying. After saving in the admin panel, these values are persisted to the config file and correctly restored when editing the upstream again. `customUserAgent` is required — a custom identity without a User-Agent would degrade into a UA-less outbound request, which is exactly the behaviour that was removed.
 

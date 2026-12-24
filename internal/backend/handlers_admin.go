@@ -603,6 +603,8 @@ func (a *App) handleAdminProxyTest(w http.ResponseWriter, r *http.Request) {
 	// real business request, it must be wired into that layer instead of relying
 	// on this comment.
 	request, _ := http.NewRequestWithContext(probeCtx, http.MethodGet, body.TargetURL, nil)
+	// The target is often a real upstream, which must not see the Go default.
+	suppressDefaultUserAgent(request.Header)
 	resp, err := client.Do(request)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {

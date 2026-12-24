@@ -31,12 +31,18 @@ func (c *UpstreamClient) streamProbeTimeout() time.Duration {
 // hop all work. Only connect-level failures (DNS, TCP, TLS, timeout) mark a
 // base dead.
 //
-// The probe uses the client's own transport (including its outbound proxy) but
-// no credentials: the request carries no token, so nothing is exposed to a line
-// that might not even be the administrator's own.
-func (c *UpstreamClient) probeStreamBases(ctx context.Context) {
+// The probe uses the client's own transport (including its outbound proxy) and
+// the public headers (User-Agent, Accept) of the identity this upstream already
+// sees, so it does not stand out from ordinary requests. It carries no token or
+// device identity: the line might not even be the administrator's own. Without a
+// User-Agent to present, nothing is probed; a real playback still fails over.
+func (c *UpstreamClient) probeStreamBases(ctx context.Context, identity *ClientIdentityService) {
 	bases := c.streamBasesForProbing()
 	if len(bases) == 0 {
+		return
+	}
+	headers := projectPublicOutboundHeaders(c.identityHeaders(nil, identity))
+	if headers.Get("User-Agent") == "" {
 		return
 	}
 	client := &http.Client{
@@ -50,7 +56,7 @@ func (c *UpstreamClient) probeStreamBases(ctx context.Context) {
 			return
 		default:
 		}
-		if probeOneStreamBase(ctx, client, strings.TrimRight(base, "/")+streamLivenessProbePath) {
+		if probeOneStreamBase(ctx, client, strings.TrimRight(base, "/")+streamLivenessProbePath, headers) {
 			c.markStreamBaseAlive(base)
 			if c.logger != nil {
 				c.logger.Debugf("[%s] Stream line alive: %s", c.Name, base)
@@ -88,12 +94,12 @@ func (c *UpstreamClient) streamBasesForProbing() []string {
 // line is up; only a transport error means it is down. The URL is built from
 // the administrator-configured base plus a fixed path, so it carries no
 // credentials.
-func probeOneStreamBase(ctx context.Context, client *http.Client, probeURL string) bool {
+func probeOneStreamBase(ctx context.Context, client *http.Client, probeURL string, headers http.Header) bool {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
 	if err != nil {
 		return false
 	}
-	req.Header.Set("User-Agent", "Emby-In-One-Liveness/1.0")
+	req.Header = cloneHeader(headers)
 	resp, err := client.Do(req) // CodeQL: intentional liveness probe to admin-configured stream base
 	if err != nil {
 		return false
