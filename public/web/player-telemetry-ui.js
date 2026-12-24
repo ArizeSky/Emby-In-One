@@ -10,7 +10,7 @@
  * inside the existing control layer, so `playerUI.controlsVisible` alone
  * decides whether it is on screen.
  *
- * Rules enforced here (see docs/web-player-progress-theme-execution-plan.md):
+ * Rules enforced here:
  *  - the blue "played" layer follows the real engine position (`snapshot.time`)
  *    only; an optimistic seek preview must never move it;
  *  - `epoch` is the engine generation. It only increases, so a lower epoch is a

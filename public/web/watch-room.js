@@ -6,7 +6,7 @@
  * the page: the UI module (watch-room-ui.js) wires it to Vue state and the
  * playback-session seams.
  *
- * Responsibilities (docs/emby-web-roadmap-watch.md §8):
+ * Responsibilities:
  *  - authenticated room API calls and the `fetch`-stream SSE subscription,
  *    including Last-Event-ID replay, bounded reconnect backoff and the
  *    generation-scoped idle watchdog that turns a half-open stream into a

@@ -514,7 +514,7 @@ func (a *App) decodeLegacySessionEvent(r *http.Request) (sessionPlayingEvent, bo
 //
 // Only the canonical Sessions endpoints have been observed from real clients: the
 // HXD native client and the Web player both report /Sessions/Playing/Progress and
-// /Sessions/Playing/Stopped (docs/playback-https-har-audit-2026-11-06.md), and no
+// /Sessions/Playing/Stopped, and no
 // observed client needs the legacy alias path upstream. A limited Emby-compatible
 // upstream does not necessarily implement the PlayingItems aliases, so the
 // normalized event always leaves through the canonical endpoint. A concrete client

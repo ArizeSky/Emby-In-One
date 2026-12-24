@@ -266,7 +266,7 @@ func (a *App) filterServerPayloadItems(r *http.Request, client *UpstreamClient, 
 		// One page of a larger candidate set, or a page that carried no total at
 		// all. Writing len(kept) here presented the page length as the library
 		// total (review C-3), which is exactly the partial-candidate-set-to-
-		// exact-total conversion AGENTS.md forbids. The page cannot tell how
+		// exact-total conversion that is not allowed. The page cannot tell how
 		// many of the remaining candidates are visible, so the upstream's own
 		// value — never one derived from this page — is kept (an absent total
 		// stays absent), and the total is reported as unconfirmed.

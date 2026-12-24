@@ -2,7 +2,7 @@ package backend
 
 // Watch party ("一起看") rooms are a process-local MVP: a room only exists while
 // this server process runs. Everything here is memory-only and bounded; nothing
-// is persisted. See docs/emby-web-roadmap-watch.md §8.
+// is persisted.
 //
 // Concurrency model: every room mutation happens under watchRoomStore.mu. The
 // authoritative timeline is an anchor (server-monotonic millisecond stamp plus

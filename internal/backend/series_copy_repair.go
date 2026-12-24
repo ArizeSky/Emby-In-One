@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// Stale series copy repair (docs/stale-series-copy-repair.md). An upstream that
+// Stale series copy repair. An upstream that
 // rescans its library can give a series a new id while EIO still maps the old
 // one. A series list read that answers 404 demotes that physical copy in the
 // memory-only replicaDemotions table; the rules below then keep the demoted copy

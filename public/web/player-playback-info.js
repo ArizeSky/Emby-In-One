@@ -8,7 +8,7 @@
  * normalized into safe display values. No DOM, no timer, no fetch, no storage,
  * no worker and no authorization URL is read here.
  *
- * Rules enforced here (see docs/web-handoff-client-compatibility-and-playback-info-plan.md §C1):
+ * Rules enforced here:
  *  - two independent groups. `transport` is `unknown / original /
  *    compatibility`, derived only from the URL branch of the load that actually
  *    succeeded. `engine` is `unknown / native / libmedia-mse /
