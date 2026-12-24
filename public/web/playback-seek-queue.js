@@ -225,7 +225,7 @@
             queued = { target: target, settles: [] };
           }
           if (settleFn) queued.settles.push(settleFn);
-          showPending();
+          deps.onPosition?.(target);
           return;
         }
         start(target, settleFn ? [settleFn] : []);

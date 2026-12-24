@@ -139,7 +139,8 @@
       isBlocked: () => roomSeam.roomTransportBlocked(),
       onPosition: seconds => { wasmTime.value = seconds; },
       onLoading: (loading, instance) => {
-        playerUI.setSeeking(loading && playbackStarted && !instance._recovering, instance.playing);
+        // A recovery ends the old seek before it reports its own loading state.
+        if (!instance._recovering) playerUI.setSeeking(loading && playbackStarted, instance.playing);
       },
       onApplied: (instance) => {
         if (!playbackStarted) return;
@@ -879,6 +880,7 @@
       // and queue, and settle every external waiter (watch party scheduled
       // transition/drift correction) instead of leaving its Promise pending.
       seekQueue.cancel('stale-generation');
+      playerUI.setSeeking(false, false);
       seekPreview.value = null;
       playerMessage.value = '';
       playerAlive.value = false;

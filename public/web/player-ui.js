@@ -94,7 +94,6 @@
       let next = prev;
       if (state.loading === true) {
         next = 'loading';
-        seeking.value = false; // engine startup or recovery takes over
       } else if (state.loading === false && prev === 'loading') {
         next = state.playing ? 'playing' : 'paused';
       }
@@ -103,6 +102,8 @@
       }
       if (state.ended || state.mode === 'ended') next = 'ended';
       status.value = next;
+      // Startup or recovery takes the loading status over, any other status ends it.
+      if (next !== 'loading' || state.loading === true) seeking.value = false;
       if (next === 'playing') {
         // Only a transition into playing (re)arms the hide timer; repeated
         // time updates that report playing must not keep rescheduling it.
@@ -120,8 +121,7 @@
         acceptState({ loading: true });
         seeking.value = true;
       } else if (seeking.value) {
-        seeking.value = false;
-        if (operation.value == null) acceptState({ loading: false, playing });
+        acceptState({ loading: false, playing });
       }
     }
     // fail renders the one error card. traceId is the server-side fault number
