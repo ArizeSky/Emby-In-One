@@ -15,8 +15,8 @@
 <body>
 <div id="app" v-cloak class="shell">
   <!-- Login -->
-  <div v-if="!isLoggedIn" class="fixed inset-0 bg-slate-50 flex items-center justify-center p-4 z-[1000]">
-    <div class="card w-full max-w-sm p-6 sm:p-8 space-y-5">
+  <div v-if="!isLoggedIn && !checkingSession" class="fixed inset-0 bg-slate-50 flex items-center justify-center p-4 z-[1000]">
+    <div class="card reveal w-full max-w-sm p-6 sm:p-8 space-y-5">
       <div class="flex flex-col items-center gap-3">
         <span class="brand-mark"><ui-icon name="layers"></ui-icon></span>
         <h1 class="text-xl font-bold">Emby-in-One</h1>
@@ -29,10 +29,11 @@
   </div>
 
   <!-- Navigation: full from 1280px, a labelled rail from 768px, a drawer below -->
-  <div v-if="isLoggedIn && showSidebar" @click="showSidebar = false" class="nav-backdrop"></div>
+  <transition name="fade"><div v-if="isLoggedIn && showSidebar" @click="showSidebar = false" class="nav-backdrop"></div></transition>
   <aside v-if="isLoggedIn" ref="nav" id="nav" tabindex="-1" aria-label="导航" @keydown.esc="showSidebar = false" class="nav" :class="{ open: showSidebar }">
     <div class="nav-brand"><span class="brand-mark"><ui-icon name="layers"></ui-icon></span><span>Emby-in-One</span></div>
     <nav class="nav-list">
+      <span class="nav-mark" :style="{ '--index': pageIndex }"></span>
       <a href="#" v-for="p in pages" :key="p.id" @click.prevent="navigateTo(p.id)" class="nav-link" :class="{ active: currentPage === p.id }" :aria-current="currentPage === p.id ? 'page' : null"><ui-icon :name="p.icon"></ui-icon><span>{{ p.name }}</span></a>
     </nav>
     <div class="nav-foot">
@@ -54,13 +55,13 @@
         <button v-if="currentPage === 'servers'" @click="openAddServer" class="btn btn-primary"><ui-icon name="plus"></ui-icon><span>添加服务器</span></button>
         <button v-if="currentPage === 'proxies'" @click="openAddProxy" class="btn btn-primary"><ui-icon name="plus"></ui-icon><span>添加代理</span></button>
         <button v-if="currentPage === 'users'" @click="openAddUser" class="btn btn-primary"><ui-icon name="plus"></ui-icon><span>添加用户</span></button>
-        <button v-if="currentPage === 'playback' && playbackPanel" @click="playbackRefresh()" :disabled="playbackPanel.loading" class="btn"><ui-icon name="refresh-cw"></ui-icon><span>刷新</span></button>
+        <button v-if="currentPage === 'playback' && playbackPanel" @click="playbackRefresh()" :disabled="playbackPanel.loading" class="btn" :class="{ 'is-busy': playbackPanel.loading }"><ui-icon name="refresh-cw"></ui-icon><span>刷新</span></button>
         <template v-if="currentPage === 'themes' && themeAdmin && themeAdmin.available">
-          <button @click="themeRefresh()" :disabled="themeAdmin.loading" class="btn"><ui-icon name="refresh-cw"></ui-icon><span>刷新</span></button>
+          <button @click="themeRefresh()" :disabled="themeAdmin.loading" class="btn" :class="{ 'is-busy': themeAdmin.loading }"><ui-icon name="refresh-cw"></ui-icon><span>刷新</span></button>
           <button @click="themeOpenUpload()" :disabled="!themeCanInstall" class="btn btn-primary"><ui-icon name="plus"></ui-icon><span>上传主题包</span></button>
         </template>
         <template v-if="currentPage === 'logs'">
-          <button @click="refreshLogs()" class="btn"><ui-icon name="refresh-cw"></ui-icon><span>刷新</span></button>
+          <button @click="refreshLogs()" class="btn" :class="{ 'is-busy': isLoadingLogs }"><ui-icon name="refresh-cw"></ui-icon><span>刷新</span></button>
           <button @click="downloadLogs" class="btn"><ui-icon name="download"></ui-icon><span>下载日志</span></button>
           <button @click="clearLogs" class="btn btn-danger"><ui-icon name="trash-2"></ui-icon><span>清空日志</span></button>
         </template>
@@ -68,6 +69,7 @@
     </header>
 
     <!-- Dashboard -->
+    <render-zone>
     <div v-if="currentPage === 'dashboard'" class="page-stack">
       <div class="stat-grid">
         <div v-for="s in dashStats" :key="s.label" class="card stat">
@@ -75,6 +77,7 @@
           <div class="min-w-0"><div class="stat-value">{{ s.val }}</div><div class="stat-label">{{ s.label }}</div></div>
         </div>
       </div>
+      <render-zone>
       <section v-if="metricsPanel" class="card card-pad space-y-4" aria-labelledby="metrics-title">
         <div class="flex flex-wrap items-baseline justify-between gap-2">
           <h3 id="metrics-title" class="card-title">实时性能</h3>
@@ -121,7 +124,7 @@
           </div>
           <div>
             <button type="button" @click="metricsPanel.detailsOpen = !metricsPanel.detailsOpen" :aria-expanded="metricsPanel.detailsOpen ? 'true' : 'false'" aria-controls="metrics-details" class="text-sm text-blue-600 hover:underline">{{ metricsPanel.detailsOpen ? '收起详细信息' : '详细信息' }}</button>
-            <div v-if="metricsPanel.detailsOpen" id="metrics-details" class="mt-3 space-y-4">
+            <div v-if="metricsPanel.detailsOpen" id="metrics-details" class="reveal mt-3 space-y-4">
             <dl class="panel-grid text-sm">
               <div v-for="d in metricsView.details" :key="d.label"><dt class="text-xs text-slate-500">{{ d.label }}</dt><dd class="font-medium">{{ d.value }}</dd></div>
             </dl>
@@ -130,39 +133,24 @@
           </div>
         </template>
       </section>
-      <div class="split">
-        <section class="card" aria-labelledby="overview-servers-title">
-          <div class="card-head"><h3 id="overview-servers-title" class="card-title">上游服务器</h3></div>
-          <ul class="records">
-            <li v-if="!stats.upstream.length" class="empty">{{ stats.version ? '还没有添加上游节点。' : '正在加载…' }}</li>
-            <li v-for="s in stats.upstream" :key="s.id || s.name" class="record record-plain">
-              <div class="record-main">
-                <div class="record-title"><span class="record-name">{{ s.name }}</span><span v-if="s.aggregationEnabled === false" class="badge badge-warn">已暂停聚合</span></div>
-                <div class="record-sub">{{ s.url }}</div>
-                <div v-if="!s.online && s.loginRetryFailures" class="hint">{{ loginRetryText(s) }}</div>
-              </div>
-              <div class="record-actions gap-2 pr-2"><span class="tag" title="播放模式">{{ s.playbackMode }}</span><span class="badge badge-dot" :class="s.online ? 'badge-ok' : 'badge-bad'">{{ s.online ? '在线' : '离线' }}</span></div>
-            </li>
-          </ul>
-        </section>
-        <section class="card" aria-labelledby="client-title">
-          <div class="card-head"><h3 id="client-title" class="card-title">已捕获客户端</h3><button v-if="clientInfo && clientInfo.userAgent" type="button" @click="copyClientUA" class="icon-btn -my-2 -mr-2" title="复制 UA" aria-label="复制 UA"><ui-icon name="copy"></ui-icon></button></div>
-          <div class="px-4 pb-4 text-sm">
-            <div v-if="clientInfo" class="space-y-3">
-              <button type="button" @click="copyClientUA" title="点击复制 UA" class="block w-full p-3 rounded-lg bg-slate-50 text-left font-mono text-xs leading-5 text-slate-700 hover:bg-slate-100 [overflow-wrap:anywhere]">{{ clientInfo.userAgent || '—' }}</button>
-              <dl class="record-fields client-facts">
-                <div v-if="clientInfo.client"><dt>客户端</dt><dd>{{ clientInfo.client }}<span v-if="clientInfo.clientVersion"> {{ clientInfo.clientVersion }}</span></dd></div>
-                <div v-if="clientInfo.deviceName"><dt>设备</dt><dd>{{ clientInfo.deviceName }}</dd></div>
-                <div v-if="clientInfo.capturedAt"><dt>时间</dt><dd>{{ new Date(clientInfo.capturedAt).toLocaleString() }}</dd></div>
-              </dl>
-            </div>
-            <p v-else class="text-slate-500">等待客户端登录...</p>
-          </div>
-        </section>
-      </div>
+      </render-zone>
+      <section class="card card-pad" aria-labelledby="overview-servers-title">
+        <h3 id="overview-servers-title" class="card-title mb-4">上游节点</h3>
+        <p v-if="!stats.upstream.length" class="empty">{{ stats.version ? '还没有添加上游节点。' : '正在加载…' }}</p>
+        <ul v-else class="panel-grid">
+          <li v-for="s in stats.upstream" :key="s.id || s.name" class="node-tile">
+            <div class="node-tile-head"><span class="record-name">{{ s.name }}</span><span class="badge badge-dot" :class="s.online ? 'badge-ok' : 'badge-bad'">{{ s.online ? '在线' : '离线' }}</span></div>
+            <div class="record-sub">{{ s.url }}</div>
+            <div v-if="!s.online && s.loginRetryFailures" class="mt-1 text-xs leading-5 text-red-700">{{ loginRetryText(s) }}</div>
+            <div class="node-tile-tags"><span class="tag" title="播放模式">{{ s.playbackMode }}</span><span v-if="s.aggregationEnabled === false" class="badge badge-warn">已暂停聚合</span></div>
+          </li>
+        </ul>
+      </section>
     </div>
+    </render-zone>
 
     <!-- Servers -->
+    <render-zone>
     <div v-if="currentPage === 'servers'" class="page-stack">
       <div v-if="listErrors.upstream" role="alert" class="notice notice-warn">服务器列表加载失败：{{ listErrors.upstream }} <button @click="refreshServers()" class="link">重试</button></div>
       <div v-if="listErrors.proxies" role="alert" class="notice notice-warn">代理列表加载失败：{{ listErrors.proxies }} <button @click="refreshServers()" class="link">重试</button></div>
@@ -209,8 +197,10 @@
         </ul>
       </section>
     </div>
+    </render-zone>
 
     <!-- Current playback (read-only) -->
+    <render-zone>
     <div v-if="currentPage === 'playback' && playbackPanel" class="page-stack">
       <div class="card card-pad space-y-3 text-sm text-slate-600">
         <p>这里列出当前计入并发限制的播放名额（每个用户在每台服务器上占 1 个）。名额超过 {{ playbackPanel.heartbeatSeconds ? Math.round(playbackPanel.heartbeatSeconds / 60) : 3 }} 分钟没有心跳会自动过期。本页只读，不会释放或修改任何名额。</p>
@@ -252,8 +242,10 @@
         </section>
       </template>
     </div>
+    </render-zone>
 
     <!-- UA Management -->
+    <render-zone>
     <div v-if="currentPage === 'ua'" class="page-stack">
       <div class="toolbar">
         <div class="segmented">
@@ -312,8 +304,10 @@
         </template>
       </template>
     </div>
+    </render-zone>
 
     <!-- Proxies -->
+    <render-zone>
     <div v-if="currentPage === 'proxies'" class="page-stack">
       <div v-if="listErrors.proxies" role="alert" class="notice notice-warn">代理列表加载失败：{{ listErrors.proxies }} <button @click="refreshProxies()" class="link">重试</button></div>
       <div v-else-if="proxyList.length === 0" class="card empty">{{ listEmptyText('proxies', '暂未添加网络代理') }}</div>
@@ -327,9 +321,11 @@
         </li>
       </ul>
     </div>
+    </render-zone>
 
     <!-- Settings: topic cards that fill the page width. The save bar stays in view
          and carries the loading notice, so neither shifts the form. -->
+    <render-zone>
     <div v-if="currentPage === 'settings'" class="page-stack">
       <div v-if="settingsLoadState === 'error'" role="alert" class="notice notice-warn">设置加载失败：{{ settingsError }} <button @click="refreshSettings()" class="link">重试</button></div>
       <div class="form-columns">
@@ -456,8 +452,10 @@
         <span v-if="saveSuccess" role="status" class="text-green-700 text-sm flex items-center gap-1"><ui-icon name="check-circle"></ui-icon><span>保存成功！</span></span>
       </div>
     </div>
+    </render-zone>
 
     <!-- Themes -->
+    <render-zone>
     <div v-if="currentPage === 'themes'" class="page-stack">
       <div v-if="!themeAdmin" class="card empty">主题管理模块未加载：admin-theme.js 不可用。</div>
       <div v-if="themeAdmin && themeAdmin.error" role="alert" class="notice notice-warn">{{ themeAdmin.error }} <button @click="themeRefresh()" class="link">重试</button></div>
@@ -523,8 +521,10 @@
         </div>
       </template>
     </div>
+    </render-zone>
 
     <!-- Backup and restore -->
+    <render-zone>
     <div v-if="currentPage === 'backup' && backupPanel" class="page-stack">
       <div v-if="backupPanel.error" role="alert" class="notice notice-warn">{{ backupPanel.error }} <button type="button" @click="backupRefresh()" class="link">重试</button></div>
       <div v-if="!backupView && !backupPanel.error" role="status" class="card empty">正在读取备份状态...</div>
@@ -598,8 +598,10 @@
       </section>
       </template>
     </div>
+    </render-zone>
 
     <!-- Users -->
+    <render-zone>
     <div v-if="currentPage === 'users'" class="page-stack">
       <div v-if="listErrors.users" role="alert" class="notice notice-warn">用户列表加载失败：{{ listErrors.users }} <button @click="refreshUsers()" class="link">重试</button></div>
       <div v-if="listErrors.upstream" role="alert" class="notice notice-warn">服务器列表加载失败：{{ listErrors.upstream }} <button @click="refreshUsers()" class="link">重试</button></div>
@@ -623,8 +625,10 @@
         </li>
       </ul>
     </div>
+    </render-zone>
 
     <!-- Logs -->
+    <render-zone>
     <div v-if="currentPage === 'logs'" class="page-stack">
       <div v-if="listErrors.logs" role="alert" class="notice notice-warn">日志加载失败：{{ listErrors.logs }} <button @click="refreshLogs()" class="link">重试</button></div>
       <div class="toolbar">
@@ -633,12 +637,14 @@
       </div>
       <div class="log-container" ref="logBox"><div v-for="(l, idx) in filteredLogs" :key="idx" class="mb-1"><span class="opacity-40">[{{ l.timestamp }}]</span><span :class="'level-' + l.level.toUpperCase()" class="mx-2">[{{ l.level.toUpperCase() }}]</span><span>{{ l.message }}</span></div></div>
     </div>
+    </render-zone>
   </div>
   </main>
   </div>
 
   <!-- Backup settings drawer: one topic at a time, saved together with the rest of
        the stored settings. It stays below any dialog. -->
+  <render-zone>
   <transition enter-active-class="transition-opacity duration-200" enter-from-class="opacity-0" leave-active-class="transition-opacity duration-200" leave-to-class="opacity-0">
     <div v-if="backupDrawerOpen" @click="backupDo('closeDrawer')" class="fixed inset-0 bg-slate-900/40 z-[400]"></div>
   </transition>
@@ -723,7 +729,9 @@
       </div>
     </form>
   </transition>
+  </render-zone>
 
+  <render-zone><transition name="dialog">
   <div v-if="backupPanel && backupPanel.dialog" class="overlay">
     <form @submit.prevent="backupDo('submitDialog')" role="dialog" aria-modal="true" aria-labelledby="backup-dialog-title" class="dialog dialog-md">
       <div class="dialog-head"><h3 id="backup-dialog-title">{{ { download: '下载备份', password: '输入备份密码', restore: '确认恢复' }[backupPanel.dialog.kind] }}</h3><button type="button" @click="backupDo('closeDialog')" :disabled="backupPanel.dialog.busy" class="icon-btn" title="关闭" aria-label="关闭"><ui-icon name="x"></ui-icon></button></div>
@@ -750,8 +758,10 @@
       </div>
     </form>
   </div>
+  </transition></render-zone>
 
   <!-- Theme Upload / Update Dialog -->
+  <render-zone><transition name="dialog">
   <div v-if="themeAdmin && themeAdmin.dialog" class="overlay">
     <div role="dialog" aria-modal="true" aria-labelledby="theme-dialog-title" class="dialog dialog-md">
       <div class="dialog-head"><h3 id="theme-dialog-title">{{ themeAdmin.dialog.mode === 'update' ? '更新主题包' : '上传新主题' }}</h3><button type="button" @click="themeCloseDialog()" class="icon-btn" title="关闭" aria-label="关闭"><ui-icon name="x"></ui-icon></button></div>
@@ -772,8 +782,10 @@
       </div>
     </div>
   </div>
+  </transition></render-zone>
 
   <!-- Theme Preview (fixed, generated, scriptless document) -->
+  <render-zone><transition name="dialog">
   <div v-if="themeAdmin && themeAdmin.preview" class="overlay">
     <div role="dialog" aria-modal="true" aria-labelledby="theme-preview-title" class="dialog dialog-xl">
       <div class="dialog-head"><h3 id="theme-preview-title">主题预览：{{ themeAdmin.preview.name }}</h3><button type="button" @click="themeClosePreview()" class="icon-btn" title="关闭" aria-label="关闭"><ui-icon name="x"></ui-icon></button></div>
@@ -788,8 +800,10 @@
       </div>
     </div>
   </div>
+  </transition></render-zone>
 
   <!-- Server Modal -->
+  <render-zone><transition name="dialog">
   <div v-if="showModal" class="overlay">
     <div role="dialog" aria-modal="true" aria-labelledby="server-dialog-title" class="dialog dialog-lg">
       <div class="dialog-head"><h3 id="server-dialog-title">{{ editIndex === null ? '添加上游服务器' : '编辑服务器' }}</h3><button type="button" @click="showModal = false" class="icon-btn" title="关闭" aria-label="关闭"><ui-icon name="x"></ui-icon></button></div>
@@ -838,8 +852,10 @@
       <div class="dialog-foot"><button @click="showModal = false" class="btn">取消</button><button @click="saveServer" :disabled="serverForm.spoofClient === 'resident' && !(uaResident || []).length" class="btn btn-primary">保存设置</button></div>
     </div>
   </div>
+  </transition></render-zone>
 
   <!-- User Modal -->
+  <render-zone><transition name="dialog">
   <div v-if="showUserModal" class="overlay">
     <div role="dialog" aria-modal="true" aria-labelledby="user-dialog-title" class="dialog dialog-md">
       <div class="dialog-head"><h3 id="user-dialog-title">{{ editUserId ? '编辑用户' : '添加用户' }}</h3><button type="button" @click="showUserModal = false" class="icon-btn" title="关闭" aria-label="关闭"><ui-icon name="x"></ui-icon></button></div>
@@ -912,8 +928,10 @@
       <div class="dialog-foot"><button @click="showUserModal = false" class="btn">取消</button><button @click="saveUser" class="btn btn-primary">{{ editUserId ? '保存' : '创建' }}</button></div>
     </div>
   </div>
+  </transition></render-zone>
 
   <!-- Admin Home Libraries Modal -->
+  <render-zone><transition name="dialog">
   <div v-if="adminHomeOpen" class="overlay">
     <div role="dialog" aria-modal="true" aria-labelledby="home-dialog-title" class="dialog dialog-md">
       <div class="dialog-head"><h3 id="home-dialog-title">管理员首页库显示</h3><button type="button" @click="adminHomeOpen = false" class="icon-btn" title="关闭" aria-label="关闭"><ui-icon name="x"></ui-icon></button></div>
@@ -955,8 +973,10 @@
       <div class="dialog-foot"><button @click="adminHomeOpen = false" class="btn">取消</button><button @click="saveAdminHome" class="btn btn-primary">保存</button></div>
     </div>
   </div>
+  </transition></render-zone>
 
   <!-- Proxy Modal -->
+  <render-zone><transition name="dialog">
   <div v-if="showProxyModal" class="overlay">
     <div role="dialog" aria-modal="true" aria-labelledby="proxy-dialog-title" class="dialog">
       <div class="dialog-head"><h3 id="proxy-dialog-title">添加网络代理</h3><button type="button" @click="showProxyModal = false" class="icon-btn" title="关闭" aria-label="关闭"><ui-icon name="x"></ui-icon></button></div>
@@ -974,8 +994,10 @@
       <div class="dialog-foot"><button @click="showProxyModal = false" class="btn">取消</button><button @click="testProxyModal" :disabled="proxyTestState.loading" class="btn">测试连接</button><button @click="saveProxy" class="btn btn-primary">添加代理</button></div>
     </div>
   </div>
+  </transition></render-zone>
 
   <!-- UA Detail Modal -->
+  <render-zone><transition name="dialog">
   <div v-if="uaDetail" class="overlay">
     <div role="dialog" aria-modal="true" aria-labelledby="ua-detail-title" class="dialog dialog-md">
       <div class="dialog-head"><h3 id="ua-detail-title">客户端身份详情</h3><button type="button" @click="uaDetail = null" class="icon-btn" title="关闭" aria-label="关闭"><ui-icon name="x"></ui-icon></button></div>
@@ -995,8 +1017,10 @@
       </div>
     </div>
   </div>
+  </transition></render-zone>
 
   <!-- UA Save / Rename Dialog -->
+  <render-zone><transition name="dialog">
   <div v-if="uaSaveDialog" class="overlay">
     <div role="dialog" aria-modal="true" aria-labelledby="ua-save-title" class="dialog">
       <div class="dialog-head"><h3 id="ua-save-title">{{ uaSaveDialog.rename ? '重命名常驻 UA' : '保存为常驻 UA' }}</h3><button type="button" @click="uaSaveDialog = null" class="icon-btn" title="关闭" aria-label="关闭"><ui-icon name="x"></ui-icon></button></div>
@@ -1006,8 +1030,10 @@
       <div class="dialog-foot"><button @click="uaSaveDialog = null" class="btn">取消</button><button @click="uaSaveDialog.rename ? renameResidentUA() : saveRecentUA()" :disabled="uaPending.save" class="btn btn-primary">保存</button></div>
     </div>
   </div>
+  </transition></render-zone>
 
   <!-- UA Replace Dialog -->
+  <render-zone><transition name="dialog">
   <div v-if="uaReplaceDialog" class="overlay">
     <div role="dialog" aria-modal="true" aria-labelledby="ua-replace-title" class="dialog">
       <div class="dialog-head"><h3 id="ua-replace-title">更新常驻 UA 身份</h3><button type="button" @click="uaReplaceDialog = null" class="icon-btn" title="关闭" aria-label="关闭"><ui-icon name="x"></ui-icon></button></div>
@@ -1023,8 +1049,10 @@
       <div class="dialog-foot"><button @click="uaReplaceDialog = null" class="btn">取消</button><button @click="replaceResidentUA()" :disabled="uaPending.replace" class="btn btn-primary">更新</button></div>
     </div>
   </div>
+  </transition></render-zone>
 
   <!-- UA Assignment Dialog -->
+  <render-zone><transition name="dialog">
   <div v-if="uaAssignmentDialog" class="overlay">
     <div role="dialog" aria-modal="true" aria-labelledby="ua-assign-title" class="dialog dialog-md">
       <div class="dialog-head"><h3 id="ua-assign-title">分配常驻 UA：{{ uaAssignmentDialog.name }}</h3><button type="button" @click="uaAssignmentDialog = null" class="icon-btn" title="关闭" aria-label="关闭"><ui-icon name="x"></ui-icon></button></div>
@@ -1041,7 +1069,9 @@
       <div class="dialog-foot"><button @click="uaAssignmentDialog = null" class="btn">取消</button><button @click="saveUAAssignments()" :disabled="uaPending.assign" class="btn btn-primary">保存分配</button></div>
     </div>
   </div>
+  </transition></render-zone>
   <!-- Upstream Activity / Retention Dialog -->
+  <render-zone><transition name="dialog">
   <div v-if="activityDialog && activityDialog.open" class="overlay">
     <div role="dialog" aria-modal="true" aria-labelledby="activity-dialog-title" class="dialog dialog-md">
       <div class="dialog-head"><h3 id="activity-dialog-title">观看活动与保活提醒：{{ activityDialog.serverName }}</h3><button type="button" @click="closeActivity" class="icon-btn" title="关闭" aria-label="关闭"><ui-icon name="x"></ui-icon></button></div>
@@ -1080,10 +1110,11 @@
       </div>
     </div>
   </div>
+  </transition></render-zone>
 </div>
 
 <script src="vendor/vue.global.prod.js"></script>
-<script src="vendor/lucide.min.js"></script>
+<script src="admin-icons.js"></script>
 <script src="admin-activity.js"></script>
 <script src="admin-reorder.js"></script>
 <script src="admin-theme.js"></script>

@@ -967,7 +967,7 @@ Passthrough 模式下，代理需要捕获真实客户端的 UA / Device 等 Emb
 
 如果您的 passthrough 上游始终未能自动登录，请确认：
 1. 您已使用真实 Emby 客户端（Infuse、Emby iOS 等）以 **admin** 身份登录过 Emby-in-One
-2. 查看「系统概览」中的「已捕获客户端」，或打开「UA 管理 → 最近采集」确认身份记录
+2. 打开「UA 管理 → 最近采集」确认身份记录
 3. 如需更换客户端身份，以 admin 身份使用目标客户端登录一次即可
 
 ### 播放 403 / 401
@@ -1028,6 +1028,7 @@ Emby-In-One/
 │   ├── admin.html          管理面板页面
 │   ├── admin.js            管理面板主模块
 │   ├── admin-activity.js   上游观看活动管理
+│   ├── admin-icons.js      管理面板图标（生成文件）
 │   ├── admin-reorder.js    上游节点调序
 │   ├── admin-theme.js      主题管理
 │   ├── admin-metrics.js    实时性能

@@ -38,6 +38,7 @@ It is fetched locally only when external ASS is selected. Fonts and workers do
 not make requests to third-party origins. Unused FFmpeg resources are retired.
 
 ```bash
+npm run build:icons     # icons the admin panel uses, from vendor/lucide.min.js -> ../admin-icons.js
 npm run build:panel     # assets/panel.css + admin and public/web sources -> vendor/tailwind.css
 ```
 

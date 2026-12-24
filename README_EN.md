@@ -959,7 +959,7 @@ Reason: The admin is the only role that maps directly to the upstream Emby accou
 
 If your passthrough upstream consistently fails to auto-login, please verify:
 1. You have logged into Emby-in-One using a real Emby client (Infuse, Emby iOS, etc.) with the **admin** account
-2. Check the captured-client card ("已捕获客户端") on the "系统概览" (overview) page, or open "UA Management → Recent Captures" to confirm an identity record
+2. Open "UA Management → Recent Captures" to confirm an identity record
 3. To change the captured client identity, log in once with the desired client using the admin account
 
 ### Playback 403 / 401
@@ -1020,6 +1020,7 @@ Emby-In-One/
 │   ├── admin.html          Admin panel page
 │   ├── admin.js            Main admin module
 │   ├── admin-activity.js   Upstream viewing-activity management
+│   ├── admin-icons.js      Admin panel icons (generated)
 │   ├── admin-reorder.js    Upstream server ordering
 │   ├── admin-theme.js      Theme management
 │   ├── admin-metrics.js    Real-time performance

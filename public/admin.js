@@ -16,11 +16,13 @@ const reorderModule = typeof EIOAdminReorder === 'undefined' ? null : EIOAdminRe
 const UiIcon = {
   props: { name: { type: String, required: true } },
   render() {
-    const key = this.name.replace(/(^|-)(\w)/g, (_, dash, letter) => letter.toUpperCase());
     return Vue.h('svg', { class: 'icon', viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true', focusable: 'false' },
-      (lucide.icons[key] || []).map(([tag, attrs]) => Vue.h(tag, attrs)));
+      (EIOAdminIcons[this.name] || []).map(([tag, attrs]) => Vue.h(tag, attrs)));
   }
 };
+// 渲染隔离：插槽里读到的数据只让这一块重新渲染。没有它，整页是一个渲染单元，
+// 每 2 秒的性能刷新或在弹窗里输入一个字都会重算所有页面和弹窗。
+const RenderZone = { render() { return Vue.renderSlot(this.$slots, 'default'); } };
 // 会话级状态的初值工厂：data() 与 clearSession() 共用同一份字面量，退出后才能
 // 精确回到“首次登录”的状态（尤其是 settings 里的口令字段），不会因为两处各写
 // 一份字面量而漂移。
@@ -35,12 +37,12 @@ function emptySettings() {
   };
 }
 createApp({
-  components: { 'ui-icon': UiIcon },
+  components: { 'ui-icon': UiIcon, 'render-zone': RenderZone },
   data() {
     return {
       isLoggedIn: false, loginForm: { user: '', pass: '' }, loginError: '',
       showSidebar: false,
-      clientInfo: null,
+      checkingSession: false, // 用已存令牌自动登录期间不闪现登录框
       currentPage: 'dashboard', pages: [
         {id:'dashboard', name:'系统概览', icon:'layout-dashboard'},
         {id:'servers', name:'上游节点', icon:'server'},
@@ -85,8 +87,9 @@ createApp({
     };
   },
   computed: { pageTitle() { return this.pages.find(p => p.id === this.currentPage)?.name || '管理面板'; },
+    pageIndex() { return this.pages.findIndex(p => p.id === this.currentPage); },
     dashStats() { return [
-      {label:'上游服务器', val:this.stats.upstreamCount, icon:'server', bg:'bg-blue-50 text-blue-600'},
+      {label:'上游节点', val:this.stats.upstreamCount, icon:'server', bg:'bg-blue-50 text-blue-600'},
       {label:'在线节点', val:this.stats.upstreamOnline, icon:'activity', bg:'bg-green-50 text-green-600'},
       {label:'ID 映射数', val:this.stats.idMappings.mappingCount, icon:'link', bg:'bg-purple-50 text-purple-600'},
       {label:'存储引擎', val:this.stats.idMappings.persistent?'SQLite':'Memory', icon:'database', bg:'bg-orange-50 text-orange-600'}
@@ -129,9 +132,9 @@ createApp({
     stats: 'scheduleRetryClock',
     upstreamList: 'scheduleRetryClock',
     showSidebar(open) { if (open) this.$nextTick(() => this.$refs.nav?.focus()); },
-    currentPage(v) { this.reorderCancel(); if (v === 'ua') { this.uaLoading = true; if (!this.uaLoadedOnce) this.uaError = ''; } this.stopUAReconnectPoll(); if (v !== 'servers') this.closeActivity(); if (v !== 'themes') this.themeLeave(); if (v !== 'playback') this.playbackLeave(); if (v !== 'dashboard') this.metricsLeave(); if (v !== 'backup') this.backupDo('leave'); if(this._refreshTimer) clearTimeout(this._refreshTimer); this.abortRefresh(); this._refreshTimer = setTimeout(()=>{this.refresh();}, 50); }
+    currentPage(v) { this.reorderCancel(); if (v === 'ua') { this.uaLoading = true; if (!this.uaLoadedOnce) this.uaError = ''; } this.stopUAReconnectPoll(); if (v !== 'servers') this.closeActivity(); if (v !== 'themes') this.themeLeave(); if (v !== 'playback') this.playbackLeave(); if (v !== 'dashboard') this.metricsLeave(); if (v !== 'backup') this.backupDo('leave'); if(this._refreshTimer) clearTimeout(this._refreshTimer); this.abortRefresh(); this._refreshTimer = setTimeout(()=>{this.refresh();}, 0); }
   },
-  mounted() { const t = localStorage.getItem('eio_admin_token'); if(t) this.checkAuth(t); },
+  mounted() { const t = localStorage.getItem('eio_admin_token'); if(t) { this.checkingSession = true; this.checkAuth(t).finally(() => { this.checkingSession = false; }); } },
   beforeUnmount() { clearTimeout(this._retryTimer); },
   methods: {
     scheduleRetryClock() {
@@ -234,10 +237,9 @@ createApp({
     finishLogin(status) {
       this.isLoggedIn = true;
       this.refresh(status);
-      if (this.currentPage !== 'dashboard') this.refreshClientInfo(this.refreshSignal());
     },
     // 只做本地清理：退出登录、401 过期、改密后强制重登都汇到这里，保证下一次
-    // 会话拿不到上一个管理员的任何状态（列表、统计、客户端 UA/设备名、错误横幅、
+    // 会话拿不到上一个管理员的任何状态（列表、统计、错误横幅、
     // 表单里的口令）。在途请求也要在这里统一失效：sessionEpoch 让早先发出的请求
     // 在响应到达时被丢弃（成功与失败都丢），abortRefresh 复用刷新链路已有的
     // AbortController 真正取消 fetch，settingsRequestID 让 settings 的迟到响应
@@ -255,7 +257,6 @@ createApp({
       this.uaPending = {}; this.aggregationPending = {};
       this.upstreamList = []; this.proxyList = []; this.userList = []; this.logs = []; this.isLoadingLogs = false;
       this.stats = emptyStats();
-      this.clientInfo = null;
       this.listErrors = { upstream: '', proxies: '', users: '', logs: '' }; this.listLoaded = {};
       this.userLibraryGroups = []; this.adminLibraryGroups = []; this.adminHomeError = '';
       this.adminHomeOpen = false; this.libraryGroupsLoading = false;
@@ -287,10 +288,6 @@ createApp({
       this._logoutInFlight = false;
       try { if (revoke) await revoke; } catch (e) { /* 吊销失败只影响服务端令牌，本地会话已清理 */ }
     },
-    async copyClientUA() {
-      if (!this.clientInfo || !this.clientInfo.userAgent) return;
-      try { await navigator.clipboard.writeText(this.clientInfo.userAgent); alert('UA 已复制到剪贴板'); } catch(e) {}
-    },
     // Page switches abort the previous page's in-flight refreshes: without
     // this, a late response overwrote whatever the new page had already
     // loaded (or emptied its lists through the error path).
@@ -321,15 +318,6 @@ createApp({
         if (this.staleSession(epoch) || signal?.aborted) return;
         this.stats = stats;
       } catch(e) { if (this.staleSession(epoch) || signal?.aborted || this.isAbort(e)) return; }
-      this.refreshClientInfo(signal);
-    },
-    async refreshClientInfo(signal) {
-      const epoch = this.sessionEpoch;
-      try {
-        const info = await this.api('/admin/api/client-info', { signal });
-        if (this.staleSession(epoch) || signal?.aborted) return;
-        this.clientInfo = info;
-      } catch(e) { if (this.staleSession(epoch) || this.isAbort(e)) return; }
     },
     async refreshList(path, field, errorKey, errorText, signal) {
       const epoch = this.sessionEpoch;
