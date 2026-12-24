@@ -1209,7 +1209,80 @@ var __eioPacketOwnership = __webpack_require__(90193);
     });
   }
 
+  // Called synchronously on the SourceBuffer owner. MSE coded frame removal
+  // extends to the next random access point and drops dependent frames. A
+  // completed prefix trim therefore leaves a decodable video range, but even
+  // a REMOVE ending *before* target can still invalidate its GOP.
+  // Only ADD has eioInFlight while Track.updating is true.
+  function removing(task) {
+    return !!task && [task.audio, task.video].some(function (stream) {
+      var track = stream && stream.track;
+      return track && ((track.updating && !track.eioInFlight) ||
+        track.operatorQueue && track.operatorQueue.some(function (op) { return op.operator === 1; }));
+    });
+  }
+
+  function coveredEnd(stream, seconds) {
+    var track = stream.track;
+    if (!track || track.eioFaultedInput || stream.eioLoopError ||
+        !track.operatorQueue || track.operatorQueue.some(function (op) { return op.operator !== 0; }) ||
+        (track.updating && !track.eioInFlight)) return false;
+    var source = track.getSourceBuffer();
+    if (!source || (source.updating && !track.eioInFlight)) return false;
+    var ranges = source.buffered;
+    for (var j = 0; j < ranges.length; j++) {
+      var end = ranges.end(j);
+      if (ranges.start(j) <= seconds && seconds < end) {
+        // packetEnded alone can still leave lookahead, mux or append work.
+        var finalRange = stream.ended && track.ending && !track.updating &&
+          !track.operatorQueue.length && j === ranges.length - 1;
+        return finalRange || end - seconds >= 0.5 ? end : 0;
+      }
+    }
+    return false;
+  }
+
+  function seekBuffered(task, seconds, audio, video, now, videoKeep) {
+    if (!task || task.seeking || task.isLive || !(task.playRate > 0n) ||
+        !Number.isFinite(seconds) || seconds < 0 || !(audio || video) ||
+        !!task.audio !== audio || !!task.video !== video ||
+        !task.mediaSource || !['open', 'ended'].includes(task.mediaSource.readyState)) return false;
+    if (task.eioMuxProducers && task.eioMuxProducers.snapshot().closed) return false;
+    var streams = [task.audio, task.video].filter(Boolean);
+    try {
+      var end = Math.min(...streams.map(function (stream) { return coveredEnd(stream, seconds); }));
+      if (!end) return false;
+      for (var stream of streams) {
+        var track = stream.track;
+        if (!track.eioQuotaExceeded) continue;
+        // Only strict Track prioritizes REMOVE over the rejected ADD. It
+        // trims when floor(playhead) - keep > lastRemoveTime. Leave time
+        // for a native timeupdate after the first eligible whole second.
+        if (!track.eioOwned || track.ending || !track.operatorQueue.length) return false;
+        var keep = stream === task.video ? videoKeep : track.getMediaBufferMax();
+        // After a full seek or GOP trim the first retained frame may be
+        // ahead of the cleanup cursor. Removing an empty prefix frees nothing.
+        var start = track.getSourceBuffer().buffered.start(0);
+        var trimAt = Math.floor(Math.max(track.lastRemoveTime, start) + keep) + 1;
+        if (!(trimAt + 1 < end)) return false;
+      }
+    } catch (_) { return false; } // Detached SourceBuffer.
+    // Rebase the DTS deadline without moving the producer cursor. Existing
+    // min/max buffering and pause/unpause own the loops, including EOF.
+    var wall = now();
+    var origin = BigInt(Math.floor(wall)) - BigInt(Math.round(seconds * 1000)) * 100n / task.playRate;
+    streams.forEach(function (stream) {
+      if (!stream.ended) stream.startTimestamp = origin;
+    });
+    if (task.pausing) task.pauseTimestamp = wall;
+    task.currentTime = seconds;
+    task.currentTimeNTP = wall;
+    return true;
+  }
+
   return Object.freeze({
+    removing: removing,
+    seekBuffered: seekBuffered,
     VERSION: VERSION,
     KIND: KIND,
     STALE: STALE,

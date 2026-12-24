@@ -35,7 +35,7 @@
   function () {
     'use strict';
 
-    var DEFAULT_WATCHDOG_MS = 8000;
+    var DEFAULT_WATCHDOG_MS = 35000;
     var COMMIT_DELAY_MS = 0;
 
     // Wraps one caller's settle callback so it can never run twice, whatever
@@ -66,7 +66,8 @@
         ? deps.getWatchdogMs
         : function () {
           var configured = typeof window !== 'undefined' ? Number(window.EIO_SEEK_WATCHDOG_MS) : NaN;
-          return configured > 0 ? configured : DEFAULT_WATCHDOG_MS;
+          var budget = Number(getPlayer()?.options?.seekTimeout);
+          return configured > 0 ? configured : Math.max(DEFAULT_WATCHDOG_MS, Math.min(budget || 0, 60000) + 5000);
         };
 
       var commitTimer = null;
@@ -74,8 +75,41 @@
       var inFlight = null; // { instance, target, settles }
       var queued = null;   // { target, settles }
       var watchdogTimer = null;
+      var loadingTimer = null;
+      var loading = false;
+      var needsRefresh = false; // a failed seek left the shown position unconfirmed
+
+      function showPending() {
+        deps.onPosition?.(pendingTarget());
+        // Re-armed while loading too: a recovery may have ended the overlay
+        // before the next queued target turns out to be slow as well.
+        if (loadingTimer != null || !deps.onLoading) return;
+        loadingTimer = timers.setTimeout(function () {
+          loadingTimer = null;
+          if (!isCurrent(inFlight)) return;
+          loading = true;
+          deps.onLoading(true, inFlight.instance);
+        }, 450);
+      }
+
+      function finishDisplay(instance) {
+        if (pendingTarget() != null) return;
+        if (loadingTimer != null) timers.clearTimeout(loadingTimer);
+        loadingTimer = null;
+        if (instance && getPlayer() === instance) {
+          // TIME is suppressed by the core while seeking. On failure read
+          // the playhead again, after notifying the user, even when paused.
+          if (needsRefresh) {
+            try { instance.refreshSeekPosition?.(); } catch (_) { /* retain last confirmed sample */ }
+          }
+          deps.onPosition?.((Number(instance.positionTicks) || 0) / 10000000);
+          if (loading) deps.onLoading(false, instance);
+        }
+        loading = needsRefresh = false;
+      }
 
       function pendingTarget() {
+        if (commitTarget != null) return commitTarget;
         if (queued != null) return queued.target;
         return inFlight != null ? inFlight.target : null;
       }
@@ -109,6 +143,7 @@
         }
         var record = { instance: instance, target: target, settles: settles };
         inFlight = record;
+        showPending();
         clearWatchdog();
         watchdogTimer = timers.setTimeout(function () {
           watchdogTimer = null;
@@ -116,11 +151,14 @@
           // The engine seek never settled. Release the queue so later seeks are
           // attempted instead of being queued forever, and settle every waiter
           // that is dropped with it instead of leaving a promise pending.
-          inFlight = null;
           var timedOut = { ok: false, error: new Error('seek-timeout') };
-          settleAll(record.settles, timedOut);
+          notifyError(new Error('跳转超时'));
+          inFlight = null;
           var dropped = queued;
           queued = null;
+          needsRefresh = true;
+          finishDisplay(instance);
+          settleAll(record.settles, timedOut);
           if (dropped != null) settleAll(dropped.settles, timedOut);
         }, getWatchdogMs());
 
@@ -155,11 +193,14 @@
         settleAll(record.settles, result);
         var next = queued;
         queued = null;
-        if (next == null) return;
+        if (result.ok) needsRefresh = false;
+        else if (result.error?.name !== 'AbortError') needsRefresh = true;
+        if (next == null) return finishDisplay(record.instance);
         if (next.target === record.target) {
           // The engine already sought to this exact target: coalesce onto the
           // real result instead of issuing a duplicate seek. A failed seek must
           // never be reported as success to the coalesced waiter.
+          finishDisplay(record.instance);
           settleAll(next.settles, result);
           return;
         }
@@ -184,6 +225,7 @@
             queued = { target: target, settles: [] };
           }
           if (settleFn) queued.settles.push(settleFn);
+          showPending();
           return;
         }
         start(target, settleFn ? [settleFn] : []);
@@ -200,6 +242,7 @@
           var target = commitTarget;
           commitTarget = null;
           if (getPlayer() && !isBlocked()) request(target, null);
+          else finishDisplay(getPlayer());
         }, COMMIT_DELAY_MS);
       }
 
@@ -224,6 +267,7 @@
           queued = null;
           settleAll(pending.settles, failure);
         }
+        finishDisplay(null);
       }
 
       return Object.freeze({

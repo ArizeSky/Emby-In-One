@@ -35,6 +35,7 @@
     const status = ref('idle');       // idle|loading|playing|paused|ended|error
     const error = ref(null);          // { kind, message, retryContext }
     const operation = ref(null);      // null|version|audio
+    const seeking = ref(false);       // the loading status belongs to a slow seek
     const controlsVisible = ref(true);
     const openMenu = ref(null);       // null|version|audio|subtitle
 
@@ -82,6 +83,7 @@
       if (disposed) return;
       if (kind && kind !== 'loading') operation.value = kind;
       status.value = 'loading';
+      seeking.value = false;
       error.value = null;
       openMenu.value = null;
       show();
@@ -92,6 +94,7 @@
       let next = prev;
       if (state.loading === true) {
         next = 'loading';
+        seeking.value = false; // engine startup or recovery takes over
       } else if (state.loading === false && prev === 'loading') {
         next = state.playing ? 'playing' : 'paused';
       }
@@ -108,6 +111,19 @@
         show();
       }
     }
+    // setSeeking shows a slow seek as loading. It never takes over, or ends,
+    // the loading status of a startup, recovery, version or audio switch.
+    function setSeeking(active, playing) {
+      if (disposed) return;
+      if (active) {
+        if (operation.value != null || status.value === 'error' || (status.value === 'loading' && !seeking.value)) return;
+        acceptState({ loading: true });
+        seeking.value = true;
+      } else if (seeking.value) {
+        seeking.value = false;
+        if (operation.value == null) acceptState({ loading: false, playing });
+      }
+    }
     // fail renders the one error card. traceId is the server-side fault number
     // of the failed request (already extracted and validated by
     // request-trace.js); it becomes the card's optional plain-text row, and an
@@ -115,6 +131,7 @@
     function fail(kind, message, retryContext, traceId) {
       if (disposed) return;
       status.value = 'error';
+      seeking.value = false;
       error.value = {
         kind,
         message,
@@ -309,6 +326,7 @@
 
     function reset() {
       status.value = 'idle';
+      seeking.value = false;
       error.value = null;
       operation.value = null;
       openMenu.value = null;
@@ -326,8 +344,8 @@
     }
 
     return {
-      status, error, operation, controlsVisible, openMenu, busy,
-      begin, acceptState, fail, end,
+      status, error, operation, seeking, controlsVisible, openMenu, busy,
+      begin, acceptState, setSeeking, fail, end,
       toggleMenu, closeMenu, isMenuOpen,
       show, activity, scheduleHide,
       attach, detach, reset, dispose,

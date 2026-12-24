@@ -58,7 +58,7 @@
   // Every engine seek is bounded. A caller may pick a smaller or larger
   // per-call budget, but a missing/non-positive/non-finite value falls back to
   // the interactive default and nothing may exceed the hard upper bound.
-  const DEFAULT_SEEK_TIMEOUT_MS = 10000;
+  const DEFAULT_SEEK_TIMEOUT_MS = 30000;
   const MAX_SEEK_TIMEOUT_MS = 60000;
 
   function normalizeSeekTimeout(value, fallback) {
@@ -383,11 +383,7 @@
       const timeoutMs = normalizeSeekTimeout(timeout, DEFAULT_SEEK_TIMEOUT_MS);
       const label = normalizeSeekLabel(metadata.label);
       const attempt = metadata.attempt || null;
-      // The underlying seek cannot be cancelled in libmedia. Attach a handler
-      // so a late rejection after timeout/abort never surfaces unhandled. A
-      // timeout does not abort the core: it only marks this adapter attempt so
-      // a late completion cannot write the old seek position into the UI.
-      promise.catch(() => {});
+      promise.catch(() => {}); // Observe a rejection after timeout or teardown.
       let timer, onAbort;
       const guard = new Promise((_, reject) => {
         timer = setTimeout(() => {
@@ -418,7 +414,7 @@
       if (!queue || this._destroyed) return Promise.reject(abortError());
       const generation = queue.generation;
       const timeout = normalizeSeekTimeout(options.timeout,
-        normalizeSeekTimeout(this.options?.seekTimeout, DEFAULT_SEEK_TIMEOUT_MS));
+        normalizeSeekTimeout(this.options?.seekTimeout, 10000));
       const label = normalizeSeekLabel(options.label);
       const run = async () => {
         if (queue.startup) await queue.startup;
@@ -801,8 +797,7 @@
       await this._requireHardware(core);
       if (!current()) return;
       if (this.options.audioIndex >= 0) {
-        // W09: the call returning does not mean the index was applied. False
-        // keeps the preference and surfaces audioError for the app.
+        // Confirm the applied track before reporting it.
         const audioApplied = await this.selectAudio(this.options.audioIndex);
         if (!current()) return;
         if (!audioApplied && !core.isHls() && !this.audioError) this._audioUnavailable('音轨无法在本地引擎中应用');
@@ -982,9 +977,9 @@
       // HLS audio is baked by the upstream request: false is no failure here.
       if (!core || core.isHls()) return false;
       const tracks = core.getStreams().filter(s => s.mediaType?.toLowerCase() === 'audio');
-      // Upstream numbering may differ from the file: one listed and one real track are the same track.
-      const only = tracks.length === 1 && this.mediaSource.MediaStreams?.filter(s => s.Type === 'Audio').length === 1;
-      const stream = tracks.find(s => s.index === index) || (only ? tracks[0] : null);
+      const listed = this.mediaSource.MediaStreams?.filter(s => s.Type === 'Audio') || [];
+      const stream = tracks.length === 1 && listed.length === 1
+        ? (index === listed[0].Index ? tracks[0] : null) : tracks.find(s => s.index === index);
       if (!stream) {
         this._audioUnavailable('音轨轨道不存在或无法应用');
         return false;
@@ -1026,11 +1021,12 @@
       }
       if (core && !core.isHls?.()) {
         const selected = core.getSelectedAudioStreamId?.();
-        // The loading state is emitted before libmedia creates its format context.
-        // Until it selects an audio stream, getStreams() is unsafe to call.
+        // getStreams() is unsafe before libmedia selects a track.
         if (selected != null && selected !== -1) {
-          const audio = core.getStreams?.().find(s => s.id === selected && s.mediaType?.toLowerCase() === 'audio');
-          if (audio) state.AudioStreamIndex = audio.index;
+          const tracks = core.getStreams?.().filter(s => s.mediaType?.toLowerCase() === 'audio') || [];
+          const audio = tracks.find(s => s.id === selected);
+          const listed = this.mediaSource?.MediaStreams?.filter(s => s.Type === 'Audio') || [];
+          if (audio) state.AudioStreamIndex = tracks.length === 1 && listed.length === 1 ? listed[0].Index : audio.index;
         }
       } else if (video && state.PlayMethod !== 'Transcode') {
         const tracks = this.mediaSource?.MediaStreams?.filter(s => s.Type === 'Audio') || [];
@@ -1145,27 +1141,31 @@
       }, { label: 'pause' });
     }
 
+    refreshSeekPosition() {
+      const core = this.core, media = this.video || core?.video || core?.audio;
+      const seconds = media ? media.currentTime : core?.currentTime != null ? Number(core.currentTime) / 1000 : NaN;
+      if (Number.isFinite(seconds)) this._updateTime(seconds);
+    }
     async seek(seconds, options = {}) {
       this._checkAlive();
       const target = Number(seconds);
       const timeout = normalizeSeekTimeout(options.timeout,
         normalizeSeekTimeout(this.options?.seekTimeout, DEFAULT_SEEK_TIMEOUT_MS));
       const label = normalizeSeekLabel(options.label);
+      const request = this._latestSeek = { target };
       return this._coordinateSeek(async (attempt) => {
         if (this._destroyed || attempt.generation !== this._engineGeneration) throw abortError();
         if (attempt.core) {
           const core = attempt.core;
-          const seeking = this._seekingTo = { target };
+          const seeking = this._seekingTo = request;
           const settled = () => { if (this._seekingTo === seeking) this._seekingTo = null; };
           // The refusal that failed this seek may arrive after it, over another port.
           await core.seek(BigInt(Math.round(target * 1000))).then(settled, error => { setTimeout(settled, 1000); throw error; });
-          // The core seek cannot be cancelled. If its bounded adapter wait
-          // already timed out, the late completion must not rewrite progress.
-          if (attempt.timedOut) return;
-          // A late seek from a replaced core must not write its progress into
-          // the new engine's timeline.
           if (!this._isCurrentEngine(core, null, attempt.generation)) throw abortError();
+          // A timeout settles the caller only. A late interactive seek can
+          // refresh a paused timeline from the engine, never from its target.
           const actual = core.currentTime;
+          if (attempt.timedOut && (this._latestSeek !== request || label === 'resume' || actual == null)) return;
           this._updateTime(actual == null ? target : Number(actual) / 1000);
         } else if (attempt.video) {
           const video = attempt.video;

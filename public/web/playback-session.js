@@ -119,6 +119,7 @@
       ...subtitleTracks.value.map(s => ({ value: s.Index, label: audioTrackLabel(s) }))]);
 
     const playerLoadingText = computed(() => {
+      if (playerUI.seeking === true) return '正在跳转…';
       if (playerUI.operation === 'version') return '正在切换版本，进度已保留…';
       if (playerUI.operation === 'audio') return '正在切换音轨，进度已保留…';
       return playerMessage.value || '正在加载播放信息…';
@@ -133,12 +134,13 @@
 
     let player = null;
     let playSessionId = null;
-    // The serialized engine seek queue. It reads the live generation through
-    // these closures, so a superseded or torn-down generation can never be
-    // reached by a late seek callback (see playback-seek-queue.js).
     const seekQueue = seekQueueFactory.create({
       getPlayer: () => player,
       isBlocked: () => roomSeam.roomTransportBlocked(),
+      onPosition: seconds => { wasmTime.value = seconds; },
+      onLoading: (loading, instance) => {
+        playerUI.setSeeking(loading && playbackStarted && !instance._recovering, instance.playing);
+      },
       onApplied: (instance) => {
         if (!playbackStarted) return;
         reportPlaybackEvent(instance, 'Progress', { EventName: 'TimeUpdate' })
@@ -643,10 +645,7 @@
         }
         playerMode.value = state.mode;
         wasmPlaying.value = state.playing;
-        // While an engine seek is pending, stale time events would snap the
-        // progress thumb back to the pre-seek position; hold the target instead.
-        const pendingSeek = seekQueue.pendingTarget();
-        if (pendingSeek == null || Math.abs(state.time - pendingSeek) < 1) wasmTime.value = state.time;
+        wasmTime.value = seekQueue.pendingTarget() ?? state.time;
         wasmDuration.value = state.duration;
         if (state.message) playerMessage.value = state.message;
         // Package B resolves the default subtitle without blocking load and
@@ -1112,9 +1111,6 @@
       commitSeek(seconds);
     }
 
-    // commitSeek is the debounced scrub commit; the queue owns the timer so a
-    // teardown clears it together with the rest of this generation's seeks
-    // (playback-seek-queue.js).
     function commitSeek(seconds) {
       seekQueue.commit(seconds);
     }
@@ -1164,9 +1160,7 @@
         mediaSourceId: playMediaSourceId.value || null,
         attemptId: attempt && attempt.attemptId ? attempt.attemptId : null,
         started: playbackStarted,
-        // This engine generation exposes no stalled flag; "buffering" here means
-        // the startup buffer, i.e. the engine has not confirmed playback yet.
-        buffering: !playbackStarted,
+        buffering: !playbackStarted || seekQueue.pendingTarget() != null,
         playing: !!instance.playing,
         positionTicks: Number(instance.positionTicks) || 0,
         durationTicks,

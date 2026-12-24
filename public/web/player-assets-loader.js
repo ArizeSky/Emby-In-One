@@ -16,7 +16,7 @@
     'payload-transfer.js?v=eio-payload-transfer-1',
     'mux-producers.js?v=eio-mux-producers-1',
     'mux-producer-lifecycle.js?v=eio-source-reopen-1',
-    'mse-pull-lifetime.js?v=eio-pull-lifetime-1',
+    'mse-pull-lifetime.js?v=eio-buffer-seek-2',
     'hls-http-retry.js?v=eio-hls-retry-2',
   ];
   const scripts = new Map();
@@ -45,7 +45,7 @@
     libmedia() {
       if (typeof root.AVPlayer === 'function') return Promise.resolve();
       return libmedia ||= Promise.all(chunks.map(path => loadScript('libmedia/' + path)))
-        .then(() => loadScript('libmedia/avplayer.js?v=eio-probe-end-1', () => typeof root.AVPlayer === 'function'))
+        .then(() => loadScript('libmedia/avplayer.js?v=eio-buffer-seek-2', () => typeof root.AVPlayer === 'function'))
         .catch(error => { libmedia = null; throw error; });
     },
     ass() {
