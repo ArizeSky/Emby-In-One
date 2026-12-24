@@ -94,6 +94,8 @@ func (s *clientPreferencesStore) Get(userID, namespace, targetID, client string)
 	if s == nil || s.db == nil {
 		return nil, errClientPreferencesUnavailable
 	}
+	finishRebuildOperation := s.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	var record *clientPreferenceRecord
 	err := s.db.withReadLock(func() error {
 		loaded, err := s.getLocked(userID, namespace, targetID, client)
@@ -143,6 +145,8 @@ func (s *clientPreferencesStore) Replace(userID, namespace, targetID, client str
 	if s == nil || s.db == nil {
 		return nil, errClientPreferencesUnavailable
 	}
+	finishRebuildOperation := s.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	record := &clientPreferenceRecord{
 		UserID:    userID,
 		Namespace: namespace,
@@ -189,6 +193,8 @@ func (s *clientPreferencesStore) Patch(userID, namespace, targetID, client strin
 	if s == nil || s.db == nil {
 		return nil, errClientPreferencesUnavailable
 	}
+	finishRebuildOperation := s.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	for attempt := 0; attempt < maxClientPreferencePatchAttempts; attempt++ {
 		// 1) 只在连接读锁内读旧行；这一步不做任何跨存储调用。
 		old, err := s.Get(userID, namespace, targetID, client)
@@ -264,6 +270,8 @@ func (s *clientPreferencesStore) DeleteUser(userID string) error {
 	if s == nil || s.db == nil {
 		return errClientPreferencesUnavailable
 	}
+	finishRebuildOperation := s.db.beginRebuildOperation()
+	defer finishRebuildOperation()
 	if userID == "" {
 		return fmt.Errorf("client preferences: user id is required")
 	}

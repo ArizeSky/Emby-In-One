@@ -49,6 +49,8 @@ func (a *App) recordSessionToWatchStore(r *http.Request, virtualItemID string, b
 // client as a retryable failure instead of an accepted stop, which is why the
 // ignored and failed cases are distinct (design §5.5).
 func (a *App) recordSessionWatchProgress(r *http.Request, virtualItemID string, body map[string]any, serverID string, kind playbackEventKind, identity playbackSessionIdentity, strictAttemptID string, retryFinal bool) progressCommitOutcome {
+	finishRebuildOperation := a.IDStore.beginRebuildOperation()
+	defer finishRebuildOperation()
 	reqCtx := requestContextFrom(r.Context())
 	userID := playbackProgressUserID(r)
 	if reqCtx == nil || userID == "" {

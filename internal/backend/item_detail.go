@@ -224,6 +224,7 @@ func (a *App) handleMergedItemDetail(w http.ResponseWriter, r *http.Request, ins
 			// One commit for this copy's relations and source IDs, before they are
 			// handed to the response.
 			batch := a.IDStore.beginWriteBatch()
+			defer func() { _ = batch.commit() }()
 			registerResponseRelations(data, si.ServerID, a.IDStore, batch)
 			var mediaSources []map[string]any
 			for _, raw := range asItems(map[string]any{"Items": data["MediaSources"]}) {
@@ -367,6 +368,7 @@ func writeDetailPersistenceFailure(w http.ResponseWriter) {
 
 func (a *App) rewriteDetailIDs(w http.ResponseWriter, r *http.Request, payload any, server, proxy string) bool {
 	batch := a.IDStore.beginWriteBatch()
+	defer func() { _ = batch.commit() }()
 	rewriteResponseIDsInto(payload, server, a.IDStore, proxy, a.clientFacingUserIDFor(r), batch)
 	if batch.commit() != nil {
 		writeDetailPersistenceFailure(w)

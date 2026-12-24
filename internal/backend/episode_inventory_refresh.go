@@ -371,6 +371,7 @@ func (a *App) buildEpisodeInventoryEntries(serverID, seriesOriginalID string, ro
 	}
 	defer unlock()
 	batch := a.IDStore.beginWriteBatch()
+	defer func() { _ = batch.commit() }()
 	entries := make([]episodeInventoryEntry, 0, len(rows))
 	for _, item := range rows {
 		originalID, _ := item["Id"].(string)
@@ -425,6 +426,8 @@ func episodeInventoryBuildFailure(err error) string {
 // publishEpisodeInventory protects the referenced IDs against concurrent removal
 // or rehoming until the inventory transaction finishes.
 func (a *App) publishEpisodeInventory(pub episodeInventoryPublish) (episodeInventoryHead, error) {
+	finishRebuildOperation := a.IDStore.beginRebuildOperation()
+	defer finishRebuildOperation()
 	unlock, ok := a.lockInventorySource(pub.Key.ServerID)
 	if !ok {
 		return episodeInventoryHead{}, errEpisodeInventorySourceOffline

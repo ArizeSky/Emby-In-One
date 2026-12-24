@@ -1,6 +1,9 @@
 package backend
 
-import "net/http"
+import (
+	"net/http"
+	"strings"
+)
 
 func (a *App) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -42,6 +45,7 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("POST /admin/api/logout", a.withContext(a.requireAuth(a.handleAdminLogout)))
 	mux.HandleFunc("GET /admin/api/client-info", a.withContext(a.requireAdmin(a.handleAdminClientInfo)))
 	mux.HandleFunc("GET /admin/api/status", a.withContext(a.requireAdmin(a.handleAdminStatus)))
+	mux.HandleFunc("POST /admin/api/id-mappings/rebuild", a.withAdminMutation(a.withContext(a.requireAdmin(a.handleAdminIDMappingsRebuild))))
 	mux.HandleFunc("POST /admin/api/restart", a.withAdminMutation(a.withContext(a.requireAdmin(a.handleAdminRestart))))
 	mux.HandleFunc("GET "+adminMetricsPath, a.withContext(a.requireAdmin(a.handleAdminMetrics)))
 	mux.HandleFunc("GET /admin/api/upstream", a.withContext(a.requireAdmin(a.handleAdminUpstreamList)))
@@ -111,5 +115,31 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("GET /{$}", a.handleRoot)
 	mux.HandleFunc("/", a.withContext(a.requireAuth(a.handleFallbackProxy)))
 
-	return a.inFlightMiddleware(a.bodyLimitMiddleware(a.loggingMiddleware(a.prefixCompatMiddleware(a.corsMiddleware(mux)))))
+	handler := a.bodyLimitMiddleware(a.loggingMiddleware(a.prefixCompatMiddleware(a.corsMiddleware(mux))))
+	return a.inFlightMiddleware(a.rebuildBarrierMiddleware(handler))
+}
+
+func (a *App) rebuildBarrierMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/admin/api/id-mappings/rebuild" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if isStreamDataRequest(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		finish := a.IDStore.beginRebuildOperation()
+		defer finish()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isStreamDataRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	path := r.URL.Path
+	return strings.HasPrefix(path, "/Videos/") || strings.HasPrefix(path, "/Audio/") ||
+		strings.HasPrefix(path, "/videos/") || strings.HasPrefix(path, "/audio/")
 }

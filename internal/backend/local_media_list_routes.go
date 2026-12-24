@@ -284,6 +284,8 @@ func (a *App) handleLocalPlaylistItems(w http.ResponseWriter, r *http.Request, l
 }
 
 func (a *App) handleLocalPlaylistAddItems(w http.ResponseWriter, r *http.Request) {
+	finishRebuildOperation := a.IDStore.beginRebuildOperation()
+	defer finishRebuildOperation()
 	snapshot, ok := a.localPlaylistSnapshotForRequest(w, r, r.PathValue("id"))
 	if !ok {
 		return

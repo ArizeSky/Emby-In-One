@@ -103,6 +103,8 @@ func (a *App) handleLocalCollectionItems(w http.ResponseWriter, r *http.Request)
 }
 
 func (a *App) handleLocalCollectionAddItems(w http.ResponseWriter, r *http.Request) {
+	finishRebuildOperation := a.IDStore.beginRebuildOperation()
+	defer finishRebuildOperation()
 	snapshot, ok := a.localCollectionSnapshotForRequest(w, r.PathValue("id"))
 	if !ok {
 		return

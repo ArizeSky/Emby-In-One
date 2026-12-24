@@ -39,6 +39,8 @@ var errPlayedItemStateUnconfirmed = errors.New("played item state could not be c
 //	DELETE /Users/{userId}/PlayedItems/{itemId}         (mark unplayed)
 //	POST   /Users/{userId}/PlayedItems/{itemId}/Delete  (legacy unplayed form)
 func (a *App) handlePlayedItem(w http.ResponseWriter, r *http.Request) {
+	finishRebuildOperation := a.IDStore.beginRebuildOperation()
+	defer finishRebuildOperation()
 	query := r.URL.Query()
 	payload, err := decodeOptionalJSON(r)
 	if err != nil {

@@ -97,6 +97,7 @@ func (s *IDStore) persistAdditionalLocked(virtualID string, entry *idEntry, i in
 }
 
 func (s *IDStore) AssociateAdditionalInstance(virtualID, originalID, serverID string) {
+	s.waitForRebuild()
 	s.associateAdditionalInstance(virtualID, originalID, serverID, nil)
 }
 
