@@ -46,9 +46,8 @@ func (c *UpstreamClient) probeStreamBases(ctx context.Context, identity *ClientI
 		return
 	}
 	client := &http.Client{
-		Transport:     c.transport,
-		Timeout:       c.streamProbeTimeout(),
-		CheckRedirect: c.redirectPolicyFor(c.ConfigSnapshot().FollowRedirects, authModeNormal),
+		Transport: c.transport,
+		Timeout:   c.streamProbeTimeout(),
 	}
 	for _, base := range bases {
 		select {
@@ -61,6 +60,9 @@ func (c *UpstreamClient) probeStreamBases(ctx context.Context, identity *ClientI
 			if c.logger != nil {
 				c.logger.Debugf("[%s] Stream line alive: %s", c.Name, base)
 			}
+		} else if ctx.Err() != nil {
+			// Stopping the health checker says nothing about this line.
+			return
 		} else {
 			c.markStreamBaseFailed(base)
 			if c.logger != nil {
@@ -95,12 +97,24 @@ func (c *UpstreamClient) streamBasesForProbing() []string {
 // the administrator-configured base plus a fixed path, so it carries no
 // credentials.
 func probeOneStreamBase(ctx context.Context, client *http.Client, probeURL string, headers http.Header) bool {
+	// A probe ends at the configured line. Client.Do would parse Location and
+	// could fail on a malformed URL or a subsequent hop after a valid response.
+	transport := client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	if client.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, client.Timeout)
+		defer cancel()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
 	if err != nil {
 		return false
 	}
 	req.Header = cloneHeader(headers)
-	resp, err := client.Do(req) // CodeQL: intentional liveness probe to admin-configured stream base
+	suppressDefaultUserAgent(req.Header)
+	resp, err := transport.RoundTrip(req) // CodeQL: intentional liveness probe to admin-configured stream base
 	if err != nil {
 		return false
 	}

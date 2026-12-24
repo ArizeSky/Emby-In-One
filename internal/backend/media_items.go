@@ -349,6 +349,19 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err != nil {
+			if a.Logger != nil {
+				reason, status := "read-or-decode", 0
+				if response, ok := asUpstreamResponseError(err); ok {
+					reason, status = "upstream-status", response.StatusCode
+				} else if errors.Is(err, errUpstreamRedirectNotFollowed) {
+					reason = "redirect-disabled"
+				} else if prep, ok := asPreparationError(err); ok {
+					reason = prep.Kind
+				} else if diagnosticError(err) == "timeout" {
+					reason = "timeout"
+				}
+				a.Logger.Warnf("items_latest trace=%s server=%s status=%d reason=%s window=%d", playbackTraceID(r), resolved.ServerID, status, reason, window)
+			}
 			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream request failed", "kind": "upstream-unavailable"})
 			return
 		}

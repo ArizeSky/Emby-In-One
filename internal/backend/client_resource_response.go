@@ -25,8 +25,8 @@ import (
 type clientResourcePurpose uint8
 
 const (
-	// clientResourceForMediaRedirect is a media Location handed to a player, or
-	// returned by a stream exit in place of the bytes.
+	// clientResourceForMediaRedirect classifies a media Location before the
+	// stream handler follows it or substitutes a controlled local resource URL.
 	clientResourceForMediaRedirect clientResourcePurpose = iota + 1
 	// clientResourceForResourceDTO is a MediaSource media address inside a DTO
 	// (Path, DirectStreamUrl, TranscodingUrl, DeliveryUrl). Only a same-origin
@@ -301,7 +301,7 @@ func decideUnprovenExternalClientResource(req clientResourceRequest, decision cl
 // treats as signed is also treated as signed for client delivery: its bytes must
 // be preserved exactly.
 var clientResourceTargetSignatureKeys = map[string]bool{
-	"sig": true, "signature": true, "hmac": true, "hash": true, "policy": true,
+	"sig": true, "sign": true, "signature": true, "hmac": true, "hash": true, "policy": true,
 	"key-pair-id": true, "x-amz-signature": true, "x-goog-signature": true,
 	"expires": true, "expire": true, "sv": true, "se": true,
 }
@@ -478,34 +478,6 @@ func (a *App) writeClientResourceFailure(w http.ResponseWriter, decision clientR
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream redirect cannot be safely exposed to the client"})
-}
-
-// writeClientResourceRedirect hands a redirect to the client only after the
-// decision allowed the exact Location. The upstream redirect's HTML body is
-// never relayed — it can restate the upstream URL and its embedded credential —
-// and the framing headers describing that body are dropped so net/http computes
-// this response itself.
-func writeClientResourceRedirect(w http.ResponseWriter, resp *http.Response, target string, status int) {
-	if resp != nil {
-		copyStreamResponseHeaders(w, resp)
-	}
-	w.Header().Del("Content-Length")
-	w.Header().Del("Content-Type")
-	w.Header().Del("Content-Encoding")
-	w.Header().Set("Location", target)
-	w.WriteHeader(clientResourceRedirectStatus(status))
-}
-
-// clientResourceRedirectStatus keeps the upstream status only when it is a real
-// redirect; anything else is not a redirect this helper may emit.
-func clientResourceRedirectStatus(status int) int {
-	switch status {
-	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
-		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
-		return status
-	default:
-		return http.StatusFound
-	}
 }
 
 // decideStreamRedirect evaluates one upstream Location for a media stream. The

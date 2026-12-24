@@ -31,6 +31,7 @@ type Logger struct {
 	mu           sync.Mutex
 	consoleLevel int
 	fileLevel    int
+	disabled     bool
 	maxBuffer    int
 	filePath     string
 	file         *rotatingFile
@@ -49,6 +50,7 @@ const (
 )
 
 var logLevels = map[string]int{
+	"off":   100,
 	"debug": 10,
 	"info":  20,
 	"warn":  30,
@@ -69,9 +71,11 @@ func NewLogger(cfg LogConfig) *Logger {
 		maxBuffer = 500
 	}
 
+	configuredLevel := strings.ToLower(envOrDefault("LOG_LEVEL", cfg.Level, "info"))
 	return &Logger{
 		consoleLevel: levelValue(envOrDefault("LOG_LEVEL", cfg.Level, "info")),
 		fileLevel:    levelValue(envOrDefault("FILE_LOG_LEVEL", cfg.FileLevel, "info")),
+		disabled:     configuredLevel == "off",
 		maxBuffer:    maxBuffer,
 		filePath:     filePath,
 		file:         newRotatingFile(filePath, logMaxSize(cfg), logKeepFiles(cfg)),
@@ -141,6 +145,16 @@ func levelValue(level string) int {
 	return logLevels["info"]
 }
 
+func (l *Logger) SetLevel(level string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	level = strings.ToLower(strings.TrimSpace(level))
+	value := levelValue(level)
+	l.consoleLevel = value
+	l.fileLevel = value
+	l.disabled = level == "off"
+}
+
 func (l *Logger) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -155,6 +169,9 @@ func (l *Logger) Close() error {
 func (l *Logger) log(level, message string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.disabled {
+		return
+	}
 
 	level = strings.ToLower(level)
 	entry := LogEntry{
