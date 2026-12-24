@@ -331,7 +331,8 @@
     state.tests = {};
   }
   function openDrawer(state, id) {
-    if (!state.data || !state.form || state.saving) return;
+    if (!state.data || !state.form || state.saving || state.drawer === id) return;
+    if (state.drawer && !closeDrawer(state)) return;
     resetForm(state);
     state.notice = '';
     state.drawer = id;
@@ -346,6 +347,7 @@
     state.drawer = '';
     resetForm(state);
     focus(row);
+    return true;
   }
 
   function save(state) {
@@ -368,6 +370,7 @@
     }
     var alive = guard(state);
     var body = Object.assign(locations(form), {
+      version: form.version,
       schedule: { enabled: form.schedule.enabled, everyDays: Number(form.schedule.everyDays), time: form.schedule.time },
       keep: Number(form.keep),
       encryption: { enabled: form.encryption.enabled, password: form.encryption.enabled ? form.encryption.password : '' },
@@ -390,7 +393,9 @@
         return loadList(state, shown ? undefined : 'local');
       });
     }).catch(function (error) {
-      if (alive()) state.saveError = message(error);
+      if (!alive()) return;
+      state.saveError = message(error);
+      if (error.status === 409) return load(state);
     }).then(function () { if (alive()) state.saving = false; });
   }
 

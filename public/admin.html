@@ -30,7 +30,7 @@
 
   <!-- Navigation: full from 1280px, a labelled rail from 768px, a drawer below -->
   <transition name="fade"><div v-if="isLoggedIn && showSidebar" @click="showSidebar = false" class="nav-backdrop"></div></transition>
-  <aside v-if="isLoggedIn" ref="nav" id="nav" tabindex="-1" aria-label="导航" @keydown.esc="showSidebar = false" class="nav" :class="{ open: showSidebar }">
+  <aside v-if="isLoggedIn" :inert="backupDrawerOpen" ref="nav" id="nav" tabindex="-1" aria-label="导航" @keydown.esc="showSidebar = false" class="nav" :class="{ open: showSidebar }">
     <div class="nav-brand"><span class="brand-mark"><ui-icon name="layers"></ui-icon></span><span>Emby-in-One</span></div>
     <nav class="nav-list">
       <span class="nav-mark" :style="{ '--index': pageIndex }"></span>
@@ -42,7 +42,7 @@
     </div>
   </aside>
 
-  <div v-if="isLoggedIn" class="shell-body">
+  <div v-if="isLoggedIn" :inert="backupDrawerOpen" class="shell-body">
   <div class="topbar">
     <button type="button" @click="showSidebar = true" class="icon-btn" title="打开导航" aria-label="打开导航" aria-controls="nav" :aria-expanded="showSidebar ? 'true' : 'false'"><ui-icon name="menu"></ui-icon></button>
     <span>Emby-in-One</span>

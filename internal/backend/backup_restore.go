@@ -2,6 +2,8 @@ package backend
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -37,7 +40,8 @@ type restoreState struct {
 	// only what the restore itself brought in.
 	Had []string `json:"had,omitempty"`
 	// Files lists what waits in restore/staged; without all of it nothing is swapped.
-	Files []string `json:"files,omitempty"`
+	Files   []string     `json:"files,omitempty"`
+	Digests []backupFile `json:"digests,omitempty"`
 	// KeepPrevious keeps the replaced files: the command line makes no backup first.
 	KeepPrevious bool      `json:"keepPrevious,omitempty"`
 	BackupAt     time.Time `json:"backupAt"`
@@ -96,7 +100,17 @@ func (r restoreArea) schedule(stagedDir string, manifest *backupManifest, curren
 	}
 	cfg.Server.Port = current.Server.Port
 	cfg.DataDir, cfg.dataDirSetting = current.DataDir, current.dataDirSetting
-	if err := WriteFileAtomic(filepath.Join(stagedDir, backupConfigName), []byte(renderConfigYAML(cfg)), PrivateFileMode()); err != nil {
+	config := []byte(renderConfigYAML(cfg))
+	digests := slices.Clone(manifest.Files)
+	for i, file := range digests {
+		if file.Name == backupConfigName {
+			if fmt.Sprintf("%x", sha256.Sum256(raw)) != file.SHA256 {
+				return errBackupCorrupt
+			}
+			digests[i] = backupFile{Name: backupConfigName, Size: int64(len(config)), SHA256: fmt.Sprintf("%x", sha256.Sum256(config))}
+		}
+	}
+	if err := WriteFileAtomic(filepath.Join(stagedDir, backupConfigName), config, PrivateFileMode()); err != nil {
 		return err
 	}
 	if err := r.cancel(); err != nil {
@@ -113,9 +127,11 @@ func (r restoreArea) schedule(stagedDir string, manifest *backupManifest, curren
 	for _, name := range restoreItems {
 		if _, err := os.Lstat(r.path(restoreStaged, name)); err == nil {
 			files = append(files, name)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
 		}
 	}
-	return r.save(&restoreState{Phase: restorePending, Files: files, KeepPrevious: keepPrevious, BackupAt: manifest.CreatedAt, At: time.Now()})
+	return r.save(&restoreState{Phase: restorePending, Files: files, Digests: digests, KeepPrevious: keepPrevious, BackupAt: manifest.CreatedAt, At: time.Now()})
 }
 
 // cancel forgets a restore that has not started, and the result of the last one.
@@ -151,12 +167,62 @@ func (r restoreArea) begin() (bool, error) {
 	return true, nil
 }
 
-func (r restoreArea) swap(state *restoreState) error {
-	// Without its database the program would start with an empty one.
-	for _, name := range append([]string{backupConfigName, backupDatabaseName}, state.Files...) {
-		if _, err := os.Lstat(r.path(restoreStaged, name)); err != nil {
-			return fmt.Errorf("待恢复的文件不完整：%w", err)
+// Only files verified when unpacking may enter the live directory.
+func (r restoreArea) verifyStaged(state *restoreState) error {
+	if len(state.Digests) == 0 {
+		return errors.New("旧版待恢复任务没有文件摘要，请重新选择备份")
+	}
+	dir := r.path(restoreStaged)
+	remaining := make(map[string]backupFile, len(state.Digests))
+	for _, file := range state.Digests {
+		top, _, _ := strings.Cut(file.Name, "/")
+		if file.Name != backupConfigName && !slices.Contains(state.Files, top) {
+			return errBackupCorrupt
 		}
+		remaining[file.Name] = file
+	}
+	if err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		name := filepath.ToSlash(rel)
+		if entry.IsDir() && (name == "." || name == ThemeStoreDirName || strings.HasPrefix(name, ThemeStoreDirName+"/")) {
+			return nil
+		}
+		expected, ok := remaining[name]
+		if !ok || !entry.Type().IsRegular() || !backupEntryAllowed(name) {
+			return errBackupCorrupt
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		size, sum, err := fileDigest(context.Background(), file)
+		if err != nil {
+			return err
+		}
+		if size != expected.Size || sum != expected.SHA256 {
+			return errBackupCorrupt
+		}
+		delete(remaining, name)
+		return nil
+	}); err != nil {
+		return err
+	}
+	if len(remaining) != 0 || !slices.Contains(state.Files, backupDatabaseName) {
+		return errors.New("待恢复的文件不完整")
+	}
+	return checkExtractedBackup(dir)
+}
+
+func (r restoreArea) swap(state *restoreState) error {
+	if err := r.verifyStaged(state); err != nil {
+		return err
 	}
 	if err := os.RemoveAll(r.path(restorePrevious)); err != nil {
 		return err
@@ -193,8 +259,10 @@ func (r restoreArea) swap(state *restoreState) error {
 		}
 	}
 	for _, name := range restoreItems {
-		err := os.Rename(r.path(restoreStaged, name), filepath.Join(r.dataDir, name))
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if !slices.Contains(state.Files, name) {
+			continue
+		}
+		if err := os.Rename(r.path(restoreStaged, name), filepath.Join(r.dataDir, name)); err != nil {
 			return err
 		}
 	}
@@ -213,7 +281,8 @@ func (r restoreArea) undo(state *restoreState, reason string) error {
 	fail := func(err error) error {
 		return fmt.Errorf("恢复失败（%s），且未能还原原有数据：%w；原有文件保存在 %s", reason, err, r.path(restorePrevious))
 	}
-	if state.Phase == restoreApplying || state.Phase == restoreApplied {
+	swapped := state.Phase == restoreApplying || state.Phase == restoreApplied
+	if swapped {
 		for _, name := range restoreItems {
 			live, previous := filepath.Join(r.dataDir, name), r.path(restorePrevious, name)
 			_, err := os.Lstat(previous)
@@ -251,8 +320,12 @@ func (r restoreArea) undo(state *restoreState, reason string) error {
 	if err := r.save(state); err != nil {
 		return fail(err)
 	}
-	_ = os.RemoveAll(r.path(restoreStaged))
-	_ = os.RemoveAll(r.path(restorePrevious))
+	if len(state.Digests) > 0 {
+		_ = os.RemoveAll(r.path(restoreStaged))
+	}
+	if swapped {
+		_ = os.RemoveAll(r.path(restorePrevious))
+	}
 	return nil
 }
 

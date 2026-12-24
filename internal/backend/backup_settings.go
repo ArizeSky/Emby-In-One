@@ -17,6 +17,7 @@ import (
 // backupSettings lives in <dataDir>/backup.json rather than in config.yaml: it
 // belongs to this machine and is deliberately not part of a backup.
 type backupSettings struct {
+	Version  string               `json:"version"`
 	Schedule backupSchedule       `json:"schedule"`
 	Keep     int                  `json:"keep"`
 	Key      *backupKey           `json:"key,omitempty"` // nil: not encrypted
@@ -94,6 +95,7 @@ func defaultBackupSettings() backupSettings {
 func openBackupStore(dataDir string) (*backupStore, error) {
 	s := &backupStore{path: filepath.Join(dataDir, "backup.json")}
 	s.data.Settings = defaultBackupSettings()
+	s.data.Settings.Version = randomHex(16)
 	raw, err := os.ReadFile(s.path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return s, nil
@@ -136,6 +138,7 @@ func (s *backupStore) setSettings(next backupSettings) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	previous := s.data.Settings
+	next.Version = randomHex(16)
 	s.data.Settings = next
 	previousState := s.data.State
 	if !next.Schedule.Enabled {
@@ -214,6 +217,7 @@ func resolveBackupPath(name string) string {
 // --- changes from the panel --------------------------------------------------
 
 type backupSettingsInput struct {
+	Version    string         `json:"version"`
 	Schedule   backupSchedule `json:"schedule"`
 	Keep       int            `json:"keep"`
 	Encryption struct {

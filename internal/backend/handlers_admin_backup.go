@@ -124,6 +124,7 @@ func (s *backupService) handleOverview(w http.ResponseWriter, _ *http.Request) {
 	encrypted := settings.Key != nil
 	s3, webdav := settings.S3, settings.WebDAV
 	view := map[string]any{
+		"version":    settings.Version,
 		"schedule":   map[string]any{"enabled": settings.Schedule.Enabled, "everyDays": settings.Schedule.EveryDays, "time": settings.Schedule.Time},
 		"keep":       settings.Keep,
 		"encryption": map[string]any{"enabled": encrypted},
@@ -178,7 +179,12 @@ func (s *backupService) handleSettings(w http.ResponseWriter, r *http.Request) {
 	// Serialised with deleting a proxy.
 	s.app.adminMutationMu.Lock()
 	defer s.app.adminMutationMu.Unlock()
-	next, err := mergeBackupSettings(s.store.settings(), input, time.Now())
+	current := s.store.settings()
+	if input.Version == "" || input.Version != current.Version {
+		backupError(w, http.StatusConflict, errors.New("备份设置已变化，输入已保留，请重新打开设置后核对并保存"))
+		return
+	}
+	next, err := mergeBackupSettings(current, input, time.Now())
 	if err == nil {
 		for _, name := range enabledBackupTargets(next) {
 			if _, targetErr := s.target(next, name); targetErr != nil {
