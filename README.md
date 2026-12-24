@@ -908,7 +908,7 @@ Docker 菜单提供启停、状态、日志、管理员账号与密码修改及�
 |------|------|
 | 本机目录 | 默认为数据目录下的 `backups/`；也可填写已挂载的 NAS（SMB / NFS）、移动硬盘或 rclone 挂载目录的绝对路径。Docker 需先把目录映射进容器 |
 | S3 兼容存储 | AWS S3、Cloudflare R2（区域填 `auto`）、Backblaze B2、MinIO、阿里云 OSS、腾讯云 COS 等 |
-| WebDAV | Nextcloud、坚果云（使用应用密码）、群晖等；其他网盘可通过 AList、OpenList 或 `rclone serve webdav` 转接 |
+| WebDAV | Nextcloud、坚果云（使用应用密码）、群晖等；其他网盘可通过 OpenList 或 `rclone serve webdav` 转接 |
 
 备份也可以直接从面板下载到电脑。S3 与 WebDAV 可使用「网络代理」中的代理。
 

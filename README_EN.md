@@ -900,7 +900,7 @@ Configure it under "备份与恢复" (Backup and Restore) in the admin panel. Sc
 |-------------|----------|
 | Local directory | `backups/` in the data directory by default, or the absolute path of a mounted NAS (SMB / NFS), external drive or rclone mount. With Docker, map the directory into the container first |
 | S3-compatible storage | AWS S3, Cloudflare R2 (region `auto`), Backblaze B2, MinIO, Alibaba Cloud OSS, Tencent Cloud COS and others |
-| WebDAV | Nextcloud, Jianguoyun (with an app password), Synology and others; other cloud drives through AList, OpenList or `rclone serve webdav` |
+| WebDAV | Nextcloud, Jianguoyun (with an app password), Synology and others; other cloud drives through OpenList or `rclone serve webdav` |
 
 Backups can also be downloaded to your computer from the panel. S3 and WebDAV can use a proxy from "Network Proxies".
 

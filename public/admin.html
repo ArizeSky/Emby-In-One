@@ -731,7 +731,7 @@
           <label class="flex items-center space-x-2 text-sm font-medium"><input type="checkbox" v-model="backupPanel.form[t].enabled" class="w-4 h-4"><span>备份到这个位置</span></label>
           <p v-if="t === 'local'" class="text-xs text-slate-500">留空使用默认目录。可以填写已挂载的 NAS、移动硬盘或 rclone 目录的绝对路径；Docker 中需要先把目录映射进容器。</p>
           <p v-else-if="t === 's3'" class="text-xs text-slate-500">适用于 AWS S3、Cloudflare R2（区域填 auto）、Backblaze B2、MinIO、阿里云 OSS、腾讯云 COS 等。</p>
-          <p v-else class="text-xs text-slate-500">适用于 Nextcloud、坚果云（使用应用密码）、群晖，以及用 AList、OpenList 或 rclone 转接的网盘。目录不存在时会自动创建。</p>
+          <p v-else class="text-xs text-slate-500">适用于 Nextcloud、坚果云（使用应用密码）、群晖，以及用 OpenList 或 rclone 转接的网盘。目录不存在时会自动创建。</p>
           <template v-if="backupPanel.form[t].enabled">
             <template v-if="t === 'local'">
               <div><label for="backup-dir" class="block text-sm font-medium mb-1">目录</label><input id="backup-dir" type="text" v-model="backupPanel.form.local.dir" :placeholder="backupPanel.data.defaultDir" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>

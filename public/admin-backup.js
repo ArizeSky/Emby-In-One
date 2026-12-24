@@ -84,7 +84,7 @@
   function address(id, settings, data) {
     if (id === 'local') return settings.local.dir || data.defaultDir;
     if (id === 's3') return settings.s3.bucket ? settings.s3.bucket + '，' + settings.s3.endpoint : 'AWS S3、Cloudflare R2、MinIO、阿里云 OSS 等';
-    return settings.webdav.url || 'Nextcloud、坚果云、群晖、AList 等';
+    return settings.webdav.url || 'Nextcloud、坚果云、群晖、OpenList 等';
   }
 
   function view(state) {

@@ -148,7 +148,7 @@ func (t *webdavBackupTarget) list(ctx context.Context) ([]backupEntry, bool, err
 	return entries, true, nil
 }
 
-// Open follows redirects, unlike every other request: AList and OpenList answer
+// Open follows redirects, unlike every other request: OpenList answers
 // a download with the cloud drive's own address. The credentials stay behind
 // when the address is on another server.
 func (t *webdavBackupTarget) Open(ctx context.Context, name string) (io.ReadCloser, int64, error) {
