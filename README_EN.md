@@ -775,7 +775,7 @@ Access `http://your-ip:8096/admin`, logging in with the admin credentials from t
 | Page | Functions |
 |------|-----------|
 | **System Overview** | Online server count, ID mapping count, storage engine (SQLite) |
-| **Upstream Nodes** | Add / edit / delete / reconnect servers, ordered with the up/down buttons in the default view; Supports configuring maximum concurrent playback (`maxConcurrent`); each row has an aggregation toggle, shows last activity / qualified watching and the retention-reminder state, and opens its own retention settings dialog |
+| **Upstream Nodes** | Add / edit / delete / reconnect servers, ordered by dragging the handle on the left in the default view (or with the ↑ / ↓ keys while the handle is focused); Supports configuring maximum concurrent playback (`maxConcurrent`); each row has an aggregation toggle, shows last activity / qualified watching and the retention-reminder state, and opens its own retention settings dialog |
 | **Current Playback** | Read-only view of the playback units counted against the concurrency limit: per-server usage / limit, and for each unit the user, state (playing / reserved / switching / no session / external player), item ID, last heartbeat and remaining lifetime; refreshes every 10 seconds (can be turned off) |
 | **User Mgmt** | Create, edit, enable/disable, delete regular users, and configure accessible servers, the parental rating cap, blocking unrated items and hidden home libraries |
 | **Network Proxies** | HTTP/HTTPS proxy pool management, supports one-click connectivity testing; a proxy in use by an upstream cannot be deleted, and an upstream whose proxy is unusable stays offline instead of connecting directly |
@@ -791,7 +791,7 @@ Access `http://your-ip:8096/admin`, logging in with the admin credentials from t
 
 - **Settings**: an enable switch, cycle unit (days / UTC calendar months), cycle value, minimum qualified-watching seconds, and a clearable manual reference date. Disabled by default with a 30-day default cycle. The manual reference is entered in local time and stored as UTC RFC3339; leaving it empty means no manual reference — it is never auto-filled with the current time and cannot be later than the server time.
 - **State and remaining time**: the server computes normal / warning / urgent / overdue from its own current time and the due date, plus disabled, unknown and unavailable. Green / yellow / orange / red and gray badges always carry Chinese text, so color is never the only signal. Remaining time is derived from the server's `serverNow` and due time; the browser clock never decides the state and there is no high-frequency polling.
-- **Filtering and sorting**: risk filtering and "sort by retention risk" only build a derived view — they never change the upstream list order and never call the reorder API. While that view is active the up/down buttons are disabled, and edit/reconnect/delete keep using the original server IDs and indexes. Inside the same risk tier rows are ordered by least remaining time first; disabled / unknown / unavailable are not reordered by remaining time.
+- **Filtering and sorting**: risk filtering and "sort by retention risk" only build a derived view — they never change the upstream list order and never call the reorder API. While that view is active drag ordering is disabled, and edit/reconnect/delete keep using the original server IDs and indexes. Inside the same risk tier rows are ordered by least remaining time first; disabled / unknown / unavailable are not reordered by remaining time.
 - **Requests and saving**: closing the dialog or switching it to another node cancels unfinished requests, so an old GET/PUT response cannot overwrite the new dialog. Duplicate submits are blocked while saving; save failures and conflicts (409) stay visible and a conflict requires a refresh; unavailable data can be refreshed but cannot be saved with a default revision.
 - **Limits**: a reminder is only a local observation by this proxy and **does not guarantee the upstream account stayed alive**; it never plays media automatically or performs scheduled keep-alive. Cycles use the UTC calendar (rolling calendar months, month-end clamped to the last day of the target month) while the UI shows local time. An account-scope change (for example a different upstream URL, username or API key) resets that node's statistics and manual reference; the old scope is never reused. The page never shows the account-scope digest, credentials or any user's viewing entries.
 
@@ -959,7 +959,7 @@ Reason: The admin is the only role that maps directly to the upstream Emby accou
 
 If your passthrough upstream consistently fails to auto-login, please verify:
 1. You have logged into Emby-in-One using a real Emby client (Infuse, Emby iOS, etc.) with the **admin** account
-2. Check the captured-client card in the sidebar ("已捕获客户端"), or open "UA Management → Recent Captures" to confirm an identity record
+2. Check the captured-client card ("已捕获客户端") on the "系统概览" (overview) page, or open "UA Management → Recent Captures" to confirm an identity record
 3. To change the captured client identity, log in once with the desired client using the admin account
 
 ### Playback 403 / 401
@@ -1020,6 +1020,7 @@ Emby-In-One/
 │   ├── admin.html          Admin panel page
 │   ├── admin.js            Main admin module
 │   ├── admin-activity.js   Upstream viewing-activity management
+│   ├── admin-reorder.js    Upstream server ordering
 │   ├── admin-theme.js      Theme management
 │   ├── admin-metrics.js    Real-time performance
 │   ├── admin-backup.js     Backup and restore
