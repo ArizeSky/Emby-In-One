@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // mergedItemsScanLimit is the initial stock-upstream window and per-fill row
@@ -84,7 +85,11 @@ func (a *App) fetchMergedItemsFromUpstream(ctx context.Context, reqCtx *RequestC
 		if !budget.tryAcquire() {
 			return catalogSnapshotPage{BudgetExhausted: true}, nil
 		}
+		// Recorded here and not per aggregated task: a snapshot hit or a joined
+		// fill says nothing about whether the upstream answers.
+		started := time.Now()
 		payload, requestErr := c.RequestJSON(pageCtx, reqCtx, a.Identity, http.MethodGet, path, pageQuery, body)
+		c.noteListOutcome(pathTemplate, started, requestErr)
 		if requestErr != nil {
 			if paged && isBadRequestError(requestErr) {
 				return catalogSnapshotPage{BadRequest: true}, nil

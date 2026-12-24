@@ -16,8 +16,9 @@ type aggregationConfig struct {
 
 // indexedResult pairs a server index with its upstream fetch result.
 type indexedResult struct {
-	index  int
-	result upstreamItemsResult
+	index   int
+	stalled bool
+	result  upstreamItemsResult
 }
 
 // aggregationReport summarises one parallel aggregation (plan §6.2): how many
@@ -73,23 +74,35 @@ func (a *App) aggregateUpstreamsWithReport(parentCtx context.Context, cfg aggreg
 	bgCtx = context.WithValue(bgCtx, catalogFillDeadlineKey{}, deadline)
 	resultCh := make(chan indexedResult, len(tasks))
 
-	for _, task := range tasks {
-		go func(t upstreamTask) {
+	stalled, healthy := stalledTasks(tasks)
+	for i, task := range tasks {
+		go func(t upstreamTask, stalled bool) {
 			if a.catalogSlots != nil {
+				if stalled && a.stalledSlot != nil {
+					// Late requests keep their slot until the timeout. Let the
+					// stalled upstreams hold one between them, not all.
+					select {
+					case a.stalledSlot <- struct{}{}:
+						defer func() { <-a.stalledSlot }()
+					case <-bgCtx.Done():
+						return
+					}
+				}
 				if !a.takeCatalogSlot(bgCtx) {
 					return
 				}
 				defer func() { <-a.catalogSlots }()
 			}
 			res := t.fn(bgCtx)
-			resultCh <- indexedResult{index: t.index, result: res}
-		}(task)
+			resultCh <- indexedResult{index: t.index, stalled: stalled, result: res}
+		}(task, stalled[i])
 	}
 
 	// Collect results with optional grace period
-	var graceTimer <-chan time.Time
+	var graceTimer, stalledTimer <-chan time.Time
 	collected := make([]indexedResult, 0, len(tasks))
 	received := 0
+	usable := false // an answer with rows, or a complete empty one
 
 collect:
 	for received < len(tasks) {
@@ -99,6 +112,7 @@ collect:
 			report.Received++
 			if res.result.Err == nil {
 				collected = append(collected, res)
+				usable = usable || res.result.Complete || len(res.result.Items) > 0
 				if res.result.Truncated {
 					report.Truncated = true
 					report.Incomplete = true
@@ -113,6 +127,14 @@ collect:
 			if graceTimer == nil && len(collected) > 0 && cfg.gracePeriod > 0 {
 				graceTimer = time.After(cfg.gracePeriod)
 			}
+			if !res.stalled {
+				healthy--
+			}
+			if stalledTimer == nil && healthy == 0 && usable && received < len(tasks) {
+				stalledTimer = time.After(upstreamStallGrace)
+			}
+		case <-stalledTimer:
+			break collect
 		case <-graceTimer:
 			if parentCtx.Err() == nil {
 				report.GraceExpired = true
@@ -217,9 +239,14 @@ func (a *App) registerBackgroundIDs(result upstreamItemsResult) {
 }
 
 // upstreamTask represents a single upstream fetch to be run in parallel.
+//
+// client and kind are set by listings that may answer without an upstream that
+// keeps timing out (upstream_stall.go). A task without them is always awaited.
 type upstreamTask struct {
-	index int
-	fn    func(ctx context.Context) upstreamItemsResult
+	index  int
+	client *UpstreamClient
+	kind   string
+	fn     func(ctx context.Context) upstreamItemsResult
 }
 
 // fanOutClients runs fn for every client in parallel and returns the results in the

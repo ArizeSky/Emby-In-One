@@ -57,7 +57,9 @@ func (a *App) handleUserItemsResume(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			tasks = append(tasks, upstreamTask{
-				index: index,
+				index:  index,
+				client: c,
+				kind:   "/Users/%s/Items/Resume",
 				fn: func(bgCtx context.Context) upstreamItemsResult {
 					instQuery := cloneValues(query)
 					setQueryValue(instQuery, "ParentId", originalID)

@@ -344,7 +344,7 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 		window := a.latestCandidateLimit(r)
 		setQueryValue(query, "Limit", strconv.Itoa(window))
 		prepareUpstreamCatalogRandom(query)
-		payload, err := resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Users/"+resolved.Client.clientUserID()+"/Items/Latest", query, nil)
+		raw, capped, err := a.fetchLibraryLatest(r, resolved.Client, query, window)
 		if requestAbandoned(r.Context()) {
 			return
 		}
@@ -352,8 +352,7 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream request failed", "kind": "upstream-unavailable"})
 			return
 		}
-		raw := asItems(payload)
-		if a.scanCapped(payload, len(raw), window) {
+		if capped {
 			markIncompleteResultsHeader(w)
 		}
 		items := a.parentalFilterServerItems(r, resolved.Client, raw)
@@ -681,7 +680,9 @@ func (a *App) fetchItemsFromClients(ctx context.Context, reqCtx *RequestContext,
 	for i, client := range clients {
 		c := client
 		tasks[i] = upstreamTask{
-			index: i,
+			index:  i,
+			client: c,
+			kind:   pathTemplate,
 			fn: func(bgCtx context.Context) upstreamItemsResult {
 				items, complete, truncated, err := a.fetchMergedItemsFromUpstream(bgCtx, reqCtx, c, pathTemplate, query, body, budget)
 				return catalogFetchResult(c, items, complete, truncated, err)

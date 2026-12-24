@@ -16,6 +16,7 @@ type App struct {
 	metrics         appMetrics
 	restart         restartControl
 	catalogSlots    chan struct{}
+	stalledSlot     chan struct{} // set with catalogSlots; see upstream_stall.go
 	Version         string
 	ConfigStore     *ConfigStore
 	Logger          *Logger
@@ -100,6 +101,9 @@ type App struct {
 	// (C-5). The zero value is ready to use: no goroutine, bounded memory, and
 	// an expired round is simply gone.
 	catalogBrowse catalogBrowseStore
+	// latestLibrary holds the last raw answer per single-library Latest query,
+	// used only while the upstream is slow or unavailable.
+	latestLibrary latestLibraryStore
 	// taxonomyWorksRounds 记录每个已冻结 /Persons/{name}/Credits 轮次对应的实体
 	// 映射（虚拟 ID 与当时证明可见的副本）。续页直接复用该映射，避免每页重复执行
 	// 名称解析和作品级可见性扫描；轮次存储仍独立校验 owner/查询/policy/content

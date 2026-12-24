@@ -974,6 +974,8 @@ Possible causes:
 - Default search grace period is 3 seconds — after the first server responds, up to 3 more seconds are allowed for remaining servers; timed-out server data is silently backfilled in the background
 - If upstream servers have generally high latency, increase `searchGracePeriod` and `metadataGracePeriod` in the admin panel "Global Settings" or `config.yaml` `timeouts` section
 - `latestGracePeriod` defaults to 0 (wait for all servers); set to a positive value if "Latest Added" on the home page loads slowly
+- After a server times out twice in a row on the same kind of list, lists no longer wait out the full timeout for it and are marked incomplete; normal waiting resumes once it answers again
+- "Latest Added" for a single library shows its previous result (at most 10 minutes old) while the server is slow or failing
 - Check logs for `timeout` or `abort` keywords
 - You can also increase `api` (single request timeout) and `global` (aggregation total timeout) values
 

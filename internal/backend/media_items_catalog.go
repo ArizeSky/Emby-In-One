@@ -210,7 +210,9 @@ func (a *App) buildItemsContainerBrowse(w http.ResponseWriter, r *http.Request, 
 				instance := instances[i]
 				clients = append(clients, instance.Client)
 				tasks = append(tasks, upstreamTask{
-					index: i,
+					index:  i,
+					client: instance.Client,
+					kind:   "/Users/%s/Items",
 					fn: func(bgCtx context.Context) upstreamItemsResult {
 						query := cloneValues(base)
 						setQueryValue(query, "ParentId", instance.OriginalID)
@@ -267,7 +269,9 @@ func (a *App) fetchRootListingCandidates(ctx context.Context, reqCtx *RequestCon
 		c := client
 		serverHidden := hidden[c.ID]
 		tasks = append(tasks, upstreamTask{
-			index: i,
+			index:  i,
+			client: c,
+			kind:   "/Users/%s/Items",
 			fn: func(bgCtx context.Context) upstreamItemsResult {
 				return a.fetchCatalogScopedCandidatesFromClient(bgCtx, reqCtx, c, query, serverHidden, budget)
 			},

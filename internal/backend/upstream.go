@@ -95,6 +95,9 @@ type UpstreamClient struct {
 	// liveness marking; guarded by mu. A base marked dead is skipped by
 	// streamBaseCandidates until streamFailureCooldown passes.
 	streamFailures map[string]time.Time
+	// stalls counts consecutive list timeouts per endpoint (upstream_stall.go);
+	// guarded by mu. A rebuilt client starts clean.
+	stalls map[string]upstreamStall
 }
 
 type UpstreamPool struct {
