@@ -914,10 +914,8 @@
     function exitPlayer() {
       stopPlayer('exit');
       pendingSelection.clear();
-      // A failed destroy is a real resource leak: leaving the player must not
-      // lift the cleanup barrier, otherwise re-entering would create another
-      // decoder while the old one is still alive. Only a page reload can
-      // recover that state; a still-pending cleanup recovers when it settles.
+      // Navigation cannot release a decoder. Only its actual exit followed
+      // by successful deferred cleanup can clear a teardown deadline.
       playerUI.reset();
       playerUI.detach();
       window.location.hash = playerReturnRoute.startsWith('#/play/')

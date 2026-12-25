@@ -51,6 +51,8 @@
     }
     player._domainRelease.status = 'released';
     player._domainReleaseDeferred = false;
+    player._domainReleased?.();
+    player._domainReleased = null;
     return true;
   }
 

@@ -311,25 +311,17 @@
       const timeout = Number(this.options?.destroyTimeout ?? this.options?.engineTeardownTimeout) || 4000;
       const token = { generation: generation };
       this._teardownToken = token;
-      // One exit promise per generation. libmedia cannot cancel a pending
-      // destroy, so keep a handler on it: a late rejection never surfaces
-      // unhandled and the latch clears only when the orphaned exit really
-      // finishes. The ownership domain is never released while it is pending.
+      // Cancel only pending network work. Startup can still attach the domain.
+      if (startup) core.eioAbortStartupHttp?.();
       const exit = Promise.resolve(startup).catch(() => {}).then(() => {
         this._captureSharedMediaDomain(core);
         return core.destroy();
       });
-      exit.catch(() => {});
       this._pendingEngineExits.set(generation, exit);
       exit.then(() => {
         this._pendingEngineExits.delete(generation);
         if (this._teardownToken === token) this._teardownToken = null;
         if (this._engineWedged?.token === token) this._engineWedged = null;
-        // The cleanup deadline may already have rejected while this real exit
-        // was pending: release the deferred domain only now, never on timeout.
-        if (this._domainReleaseDeferred && !this._engineWedged) {
-          this._finishEngineCleanup().catch(error => console.warn('Player cleanup failed', error));
-        }
       }, () => {
         this._pendingEngineExits.delete(generation);
         if (this._teardownToken === token) this._teardownToken = null;
@@ -341,6 +333,7 @@
           error.name = 'EngineTeardownError';
           error.wedged = true;
           error.generation = generation;
+          error.engineExit = exit;
           reject(error);
         }, timeout);
         timer.unref?.();
@@ -1235,8 +1228,6 @@
       if (teardownError) throw teardownError;
     }
 
-    // The release state machine lives in player-realm-lifecycle.js; this file is
-    // already at the project's hard line limit.
     _realmLifecycle() {
       return (typeof window !== 'undefined' ? window.EIOPLayerRealmLifecycle : null);
     }
@@ -1260,7 +1251,7 @@
       return lifecycle.destroyReleasedDomainDescriptor(this, domain);
     }
 
-    async _finishEngineCleanup() {
+    async _finishEngineCleanup(deferred = false) {
       try {
         await this._realmLifecycle()?.stopIdlePipelines(this);
         this._retryPipelineStop = false;
@@ -1268,7 +1259,9 @@
         this._retryPipelineStop = true;
         throw error;
       }
-      this._releaseSharedOwnershipDomain();
+      if (!this._releaseSharedOwnershipDomain() && deferred && this._eioOwnershipDomain) {
+        return new Promise(resolve => { this._domainReleased = resolve; });
+      }
     }
 
     destroy() {
@@ -1289,7 +1282,14 @@
       // teardown cannot resolve (and release the domain) ahead of the first.
       this._cleanup = this._resetEngine().then(
         () => this._finishEngineCleanup(),
-        error => { this._domainReleaseDeferred = true; throw error; },
+        error => {
+          this._domainReleaseDeferred = true;
+          if (error?.engineExit) {
+            error.cleanupComplete = error.engineExit.then(() => this._finishEngineCleanup(true));
+            error.cleanupComplete.catch(failure => console.warn('Deferred cleanup failed', failure));
+          }
+          throw error;
+        },
       );
       this._cleanup.catch(error => console.warn('Player cleanup failed', error));
       return this._cleanup;

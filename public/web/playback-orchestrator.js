@@ -98,14 +98,8 @@
   // generation a budget and reports a timeout/failure instead of quietly
   // creating another decoder.
   //
-  // A destroy() that rejects is a real failure (the engine reports a wedged
-  // teardown): the decoder was not released. That is a permanent barrier, not
-  // a one-off warning — every later waitForIdle keeps failing. UI navigation
-  // (leaving the player, going back to the item page, logging out) must never
-  // lift it: the decoder from the old page is still alive, so allowing a new
-  // engine would leak another decoder. A cleanup that only hangs keeps its
-  // outstanding entry; when that promise eventually settles the gate can make
-  // progress again, but a rejection never recovers without a page reload.
+  // Only the matching late exit and its deferred cleanup can clear a deadline
+  // failure. Navigation and unrelated cleanup never release another decoder.
   function createCleanupGate(options = {}) {
     const budgetMs = Number(options.budgetMs) || DEFAULT_CLEANUP_BUDGET_MS;
     const setTimer = options.setTimeout || setTimeout;
@@ -113,15 +107,18 @@
     const warn = options.warn || (error => console.warn('Player cleanup failed', error));
     let chain = Promise.resolve();
     let outstanding = 0;
-    let failure = null; // permanent unsafe barrier: { error }
+    const failures = new Set();
 
     function track(cleanup) {
       outstanding++;
       const settled = Promise.resolve(cleanup).then(
         () => ({ ok: true }),
         error => {
-          // Keep the first failure: later cleanup noise must not mask it.
-          if (!failure) failure = { error };
+          const failure = { error };
+          failures.add(failure);
+          if (error?.name === 'EngineTeardownError' && error.wedged && error.cleanupComplete) {
+            error.cleanupComplete.then(() => failures.delete(failure), () => {});
+          }
           warn(error);
           return { ok: false, error };
         },
@@ -131,7 +128,7 @@
     }
 
     function failed(reason = 'failed') {
-      return { ok: false, reason, error: failure?.error, outstanding };
+      return { ok: false, reason, error: failures.values().next().value?.error, outstanding };
     }
 
     function waitOutstanding(budget) {
@@ -155,12 +152,12 @@
     }
 
     async function waitForIdle(budget = budgetMs) {
-      if (failure) return failed();
+      if (failures.size) return failed();
       const result = await waitOutstanding(Number(budget) || budgetMs);
       // A timeout keeps its outstanding entry: the barrier stays up and the
       // next attempt waits again instead of starting a second decoder.
       if (!result.ok) return result;
-      if (failure) return failed();
+      if (failures.size) return failed();
       return result;
     }
 
@@ -168,7 +165,7 @@
       track,
       waitForIdle,
       get outstanding() { return outstanding; },
-      get unsafe() { return !!failure; },
+      get unsafe() { return failures.size > 0; },
     };
   }
 
