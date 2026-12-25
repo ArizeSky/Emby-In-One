@@ -283,8 +283,58 @@ copy_distribution_layout() {
 
 
 TEMP_SOURCE=''
-cleanup(){ [[ -z "$TEMP_SOURCE" ]] || rm -rf "$TEMP_SOURCE"; }
+# 容器的更新由 eio-docker.sh 独立完成。随后写入的管理工具也要成组恢复，
+# 否则中断一次复制就可能留下截断的菜单或不配套的管理脚本。
+TOOL_TARGETS=()
+TOOL_STAGES=()
+TOOL_WRITES=0
+install_tool() {
+  local src="$1" dest="$2" mode="${3:-}" stage
+  [[ ! -d "$dest" ]] || error "管理工具目标是目录: $dest"
+  stage=$(mktemp -d -- "$(dirname -- "$dest")/.eio-tool.XXXXXX")
+  TOOL_STAGES+=("$stage")
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    cp -a -- "$dest" "$stage/old"
+    if [[ -z "$mode" && -f "$dest" && ! -L "$dest" ]]; then
+      cp -p -- "$dest" "$stage/new"
+    fi
+  fi
+  if [[ -n "$mode" ]]; then
+    install -m "$mode" "$src" "$stage/new"
+  else
+    cp -- "$src" "$stage/new"
+  fi
+  TOOL_TARGETS+=("$dest")
+  TOOL_WRITES=${#TOOL_TARGETS[@]}
+  mv -fT -- "$stage/new" "$dest"
+}
+
+cleanup(){
+  local code=$?
+  trap '' HUP INT TERM PIPE
+  trap - EXIT
+  set +e
+  local i stage dest
+  for ((i=${#TOOL_STAGES[@]}-1; i>=0; i--)); do
+    stage=${TOOL_STAGES[i]}
+    if (( i < TOOL_WRITES )); then
+      dest=${TOOL_TARGETS[i]}
+      if [[ -e "$stage/old" || -L "$stage/old" ]]; then
+        mv -fT -- "$stage/old" "$dest" || { warn "还原 $dest 失败，备份保留在 $stage"; continue; }
+      else
+        rm -f -- "$dest" || { warn "无法移除 $dest"; continue; }
+      fi
+    fi
+    rm -rf -- "$stage"
+  done
+  [[ -z "$TEMP_SOURCE" ]] || rm -rf "$TEMP_SOURCE"
+  exit "$code"
+}
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 141' PIPE
 if [[ "$MODE" == source && ! -f "$SCRIPT_DIR/go.mod" ]]; then
   TEMP_SOURCE=$(mktemp -d)
   url="${EIO_SOURCE_URL:-https://github.com/ArizeSky/Emby-In-One/archive/refs/heads/main.tar.gz}"
@@ -317,11 +367,16 @@ bash "$SCRIPT_DIR/eio-docker.sh" --project-dir "$PROJECT_DIR" install "${ARGS[@]
 for f in eio-docker.sh docker-compose.image.yml emby-in-one-cli.sh; do
   if [[ "$SCRIPT_DIR/$f" != "$PROJECT_DIR/$f" ]]; then
     if [[ "$f" == docker-compose.image.yml && -f "$PROJECT_DIR/$f" ]]; then
-      cmp -s "$SCRIPT_DIR/$f" "$PROJECT_DIR/$f" || cp "$SCRIPT_DIR/$f" "$PROJECT_DIR/$f.release"
-    else cp "$SCRIPT_DIR/$f" "$PROJECT_DIR/$f"; fi
+      if ! cmp -s "$SCRIPT_DIR/$f" "$PROJECT_DIR/$f"; then
+        install_tool "$SCRIPT_DIR/$f" "$PROJECT_DIR/$f.release"
+      fi
+    else
+      install_tool "$SCRIPT_DIR/$f" "$PROJECT_DIR/$f"
+    fi
   fi
 done
 if [[ "${EIO_INSTALL_CLI:-true}" == true ]]; then
-  install -m 755 "$PROJECT_DIR/emby-in-one-cli.sh" /usr/local/bin/emby-in-one
+  install_tool "$PROJECT_DIR/emby-in-one-cli.sh" /usr/local/bin/emby-in-one 755
 fi
+TOOL_WRITES=0
 printf 'Verified installation. New generated credentials, if any: %s/.eio-initial-password (root-only).\n' "$PROJECT_DIR"

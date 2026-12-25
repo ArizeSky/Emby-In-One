@@ -212,6 +212,12 @@ if [[ -d "$PROJECT_DIR" ]]; then
 fi
 
 # ── 事务状态 ──
+# 卸载后保留的数据需要快照，但没有旧二进制或服务时无需保留停服状态。
+_HAD_BINARY_INSTALL=false
+if [[ -f "${PROJECT_DIR}/emby-in-one" || -f "/etc/systemd/system/${SERVICE_NAME}.service" ]]; then
+  _HAD_BINARY_INSTALL=true
+fi
+
 # 本次运行的唯一标识：备份、暂存、变更清单都以它命名，绝不依赖上一代留下的
 # 固定名 .bak 文件判断“当前安装前的状态”。
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ).$$"
@@ -221,7 +227,7 @@ CHANGED_MANIFEST="${BACKUP_DIR}/changed.list"
 # 本次是否真正改动过磁盘（只有进入安装阶段才可能为真）。
 _ROLLBACK_NEEDED=false
 _INSTALL_STARTED=false
-_BINARY_INSTALLED=false
+_ATOMIC_TMP=""
 _UNIT_INSTALLED=false
 _UNIT_BACKED_UP=false
 _SERVICE_WAS_RUNNING=false
@@ -267,9 +273,11 @@ backup_path() {
 install_atomic() {
   local src="$1" dest="$2" mode="${3:-0644}"
   local tmp="${dest}.eio-new.${RUN_ID}"
+  _ATOMIC_TMP="$tmp"
   cp -f "${src}" "${tmp}" || { rm -f "${tmp}"; return 1; }
   chmod "${mode}" "${tmp}" || { rm -f "${tmp}"; return 1; }
   mv -f "${tmp}" "${dest}" || { rm -f "${tmp}"; return 1; }
+  _ATOMIC_TMP=""
   return 0
 }
 
@@ -383,7 +391,8 @@ snapshot_archive_valid() {
   listing=$(tar -tf "${archive}" 2>/dev/null) || return 1
   [[ -n "${listing}" ]] || return 1
   for path in "${_SNAPSHOT_PATHS[@]}"; do
-    printf '%s\n' "${listing}" | sed 's:/$::' | grep -qxF -- "${path}" || return 1
+    # 读完整份清单，避免 grep 提前退出时上游 SIGPIPE 被 pipefail 误判为归档损坏。
+    printf '%s\n' "${listing}" | sed 's:/$::' | grep -xF -- "${path}" >/dev/null || return 1
   done
   return 0
 }
@@ -575,11 +584,14 @@ verify_no_binary_writer() {
 
 cleanup() {
   local exit_code=$?
-  if [[ "$_ROLLBACK_NEEDED" != true || $exit_code -eq 0 ]]; then
-    cleanup_staging
-    return
+  trap '' HUP INT TERM PIPE
+  trap - EXIT
+  # 断开的终端和管道可能使任何诊断输出失败。恢复步骤单独检查结果，
+  # 不让日志写入失败触发 errexit，也不让清理命令覆盖进入 trap 时的状态。
+  set +e
+  if [[ -n "${_ATOMIC_TMP:-}" ]]; then
+    rm -f -- "$_ATOMIC_TMP" 2>/dev/null
   fi
-  warn "安装失败，正在回滚..."
   # 只删本次真正创建的文件。TMP_FILE 由 mktemp 生成随机名，不能再用
   # /tmp/emby-in-one-install-$$* 这类 $$ 前缀 glob：$$ 可预测，pid 复用时会误删
   # 其它进程的文件。TMP_FILE 要到下载前才赋值，而 trap 更早装好，所以必须用
@@ -590,6 +602,13 @@ cleanup() {
     rm -f "${TMP_FILE}" "${TMP_FILE}".download.* 2>/dev/null || true
   fi
   cleanup_staging
+  if [[ "$_ROLLBACK_NEEDED" != true || $exit_code -eq 0 ]]; then
+    exit "$exit_code"
+  fi
+  if [[ $exit_code -ge 128 && "$_INSTALL_STARTED" != true && "$_SERVICE_WAS_RUNNING" != true ]]; then
+    exit "$exit_code"
+  fi
+  warn "安装失败，正在回滚..."
   local rollback_ok=true stop_ok=true
   if [[ "$_INSTALL_STARTED" == true ]]; then
     # 只要本轮尝试过启动，就必须在恢复文件与数据之前确认候选确实停下。
@@ -626,7 +645,7 @@ cleanup() {
       # 旧部署的 unit 是 User=root，先恢复它再启动才不会再撞上非 root 的目录属主。
       if [[ "$_UNIT_BACKED_UP" == true && -f "${BACKUP_DIR}/unit.service" ]]; then
         if cp -a "${BACKUP_DIR}/unit.service" "/etc/systemd/system/${SERVICE_NAME}.service" 2>/dev/null; then
-          if systemctl daemon-reload 2>/dev/null; then
+          if systemctl daemon-reload >/dev/null 2>&1; then
             info "已还原原有 systemd 服务文件"
           else
             rollback_ok=false
@@ -636,7 +655,7 @@ cleanup() {
         fi
       elif [[ "$_UNIT_INSTALLED" == true ]]; then
         if rm -f "/etc/systemd/system/${SERVICE_NAME}.service" 2>/dev/null; then
-          systemctl daemon-reload 2>/dev/null || rollback_ok=false
+          systemctl daemon-reload >/dev/null 2>&1 || rollback_ok=false
           info "已移除本次生成的 systemd 服务文件"
         else
           rollback_ok=false
@@ -655,7 +674,7 @@ cleanup() {
     echo -e "  失败现场保留在: ${BACKUP_DIR}" >&2
     echo -e "  请先确认服务已停止: systemctl stop ${SERVICE_NAME}" >&2
     echo -e "  再从上述目录人工恢复；不要直接启动服务，以免与残留写入者并发。" >&2
-    exit 1
+    exit "$exit_code"
   fi
   if [[ "$IS_UPGRADE" == true ]]; then
     warn "原有 config/ data/ log/ 目录已保留；失败现场保留在 ${BACKUP_DIR}"
@@ -663,11 +682,11 @@ cleanup() {
   if [[ "$IS_UPGRADE" == true && "$_SERVICE_WAS_RUNNING" == true ]] && command -v systemctl &>/dev/null; then
     # 升级过程中服务已被停止，回滚后必须重新拉起，否则用户侧一直停机。
     # 这也覆盖“停在备份阶段、尚未替换文件”的失败路径。
-    if systemctl start "${SERVICE_NAME}" 2>/dev/null && service_stays_active "${SERVICE_NAME}"; then
+    if systemctl start "${SERVICE_NAME}" >/dev/null 2>&1 && service_stays_active "${SERVICE_NAME}"; then
       info "已重新启动服务"
     else
       warn "旧版本服务未能恢复健康；备份和失败现场保留在 ${BACKUP_DIR}"
-      exit 1
+      exit "$exit_code"
     fi
   fi
   # 清理本次运行创建的专用用户/组（安装前已存在的不动）
@@ -678,9 +697,14 @@ cleanup() {
     groupdel "${SERVICE_USER}" 2>/dev/null || true
   fi
   echo -e "${RED}[错误]${NC} 安装已回滚。请查看上方错误信息后重试。"
+  exit "$exit_code"
 }
 
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 141' PIPE
 
 # ── 开始安装 ──
 echo ""
@@ -759,13 +783,15 @@ if [[ "$IS_UPGRADE" == true ]]; then
       if [[ -z "${_UNIT_WORKDIR}" || "$(readlink -f -- "${_UNIT_WORKDIR}")" != "${PROJECT_REAL}" ]]; then
         error "无法核实服务使用本安装目录作为工作目录，已中止安装（未停服、未写入）。"
       fi
+      # systemd 也可能从其他搜索路径加载已有的服务单元。
+      _HAD_BINARY_INSTALL=true
     elif [[ "${_UNIT_LOAD_STATE}" != not-found || "${_UNIT_STATE}" != inactive ]]; then
       error "无法核实服务配置，已中止安装（未停服、未写入）。"
     fi
     case "${_UNIT_STATE}" in
       active|activating|reloading)
-        _SERVICE_WAS_RUNNING=true
         info "正在停止服务..."
+        _SERVICE_WAS_RUNNING=true
         systemctl stop "${SERVICE_NAME}" || error "无法停止服务 ${SERVICE_NAME}，已中止安装（未改动任何文件）。"
         _UNIT_STATE=$(systemctl show -p ActiveState --value "${SERVICE_NAME}" 2>/dev/null) \
           || error "停服后无法确认服务状态，已中止安装（未改动任何文件）。"
@@ -812,7 +838,7 @@ if [[ "$IS_UPGRADE" == true ]]; then
     error "备份归档为空，已中止安装（未替换任何文件）。"
   fi
   for _SNAP_PATH in "${_SNAPSHOT_PATHS[@]}"; do
-    if ! printf '%s\n' "${_SNAPSHOT_LISTING}" | sed 's:/$::' | grep -qxF -- "${_SNAP_PATH}"; then
+    if ! printf '%s\n' "${_SNAPSHOT_LISTING}" | sed 's:/$::' | grep -xF -- "${_SNAP_PATH}" >/dev/null; then
       error "备份归档缺少 ${_SNAP_PATH}，已中止安装（未替换任何文件）。"
     fi
   done
@@ -841,7 +867,6 @@ if [[ "$_DIR_PREEXISTED" != true ]]; then
 fi
 
 install_atomic "${TMP_FILE}" "${PROJECT_DIR}/emby-in-one" 0755 || error "替换二进制失败，将回滚"
-_BINARY_INSTALLED=true
 rm -f "${TMP_FILE}"; TMP_FILE=""
 info "二进制文件已成功安装到 ${PROJECT_DIR}/emby-in-one"
 
@@ -971,6 +996,7 @@ chmod 700 "${BACKUP_DIR}" 2>/dev/null || true
 
 # ── 创建 systemd 服务 ──
 if command -v systemctl &>/dev/null; then
+  _UNIT_INSTALLED=true
   cat > /etc/systemd/system/${SERVICE_NAME}.service << EOF
 [Unit]
 Description=Emby In One Aggregator
@@ -996,17 +1022,15 @@ ReadWritePaths=${PROJECT_DIR}
 [Install]
 WantedBy=multi-user.target
 EOF
-  _UNIT_INSTALLED=true
   systemctl daemon-reload
   systemctl enable "${SERVICE_NAME}" >/dev/null 2>&1
   info "systemd 服务已配置并设为开机启动（运行用户: ${SERVICE_USER}）"
 fi
 
 # ── 启动服务 ──
-# 只对“原本就应运行”的实例执行启动：全新安装启动；升级时只有安装前服务在运行
-# 才重新启动，原本停服的实例保持停服，不擅自改变运维状态。
+# 全新安装和仅保留数据的重装都启动；已有部署沿用安装前的运行状态。
 _SHOULD_START=false
-if [[ "$IS_UPGRADE" != true || "$_SERVICE_WAS_RUNNING" == true ]]; then
+if [[ "$_HAD_BINARY_INSTALL" != true || "$_SERVICE_WAS_RUNNING" == true ]]; then
   _SHOULD_START=true
 fi
 
@@ -1079,7 +1103,11 @@ fi
 # ── 安装完成 ──
 echo ""
 echo -e "${BOLD}${GREEN}╔════════════════════════════════════════════════════╗${NC}"
-echo -e "${BOLD}${GREEN}║           安装与启动完成！                          ║${NC}"
+if [[ "$_SERVICE_HEALTHY" == true ]]; then
+  echo -e "${BOLD}${GREEN}║                  安装与启动完成！                  ║${NC}"
+else
+  echo -e "${BOLD}${GREEN}║               安装完成（服务未启动）               ║${NC}"
+fi
 echo -e "${BOLD}${GREEN}╚════════════════════════════════════════════════════╝${NC}"
 echo ""
 

@@ -330,10 +330,18 @@ apply(){
     if [[ "$exists" == false ]]; then stop_checked || true; fi
     fail 'target failed bounded health/version/image validation'
   fi
-  if [[ "$exists" == true && "$OLD_RUNNING" == false ]]; then stop_checked || fail 'could not preserve prior stopped state'; fi
+  # Uninstall retains managed state but removes the container. A reinstall should start it.
+  local kept_stopped=false
+  if [[ "$exists" == true && "$OLD_RUNNING" == false && ( "$ACTION" != install || -n "$old_id" ) ]]; then
+    stop_checked || fail 'could not preserve prior stopped state'
+    kept_stopped=true
+  fi
   SWITCHING=false
   prune_recovery_artifacts
   printf 'Verified deployment mode=%s version=%s image=%s\n' "$MODE" "$VERSION" "$IMAGE"
+  if [[ "$kept_stopped" == true ]]; then
+    printf 'Service remains stopped as before. Use the start action to run it.\n'
+  fi
 }
 
 # Keep managed recovery artifacts bounded: the two newest snapshots (and their
