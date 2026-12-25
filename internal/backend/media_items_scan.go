@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -91,6 +92,8 @@ func (a *App) fetchMergedItemsFromUpstream(ctx context.Context, reqCtx *RequestC
 		started := time.Now()
 		payload, requestErr := c.RequestJSON(pageCtx, reqCtx, a.Identity, http.MethodGet, path, pageQuery, body)
 		c.noteListOutcome(pathTemplate, started, requestErr)
+		// pageCtx belongs to the shared fill, ctx to the client request.
+		notePhase(ctx, fmt.Sprintf("list[%s,start=%d,limit=%d,rows=%d,ok=%t]", c.Name, offset, limit, len(asItems(payload)), requestErr == nil), started)
 		if requestErr != nil {
 			if paged && isBadRequestError(requestErr) {
 				return catalogSnapshotPage{BadRequest: true}, nil

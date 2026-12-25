@@ -119,7 +119,9 @@ func (a *App) loggingMiddleware(next http.Handler) http.Handler {
 		sc := &statusCapture{ResponseWriter: w, status: http.StatusOK}
 		a.Logger.Debugf("→ %s %s [auth:%s] [trace:%s]", r.Method, loggedPath(r), tokenSource, trace.id)
 		next.ServeHTTP(sc, r)
-		ms := time.Since(start).Milliseconds()
+		elapsed := time.Since(start)
+		a.logSlowRequest(w, r, trace, sc.status, elapsed)
+		ms := elapsed.Milliseconds()
 		msg := fmt.Sprintf("%s %s → %d (%dms) [auth:%s] [trace:%s]", r.Method, loggedPath(r), sc.status, ms, tokenSource, trace.id)
 		switch {
 		case sc.status >= 500:

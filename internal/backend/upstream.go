@@ -620,11 +620,15 @@ func (c *UpstreamClient) getListJSON(ctx context.Context, reqCtx *RequestContext
 }
 
 func (c *UpstreamClient) requestJSON(ctx context.Context, reqCtx *RequestContext, identity *ClientIdentityService, method, path string, params url.Values, body any, list bool) (any, error) {
+	started := time.Now()
 	resp, err := c.doRequest(ctx, reqCtx, method, path, params, body, c.requestHeaders(reqCtx, identity), false)
+	notePhase(ctx, "headers["+c.Name+"]", started)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	started = time.Now()
+	defer func() { notePhase(ctx, "body["+c.Name+"]", started) }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// The body is only echoed into the error message, so a bounded read is enough.
 		// The structured error carries the status code so a scanner can branch on a

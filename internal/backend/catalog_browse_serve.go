@@ -2,8 +2,10 @@ package backend
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
+	"time"
 )
 
 // catalogBrowseBuild collects one listing from the upstreams and returns the
@@ -111,13 +113,16 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	// round; build concurrency itself is capped and a bounded wait that expires is
 	// a retryable refusal rather than an unbounded queue (review C-03).
 	buildKey := catalogBrowseBuildKey(request)
+	waitStarted := time.Now()
 	flight, complete, leader, refused := a.catalogBrowse.beginBuild(r.Context(), buildKey)
+	notePhase(r.Context(), "build-slot-wait", waitStarted)
 	if refused {
 		a.writeCatalogBrowseBusy(w, "slot-refused")
 		return true
 	}
 	if !leader {
 		roundID, built := a.catalogBrowse.awaitBuild(r.Context(), flight)
+		notePhase(r.Context(), "joined-build-wait", waitStarted)
 		if !built {
 			a.writeCatalogBrowseBusy(w, "follower-failed")
 			return true
@@ -147,7 +152,9 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 			parents := a.browseAliasFamilyDigest(listing.RelatedIDs)
 			request.BuildParentsCurrent = func() bool { return a.browseAliasFamilyDigest(listing.RelatedIDs) == parents }
 		}
+		buildStarted := time.Now()
 		items, incomplete, ok := listing.Build()
+		notePhase(r.Context(), fmt.Sprintf("build#%d", attempt+1), buildStarted)
 		if !ok || requestAbandoned(r.Context()) {
 			return true
 		}

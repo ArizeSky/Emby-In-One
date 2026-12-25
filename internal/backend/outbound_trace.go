@@ -21,6 +21,8 @@ type outboundTraceKey struct{}
 type outboundTrace struct {
 	id   string
 	hops atomic.Uint64
+
+	timing requestTiming
 }
 
 func newOutboundTrace() *outboundTrace {
