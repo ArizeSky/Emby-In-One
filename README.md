@@ -906,9 +906,11 @@ Docker 菜单提供启停、状态、日志、管理员账号与密码修改及�
 
 | 位置 | 适用 |
 |------|------|
-| 本机目录 | 默认为数据目录下的 `backups/`；也可填写已挂载的 NAS（SMB / NFS）、移动硬盘或 rclone 挂载目录的绝对路径。Docker 需先把目录映射进容器 |
+| 本机目录 | 默认为数据目录下的 `backups/`；二进制安装也可填写已挂载的 NAS（SMB / NFS）、移动硬盘或 rclone 挂载目录的绝对路径 |
 | S3 兼容存储 | AWS S3、Cloudflare R2（区域填 `auto`）、Backblaze B2、MinIO、阿里云 OSS、腾讯云 COS 等 |
 | WebDAV | Nextcloud、坚果云（使用应用密码）、群晖等；其他网盘可通过 OpenList 或 `rclone serve webdav` 转接 |
+
+**托管 Docker** 只支持标准的 `config/` 和 `data/` 两个挂载。备份到 NAS 时，可直接使用 WebDAV 或 S3，也可由宿主机把 `data/backups/` 中已完成的备份复制到项目外的 NAS。不要增加容器挂载或把 NAS 挂在 `data/` 下。更新快照会包含整个 `data/`（包括本地备份），回滚时还要移动该目录，嵌套挂载可能导致恢复失败。
 
 二进制安装使用严格的 systemd 写入限制。若备份目录位于安装目录外，请先创建目录并授予服务用户写权限，运行 `systemctl edit emby-in-one`，在 `[Service]` 下添加 `ReadWritePaths=/mnt/nas/backups`（替换为实际路径），保存后运行 `systemctl restart emby-in-one`。升级只重写主服务文件，会保留此覆盖配置。
 

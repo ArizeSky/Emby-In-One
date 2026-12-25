@@ -20,6 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /app
 RUN mkdir -p /app/config /app/data /app/public
 COPY public ./public
+COPY THIRD_PARTY_NOTICES.md ./
 COPY --from=builder /out/emby-in-one ./emby-in-one
 # 非 root 运行 (uid 1000，与 docker-compose.yml 的 user 一致)
 RUN useradd -r -u 1000 -U -s /usr/sbin/nologin eio && chown -R eio:eio /app

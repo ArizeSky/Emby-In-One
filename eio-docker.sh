@@ -256,29 +256,53 @@ backup(){
 SWITCHING=false BACKUP='' OLD_RUNNING=false ROLLBACK_TAG=''
 restore(){
   SWITCHING=false
-  printf 'Deployment failed; restoring paired pre-upgrade image/config/data snapshot.\n' >&2
-  stop_checked || { printf 'Cannot stop failed target. Do NOT restore over a writer. Evidence: %s\n' "$BACKUP" >&2; return 1; }
-  mkdir -m 700 "$BACKUP/failed"
+  printf 'Deployment failed; restoring paired pre-upgrade image/config/data snapshot.\n' >&2 || true
+  stop_checked || { printf 'Cannot stop failed target. Do NOT restore over a writer. Evidence: %s\n' "$BACKUP" >&2 || true; return 1; }
+  mkdir -m 700 "$BACKUP/failed" || return 1
   mv "$PROJECT_DIR/config" "$PROJECT_DIR/data" "$BACKUP/failed/" || return 1
   cp -p "$STATE" "$BACKUP/failed/state.json" || true
   tar -xpf "$BACKUP/data.tar" -C "$PROJECT_DIR" || return 1
-  cp -p "$BACKUP/state.json" "$STATE"; state_load
-  cp -p "$BACKUP/compose.yml" "$COMPOSE"
+  cp -p "$BACKUP/state.json" "$STATE" || return 1
+  state_load || return 1
+  cp -p "$BACKUP/compose.yml" "$COMPOSE" || return 1
   docker image inspect "$IMAGE_ID" >/dev/null || return 1
   dc up -d --no-build --pull never "$SERVICE" >/dev/null || return 1
   health || return 1
   if [[ "$OLD_RUNNING" == false ]]; then stop_checked || return 1; fi
-  printf 'Rollback verified; failed-stage evidence: %s\n' "$BACKUP" >&2
+  printf 'Rollback verified; failed-stage evidence: %s\n' "$BACKUP" >&2 || true
+}
+recover_deployment(){
+  if [[ "$SWITCHING" == backup ]]; then
+    # The original files are still live until the snapshot is complete.
+    dc start "$SERVICE" >/dev/null && health
+  else
+    restore
+  fi
 }
 on_exit(){
   local code=$?
   trap - EXIT
-  trap '' HUP INT TERM
-  # Before the snapshot is complete the original files are still live.
-  if [[ "$SWITCHING" == backup && "$OLD_RUNNING" == true ]]; then
-    dc start "$SERVICE" >/dev/null && health || { printf 'Old service did not recover health.\n' >&2; code=1; }
+  trap '' HUP INT TERM PIPE
+  set +e
+  if [[ "$SWITCHING" == true || ( "$SWITCHING" == backup && "$OLD_RUNNING" == true ) ]]; then
+    # Drain both streams in the parent, even if the terminal has gone away.
+    # Keep only a fixed result on disk. Compose diagnostics can contain secrets.
+    local diagnostics result
+    if diagnostics=$(recover_deployment 2>&1); then
+      result='Recovery verified'
+    else
+      code=1
+      result='ROLLBACK FAILED'
+      if [[ "$SWITCHING" == backup ]]; then result='Old service did not recover health.'; fi
+    fi
+    if [[ -n "$BACKUP" && -d "$BACKUP" && ! -L "$BACKUP" ]]; then
+      (umask 077; set -C; printf '%s: %s\n' "$SWITCHING" "$result" > "$BACKUP/recovery.log") 2>/dev/null || true
+    fi
+    if [[ -n "$diagnostics" ]]; then printf '%s\n' "$diagnostics" >&2 || true; fi
+    if [[ "$result" != 'Recovery verified' ]]; then
+      printf '%s Preserve evidence at %s\n' "$result" "${BACKUP:-${PROJECT_DIR:-.}}" >&2 || true
+    fi
   fi
-  if [[ "$SWITCHING" == true ]]; then restore || { printf 'ROLLBACK FAILED; preserve evidence at %s\n' "$BACKUP" >&2; code=1; }; fi
   if [[ -n "$UPDATE_TMP" ]]; then rm -rf "$UPDATE_TMP" 2>/dev/null || true; fi
   exit "$code"
 }
@@ -286,6 +310,7 @@ trap on_exit EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 141' PIPE
 if [[ -f "$STATE" ]]; then state_load; fi
 [[ -n "$PROJECT" ]] || PROJECT="$(basename "$PROJECT_DIR" | tr '[:upper:]_' '[:lower:]-')"
 [[ "$PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail 'invalid Compose project name'

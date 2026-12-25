@@ -898,9 +898,11 @@ Configure it under "备份与恢复" (Backup and Restore) in the admin panel. Sc
 
 | Destination | Use with |
 |-------------|----------|
-| Local directory | `backups/` in the data directory by default, or the absolute path of a mounted NAS (SMB / NFS), external drive or rclone mount. With Docker, map the directory into the container first |
+| Local directory | `backups/` in the data directory by default. Binary installs also accept the absolute path of a mounted NAS (SMB / NFS), external drive or rclone mount |
 | S3-compatible storage | AWS S3, Cloudflare R2 (region `auto`), Backblaze B2, MinIO, Alibaba Cloud OSS, Tencent Cloud COS and others |
 | WebDAV | Nextcloud, Jianguoyun (with an app password), Synology and others; other cloud drives through OpenList or `rclone serve webdav` |
+
+**Managed Docker** supports only the standard `config/` and `data/` mounts. For NAS backups, use WebDAV or S3 directly, or have the host copy completed backups from `data/backups/` to a NAS outside the project. Do not add container mounts or mount a NAS under `data/`. Update snapshots include all of `data/`, including local backups. Rollback moves that directory and can fail with nested mounts.
 
 Binary installs use strict systemd write restrictions. For backups outside the installation directory, create the directory and grant the service user write access. Run `systemctl edit emby-in-one`, add `ReadWritePaths=/mnt/nas/backups` under `[Service]` using your actual path, save and run `systemctl restart emby-in-one`. Upgrades rewrite only the main unit and preserve this drop-in.
 

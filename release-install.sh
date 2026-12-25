@@ -177,6 +177,8 @@ fi
 # 预建空目录按新安装处理。保留数据重装与升级共用快照和回滚流程。
 IS_UPGRADE=false
 _DIR_PREEXISTED=false
+_EMPTY_OWNER=""
+_EMPTY_MODE=""
 if [[ ( -e "$PROJECT_DIR" || -L "$PROJECT_DIR" ) && ! -d "$PROJECT_DIR" ]]; then
   error "安装目标不是有效目录：${PROJECT_DIR}"
 fi
@@ -190,6 +192,9 @@ if [[ -d "$PROJECT_DIR" ]]; then
   _FIRST_ENTRY=$(find "$PROJECT_REAL" -mindepth 1 -maxdepth 1 -print -quit) || error "无法检查安装目录"
   if [[ -z "$_FIRST_ENTRY" ]]; then
     [[ ! -L "$PROJECT_DIR" ]] || error "新安装请选择非符号链接的空目录"
+    exec {_FRESH_FD}< "$PROJECT_DIR" || error "无法打开安装目录"
+    _EMPTY_OWNER=$(stat -c '%u:%g' -- "$PROJECT_DIR") || error "无法读取目录属主"
+    _EMPTY_MODE=$(stat -c '%a' -- "$PROJECT_DIR") || error "无法读取目录权限"
   else
     [[ ! -L "${PROJECT_DIR}/emby-in-one" ]] || error "拒绝升级符号链接指向的二进制"
     if [[ -f "${PROJECT_DIR}/.eio-deployment.json" || -f "${PROJECT_DIR}/.eio-compose.yml" ]]; then
@@ -229,6 +234,7 @@ _ROLLBACK_NEEDED=false
 _INSTALL_STARTED=false
 _ATOMIC_TMP=""
 _UNIT_INSTALLED=false
+_NEW_ENABLE_LINK=""
 _UNIT_BACKED_UP=false
 _SERVICE_WAS_RUNNING=false
 # 两个事实必须分开记录：_SERVICE_START_ATTEMPTED=本轮已经执行过启动（无论之后
@@ -241,6 +247,8 @@ _MIGRATED_FROM_ROOT=false
 _USER_CREATED=false
 _GROUP_CREATED=false
 _FRESH_DIR_CREATED=false
+_FRESH_SUBDIRS=()
+_FRESH_BACKUP=false
 TMP_FILE=""
 # 本轮数据快照覆盖的真实路径（相对 PROJECT_DIR）；由 detect_snapshot_paths 计算。
 _SNAPSHOT_PATHS=()
@@ -375,7 +383,7 @@ detect_snapshot_paths() {
       fi
       ;;
   esac
-  for path in "${_SNAPSHOT_PATHS[@]}"; do
+  for path in ${_SNAPSHOT_PATHS[@]+"${_SNAPSHOT_PATHS[@]}"}; do
     local indirect
     indirect=$(find "${PROJECT_DIR}/${path}" -type l -print -quit) || return 1
     [[ -z "${indirect}" ]] || return 1
@@ -390,7 +398,7 @@ snapshot_archive_valid() {
   [[ -f "${archive}" ]] || return 1
   listing=$(tar -tf "${archive}" 2>/dev/null) || return 1
   [[ -n "${listing}" ]] || return 1
-  for path in "${_SNAPSHOT_PATHS[@]}"; do
+  for path in ${_SNAPSHOT_PATHS[@]+"${_SNAPSHOT_PATHS[@]}"}; do
     # 读完整份清单，避免 grep 提前退出时上游 SIGPIPE 被 pipefail 误判为归档损坏。
     printf '%s\n' "${listing}" | sed 's:/$::' | grep -xF -- "${path}" >/dev/null || return 1
   done
@@ -420,7 +428,7 @@ restore_data_snapshot() {
     echo -e "${RED}[错误]${NC} 备份归档解包失败，未覆盖当前 config/data" >&2
     return 1
   fi
-  for path in "${_SNAPSHOT_PATHS[@]}"; do
+  for path in ${_SNAPSHOT_PATHS[@]+"${_SNAPSHOT_PATHS[@]}"}; do
     if [[ ! -e "${stage}/${path}" ]]; then
       rm -rf "${stage}" 2>/dev/null || true
       echo -e "${RED}[错误]${NC} 解包结果缺少 ${path}，未覆盖当前 config/data" >&2
@@ -433,7 +441,7 @@ restore_data_snapshot() {
     echo -e "${RED}[错误]${NC} 无法创建失败现场目录，未覆盖当前 config/data" >&2
     return 1
   }
-  for path in "${_SNAPSHOT_PATHS[@]}" "${_SNAPSHOT_ABSENT_PATHS[@]}"; do
+  for path in ${_SNAPSHOT_PATHS[@]+"${_SNAPSHOT_PATHS[@]}"} ${_SNAPSHOT_ABSENT_PATHS[@]+"${_SNAPSHOT_ABSENT_PATHS[@]}"}; do
     moved_name="${path}"
     if [[ -e "${PROJECT_DIR}/${path}" || -L "${PROJECT_DIR}/${path}" ]]; then
       mkdir -p "$(dirname "${failed}/${moved_name}")" && \
@@ -441,14 +449,14 @@ restore_data_snapshot() {
     fi
   done
   if [[ "${ok}" == true ]]; then
-    for path in "${_SNAPSHOT_PATHS[@]}"; do
+    for path in ${_SNAPSHOT_PATHS[@]+"${_SNAPSHOT_PATHS[@]}"}; do
       mkdir -p "$(dirname "${PROJECT_DIR}/${path}")" 2>/dev/null || { ok=false; break; }
       mv "${stage}/${path}" "${PROJECT_DIR}/${path}" 2>/dev/null || { ok=false; break; }
     done
   fi
   if [[ "${ok}" != true ]]; then
     # 尽力把已移走的现场放回；剩下的失败现场保留在备份目录里供人工排查。
-    for path in "${_SNAPSHOT_PATHS[@]}" "${_SNAPSHOT_ABSENT_PATHS[@]}"; do
+    for path in ${_SNAPSHOT_PATHS[@]+"${_SNAPSHOT_PATHS[@]}"} ${_SNAPSHOT_ABSENT_PATHS[@]+"${_SNAPSHOT_ABSENT_PATHS[@]}"}; do
       moved_name="${path}"
       if [[ ( -e "${failed}/${moved_name}" || -L "${failed}/${moved_name}" ) && ! -e "${PROJECT_DIR}/${path}" ]]; then
         mv "${failed}/${moved_name}" "${PROJECT_DIR}/${path}" 2>/dev/null || true
@@ -469,6 +477,13 @@ restore_round() {
   if [[ -f "${CHANGED_MANIFEST}" ]]; then
     while IFS='|' read -r kind path backup; do
       [[ -n "${path}" ]] || continue
+      if [[ "${_FRESH_BACKUP:-false}" == true ]]; then
+        backup="$BACKUP_DIR/files/${backup##*/}"
+        if [[ "$kind" == project ]]; then
+          [[ "$path" == "$PROJECT_DIR/"* ]] || return 1
+          path="/proc/$$/fd/$_FRESH_FD/${path#"$PROJECT_DIR/"}"
+        fi
+      fi
       case "${kind}" in
         project|system)
           if [[ -e "${backup}" ]]; then
@@ -582,6 +597,33 @@ verify_no_binary_writer() {
   fi
 }
 
+fresh_target_ok() {
+  [[ -d "$PROJECT_DIR" && ! -L "$PROJECT_DIR" && "$PROJECT_DIR" -ef "/proc/$$/fd/$_FRESH_FD" ]] || return 1
+  local path
+  for path in "$BACKUP_DIR" "$PROJECT_DIR"/{config,data,log,public}; do
+    [[ ! -L "$path" ]] || return 1
+  done
+}
+
+# mkdir 成功到记账完成之间只记录信号，避免回滚遗漏本轮目录。
+fresh_mkdir() {
+  local path="$1" pending=0
+  trap 'pending=129' HUP
+  trap 'pending=130' INT
+  trap 'pending=143' TERM
+  trap 'pending=141' PIPE
+  mkdir -m 700 -- "$path" || error "无法创建目录 $path"
+  case "$path" in
+    "$PROJECT_DIR")
+      exec {_FRESH_FD}< "$PROJECT_DIR" || error "无法打开安装目录"
+      _FRESH_DIR_CREATED=true ;;
+    "$BACKUP_DIR") _FRESH_BACKUP=true ;;
+    *) _FRESH_SUBDIRS+=("$path") ;;
+  esac
+  install_signal_traps
+  if (( pending )); then exit "$pending"; fi
+}
+
 cleanup() {
   local exit_code=$?
   trap '' HUP INT TERM PIPE
@@ -589,7 +631,20 @@ cleanup() {
   # 断开的终端和管道可能使任何诊断输出失败。恢复步骤单独检查结果，
   # 不让日志写入失败触发 errexit，也不让清理命令覆盖进入 trap 时的状态。
   set +e
-  if [[ -n "${_ATOMIC_TMP:-}" ]]; then
+  local target_ok=true pinned="" dir evidence="$BACKUP_DIR"
+  # 目录检查后仍可能发生重命名，回滚写入始终锚定已打开的目录。
+  if [[ "${_FRESH_BACKUP:-false}" == true ]]; then
+    pinned="/proc/$$/fd/$_FRESH_FD"
+    local BACKUP_DIR="$pinned/${BACKUP_DIR##*/}"
+    local CHANGED_MANIFEST="$BACKUP_DIR/changed.list"
+    if [[ "${_ATOMIC_TMP:-}" == "$PROJECT_DIR/"* ]]; then
+      _ATOMIC_TMP="$pinned/${_ATOMIC_TMP#"$PROJECT_DIR/"}"
+    fi
+  fi
+  if [[ "${_FRESH_BACKUP:-false}" == true || "${_FRESH_DIR_CREATED:-false}" == true ]]; then
+    fresh_target_ok || target_ok=false
+  fi
+  if [[ "$target_ok" == true && -n "${_ATOMIC_TMP:-}" ]]; then
     rm -f -- "$_ATOMIC_TMP" 2>/dev/null
   fi
   # 只删本次真正创建的文件。TMP_FILE 由 mktemp 生成随机名，不能再用
@@ -605,11 +660,15 @@ cleanup() {
   if [[ "$_ROLLBACK_NEEDED" != true || $exit_code -eq 0 ]]; then
     exit "$exit_code"
   fi
-  if [[ $exit_code -ge 128 && "$_INSTALL_STARTED" != true && "$_SERVICE_WAS_RUNNING" != true ]]; then
+  if [[ "${_FRESH_DIR_CREATED:-false}" == true && "$_FRESH_BACKUP" != true ]]; then
+    if [[ "$target_ok" == true ]]; then rmdir -- "$PROJECT_DIR" || warn "安装目录已非空，保留现场"; fi
+    exit "$exit_code"
+  fi
+  if [[ "${_FRESH_BACKUP:-false}" != true && $exit_code -ge 128 && "$_INSTALL_STARTED" != true && "$_SERVICE_WAS_RUNNING" != true ]]; then
     exit "$exit_code"
   fi
   warn "安装失败，正在回滚..."
-  local rollback_ok=true stop_ok=true
+  local rollback_ok="$target_ok" stop_ok=true
   if [[ "$_INSTALL_STARTED" == true ]]; then
     # 只要本轮尝试过启动，就必须在恢复文件与数据之前确认候选确实停下。
     # _SERVICE_HEALTHY 只说明启动观察是否通过，不能用来决定要不要停。
@@ -620,7 +679,8 @@ cleanup() {
         rollback_ok=false
       fi
     fi
-    if [[ "$stop_ok" == true ]]; then
+    if [[ "${_FRESH_BACKUP:-false}" == true ]]; then fresh_target_ok || rollback_ok=false; fi
+    if [[ "$rollback_ok" == true ]]; then
       if restore_round; then
         if [[ -f "${BACKUP_DIR}/config-data.tar" ]]; then
           info "已恢复本次安装前的文件与 config/data 快照"
@@ -632,15 +692,14 @@ cleanup() {
       fi
     fi
     if [[ "$rollback_ok" == true ]]; then
-      # 清理本次安装创建的目录只在本轮现场已完整恢复后执行。
-      if [[ "$_FRESH_DIR_CREATED" == true && "$IS_UPGRADE" != true ]]; then
-        rm -rf "${PROJECT_DIR}" 2>/dev/null || rollback_ok=false
-        if [[ "$rollback_ok" == true ]]; then
-          info "已清理本次安装创建的目录"
+      # 只撤销本轮 enable 新建的链接，保留原有启用状态和其他依赖。
+      if [[ -n "${_NEW_ENABLE_LINK:-}" && -L "$_NEW_ENABLE_LINK" ]]; then
+        if [[ "$_NEW_ENABLE_LINK" -ef "/etc/systemd/system/${SERVICE_NAME}.service" ]]; then
+          rm -f -- "$_NEW_ENABLE_LINK" || rollback_ok=false
+        else
+          rollback_ok=false
         fi
       fi
-    fi
-    if [[ "$rollback_ok" == true ]]; then
       # 还原/清理 systemd unit。必须放在"重新启动服务"之前:
       # 旧部署的 unit 是 User=root，先恢复它再启动才不会再撞上非 root 的目录属主。
       if [[ "$_UNIT_BACKED_UP" == true && -f "${BACKUP_DIR}/unit.service" ]]; then
@@ -663,6 +722,27 @@ cleanup() {
       fi
     fi
   fi
+  # 先恢复服务文件，再清理本轮创建的子目录和备份。
+  if [[ "$rollback_ok" == true && "${_FRESH_BACKUP:-false}" == true ]]; then
+    if ! fresh_target_ok; then
+      rollback_ok=false
+    elif [[ -n "$_EMPTY_OWNER" ]]; then
+      chown -- "$_EMPTY_OWNER" "$pinned" || rollback_ok=false
+      chmod -- "$_EMPTY_MODE" "$pinned" || rollback_ok=false
+      fresh_target_ok || rollback_ok=false
+    fi
+    if [[ "$rollback_ok" == true && -n "${_FRESH_SUBDIRS[0]:-}" ]]; then
+      for dir in "${_FRESH_SUBDIRS[@]}"; do
+        rm -rf -- "$pinned/${dir##*/}" || rollback_ok=false
+      done
+    fi
+    if [[ "$rollback_ok" == true ]]; then
+      rm -rf -- "$BACKUP_DIR" || rollback_ok=false
+      if [[ "$_FRESH_DIR_CREATED" == true ]]; then
+        fresh_target_ok && rmdir -- "$PROJECT_DIR" || rollback_ok=false
+      fi
+    fi
+  fi
   if [[ "$rollback_ok" != true ]]; then
     # 回滚不完整时保留失败现场：不删备份、不删用户/组、不重启旧服务、也不
     # 打印"已恢复/已回滚"，避免用户以为当前状态与安装前一致。
@@ -671,7 +751,7 @@ cleanup() {
     else
       echo -e "${RED}[错误]${NC} 恢复安装前文件/config-data 快照失败；已停止继续覆盖，失败现场保留。" >&2
     fi
-    echo -e "  失败现场保留在: ${BACKUP_DIR}" >&2
+    echo -e "  失败现场保留在: ${evidence}" >&2
     echo -e "  请先确认服务已停止: systemctl stop ${SERVICE_NAME}" >&2
     echo -e "  再从上述目录人工恢复；不要直接启动服务，以免与残留写入者并发。" >&2
     exit "$exit_code"
@@ -700,11 +780,14 @@ cleanup() {
   exit "$exit_code"
 }
 
+install_signal_traps() {
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 141' PIPE
+}
 trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 141' PIPE
+install_signal_traps
 
 # ── 开始安装 ──
 echo ""
@@ -805,10 +888,23 @@ if [[ "$IS_UPGRADE" == true ]]; then
   verify_no_binary_writer || error "无法确认安装目录没有写入者，已中止安装（未改动任何文件）。"
 fi
 
-mkdir -p "${BACKUP_DIR}" || error "无法创建备份目录 ${BACKUP_DIR}"
+# ── 创建事务备份
+if [[ "$IS_UPGRADE" == true ]]; then
+  mkdir -p "${BACKUP_DIR}" || error "无法创建备份目录 ${BACKUP_DIR}"
+else
+  if [[ "$_DIR_PREEXISTED" != true ]]; then
+    mkdir -p -- "${PROJECT_DIR%/*}" || error "无法创建安装目录的上级目录"
+    fresh_mkdir "$PROJECT_DIR"
+  fi
+  fresh_target_ok || error "安装目录已被替换或包含符号链接"
+  _FIRST_ENTRY=$(find "$PROJECT_DIR" -mindepth 1 -maxdepth 1 -print -quit) || error "无法检查安装目录"
+  [[ -z "$_FIRST_ENTRY" ]] || error "安装目录已非空"
+  fresh_mkdir "$BACKUP_DIR"
+fi
 chmod 700 "${BACKUP_DIR}"
 : > "${CHANGED_MANIFEST}" || error "无法写入备份清单"
 
+# ── 备份已有数据和文件 ──
 if [[ "$IS_UPGRADE" == true ]]; then
   # 停服后再解析一次真实数据路径并打包，保证 SQLite 主库与 WAL/SHM 处于同一时刻。
   # 自定义 dataDir 只允许落在项目目录内；项目目录外的布局在进入本阶段之前已拒绝。
@@ -820,7 +916,7 @@ if [[ "$IS_UPGRADE" == true ]]; then
   fi
   # 备份空间预检：本轮快照路径需要与现有体积同量级（含 20% 余量）。
   _SNAPSHOT_BYTES=0
-  for _SNAP_PATH in "${_SNAPSHOT_PATHS[@]}"; do
+  for _SNAP_PATH in ${_SNAPSHOT_PATHS[@]+"${_SNAPSHOT_PATHS[@]}"}; do
     _PATH_BYTES=$(du -sb "${PROJECT_DIR}/${_SNAP_PATH}" 2>/dev/null | awk '{print $1}' || true)
     _SNAPSHOT_BYTES=$(( _SNAPSHOT_BYTES + ${_PATH_BYTES:-0} ))
   done
@@ -837,7 +933,7 @@ if [[ "$IS_UPGRADE" == true ]]; then
   if [[ -z "${_SNAPSHOT_LISTING}" ]]; then
     error "备份归档为空，已中止安装（未替换任何文件）。"
   fi
-  for _SNAP_PATH in "${_SNAPSHOT_PATHS[@]}"; do
+  for _SNAP_PATH in ${_SNAPSHOT_PATHS[@]+"${_SNAPSHOT_PATHS[@]}"}; do
     if ! printf '%s\n' "${_SNAPSHOT_LISTING}" | sed 's:/$::' | grep -xF -- "${_SNAP_PATH}" >/dev/null; then
       error "备份归档缺少 ${_SNAP_PATH}，已中止安装（未替换任何文件）。"
     fi
@@ -861,9 +957,12 @@ backup_path system "/usr/local/bin/emby-in-one" || error "备份旧 /usr/local/b
 
 # ── 安装阶段 ──
 _INSTALL_STARTED=true
-mkdir -p "${PROJECT_DIR}"/{config,data,log,public}
-if [[ "$_DIR_PREEXISTED" != true ]]; then
-  _FRESH_DIR_CREATED=true
+if [[ "$IS_UPGRADE" == true ]]; then
+  mkdir -p "${PROJECT_DIR}"/{config,data,log,public}
+else
+  for _dir in "${PROJECT_DIR}"/{config,data,log,public}; do
+    fresh_mkdir "$_dir"
+  done
 fi
 
 install_atomic "${TMP_FILE}" "${PROJECT_DIR}/emby-in-one" 0755 || error "替换二进制失败，将回滚"
@@ -967,8 +1066,8 @@ if ! id -u "${SERVICE_USER}" &>/dev/null; then
     if getent group "${SERVICE_USER}" &>/dev/null; then
       USERADD_GROUP_ARGS=(-g "${SERVICE_USER}")
     fi
-    if useradd -r "${USERADD_GROUP_ARGS[@]}" -s /usr/sbin/nologin "${SERVICE_USER}" 2>/dev/null \
-      || useradd -r "${USERADD_GROUP_ARGS[@]}" -s /sbin/nologin "${SERVICE_USER}" 2>/dev/null; then
+    if useradd -r ${USERADD_GROUP_ARGS[@]+"${USERADD_GROUP_ARGS[@]}"} -s /usr/sbin/nologin "${SERVICE_USER}" 2>/dev/null \
+      || useradd -r ${USERADD_GROUP_ARGS[@]+"${USERADD_GROUP_ARGS[@]}"} -s /sbin/nologin "${SERVICE_USER}" 2>/dev/null; then
       _USER_CREATED=true
       info "已创建专用运行用户: ${SERVICE_USER}"
     else
@@ -981,7 +1080,7 @@ fi
 
 # 升级既有 root 部署时，把属主迁移到专用用户（含 config/data/log）
 _OLD_OWNER=$(stat -c '%U' "${PROJECT_REAL}" 2>/dev/null || echo "")
-if [[ "$_DIR_PREEXISTED" == true && -n "$_OLD_OWNER" && "$_OLD_OWNER" != "${SERVICE_USER}" ]]; then
+if [[ "$IS_UPGRADE" == true && -n "$_OLD_OWNER" && "$_OLD_OWNER" != "${SERVICE_USER}" ]]; then
   _MIGRATED_FROM_ROOT=true
   info "检测到旧部署属主为 ${_OLD_OWNER}，正在迁移到 ${SERVICE_USER}"
 fi
@@ -1023,6 +1122,8 @@ ReadWritePaths=${PROJECT_DIR}
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
+  _ENABLE_LINK="/etc/systemd/system/multi-user.target.wants/${SERVICE_NAME}.service"
+  if [[ ! -e "$_ENABLE_LINK" && ! -L "$_ENABLE_LINK" ]]; then _NEW_ENABLE_LINK="$_ENABLE_LINK"; fi
   systemctl enable "${SERVICE_NAME}" >/dev/null 2>&1
   info "systemd 服务已配置并设为开机启动（运行用户: ${SERVICE_USER}）"
 fi
@@ -1084,20 +1185,23 @@ else
   fi
 fi
 
-_ROLLBACK_NEEDED=false
+# ── 收尾（升级） ──
+# 新安装要等初始密码输出成功后再提交。
+if [[ "$IS_UPGRADE" == true ]]; then
+  _ROLLBACK_NEEDED=false
 
-# ── 收尾：只清理本轮明确可清理的内容 ──
-# 固定名的历史 .bak 一律不再作为当前事务依据，成功后清除以免下一轮误用；
-# 失败现场（本轮备份目录）在成功时删除，历史目录最多保留一份便于人工排查。
-rm -f "/etc/systemd/system/${SERVICE_NAME}.service.bak" 2>/dev/null || true
-rm -f "${PROJECT_DIR}/emby-in-one.bak" 2>/dev/null || true
-rm -rf "${BACKUP_DIR}" 2>/dev/null || true
-cleanup_staging
-_OLD_BACKUPS=$(ls -1dt "${PROJECT_DIR}"/.eio-install-backup-* 2>/dev/null || true)
-if [[ -n "${_OLD_BACKUPS}" ]]; then
-  printf '%s\n' "${_OLD_BACKUPS}" | tail -n +2 | while read -r _OLD_BACKUP; do
-    [[ -n "${_OLD_BACKUP}" ]] && rm -rf "${_OLD_BACKUP}" 2>/dev/null || true
-  done
+  # 固定名的历史 .bak 一律不再作为当前事务依据，成功后清除以免下一轮误用；
+  # 失败现场（本轮备份目录）在成功时删除，历史目录最多保留一份便于人工排查。
+  rm -f "/etc/systemd/system/${SERVICE_NAME}.service.bak" 2>/dev/null || true
+  rm -f "${PROJECT_DIR}/emby-in-one.bak" 2>/dev/null || true
+  rm -rf "${BACKUP_DIR}" 2>/dev/null || true
+  cleanup_staging
+  _OLD_BACKUPS=$(ls -1dt "${PROJECT_DIR}"/.eio-install-backup-* 2>/dev/null || true)
+  if [[ -n "${_OLD_BACKUPS}" ]]; then
+    printf '%s\n' "${_OLD_BACKUPS}" | tail -n +2 | while read -r _OLD_BACKUP; do
+      [[ -n "${_OLD_BACKUP}" ]] && rm -rf "${_OLD_BACKUP}" 2>/dev/null || true
+    done
+  fi
 fi
 
 # ── 安装完成 ──
@@ -1145,6 +1249,10 @@ if [[ -n "${ADMIN_PASS:-}" ]]; then
   echo -e "  ${BOLD}管理员账号${NC}     admin"
   echo -e "  ${BOLD}初始随机密码${NC}   ${YELLOW}${ADMIN_PASS}${NC}"
   echo -e "  ${RED}🚨 请务必保存！由于使用了哈希加密，关闭提示后无法查询，只能使用 SSH 菜单重置${NC}"
+fi
+if [[ "${_FRESH_BACKUP:-false}" == true ]]; then
+  _ROLLBACK_NEEDED=false
+  rm -rf -- "/proc/$$/fd/$_FRESH_FD/${BACKUP_DIR##*/}" 2>/dev/null || true
 fi
 
 echo ""

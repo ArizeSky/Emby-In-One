@@ -8,6 +8,7 @@ config
 data
 log
 *.md
+!THIRD_PARTY_NOTICES.md
 Dockerfile
 docker-compose.yml
 # Local deployment environment and backup files must not enter the build context.
