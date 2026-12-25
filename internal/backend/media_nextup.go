@@ -53,6 +53,10 @@ func (a *App) handleShowsNextUp(w http.ResponseWriter, r *http.Request) {
 			setQueryValue(instQuery, "SeriesId", inst.OriginalID)
 			setQueryValue(instQuery, "StartIndex", "0")
 			setQueryValue(instQuery, "Limit", strconv.Itoa(a.limits().scan))
+			if !translateRequestFilters(instQuery, inst.ServerID, a.IDStore) {
+				succeeded = true
+				continue
+			}
 			payload, err := inst.Client.getListJSON(r.Context(), reqCtx, a.Identity, "/Shows/NextUp", instQuery)
 			if err != nil {
 				lastFailure = err

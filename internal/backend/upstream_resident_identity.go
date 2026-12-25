@@ -41,7 +41,7 @@ func residentSnapshotFromLibrary(profileID string) *residentIdentitySnapshot {
 	return newResidentIdentitySnapshot(profile)
 }
 
-// applyResidentIdentity forces the seven managed identity fields back onto an
+// applyResidentIdentity forces the managed identity fields back onto an
 // outbound header set, so Stream extra headers or a retry override cannot replace
 // a resident identity. It only runs for resident-mode clients with a snapshot.
 func (c *UpstreamClient) applyResidentIdentity(headers http.Header) {

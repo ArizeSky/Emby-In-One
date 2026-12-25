@@ -315,7 +315,7 @@ func (a *App) rejectInvalidLogin(w http.ResponseWriter, source loginIdentitySour
 
 // isWebClientLogin reports whether the request comes from the built-in web
 // player. The web client deliberately sends no Emby client identity headers
-// (they would claim the passthrough live identity), so it marks its login with
+// and cannot sign in as an administrator, so it marks its login with
 // this header instead; the admin panel and real Emby clients never set it.
 func isWebClientLogin(r *http.Request) bool {
 	return r.Header.Get("X-EIO-Web-Client") == "1"

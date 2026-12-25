@@ -145,6 +145,7 @@ var currentUserQueryPaths = []string{
 // currentUserWritablePaths are the write endpoints whose top-level JSON UserId
 // names the current user.
 var currentUserWritablePaths = []string{
+	"/Videos/ActiveEncodings",
 	"/Sessions/Playing",
 	"/Sessions/Playing/Progress",
 	"/Sessions/Playing/Stopped",
@@ -166,7 +167,7 @@ var currentUserPathSuffixes = []string{
 
 func pathMatchesAny(path string, prefixes []string) bool {
 	for _, prefix := range prefixes {
-		if path == prefix || strings.HasPrefix(path, prefix+"/") {
+		if len(path) >= len(prefix) && strings.EqualFold(path[:len(prefix)], prefix) && (len(path) == len(prefix) || path[len(prefix)] == '/') {
 			return true
 		}
 	}
@@ -175,7 +176,7 @@ func pathMatchesAny(path string, prefixes []string) bool {
 
 func pathHasAnySuffix(path string, suffixes []string) bool {
 	for _, suffix := range suffixes {
-		if strings.HasSuffix(path, suffix) {
+		if len(path) >= len(suffix) && strings.EqualFold(path[len(path)-len(suffix):], suffix) {
 			return true
 		}
 	}
@@ -223,37 +224,37 @@ func resolveOutboundPolicy(businessPath string, method string, stream bool, mode
 		}
 	}
 
+	// FavoriteItems and PlayingItems usually end with an item ID.
+	userWrite := false
+	if segment, ok := userIDPathSegment(businessPath); ok {
+		tail := businessPath[len("/Users/")+len(segment):]
+		userWrite = pathMatchesAny(tail, []string{"/FavoriteItems", "/PlayingItems", "/PlayedItems"})
+	}
 	declared := false
-	if pathMatchesAny(businessPath, currentUserQueryPaths) ||
+	if userWrite || pathMatchesAny(businessPath, currentUserQueryPaths) ||
 		pathHasAnySuffix(businessPath, currentUserPathSuffixes) {
 		declared = true
 		policy.supported = true
 		policy.queryUserID = actionNormalizeToCurrent
 		policy.pathAction = actionNormalizeToCurrent
+		if method != "GET" && method != "HEAD" {
+			policy.bodyUserID = actionNormalizeToCurrent
+		}
 	}
-	if pathMatchesAny(businessPath, currentUserWritablePaths) {
+	if pathMatchesAny(businessPath, currentUserWritablePaths) || pathHasAnySuffix(businessPath, []string{"/PlaybackInfo"}) {
 		declared = true
 		policy.supported = true
 		policy.queryUserID = actionNormalizeToCurrent
 		policy.bodyUserID = actionNormalizeToCurrent
 		policy.pathAction = actionPassthrough
 	}
-	if strings.HasSuffix(businessPath, "/PlaybackInfo") {
-		declared = true
-		policy.supported = true
-		policy.queryUserID = actionNormalizeToCurrent
-		policy.bodyUserID = actionNormalizeToCurrent
-		policy.pathAction = actionPassthrough
-	}
-
 	if !declared {
 		// The path table does not name this endpoint, so nothing here is assumed to
 		// be a current-user field. The narrow self-alias exception still applies: a
 		// trusted alias of this request keeps working while another local user's ID
 		// passes through.
 		policy.pathClass = pathClassSelfAlias
-		// The query-side half of that exception is limited to reads. A write body is
-		// never rewritten, so an unclassified write keeps every value it was sent.
+		// Reads retain their all-alias rule. Writes normalize each exact self alias.
 		switch strings.ToUpper(method) {
 		case "GET", "HEAD":
 			policy.fallbackRead = true

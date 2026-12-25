@@ -377,56 +377,6 @@ func (a *App) taxonomyFilterUnknownID(values url.Values) bool {
 	return false
 }
 
-// taxonomyFilterMissingOwners counts the in-scope servers that provably own a
-// taxonomy entity named by the query filter but are currently offline. 返回 -1
-// 表示查询不带分类过滤条件，调用方沿用整 scope 的既有不可用统计。
-//
-// 过滤之后的候选集只可能来自「拥有该分类实体」的服务器；一台不拥有该实体的
-// 上游即使掉线也不会让这一轮少行，不能因此把结果标成不完整。反过来，拥有实体
-// 的副本掉线时这一轮确实只拿到下界，必须走既有 incomplete 合同。
-func (a *App) taxonomyFilterMissingOwners(reqCtx *RequestContext, query url.Values) int {
-	owners := map[string]struct{}{}
-	found := false
-	for _, key := range taxonomyFilterQueryKeys {
-		raw := queryValue(query, key)
-		if strings.TrimSpace(raw) == "" {
-			continue
-		}
-		found = true
-		for _, part := range strings.Split(raw, ",") {
-			id := strings.TrimSpace(part)
-			if id == "" || a.IDStore == nil {
-				continue
-			}
-			resolved := a.IDStore.ResolveVirtualID(id)
-			if resolved == nil {
-				continue
-			}
-			owners[resolved.ServerID] = struct{}{}
-			for _, other := range resolved.OtherInstances {
-				owners[other.ServerID] = struct{}{}
-			}
-		}
-	}
-	if !found {
-		return -1
-	}
-	online := make(map[string]struct{})
-	for _, client := range a.allowedClients(reqCtx) {
-		online[client.ID] = struct{}{}
-	}
-	missing := 0
-	for serverID := range owners {
-		if !a.canUseAggregatedServer(reqCtx, serverID) {
-			continue
-		}
-		if _, ok := online[serverID]; !ok {
-			missing++
-		}
-	}
-	return missing
-}
-
 // translateTaxonomyFilterQuery rewrites every virtual taxonomy filter in query
 // to the ids of one upstream. It reports false when a filter names an entity
 // that server does not own: querying it without the filter would return that
@@ -439,6 +389,9 @@ func (a *App) taxonomyFilterMissingOwners(reqCtx *RequestContext, query url.Valu
 // 判成 incomplete 下界，不会被误当成确定的空集。
 func (a *App) translateTaxonomyFilterQuery(values url.Values, serverID string) (url.Values, bool) {
 	translated := cloneValues(values)
+	if !translateItemFilters(translated, serverID, a.IDStore) {
+		return nil, false
+	}
 	for _, key := range taxonomyFilterQueryKeys {
 		raw := queryValue(translated, key)
 		if strings.TrimSpace(raw) == "" {

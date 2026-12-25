@@ -3,6 +3,7 @@ package backend
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -300,11 +301,26 @@ func applyQueryUserIDPolicy(
 		}
 		return changed, nil
 	default:
-		// Unclassified: a GET/HEAD read whose every UserId is a trusted alias of
-		// this request may be normalized. Anything else keeps its original value,
-		// including other local users and foreign upstream IDs.
+		// An unclassified write can carry both the caller and another
+		// user. Replace only exact self aliases, preserving all other values.
 		if !policy.fallbackRead {
-			return false, nil
+			if policy.pathClass != pathClassSelfAlias {
+				return false, nil
+			}
+			changed := false
+			for _, key := range userIDVariants(query) {
+				for i, value := range query[key] {
+					if value == auth.UserID || !IsCurrentUserAlias(value, reqCtx, auth, policyLookup(reqCtx)) {
+						continue
+					}
+					if auth.UserID == "" {
+						return false, newMissingAuthStateError("query.UserId")
+					}
+					query[key][i] = auth.UserID
+					changed = true
+				}
+			}
+			return changed, nil
 		}
 		outcome := classifyUserIDQuery(query, reqCtx, auth, policyLookup(reqCtx))
 		if outcome.signal != signalCurrentUser {
@@ -318,7 +334,7 @@ func applyQueryUserIDPolicy(
 }
 
 // prepareOutboundBody applies the body half of the identity rules. It only ever
-// touches the declared top-level UserId field of a JSON body; nested user fields
+// touches top-level UserId fields of a JSON body; nested user fields
 // and every other value stay as the client sent them.
 func prepareOutboundBody(
 	body any,
@@ -350,9 +366,12 @@ func prepareOutboundBodyWithReport(
 	case actionOmitOnBootstrap:
 		return omitBodyUserID(body, &outcome)
 	default:
-		// The fallback read exception is a query rule and never a body rule: an
-		// unclassified JSON body keeps its values even when one equals a local ID,
-		// because a numeric match cannot tell "current user" from "target user".
+		if policy.pathClass == pathClassSelfAlias && !policy.fallbackRead {
+			return rewriteBodyUserIDs(body, auth, &outcome, func(value any) bool {
+				text, _ := value.(string)
+				return IsCurrentUserAlias(text, reqCtx, auth, policyLookup(reqCtx))
+			})
+		}
 		outcome.support = bodyPassthroughSupport(body)
 		return body, outcome, nil
 	}
@@ -380,6 +399,10 @@ func bodyPassthroughSupport(body any) string {
 // normalizeBodyUserID writes the current user into the declared top-level UserId
 // field. A body without that field keeps it absent: no identity is injected.
 func normalizeBodyUserID(body any, auth upstreamAuthSnapshot, outcome *bodyUserIDOutcome) (any, bodyUserIDOutcome, error) {
+	return rewriteBodyUserIDs(body, auth, outcome, nil)
+}
+
+func rewriteBodyUserIDs(body any, auth upstreamAuthSnapshot, outcome *bodyUserIDOutcome, match func(any) bool) (any, bodyUserIDOutcome, error) {
 	asMap, err := bodyAsMap(body)
 	if err != nil {
 		return nil, *outcome, err
@@ -388,24 +411,26 @@ func normalizeBodyUserID(body any, auth upstreamAuthSnapshot, outcome *bodyUserI
 		outcome.support = bodyUnsupported
 		return body, *outcome, nil
 	}
-	key, hasUserID := findUserIDKey(asMap)
-	if !hasUserID {
-		outcome.support = bodyInspected
-		return body, *outcome, nil
-	}
-	if auth.UserID == "" {
-		return nil, *outcome, newMissingAuthStateError("body.UserId")
-	}
 	outcome.support = bodyInspected
-	if asMap[key] == auth.UserID {
+	var copied map[string]any
+	for key, value := range asMap {
+		if !strings.EqualFold(key, "UserId") || (match != nil && !match(value)) {
+			continue
+		}
+		if auth.UserID == "" {
+			return nil, *outcome, newMissingAuthStateError("body.UserId")
+		}
+		if value == auth.UserID {
+			continue
+		}
+		if copied == nil {
+			copied = maps.Clone(asMap)
+		}
+		copied[key] = auth.UserID
+	}
+	if copied == nil {
 		return body, *outcome, nil
 	}
-	// Shallow copy: only the top-level field is modified, nested values are shared.
-	copied := make(map[string]any, len(asMap))
-	for k, v := range asMap {
-		copied[k] = v
-	}
-	copied[key] = auth.UserID
 	outcome.changed = true
 	return copied, *outcome, nil
 }
@@ -489,11 +514,12 @@ func decodeJSONBodyMap(data []byte, contentType string) (map[string]any, error) 
 // upstream should see. Every quoted parameter is escaped, so a client-supplied
 // value containing a quote or comma cannot forge another parameter.
 func canonicalAuthorizationHeader(userID, deviceName, deviceID, version, client string) string {
-	parts := []string{fmt.Sprintf("UserId=%s", quoteHeaderParam(userID))}
+	var parts []string
 	for _, field := range []struct {
 		name  string
 		value string
 	}{
+		{"UserId", userID},
 		{"Client", client},
 		{"Device", deviceName},
 		{"DeviceId", deviceID},

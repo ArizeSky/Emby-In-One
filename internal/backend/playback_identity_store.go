@@ -759,6 +759,7 @@ var playbackIdentitySnapshotHeaders = [...]string{
 	"X-Emby-Client-Version",
 	"X-Emby-Device-Name",
 	"X-Emby-Device-Id",
+	"X-Emby-Language",
 	"Accept",
 	"Accept-Language",
 }

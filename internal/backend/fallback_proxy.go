@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -81,6 +82,11 @@ func (a *App) handleFallbackProxy(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	normalized, _ := normalizeFallbackPolicyPath(r.URL.Path)
+	if r.Method == http.MethodDelete && normalized == "/videos/activeencodings" {
+		a.handleDeleteActiveEncodings(w, r)
+		return
+	}
 	targetClient, rewrittenPath, serverID, query, ambiguous := a.resolveFallbackTarget(r, reqCtx)
 	if targetClient == nil {
 		if ambiguous {
@@ -96,6 +102,10 @@ func (a *App) handleFallbackProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"message": "No upstream servers available"})
 		return
 	}
+	if !translateFilters(query, serverID, a.IDStore, fallbackFilterKey) {
+		a.writeUnmatchedFallbackFilter(w, r)
+		return
+	}
 	if a.Logger != nil {
 		a.Logger.Debugf("Fallback: %s %s → [%s] %s", r.Method, r.URL.Path, targetClient.Name, rewrittenPath)
 	}
@@ -105,10 +115,25 @@ func (a *App) handleFallbackProxy(w http.ResponseWriter, r *http.Request) {
 	// endpoints and keeps an unclassified value as the client sent it. A blanket
 	// string replacement here would also rewrite unrelated text.
 
-	body, err := decodeFallbackBody(r)
+	body, err := decodeFallbackBody(r, administratorIdentityRequest(reqCtx))
+	if errors.Is(err, errFallbackBodyType) {
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]any{"message": "Unsupported request body type"})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Invalid request body"})
 		return
+	}
+	if r.Method == http.MethodPost && (normalized == "/sessions/playing/stopped" || normalized == "/sessions/playing/progress") {
+		var scope sessionScope
+		body, scope = a.fallbackSessionReport(r, serverID, query, body)
+		if scope == sessionUnscoped && normalized == "/sessions/playing/stopped" {
+			rewrittenPath = sessionEventUpstreamPath(playbackEventProgress)
+		}
+		if scope == sessionForeign {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 	}
 	fetchCtx, cancel := context.WithCancel(context.WithValue(r.Context(), fallbackDeadlineKey{}, true))
 	defer cancel()
@@ -247,8 +272,9 @@ func (a *App) resolveFallbackTarget(r *http.Request, reqCtx *RequestContext) (*U
 	sort.Strings(keys)
 	var queryHits []fallbackQueryHit
 	for _, key := range keys {
-		isSource := key == "PlaySessionId" || key == "SessionId" || strings.EqualFold(key, "MediaSourceId")
-		_, isResource := simpleIDFields[key]
+		isSource := strings.EqualFold(key, "PlaySessionId") || strings.EqualFold(key, "SessionId") || strings.EqualFold(key, "MediaSourceId")
+		_, isResource := itemsCatalogAnchorKeys[strings.ToLower(key)]
+		isResource = isResource || isBatchIDQueryKey(key)
 		if !isSource && !isResource {
 			continue
 		}
@@ -357,11 +383,22 @@ func (a *App) serverCanTranslateFallbackIDs(serverID string, pathIDs []string, q
 	return true
 }
 
-// decodeFallbackBody reads the client body once. A JSON-declared body is decoded
-// into a structure; anything else keeps its original bytes untouched, because
-// trimming or re-encoding a non-JSON payload would corrupt binary or signed
-// content. The trim is used only to answer "was this body empty?".
-func decodeFallbackBody(r *http.Request) (any, error) {
+var errFallbackBodyType = errors.New("unsupported fallback body type")
+
+// Media uploads are opaque bytes with nothing to translate. Text stays out: it
+// could repeat local tokens or IDs that no field name identifies.
+func binaryUploadType(mediaType string) bool {
+	kind, _, _ := strings.Cut(mediaType, "/")
+	return kind == "image" || kind == "audio" || kind == "video" || kind == "font" || mediaType == "application/octet-stream"
+}
+
+// decodeFallbackBody reads the client body once. Only JSON and forms have named
+// fields the outbound checks can project, so any other body is refused instead
+// of forwarded unread. Administrators may also upload binary media. JSON is
+// always decoded, whatever its declared type: the original bytes could hide a
+// duplicate key that decoding discards. Type parameters are free text and are
+// not forwarded.
+func decodeFallbackBody(r *http.Request, administrator bool) (any, error) {
 	if r.Body == nil || r.Method == http.MethodGet || r.Method == http.MethodHead {
 		return nil, nil
 	}
@@ -373,19 +410,41 @@ func decodeFallbackBody(r *http.Request) (any, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil, nil
 	}
-	if !isExplicitJSONContentType(r.Header.Get("Content-Type")) {
-		return &rawRequestBody{data: raw, contentType: r.Header.Get("Content-Type")}, nil
+	declared := r.Header.Get("Content-Type")
+	mediaType, _, _ := mime.ParseMediaType(declared)
+	if administrator && binaryUploadType(mediaType) {
+		return &rawRequestBody{data: raw, contentType: mediaType}, nil
 	}
+	// Keep numbers exact: a tick count can exceed what a float64 holds.
 	var payload any
-	if err := json.Unmarshal(raw, &payload); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	err = decoder.Decode(&payload)
+	if err == nil && decoder.Decode(new(any)) != io.EOF {
+		err = errors.New("unexpected data after JSON body")
+	}
+	if err == nil {
+		switch payload.(type) {
+		case nil, map[string]any, []any:
+			return payload, nil
+		}
+		if administrator && isExplicitJSONContentType(declared) {
+			return payload, nil
+		}
+	} else if isExplicitJSONContentType(declared) {
 		return nil, err
 	}
-	return payload, nil
+	if mediaType == "application/x-www-form-urlencoded" {
+		if _, err := url.ParseQuery(string(raw)); err != nil {
+			return nil, err
+		}
+		return &rawRequestBody{data: raw, contentType: mediaType}, nil
+	}
+	return nil, errFallbackBodyType
 }
 
 func (a *App) performUpstreamRequest(r *http.Request, client *UpstreamClient, method, path string, query url.Values, body any) (*http.Response, error) {
-	reqCtx := requestContextFrom(r.Context())
-	return client.doRequest(r.Context(), reqCtx, method, path, query, body, client.requestHeaders(reqCtx, a.Identity), false)
+	return a.performUpstream(r, client, method, path, query, body)
 }
 
 // playbackLimiterKey reports the key the concurrent-playback limiter uses for this

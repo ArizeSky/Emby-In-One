@@ -392,9 +392,7 @@ func (c *UpstreamClient) fetchResourceRedirectTargetWithProvenance(ctx context.C
 // remains single-hop. Range headers are preserved.
 func (a *App) fetchResourceFollowingRedirects(r *http.Request, client *UpstreamClient, rawURL string) (*http.Response, error) {
 	headers := client.identityHeaders(requestContextFrom(r.Context()), a.Identity)
-	for key, values := range streamRequestHeaders(r) {
-		headers[key] = values
-	}
+	mergePublicOutboundHeaders(headers, streamRequestHeaders(r))
 	method := http.MethodGet
 	if r.Method == http.MethodHead {
 		// A HEAD must reach the upstream as HEAD; sending a GET on behalf of a

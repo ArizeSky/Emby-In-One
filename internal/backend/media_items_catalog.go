@@ -66,7 +66,7 @@ func itemsCatalogParentID(query url.Values) string {
 func itemsCatalogAnchor(query url.Values) string {
 	for key := range query {
 		name := strings.ToLower(strings.TrimSpace(key))
-		if name == "parentid" || isBatchIDQueryKey(name) || isTaxonomyFilterQueryKey(name) {
+		if name == "parentid" || isBatchIDQueryKey(name) || itemFilterKey(name) || isTaxonomyFilterQueryKey(name) {
 			continue
 		}
 		if _, anchored := itemsCatalogAnchorKeys[name]; anchored {

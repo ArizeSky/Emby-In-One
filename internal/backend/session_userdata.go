@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -213,6 +214,13 @@ func numericInt64(v any) (int64, bool) {
 
 func (a *App) performUpstream(ctx *http.Request, client *UpstreamClient, method, path string, query url.Values, body any) (*http.Response, error) {
 	reqCtx := requestContextFrom(ctx.Context())
+	normalized, _ := normalizeFallbackPolicyPath(path)
+	if strings.HasPrefix(normalized, "/sessions/playing") || strings.Contains(normalized, "/playingitems/") {
+		body = a.sessionWireBody(client.ID, body)
+		query = a.sessionWireValues(client.ID, query)
+	} else if strings.HasPrefix(normalized, "/sessions/capabilities") {
+		query = a.capabilityWireQuery(client.ID, query)
+	}
 	return client.doRequest(ctx.Context(), reqCtx, method, path, query, body, client.requestHeaders(reqCtx, a.Identity), false)
 }
 
@@ -547,7 +555,8 @@ func (a *App) serveSessionProgressEvent(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	client := a.Upstream.ClientByID(event.ServerID)
-	if client == nil || !client.IsOnline() {
+	report, scope := a.upstreamSessionReport(requestContextFrom(r.Context()), event)
+	if client == nil || !client.IsOnline() || scope == sessionForeign {
 		// Progress is the client's local fact and storing it does not depend on the
 		// upstream being reachable. Run the same slot/ownership bookkeeping and local
 		// write as the online path, but record no upstream activity (the upstream
@@ -563,7 +572,7 @@ func (a *App) serveSessionProgressEvent(w http.ResponseWriter, r *http.Request, 
 	// Statistics are bound to the account and receipt order at send time.
 	activityEvent := a.beginUpstreamActivityEvent(r, event.ServerID, client, event.Body)
 	confirmed := false
-	if err := a.forwardNoContent(r, client, http.MethodPost, sessionEventUpstreamPath(playbackEventProgress), nil, event.Body); err != nil {
+	if err := a.forwardNoContent(r, client, http.MethodPost, sessionEventUpstreamPath(playbackEventProgress), nil, report); err != nil {
 		// A preparation failure is the client's or the configuration's, and
 		// reporting it is what makes the failure visible instead of looking like a
 		// successful report.
@@ -602,7 +611,8 @@ func (a *App) serveSessionStoppedEvent(w http.ResponseWriter, r *http.Request, e
 		return
 	}
 	client := a.Upstream.ClientByID(event.ServerID)
-	if client == nil || !client.IsOnline() {
+	report, scope := a.upstreamSessionReport(requestContextFrom(r.Context()), event)
+	if client == nil || !client.IsOnline() || scope == sessionForeign {
 		// The upstream cannot hear the stop, but the playback did end. Finish it
 		// locally so the concurrency unit is not stranded until the heartbeat
 		// timeout and the last position is not lost (W06).
@@ -612,7 +622,11 @@ func (a *App) serveSessionStoppedEvent(w http.ResponseWriter, r *http.Request, e
 	}
 	activityEvent := a.beginUpstreamActivityEvent(r, event.ServerID, client, event.Body)
 	confirmed := false
-	if err := a.forwardNoContent(r, client, http.MethodPost, sessionEventUpstreamPath(playbackEventStopped), nil, event.Body); err != nil {
+	upstreamKind := playbackEventStopped
+	if scope == sessionUnscoped {
+		upstreamKind = playbackEventProgress
+	}
+	if err := a.forwardNoContent(r, client, http.MethodPost, sessionEventUpstreamPath(upstreamKind), nil, report); err != nil {
 		if status, ok := preparationErrorStatus(err); ok {
 			// The stop still has to release the concurrency unit and record the
 			// local progress: leaving them behind would strand a playback permit.

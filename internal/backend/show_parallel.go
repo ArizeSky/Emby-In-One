@@ -69,6 +69,9 @@ func (a *App) collectShowPages(r *http.Request, instances []seriesInstance, suff
 				inst := instances[index]
 				query, skip, err := a.showInstanceQuery(ctx, reqCtx, inst, allInstances, base, budget)
 				if err == nil && !skip {
+					skip = !translateRequestFilters(query, inst.ServerID, a.IDStore)
+				}
+				if err == nil && !skip {
 					rows, complete, fetchErr := a.fetchShowPages(ctx, reqCtx, inst, "/Shows/"+inst.OriginalID+"/"+suffix, query, budget, func(page []map[string]any) {
 						events <- showPageEvent{index: index, rows: page}
 					})

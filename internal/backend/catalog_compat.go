@@ -169,11 +169,7 @@ func (a *App) serveCatalogRootListing(w http.ResponseWriter, r *http.Request, li
 		//
 		// 带分类过滤的普通 Items 查询只可能由拥有该分类实体的服务器贡献行：这里
 		// 用映射精确统计「掉线的实体拥有者」，不把无关服务器的离线算成缺行。
-		missingOwner := a.catalogUnavailableScopeServers(reqCtx)
-		if filterOwners := a.taxonomyFilterMissingOwners(reqCtx, query); filterOwners >= 0 {
-			missingOwner = filterOwners
-		}
-		if missingOwner > 0 {
+		if a.offlineFilterOwners(reqCtx, query, requestFilterKey) > 0 {
 			incomplete = true
 		}
 		if hidden := a.hiddenLibrariesFor(reqCtx); len(hidden) > 0 {
@@ -217,27 +213,6 @@ func (a *App) serveCatalogRootListing(w http.ResponseWriter, r *http.Request, li
 		Limit:    listing.Limit,
 		Build:    build,
 	})
-}
-
-// catalogUnavailableScopeServers counts the aggregation-enabled upstreams this
-// request is authorized to read but that are currently unavailable. The round
-// identity and policy digest deliberately ignore the temporary online flag, but a
-// brand-new round can only collect from the online clients: the missing servers
-// still own media in this scope, so the candidate set is a lower bound. Frozen
-// rounds must not use this count — a round built while every server was readable
-// keeps serving its stored result through an outage.
-func (a *App) catalogUnavailableScopeServers(reqCtx *RequestContext) int {
-	online := make(map[string]struct{})
-	for _, client := range a.allowedClients(reqCtx) {
-		online[client.ID] = struct{}{}
-	}
-	missing := 0
-	for _, serverID := range a.browsePolicyServers(reqCtx) {
-		if _, ok := online[serverID]; !ok {
-			missing++
-		}
-	}
-	return missing
 }
 
 // finalizeCatalogRootCandidates runs the shared tail of every root-scope

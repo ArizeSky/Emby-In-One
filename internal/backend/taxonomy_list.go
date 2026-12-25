@@ -27,6 +27,7 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 	}
 	restricted := a.parentalSessionFor(r).restricted()
 	fan := newLibraryFanOut(r)
+	filterPartial := a.filterResultPartial(reqCtx, query, requestFilterKey)
 	fanOutR, cancel := a.fanOutRequest(r)
 	defer cancel()
 
@@ -77,11 +78,18 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 			}
 			query = translated.Query
 		}
+		if !translateRequestFilters(query, c.ID, a.IDStore) {
+			return taxonomyPrefix{}
+		}
 		return fetch(c, query, window)
 	})
 	groups, singleTotal, lowerBound := a.completeTaxonomyPrefixes(fanOutR.Context(), clients, prefixes, restricted, fan, fetch)
 	if requestAbandoned(r.Context()) {
 		return
+	}
+	// Mark this after the refill, which stops early on an incomplete result.
+	if filterPartial {
+		fan.incomplete.Store(true)
 	}
 	kind := taxonomyListKind(endpoint)
 	batch := a.IDStore.beginWriteBatch()

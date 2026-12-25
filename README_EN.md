@@ -612,16 +612,16 @@ An upstream can configure **multiple streaming lines** (`streamingUrls`, an orde
 
 #### Passthrough Mode Principles
 
- Passthrough uses a four-level header resolution to present the real client identity to the upstream; when no level yields anything it **fabricates nothing and sends nothing** — login is deferred until a real client connects:
+Regular users and anonymous requests always share an administrator’s client identity. The proxy selects an identity in the following order. Regular users and anonymous requests start at step 3.
 
- 1. **Live Request Header** — If the current request carries the `X-Emby-Client` header (a genuine Emby client), direct usage.
- 2. **Current Token Captured Header** — When a real client (Infuse, Emby iOS, etc.) logs in to Emby-in-One, the proxy captures and stores the client's `User-Agent`, `X-Emby-Client`, `X-Emby-Device-Name`, etc. based on the proxy Token; future requests heavily tied to the same Token will reuse these.
- 3. **Server's Last Successful Login Header** — Every time a passthrough server successfully logs in, the complete headers used are remembered and persisted. Will be used straight after reboot, without waiting for users to re-login.
- 4. **Most Recent Captured Header** — If the current request lacks a Token and the server has no historical successful records, it uses the lastly captured header from any Token.
+1. **Live administrator request** — Only authenticated administrators can use the client identity in their current request.
+2. **Capture for the current administrator token** — If the request has no client identity, the proxy uses the identity captured when that administrator signed in with this token.
+3. **Last successful login for this server** — Each server retains the administrator client identity used for its last successful login, including across restarts.
+4. **Latest administrator capture** — If the server has no previous successful login, the proxy uses the most recent client identity captured at administrator login.
 
- Emby header fields the client did not send stay empty — the proxy presents exactly what the client actually sent, with no built-in base identity layered on top.
+If no administrator identity is available, the proxy waits for an administrator to sign in with a real client. It replaces client and device fields supplied by regular users with the selected identity and removes fields missing from that identity. Playback capabilities (`DeviceProfile`) still come from the actual player.
 
- When a client logs in, all offline passthrough servers automatically use the newly captured headers to attempt re-login (API-key upstreams included: the `/Users/Me` validation carries the captured identity and records it on success). The successfully logged-in headers are persistently stored per-server; both health checks and reconnections post-reboot will use that server's last successful headers. Upon token revocation or expiration, its respective captured headers are cleaned as well.
+When an administrator signs in with a real client, all offline passthrough servers automatically use the newly captured headers to attempt re-login (API-key upstreams included: the `/Users/Me` validation carries the captured identity and records it on success). The successfully logged-in headers are persistently stored per-server; both health checks and reconnections post-reboot will use that server's last successful headers. Upon token revocation or expiration, its respective captured headers are cleaned as well.
 
 #### Resident Mode (`spoofClient: resident`)
 

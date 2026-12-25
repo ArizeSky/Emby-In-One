@@ -66,7 +66,9 @@ func (c *UpstreamClient) resolveIdentityHeaders(reqCtx *RequestContext, identity
 		if identity != nil {
 			var live http.Header
 			var token string
-			if reqCtx != nil {
+			// Falling back to the administrator capture for every viewer is intentional.
+			// Keep this role check: live-first for all users exposes their devices.
+			if administratorIdentityRequest(reqCtx) {
 				live = reqCtx.Headers
 				token = reqCtx.ProxyToken
 			}

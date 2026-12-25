@@ -168,6 +168,8 @@ func (s *ClientIdentityService) GetInfo() *CapturedClientInfo {
 	}
 }
 
+// ResolvePassthroughHeadersForServer accepts live headers and a token only
+// from authenticated administrator requests. Other callers must omit both.
 func (s *ClientIdentityService) ResolvePassthroughHeadersForServer(liveHeaders http.Header, token, serverKey string) ResolvedPassthroughHeaders {
 	if hasPassthroughIdentity(liveHeaders) {
 		return ResolvedPassthroughHeaders{Source: "live-request", Headers: mergePassthroughHeaders(liveHeaders)}
@@ -311,7 +313,7 @@ func (s *ClientIdentityService) notifyCaptureListeners(listeners []func(string, 
 func mergePassthroughHeaders(source http.Header) http.Header {
 	headers := http.Header{}
 
-	for _, key := range []string{"User-Agent", "X-Emby-Client", "X-Emby-Client-Version", "X-Emby-Device-Name", "X-Emby-Device-Id", "Accept", "Accept-Language"} {
+	for _, key := range capturedHeaderKeys {
 		if value := source.Get(key); value != "" {
 			headers.Set(key, value)
 		}
@@ -440,7 +442,7 @@ func parseAuthorizationIdentity(header string) map[string]string {
 
 // capturedHeaderKeys are the only fields persisted for a captured client
 // identity: device and client behaviour, never a credential.
-var capturedHeaderKeys = []string{"User-Agent", "X-Emby-Client", "X-Emby-Client-Version", "X-Emby-Device-Name", "X-Emby-Device-Id", "Accept", "Accept-Language"}
+var capturedHeaderKeys = []string{"User-Agent", "X-Emby-Client", "X-Emby-Client-Version", "X-Emby-Device-Name", "X-Emby-Device-Id", "X-Emby-Language", "Accept", "Accept-Language"}
 
 // normalizeCapturedHeaders keeps only device/client information from a set of
 // request headers. The client's UserId, Token and raw Authorization credential

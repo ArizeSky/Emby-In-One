@@ -341,6 +341,10 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 		setQueryValue(query, "ParentId", resolved.OriginalID)
 		setQueryValue(query, "UserId", resolved.Client.clientUserID())
 		setQueryValue(query, "StartIndex", "0")
+		if !translateRequestFilters(query, resolved.ServerID, a.IDStore) {
+			writeJSON(w, http.StatusOK, []any{})
+			return
+		}
 		window := a.latestCandidateLimit(r)
 		setQueryValue(query, "Limit", strconv.Itoa(window))
 		prepareUpstreamCatalogRandom(query)
@@ -601,6 +605,10 @@ func (a *App) handleItemSimilar(w http.ResponseWriter, r *http.Request) {
 	}
 	query := cloneValues(r.URL.Query())
 	setQueryValue(query, "UserId", resolved.Client.clientUserID())
+	if !translateRequestFilters(query, resolved.ServerID, a.IDStore) {
+		writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0})
+		return
+	}
 	payload, err := resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Items/"+resolved.OriginalID+"/Similar", query, nil)
 	if err != nil {
 		a.writeUpstreamReadFailure(w, r, err)

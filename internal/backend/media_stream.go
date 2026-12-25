@@ -654,7 +654,12 @@ func (a *App) resolvePlaySessionID(query url.Values) (string, bool) {
 // partial content.
 func streamRequestHeaders(r *http.Request) http.Header {
 	headers := http.Header{}
-	for _, name := range []string{"Range", "Accept", "Accept-Encoding", "Accept-Language"} {
+	names := []string{"Range"}
+	// Viewer content negotiation must not override the selected upstream device.
+	if administratorIdentityRequest(requestContextFrom(r.Context())) {
+		names = append(names, "Accept-Encoding")
+	}
+	for _, name := range names {
 		if value := r.Header.Get(name); value != "" {
 			headers.Set(name, value)
 		}
@@ -724,8 +729,7 @@ func (a *App) handleDeleteActiveEncodings(w http.ResponseWriter, r *http.Request
 	query := cloneValues(r.URL.Query())
 	// The legacy cleanup endpoint has no session proof of its own: the upstream
 	// shared account performs whatever the client names. Scope it to this account's
-	// own counted playback units; an administrator keeps the historical broadcast
-	// compatibility (review 04/F-11).
+	// own counted playback units. Admin broadcast is safe only on idle servers.
 	admin := reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role == "admin"
 	userID := ""
 	if reqCtx != nil && reqCtx.ProxyUser != nil {
@@ -733,10 +737,20 @@ func (a *App) handleDeleteActiveEncodings(w http.ResponseWriter, r *http.Request
 	}
 	playSessionID := strings.TrimSpace(queryValue(query, "PlaySessionId"))
 	ownsSession := func(serverID string) bool {
-		if admin {
-			return true
+		if !admin && (a.PlaybackLimiter == nil || !a.PlaybackLimiter.OwnsPlaySession(userID, serverID, playSessionID)) {
+			return false
 		}
-		return a.PlaybackLimiter != nil && playSessionID != "" && a.PlaybackLimiter.OwnsPlaySession(userID, serverID, playSessionID)
+		return a.sharedSessionScope(reqCtx, serverID, playSessionID, queryValue(query, "PlaySessionId")) == sessionAllowed
+	}
+	// Administrators have no limiter reservation to prove a device-wide
+	// deletion belongs to them. Never broadcast it on the shared device.
+	if admin && playSessionID == "" {
+		for key := range query {
+			if outboundClientField(key) == "X-Emby-Device-Id" {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
 	}
 	if !admin {
 		if playSessionID == "" {
@@ -744,11 +758,8 @@ func (a *App) handleDeleteActiveEncodings(w http.ResponseWriter, r *http.Request
 			return
 		}
 		setQueryValue(query, "PlaySessionId", playSessionID)
-		for key := range query {
-			if strings.EqualFold(key, "DeviceId") {
-				delete(query, key)
-			}
-		}
+		// Only the owned play session authorizes cleanup. The outbound
+		// projection replaces any supplied DeviceId with the selected identity.
 	}
 	serverID, found := a.resolvePlaySessionID(query)
 	if !found {

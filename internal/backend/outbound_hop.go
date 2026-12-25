@@ -95,7 +95,7 @@ func mergePublicOutboundHeaders(dst, src http.Header) {
 		return
 	}
 	for _, name := range outboundPublicHeaderNames {
-		if name == "User-Agent" {
+		if name == "User-Agent" || name == "Accept" || name == "Accept-Language" {
 			continue // public for a CDN, but never a transport override
 		}
 		if values := src.Values(name); len(values) > 0 {
@@ -303,7 +303,11 @@ func (c *UpstreamClient) sendOutboundHop(ctx context.Context, reqCtx *RequestCon
 	}
 	headers := cloneHeader(hop.Headers)
 	c.applyResidentIdentity(headers)
+	if err := c.requireOutboundIdentity(reqCtx, headers); err != nil {
+		return nil, err
+	}
 	mergePublicOutboundHeaders(headers, hop.Transport)
+	c.applyMediaAccept(headers)
 	switch class {
 	case outboundTargetTrusted:
 		headers = c.applyOutboundHopAuth(headers, reqCtx, auth)

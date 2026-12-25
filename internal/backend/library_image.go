@@ -396,6 +396,7 @@ func (a *App) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 	defer a.retryForbiddenOnActivity(reqCtx)
 	clients := a.allowedClients(reqCtx)
 	fan := newLibraryFanOut(r)
+	fan.incomplete.Store(a.filterResultPartial(reqCtx, r.URL.Query(), requestFilterKey))
 	fanOutR, cancel := a.fanOutRequest(r)
 	defer cancel()
 
@@ -403,6 +404,9 @@ func (a *App) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 	perClient := fanOutClients(fanOutR.Context(), a, clients, func(c *UpstreamClient) *upstreamItemsResult {
 		query := cloneValues(r.URL.Query())
 		query.Set("UserId", c.clientUserID())
+		if !translateRequestFilters(query, c.ID, a.IDStore) {
+			return nil
+		}
 		payload, err := c.getListJSON(fanOutR.Context(), reqCtx, a.Identity, "/Search/Hints", query)
 		items := fan.items(payload, err, true)
 		if items == nil {

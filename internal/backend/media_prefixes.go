@@ -26,6 +26,9 @@ func (a *App) handleItemsPrefixes(w http.ResponseWriter, r *http.Request) {
 	merged := []any{}
 	for _, c := range clients {
 		serverQuery := cloneValues(query)
+		if !translateRequestFilters(serverQuery, c.ID, a.IDStore) {
+			continue
+		}
 		if parentID != "" && parentID != "0" && parentID != "root" {
 			translated, ok := translateVirtualIDForServer(parentID, c.ID, a.IDStore)
 			if !ok {

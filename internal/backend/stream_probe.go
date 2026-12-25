@@ -8,13 +8,9 @@ import (
 	"time"
 )
 
-// streamLivenessProbePath is the path liveness probes are issued against. It is
-// deliberately inside the /Videos/ route family the line is actually used for:
-// a line whose reverse proxy only forwards /Videos/ and /Audio/ (a common
-// self-hosted split-tunnel setup) answers 403/404 here, and that answer is
-// exactly what proves the whole line — proxy hop included — is up. The probe
-// never depends on any Emby endpoint being exposed at the root.
-const streamLivenessProbePath = "/Videos/probe"
+// The public server-info endpoint needs no credentials. Even a reverse
+// proxy that denies this route proves the line is reachable by answering.
+const streamLivenessProbePath = "/System/Info/Public"
 
 // streamProbeTimeout bounds one liveness probe. It shares the health-check
 // timeout when one is configured and falls back to 10s otherwise.
@@ -48,7 +44,7 @@ func (c *UpstreamClient) probeStreamBases(ctx context.Context, identity *ClientI
 	client := &http.Client{
 		Transport:     c.transport,
 		Timeout:       c.streamProbeTimeout(),
-		CheckRedirect: c.redirectPolicyFor(c.ConfigSnapshot().FollowRedirects, authModeNormal),
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	for _, base := range bases {
 		select {

@@ -184,6 +184,7 @@ func NewApp() (*App, error) {
 		return nil, err
 	}
 	upstream := NewUpstreamPool(cfg, logger)
+	upstream.ids = idStore
 	upstream.LoginAll()
 
 	var userStore *UserStore

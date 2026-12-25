@@ -4,7 +4,7 @@ import "net/http"
 
 // A redirect is a new send boundary. Recheck the attempt against the very auth
 // snapshot installed on that hop; never revive via[0]'s expired credential.
-func (c *UpstreamClient) strictPlaybackRedirectPolicy(policy func(*http.Request, []*http.Request) error, reqCtx *RequestContext) func(*http.Request, []*http.Request) error {
+func (c *UpstreamClient) strictPlaybackRedirectPolicy(policy func(*http.Request, []*http.Request) error, reqCtx *RequestContext, stream bool) func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
 		auth := c.authSnapshot()
 		if err := c.validatePlaybackAuth(reqCtx, auth); err != nil {
@@ -30,6 +30,9 @@ func (c *UpstreamClient) strictPlaybackRedirectPolicy(policy func(*http.Request,
 			req.Header = c.applyOutboundHopAuth(reqCtx.Playback.Identity.Headers.Clone(), reqCtx, auth)
 			if len(via) > 0 {
 				mergePublicOutboundHeaders(req.Header, via[0].Header)
+			}
+			if stream {
+				c.applyMediaAccept(req.Header)
 			}
 			if contentType != "" {
 				req.Header.Set("Content-Type", contentType)

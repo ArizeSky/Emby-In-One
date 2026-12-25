@@ -2,6 +2,7 @@ package backend
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -89,6 +90,7 @@ type UpstreamClient struct {
 	lastForbiddenProbe time.Time
 	probeGeneration    uint64
 	recoveryPool       *UpstreamPool
+	wirePool           *UpstreamPool // ID source of a copy that must not recover logins
 	onAuthError        func(c *UpstreamClient)
 	// loginRetry is the in-memory failed-login backoff store this client commits
 	// to (upstream_login_retry.go). Pool clients share the pool's registry so a
@@ -105,6 +107,8 @@ type UpstreamClient struct {
 }
 
 type UpstreamPool struct {
+	ids           *IDStore
+	localServerID string
 	// Register inventory writes while the client is still in the pool. Only
 	// removal waits for them, after swapping clients and releasing mu.
 	inventoryWrites map[string]*sync.WaitGroup
@@ -122,7 +126,7 @@ type UpstreamPool struct {
 
 func NewUpstreamPool(cfg Config, logger *Logger) *UpstreamPool {
 	identity := activeIdentityService()
-	pool := &UpstreamPool{startupProfile: cfg.Server.ResourceProfile, logger: logger, identity: identity, loginRetry: newUpstreamLoginRetryRegistry()}
+	pool := &UpstreamPool{localServerID: cfg.Server.ID, startupProfile: cfg.Server.ResourceProfile, logger: logger, identity: identity, loginRetry: newUpstreamLoginRetryRegistry()}
 	if identity != nil {
 		identity.RegisterCaptureListener(pool.handleCapturedIdentity)
 	}
@@ -615,6 +619,7 @@ func (c *UpstreamClient) snapshot() UpstreamClient {
 		logger:            c.logger,
 		timeouts:          c.timeouts,
 		residentIdentity:  c.residentIdentity,
+		wirePool:          cmp.Or(c.recoveryPool, c.wirePool),
 	}
 }
 
@@ -942,12 +947,22 @@ func (c *UpstreamClient) BuildURLForMode(path string, params url.Values, stream 
 			query.Add(key, value)
 		}
 	}
-	fullURL.RawQuery = query.Encode()
-
 	auth := c.authSnapshot()
 	if err := c.validatePlaybackAuth(reqCtx, auth); err != nil {
 		return "", err
 	}
+	if mode == authModeNormal {
+		headers := c.identityHeaders(reqCtx, activeIdentityService())
+		if err := c.requireOutboundIdentity(reqCtx, headers); err != nil {
+			return "", err
+		}
+		if c.projectClientIdentity(reqCtx) {
+			projection := outboundClientProjection{headers: prepareOutboundHeaders(headers, reqCtx, auth, mode), request: reqCtx, auth: auth}
+			projection.projectIdentityQuery(query)
+		}
+	}
+	fullURL.RawQuery = query.Encode()
+
 	businessPath := strings.TrimPrefix(fullURL.Path, urlPathPrefix(base))
 	if businessPath == "" {
 		businessPath = "/"
@@ -955,6 +970,9 @@ func (c *UpstreamClient) BuildURLForMode(path string, params url.Values, stream 
 	policy := resolveOutboundPolicy(businessPath, http.MethodGet, stream, mode, base)
 	result, err := prepareOutboundURLWithReport(fullURL, reqCtx, auth, policy)
 	if err != nil {
+		return "", err
+	}
+	if _, err := c.wireGuard(reqCtx, auth).prepare(result.url, nil, nil); err != nil {
 		return "", err
 	}
 	return result.url.String(), nil
@@ -1032,6 +1050,17 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 		mergePublicOutboundHeaders(pinned, headers)
 		headers = pinned
 	}
+	if headers == nil {
+		headers = c.identityHeaders(reqCtx, activeIdentityService())
+	}
+	c.applyResidentIdentity(headers)
+	if err := c.requireOutboundIdentity(reqCtx, headers); err != nil {
+		return nil, err
+	}
+	requestHeaders := prepareOutboundHeaders(headers, reqCtx, auth, mode)
+	if stream {
+		c.applyMediaAccept(requestHeaders)
+	}
 	policy := resolveOutboundPolicy(path, method, stream, mode, base)
 
 	fullURL, err := parseUpstreamURL(base, path)
@@ -1044,6 +1073,11 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 			query.Add(key, value)
 		}
 	}
+	if mode == authModeNormal && c.projectClientIdentity(reqCtx) {
+		projection := outboundClientProjection{headers: requestHeaders, request: reqCtx, auth: auth}
+		projection.projectIdentityQuery(query)
+		body = projection.projectIdentityBody(body)
+	}
 	fullURL.RawQuery = query.Encode()
 
 	preparedURL, err := prepareOutboundURLWithReport(fullURL, reqCtx, auth, policy)
@@ -1053,6 +1087,9 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 	}
 
 	preparedBody, bodyOutcome, err := prepareOutboundBodyWithReport(body, reqCtx, auth, policy)
+	if err == nil {
+		preparedBody, err = c.wireGuard(reqCtx, auth).prepare(preparedURL.url, requestHeaders, preparedBody)
+	}
 	if err != nil {
 		c.scheduleRecoveryForPreparationError(err)
 		return nil, err
@@ -1087,15 +1124,6 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 	if err != nil {
 		return nil, err
 	}
-	var requestHeaders http.Header
-	if headers != nil {
-		c.applyResidentIdentity(headers)
-		requestHeaders = prepareOutboundHeaders(headers, reqCtx, auth, mode)
-	} else {
-		// Defensive branch: no caller passes nil today. The process-wide service
-		// keeps a passthrough upstream from degrading to the spoof profile here.
-		requestHeaders = c.requestHeaders(reqCtx, activeIdentityService())
-	}
 	if bodyContentType != "" && requestHeaders.Get("Content-Type") == "" {
 		requestHeaders.Set("Content-Type", bodyContentType)
 	}
@@ -1113,7 +1141,7 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 	// configuration instead of a client built before an admin change.
 	redirectPolicy := c.redirectPolicyForMedia(config.FollowRedirects, mode, stream && isMediaFetchPath(path))
 	if reqCtx != nil && reqCtx.Playback != nil && mode == authModeNormal {
-		redirectPolicy = c.strictPlaybackRedirectPolicy(redirectPolicy, reqCtx)
+		redirectPolicy = c.strictPlaybackRedirectPolicy(redirectPolicy, reqCtx, stream)
 	}
 	timeout := c.httpClient.Timeout
 	if ctx.Value(fallbackDeadlineKey{}) == true {
