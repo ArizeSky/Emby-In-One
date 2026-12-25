@@ -14,6 +14,12 @@
   const RESUME_FIELDS = 'PrimaryImageAspectRatio,RunTimeTicks,UserData,SeriesName,SeriesId,SeasonId,IndexNumber,ParentIndexNumber';
   const SEARCH_FIELDS = 'PrimaryImageAspectRatio,ProductionYear,Overview';
   const SLOW_MS = 8000;
+  // The home hero shows five items with a backdrop. Three libraries are asked
+  // first; more follow, three at a time, only while they do not supply enough.
+  const HERO_ITEMS = 5;
+  const HERO_BATCH = 3;
+  const HERO_MAX_LIBRARIES = 9;
+  const HERO_TYPES = new Set(['', 'movies', 'tvshows', 'mixed']);
 
   function slowFlag() {
     const { ref } = window.Vue;
@@ -26,7 +32,7 @@
     };
   }
 
-  /* Home: one Views + up to three Latest + one bounded Resume request. */
+  /* Home: one Views + a few Latest + one bounded Resume request. */
   function createHome(deps) {
     const { ref } = window.Vue;
     const resumeItems = ref([]);
@@ -114,8 +120,25 @@
     }
 
     async function loadLatestGroup(gen, signal) {
-      const targets = deps.libraries.value.filter(lib => lib.CollectionType !== 'playlists').slice(0, 3);
-      await Promise.allSettled(targets.map(lib => loadLatest(gen, signal, lib)));
+      const libraries = deps.libraries.value.filter(lib => lib.CollectionType !== 'playlists');
+      const first = libraries.slice(0, HERO_BATCH);
+      // Later libraries are only asked for hero items, so skip music and the like.
+      const targets = first.concat(libraries.slice(HERO_BATCH)
+        .filter(lib => HERO_TYPES.has(lib.CollectionType || ''))).slice(0, HERO_MAX_LIBRARIES);
+      for (let i = 0; i < targets.length; i += HERO_BATCH) {
+        if (i && (!live(gen, signal) || heroItemCount() >= HERO_ITEMS)) return;
+        await Promise.allSettled(targets.slice(i, i + HERO_BATCH).map(lib => loadLatest(gen, signal, lib)));
+      }
+    }
+
+    function heroItemCount() {
+      const ids = new Set();
+      for (const section of deps.latestSections.value) {
+        for (const item of section.items) {
+          if ((item.Type === 'Movie' || item.Type === 'Series') && item.BackdropImageTags?.length) ids.add(item.Id);
+        }
+      }
+      return ids.size;
     }
 
     function cancel(keepRows = false) {
