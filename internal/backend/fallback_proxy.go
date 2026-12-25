@@ -34,6 +34,10 @@ func readAllLimited(r io.Reader, limit int64) ([]byte, error) {
 }
 
 func (a *App) handleFallbackProxy(w http.ResponseWriter, r *http.Request) {
+	if strings.ContainsAny(r.URL.Path, "?#") || strings.Contains(strings.ToLower(r.URL.EscapedPath()), "%2f") {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	reqCtx := requestContextFrom(r.Context())
 	// A parental-restricted user must not be handed content or an unknown binary
 	// through the generic fallback proxy (plan §8.7). Only explicit control
@@ -207,7 +211,7 @@ type fallbackQueryHit struct {
 // (single online node, or ambiguous when several are available).
 func (a *App) resolveFallbackTarget(r *http.Request, reqCtx *RequestContext) (*UpstreamClient, string, string, url.Values, bool) {
 	query := cloneValues(r.URL.Query())
-	rewrittenPath := r.URL.Path
+	rewrittenPath := escapeStreamRest(r.URL.Path)
 
 	var pathIDs []string
 	for _, candidate := range fallbackVirtualIDPattern.FindAllString(r.URL.Path, -1) {
@@ -291,7 +295,7 @@ func (a *App) resolveFallbackTarget(r *http.Request, reqCtx *RequestContext) (*U
 
 	for _, id := range pathIDs {
 		if original, ok := translateVirtualIDForServer(id, target, a.IDStore); ok {
-			rewrittenPath = strings.ReplaceAll(rewrittenPath, id, original)
+			rewrittenPath = strings.ReplaceAll(rewrittenPath, id, url.PathEscape(original))
 		}
 	}
 	for _, hit := range queryHits {

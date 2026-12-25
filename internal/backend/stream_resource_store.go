@@ -18,6 +18,7 @@ type streamResourceEntry struct {
 	VirtualItemID string
 	ServerID      string
 	OriginalID    string
+	VersionID     string
 	SourceID      string
 	PlaybackMedia bool
 	observed      bool
@@ -46,10 +47,10 @@ func (s *streamResourceStore) observePlayback(id string) bool {
 	return true
 }
 
-type resourceSessionKey struct{ user, item, server, original, timeline, attempt string }
+type resourceSessionKey struct{ user, item, server, original, timeline, attempt, version string }
 
 func (e streamResourceEntry) sessionKey() resourceSessionKey {
-	return resourceSessionKey{e.UserID, e.VirtualItemID, e.ServerID, e.OriginalID, e.TimelineSession, e.AttemptID}
+	return resourceSessionKey{e.UserID, e.VirtualItemID, e.ServerID, e.OriginalID, e.TimelineSession, e.AttemptID, e.VersionID}
 }
 
 type resourceSession struct {

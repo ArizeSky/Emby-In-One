@@ -99,6 +99,13 @@ func (a *App) fetchPlaybackCandidates(r *http.Request, instances []seriesInstanc
 			}
 			instBody["UserId"] = inst.Client.clientUserID()
 			c.payload, c.binding, c.err = a.fetchPlaybackCandidate(fr, inst.Client, inst.OriginalID, instQuery, instBody)
+			if restricted && c.err == nil {
+				selected := firstNonEmpty(playbackStringField(instBody, "MediaSourceId"), queryValue(instQuery, "MediaSourceId"))
+				c.allowed, c.confirmed = a.filterPlaybackVersions(fr, inst.Client, inst.OriginalID, selected, c.payload)
+				if ctx.Err() != nil {
+					c.err = ctx.Err()
+				}
+			}
 			results <- outcome{index, c}
 		}(index, inst)
 	}

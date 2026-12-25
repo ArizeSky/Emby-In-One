@@ -190,11 +190,6 @@ const maxLoginUsernameLength = 256
 func (a *App) handleAuthenticateByName(w http.ResponseWriter, r *http.Request) {
 	ip := clientIP(r, a.ConfigStore.Snapshot().Server.TrustProxy)
 	source := loginIdentitySourceFor(r)
-	if !a.loginLimiter.allowed(ip) {
-		a.logLoginEvent("warn", "Login rate limited", source, loginTargetLocalProxy, ip, loginCodeRateLimited)
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{"message": "Too many failed login attempts, please try again later"})
-		return
-	}
 	var body struct {
 		Username string `json:"Username"`
 		Pw       string `json:"Pw"`
@@ -206,6 +201,7 @@ func (a *App) handleAuthenticateByName(w http.ResponseWriter, r *http.Request) {
 		// 先按 JSON 解（Emby Web / Flymby 等）
 		if err := json.Unmarshal(raw, &body); err != nil || body.Username == "" {
 			// 回退：Emby 官方 Android TV 客户端用 application/x-www-form-urlencoded
+			body.Username, body.Pw, body.Password = "", "", ""
 			if vals, perr := url.ParseQuery(string(raw)); perr == nil && len(vals) > 0 {
 				body.Username = firstNonEmpty(vals.Get("username"), vals.Get("Username"), vals.Get("name"))
 				body.Pw = firstNonEmpty(vals.Get("pw"), vals.Get("Pw"), vals.Get("password"), vals.Get("Password"))
@@ -227,25 +223,30 @@ func (a *App) handleAuthenticateByName(w http.ResponseWriter, r *http.Request) {
 	// Apply the same ceiling here, before any hashing, plus the account-name
 	// ceiling above. Both only reject values no stored credential can have, so
 	// every normal login path is unchanged. The rejection is deliberately
-	// indistinguishable from a wrong password — same status, same body, same
-	// limiter accounting — so the length policy itself is not disclosed, and the
+	// indistinguishable from a wrong password — same status and body — so the length policy itself is not disclosed, and the
 	// submitted password is never logged.
 	if len(password) > maxPasswordLength || len(body.Username) > maxLoginUsernameLength {
 		a.rejectInvalidLogin(w, source, ip)
 		return
 	}
+	attempt := a.loginLimiter.reserve(r.Context(), ip)
+	if attempt == nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		a.logLoginEvent("warn", "Login rate limited", source, loginTargetLocalProxy, ip, loginCodeRateLimited)
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"message": "Too many failed login attempts, please try again later"})
+		return
+	}
+	failed := false
+	defer func() { a.loginLimiter.finish(ip, attempt, failed) }()
 	a.logLoginEvent("info", "Login attempt", source, loginTargetLocalProxy, ip, "")
 	if a.Logger != nil {
 		a.Logger.Debugf("Login identity shape: %s", loginIdentityShape(r))
 	}
 
 	// 1. Try admin match
-	result, ok, err := a.Auth.Authenticate(body.Username, password)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"message": err.Error()})
-		return
-	}
-	if ok {
+	if cfg, ok := a.Auth.verifyAdminCredentials(body.Username, password); ok {
 		// The admin account must not be playable from the web client: the token
 		// it would receive carries admin rights, and /admin is the only supported
 		// admin entry point. The web player identifies itself with this marker
@@ -255,6 +256,11 @@ func (a *App) handleAuthenticateByName(w http.ResponseWriter, r *http.Request) {
 		if isWebClientLogin(r) {
 			a.logLoginEvent("warn", "Login rejected", source, loginTargetLocalProxy, ip, loginCodeAdminWebClientRejected)
 			writeJSON(w, http.StatusForbidden, map[string]any{"message": "管理员账号不能通过 Web 客户端登录，请使用 /admin 管理面板"})
+			return
+		}
+		result, err := a.Auth.issueAdminLogin(cfg)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"message": err.Error()})
 			return
 		}
 		// 登录成功不能清除本 IP 的失败记录：低权账号的成功登录
@@ -296,14 +302,13 @@ func (a *App) handleAuthenticateByName(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 3. No match
+	failed = true
 	a.rejectInvalidLogin(w, source, ip)
 }
 
 // rejectInvalidLogin answers an attempt that must look like a wrong password:
-// the identical 401 body, the same failure accounting and the same log line. It
-// never receives the submitted password, so nothing here can log it.
+// the identical 401 body and log line. It never receives the submitted password.
 func (a *App) rejectInvalidLogin(w http.ResponseWriter, source loginIdentitySource, ip string) {
-	a.loginLimiter.recordFailure(ip)
 	a.logLoginEvent("warn", "Login failed", source, loginTargetLocalProxy, ip, loginCodeInvalidCredentials)
 	writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "Invalid username or password"})
 }

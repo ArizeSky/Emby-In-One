@@ -152,7 +152,9 @@ func (l *Logger) Close() error {
 	return nil
 }
 
-func logControl(r rune) bool { return r < 0x20 || r == 0x7f || r == 0x2028 || r == 0x2029 }
+func logControl(r rune) bool {
+	return r < 0x20 || (r >= 0x7f && r <= 0x9f) || r == 0x2028 || r == 0x2029
+}
 
 func singleLineMessage(message string) string {
 	first := strings.IndexFunc(message, logControl)

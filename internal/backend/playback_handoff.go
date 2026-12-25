@@ -433,6 +433,7 @@ func (a *App) negotiateHandoffStream(r *http.Request, reqCtx *RequestContext, ta
 	if len(sources) == 0 {
 		return handoffStream{}, &handoffFailure{Status: http.StatusUnsupportedMediaType, Kind: "handoff-source-unsupported", Message: "the upstream offered no directly playable version"}
 	}
+	var denied *handoffFailure
 	var chosen handoffStream
 	found := false
 	for _, source := range sources {
@@ -443,10 +444,21 @@ func (a *App) negotiateHandoffStream(r *http.Request, reqCtx *RequestContext, ta
 		if !ok {
 			continue
 		}
+		if a.parentalSessionFor(r).restricted() {
+			if id := versionResourceItem(target.Client, target.OriginalItemID, planned.ResourceURL); id != "" {
+				if failure := a.handoffParentalFailure(r, target.Client, id); failure != nil {
+					denied = failure
+					continue
+				}
+			}
+		}
 		chosen, found = planned, true
 		break
 	}
 	if !found {
+		if denied != nil {
+			return handoffStream{}, denied
+		}
 		if target.SourceID != "" {
 			// The requested version was not returned with the frozen identity, or it
 			// cannot be served as a directly playable single file.
@@ -783,6 +795,13 @@ func (a *App) validateHandoffBinding(r *http.Request, reqCtx *RequestContext, cl
 	}
 	if failure := a.handoffParentalFailure(r, client, originalItemID); failure != nil {
 		return failure
+	}
+	if a.parentalSessionFor(r).restricted() {
+		if id := versionResourceItem(client, originalItemID, entry.resourceURL); id != "" {
+			if failure := a.handoffParentalFailure(r, client, id); failure != nil {
+				return failure
+			}
+		}
 	}
 	boundCtx := *reqCtx
 	boundCtx.Playback = &binding

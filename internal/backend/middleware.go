@@ -208,6 +208,16 @@ func (a *App) prefixCompatMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		request, target := *r, *r.URL
+		// Keep the escaped suffix intact even when the prefix itself is
+		// encoded. EscapedPath discards RawPath if it no longer matches Path.
+		if target.RawPath != "" {
+			prefix, rest, _ := strings.Cut(strings.TrimPrefix(target.RawPath, "/"), "/")
+			if decoded, err := url.PathUnescape(prefix); err != nil || decoded != "emby" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			target.RawPath = "/" + rest
+		}
 		target.Path = strings.TrimPrefix(target.Path, "/emby")
 		if target.Path == "" {
 			target.Path = "/"

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"sort"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -110,6 +111,25 @@ func (f *libraryFanOut) finish(w http.ResponseWriter, r, fanOutR *http.Request) 
 	return true
 }
 
+// LibraryOptions can contain path-bearing objects inside nested arrays.
+func stripLibraryPaths(node any) {
+	switch v := node.(type) {
+	case []any:
+		for _, child := range v {
+			stripLibraryPaths(child)
+		}
+	case map[string]any:
+		for key, child := range v {
+			switch strings.ToLower(key) {
+			case "path", "locations", "pathinfos", "networkpath":
+				delete(v, key)
+			default:
+				stripLibraryPaths(child)
+			}
+		}
+	}
+}
+
 func (a *App) handleLibraryNamedArray(w http.ResponseWriter, r *http.Request, upstreamPath string) {
 	reqCtx := requestContextFrom(r.Context())
 	defer a.retryForbiddenOnActivity(reqCtx)
@@ -128,6 +148,9 @@ func (a *App) handleLibraryNamedArray(w http.ResponseWriter, r *http.Request, up
 		items := fan.items(payload, err, false)
 		items = filterHiddenLibraryItems(items, c.ID, hidden)
 		for _, item := range items {
+			if isUserRestricted(r) {
+				stripLibraryPaths(item)
+			}
 			rewriteResponseIDsInto(item, c.ID, a.IDStore, cfg.Server.ID, clientUserID, batch)
 			if multiSource {
 				if name, _ := item["Name"].(string); name != "" {
@@ -163,6 +186,9 @@ func (a *App) handleLibraryMediaFolders(w http.ResponseWriter, r *http.Request) 
 		items := fan.items(payload, err, false)
 		items = filterHiddenLibraryItems(items, c.ID, hidden)
 		for _, item := range items {
+			if isUserRestricted(r) {
+				stripLibraryPaths(item)
+			}
 			rewriteResponseIDsInto(item, c.ID, a.IDStore, cfg.Server.ID, clientUserID, batch)
 		}
 		return items
@@ -177,66 +203,6 @@ func (a *App) handleLibraryMediaFolders(w http.ResponseWriter, r *http.Request) 
 	a.writeItemsResponse(w, map[string]any{"Items": toAnySlice(results), "TotalRecordCount": len(results), "StartIndex": 0}, incompleteResultsMarked(w))
 }
 
-func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endpoint string) {
-	reqCtx := requestContextFrom(r.Context())
-	if hasBatchIDQuery(r.URL.Query()) && validateBatchIDQuery(r.URL.Query()) != nil {
-		invalidBatchIDResponse(w)
-		return
-	}
-	defer a.retryForbiddenOnActivity(reqCtx)
-	clients := a.allowedClients(reqCtx)
-	cfg := a.ConfigStore.Snapshot()
-	fan := newLibraryFanOut(r)
-	fanOutR, cancel := a.fanOutRequest(r)
-	defer cancel()
-	batch := a.IDStore.beginWriteBatch()
-	clientUserID := a.clientFacingUserIDFor(r)
-	groups := fanOutClients(fanOutR.Context(), a, clients, func(c *UpstreamClient) []map[string]any {
-		query := cloneValues(r.URL.Query())
-		query.Set("UserId", c.clientUserID())
-		// Taxonomies scoped to a library arrive with a *virtual* ParentId. Translate it
-		// per upstream and skip servers that do not own that library, otherwise the
-		// upstream cannot resolve the id and the genre/studio tab renders empty.
-		if pid := firstQueryValue(query, "ParentId", "parentId", "parentid"); pid != "" {
-			resolvedParent, status := a.resolveRouteForRequest(reqCtx, pid)
-			if status != 0 {
-				fan.incomplete.Store(true)
-				return nil
-			}
-			if resolvedParent.ServerID != c.ID {
-				return nil
-			}
-			query.Set("ParentId", resolvedParent.OriginalID)
-			query.Del("parentId")
-			query.Del("parentid")
-		}
-		if hasBatchIDQuery(query) {
-			translated := translateBatchIDQueryForServer(query, c.ID, a.IDStore)
-			if translated.Err != nil {
-				fan.incomplete.Store(true)
-				return nil
-			}
-			if translated.Empty {
-				return nil
-			}
-			query = translated.Query
-		}
-		payload, err := c.getListJSON(fanOutR.Context(), reqCtx, a.Identity, "/"+endpoint, query)
-		items := fan.items(payload, err, false)
-		for _, item := range items {
-			rewriteResponseIDsInto(item, c.ID, a.IDStore, cfg.Server.ID, clientUserID, batch)
-		}
-		return items
-	})
-	if !fan.finish(w, r, fanOutR) {
-		return
-	}
-	if !a.pagePersistenceOK(w, batch.commit()) {
-		return
-	}
-	results := flattenItems(groups)
-	a.writeItemsResponse(w, map[string]any{"Items": toAnySlice(results), "TotalRecordCount": len(results), "StartIndex": 0}, incompleteResultsMarked(w))
-}
 func (a *App) handleShowsSeasons(w http.ResponseWriter, r *http.Request) {
 	a.serveShowBrowse(w, r, a.collectShowSeasons)
 }

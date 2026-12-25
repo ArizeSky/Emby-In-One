@@ -1,12 +1,15 @@
 package backend
 
 import (
+	"context"
 	"sync"
 	"time"
 )
 
 const (
 	loginMaxFailures   = 5
+	loginMaxWaiters    = 32
+	loginWaitTimeout   = 5 * time.Second
 	loginLockoutWindow = 15 * time.Minute
 	loginMaxTrackedIPs = 10000
 )
@@ -19,6 +22,9 @@ type loginRateLimiter struct {
 
 type loginAttempt struct {
 	failures int
+	inFlight int
+	waiters  int
+	changed  chan struct{}
 	lastFail time.Time
 }
 
@@ -27,51 +33,99 @@ func (a *loginAttempt) expired(now time.Time) bool {
 }
 
 func (a *loginAttempt) lockedOut() bool {
-	return a.failures >= loginMaxFailures
+	return a.failures+a.inFlight >= loginMaxFailures
 }
 
-// allowed reports whether ip may attempt a login. It only reads: an attempt is counted
-// once it has actually failed, so a request that never reaches the credential check — a
-// cross-origin POST from any web page, a malformed body — cannot spend the budget of the
-// IP it came from and lock that client out. An entry whose window has expired never
-// blocks either: the lockout only lives as long as the failures stay fresh, and the
-// entry is refreshed by the next recordFailure or dropped by the periodic cleanup.
-func (l *loginRateLimiter) allowed(ip string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	attempt, ok := l.attempts[ip]
-	if !ok {
+func (a *loginAttempt) available(now time.Time) bool {
+	if a == nil {
 		return true
 	}
-	return attempt.expired(time.Now()) || !attempt.lockedOut()
+	if a.expired(now) {
+		return a.inFlight < loginMaxFailures
+	}
+	return !a.lockedOut()
 }
 
-// recordFailure counts one failed login attempt against ip, starting the lockout window.
-//
-// A full table never refuses a request. Refusing new IPs at capacity would let an
-// attacker who can spoof proxy headers fill the table and lock every client out,
-// so the table evicts instead of blocking.
-func (l *loginRateLimiter) recordFailure(ip string) {
+// Reserve after parsing and before hashing. An expired failure window must
+// not free a slot still being used by another credential check.
+func (l *loginRateLimiter) reserve(ctx context.Context, ip string) *loginAttempt {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if ctx.Err() != nil {
+		return nil
+	}
 	if l.attempts == nil {
 		l.attempts = make(map[string]*loginAttempt)
 	}
-	now := time.Now()
-	attempt, ok := l.attempts[ip]
-	if !ok {
+	a := l.attempts[ip]
+	if a == nil {
 		if len(l.attempts) >= loginMaxTrackedIPs {
 			l.evictOne()
+			if len(l.attempts) >= loginMaxTrackedIPs {
+				return nil
+			}
 		}
-		l.attempts[ip] = &loginAttempt{failures: 1, lastFail: now}
-		return
+		a = &loginAttempt{}
+		l.attempts[ip] = a
 	}
-	if attempt.expired(now) {
-		attempt.failures = 1
-	} else {
-		attempt.failures++
+	// All waiters for this IP share a wakeup. A single deadline covers
+	// repeated wakeups when another request takes the newly freed slot.
+	var cancel context.CancelFunc
+	for ctx.Err() == nil {
+		if a.expired(time.Now()) {
+			a.failures = 0
+		}
+		if !a.lockedOut() {
+			a.inFlight++
+			return a
+		}
+		if a.failures >= loginMaxFailures || a.waiters >= loginMaxWaiters {
+			return nil
+		}
+		if cancel == nil {
+			ctx, cancel = context.WithTimeout(ctx, loginWaitTimeout)
+			defer cancel()
+		}
+		if a.changed == nil {
+			a.changed = make(chan struct{})
+		}
+		changed := a.changed
+		a.waiters++
+		l.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		}
+		l.mu.Lock()
+		a.waiters--
 	}
-	attempt.lastFail = now
+	l.dropIdle(ip, a)
+	return nil
+}
+
+func (l *loginRateLimiter) dropIdle(ip string, a *loginAttempt) {
+	if a.inFlight == 0 && a.waiters == 0 && a.failures == 0 {
+		delete(l.attempts, ip)
+	}
+}
+
+func (l *loginRateLimiter) finish(ip string, a *loginAttempt, failed bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	a.inFlight--
+	if failed {
+		now := time.Now()
+		if a.expired(now) {
+			a.failures = 0
+		}
+		a.failures++
+		a.lastFail = now
+	}
+	if a.changed != nil {
+		close(a.changed)
+		a.changed = nil
+	}
+	l.dropIdle(ip, a)
 }
 
 // evictOne frees a single slot for a new IP. An expired entry goes first, then the
@@ -83,6 +137,9 @@ func (l *loginRateLimiter) evictOne() {
 	oldestIP, oldest := "", time.Time{}
 	evictableIP, evictable := "", time.Time{}
 	for ip, attempt := range l.attempts {
+		if attempt.inFlight != 0 || attempt.waiters != 0 {
+			continue
+		}
 		if attempt.expired(now) {
 			delete(l.attempts, ip)
 			return
@@ -107,6 +164,9 @@ func (l *loginRateLimiter) cleanup() {
 	defer l.mu.Unlock()
 	now := time.Now()
 	for ip, attempt := range l.attempts {
+		if attempt.inFlight != 0 || attempt.waiters != 0 {
+			continue
+		}
 		if attempt.expired(now) {
 			delete(l.attempts, ip)
 		}

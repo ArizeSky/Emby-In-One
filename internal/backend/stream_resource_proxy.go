@@ -37,6 +37,7 @@ type resourceRewriteContext struct {
 	VirtualItemID   string
 	ServerID        string
 	OriginalID      string
+	VersionID       string
 	TimelineSession string
 	AttemptID       string
 	Capability      string
@@ -117,7 +118,7 @@ func (a *App) RewriteM3U8ForItemWithResources(content, upstreamBase, proxyToken 
 			resourceURL := resolved.String()
 			entries = append(entries, streamResourceEntry{
 				UserID: ctx.UserID, VirtualItemID: ctx.VirtualItemID, ServerID: ctx.ServerID,
-				OriginalID: ctx.OriginalID, ResourceURL: resourceURL, TimelineSession: ctx.TimelineSession,
+				OriginalID: ctx.OriginalID, VersionID: ctx.VersionID, ResourceURL: resourceURL, TimelineSession: ctx.TimelineSession,
 				AttemptID:  ctx.AttemptID,
 				Provenance: newResourceQueryProvenance(resourceQueryProvenanceManifest, resourceURL, privateTokens...),
 			})
@@ -207,6 +208,18 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 		return
 	}
 	allowed, confirmed := a.checkInstanceParentalAccess(r, client, entry.OriginalID)
+	versionID := entry.VersionID
+	if allowed && a.parentalSessionFor(r).restricted() {
+		if versionID != "" {
+			allowed, confirmed = a.checkInstanceParentalAccess(r, client, versionID)
+		}
+		if target := versionResourceItem(client, entry.OriginalID, entry.ResourceURL); allowed && target != "" && target != versionID {
+			allowed, confirmed = a.checkInstanceParentalAccess(r, client, target)
+			if versionID == "" {
+				versionID = target
+			}
+		}
+	}
 	if !allowed {
 		if !confirmed {
 			w.WriteHeader(http.StatusBadGateway)
@@ -288,6 +301,7 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 			VirtualItemID:   entry.VirtualItemID,
 			ServerID:        entry.ServerID,
 			OriginalID:      entry.OriginalID,
+			VersionID:       versionID,
 			TimelineSession: entry.TimelineSession,
 			AttemptID:       entry.AttemptID,
 			Capability:      playbackCapabilityFromContext(reqCtx),

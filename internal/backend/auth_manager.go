@@ -256,19 +256,34 @@ func (m *AuthManager) issueToken(token string, info tokenInfo) error {
 }
 
 func (m *AuthManager) Authenticate(username, password string) (map[string]any, bool, error) {
+	cfg, ok := m.verifyAdminCredentials(username, password)
+	if !ok {
+		return nil, false, nil
+	}
+	response, err := m.issueAdminLogin(cfg)
+	return response, err == nil, err
+}
+
+func (m *AuthManager) verifyAdminCredentials(username, password string) (Config, bool) {
 	cfg := m.configStore.Snapshot()
 	if username != cfg.Admin.Username {
 		// Spend the same scrypt time a real check would, so the response does not confirm
 		// which account name the administrator uses.
 		spendVerifyTime(password)
-		return nil, false, nil
+		return Config{}, false
 	}
 	if !VerifyPassword(password, cfg.Admin.Password) {
-		return nil, false, nil
+		return Config{}, false
 	}
+	return cfg, true
+}
+
+// Bind the token to the exact credential snapshot that was verified.
+func (m *AuthManager) issueAdminLogin(cfg Config) (map[string]any, error) {
+	username := cfg.Admin.Username
 	token := randomHex(16)
 	if err := m.issueToken(token, tokenInfo{UserID: m.ProxyUserID(), Username: username, Role: "admin", CreatedAt: time.Now().UnixMilli(), AdminCredentialHash: adminCredentialFingerprint(cfg.Admin.Password)}); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	response := map[string]any{
 		"User":        m.BuildUserObject(),
@@ -288,7 +303,7 @@ func (m *AuthManager) Authenticate(username, password string) (map[string]any, b
 			"SupportedCommands":     []any{},
 		},
 	}
-	return response, true, nil
+	return response, nil
 }
 
 // UserTokenCredentialCurrent reports whether a local-user token is still bound

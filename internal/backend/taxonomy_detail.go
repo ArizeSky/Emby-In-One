@@ -454,6 +454,30 @@ func taxonomyDetailTypeAccepted(kind taxonomyDetailKind, itemType string) bool {
 // Evidence is either a stable, type-scoped provider id (same provider namespace
 // and value) or an existing IDStore alias family; equal names are not evidence.
 func (a *App) groupTaxonomyDetailCandidates(kind taxonomyDetailKind, candidates []*taxonomyDetailCandidate) [][]*taxonomyDetailCandidate {
+	return partitionTaxonomyCandidates(candidates, func(union func(int, int)) {
+		providerOwner := map[string]int{}
+		for i, candidate := range candidates {
+			for _, key := range taxonomyDetailProviderKeys(kind, candidate.DTO) {
+				if owner, ok := providerOwner[key]; ok {
+					union(owner, i)
+				} else {
+					providerOwner[key] = i
+				}
+			}
+		}
+		for i := 0; i < len(candidates); i++ {
+			for j := i + 1; j < len(candidates); j++ {
+				left := AdditionalInstance{OriginalID: candidates[i].OriginalID, ServerID: candidates[i].ServerID}
+				right := AdditionalInstance{OriginalID: candidates[j].OriginalID, ServerID: candidates[j].ServerID}
+				if a.IDStore.taxonomyDetailInstancesProvenSame(left, right) {
+					union(i, j)
+				}
+			}
+		}
+	})
+}
+
+func partitionTaxonomyCandidates(candidates []*taxonomyDetailCandidate, connect func(func(int, int))) [][]*taxonomyDetailCandidate {
 	parent := make([]int, len(candidates))
 	for i := range parent {
 		parent[i] = i
@@ -472,25 +496,7 @@ func (a *App) groupTaxonomyDetailCandidates(kind taxonomyDetailKind, candidates 
 			parent[rightRoot] = leftRoot
 		}
 	}
-	providerOwner := map[string]int{}
-	for i, candidate := range candidates {
-		for _, key := range taxonomyDetailProviderKeys(kind, candidate.DTO) {
-			if owner, ok := providerOwner[key]; ok {
-				union(owner, i)
-			} else {
-				providerOwner[key] = i
-			}
-		}
-	}
-	for i := 0; i < len(candidates); i++ {
-		for j := i + 1; j < len(candidates); j++ {
-			left := AdditionalInstance{OriginalID: candidates[i].OriginalID, ServerID: candidates[i].ServerID}
-			right := AdditionalInstance{OriginalID: candidates[j].OriginalID, ServerID: candidates[j].ServerID}
-			if a.IDStore.taxonomyDetailInstancesProvenSame(left, right) {
-				union(i, j)
-			}
-		}
-	}
+	connect(union)
 	groups := make([][]*taxonomyDetailCandidate, 0, len(candidates))
 	byRoot := map[int]int{}
 	for i, candidate := range candidates {

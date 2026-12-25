@@ -136,7 +136,11 @@ func migrateUsersTable(db *sqliteDB) error {
 
 // Called inside the schema transaction, before any legacy grant rows are replaced.
 func migrateServerScope(db *sqliteDB) error {
-	exists, err := tableHasColumn(db, "users", "servers_restricted")
+	exists, err := tableExists(db, "users")
+	if err != nil || !exists {
+		return err
+	}
+	exists, err = tableHasColumn(db, "users", "servers_restricted")
 	if err != nil || exists {
 		return err
 	}

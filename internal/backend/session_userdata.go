@@ -776,16 +776,48 @@ func (a *App) handleUserPlayingItem(w http.ResponseWriter, r *http.Request, meth
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (a *App) handleUserItemUserData(w http.ResponseWriter, r *http.Request) {
-	virtualItemID := r.PathValue("itemId")
-	resolved, routeStatus := a.resolveRouteForRequest(requestContextFrom(r.Context()), virtualItemID)
+func (a *App) resolveUserStateWrite(w http.ResponseWriter, r *http.Request, virtualItemID string) *routeResolution {
+	reqCtx := requestContextFrom(r.Context())
+	resolved, routeStatus := a.resolveRouteForRequest(reqCtx, virtualItemID)
 	if routeStatus != 0 {
 		a.writeRouteAccessError(w, routeStatus)
-		return
+		return nil
 	}
-	body, err := decodeOptionalJSON(r)
-	if err != nil {
+	if !a.requireServerAccess(w, r, resolved) {
+		return nil
+	}
+	// The physical instance is fixed before anything is written: a denied or
+	// unconfirmable rating must not reach the upstream or the local store.
+	allowed, confirmed := a.checkInstanceParentalAccess(r, resolved.Client, resolved.OriginalID)
+	if !allowed {
+		if !confirmed {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Cannot verify content rating"})
+		} else {
+			writeJSON(w, http.StatusForbidden, map[string]any{"message": "Content restricted by parental rating"})
+		}
+		return nil
+	}
+	return resolved
+}
+
+func (a *App) prepareUserStateWrite(w http.ResponseWriter, r *http.Request) (*routeResolution, any) {
+	payload, err := decodeOptionalJSON(r)
+	body, ok := asBodyMap(payload)
+	if err != nil || !ok {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Invalid JSON body"})
+		return nil, nil
+	}
+	if status, message := a.checkSessionCompatUser(r, r.URL.Query(), body); status != 0 {
+		writeJSON(w, status, map[string]any{"message": message})
+		return nil, nil
+	}
+	return a.resolveUserStateWrite(w, r, r.PathValue("itemId")), payload
+}
+
+func (a *App) handleUserItemUserData(w http.ResponseWriter, r *http.Request) {
+	virtualItemID := r.PathValue("itemId")
+	resolved, body := a.prepareUserStateWrite(w, r)
+	if resolved == nil {
 		return
 	}
 	var playedValue *bool
@@ -833,14 +865,8 @@ func (a *App) handleUserItemUserData(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleFavoriteItemAdd(w http.ResponseWriter, r *http.Request) {
 	virtualItemID := r.PathValue("itemId")
-	resolved, routeStatus := a.resolveRouteForRequest(requestContextFrom(r.Context()), virtualItemID)
-	if routeStatus != 0 {
-		a.writeRouteAccessError(w, routeStatus)
-		return
-	}
-	body, err := decodeOptionalJSON(r)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Invalid JSON body"})
+	resolved, body := a.prepareUserStateWrite(w, r)
+	if resolved == nil {
 		return
 	}
 	status, payload, err := a.forwardJSONOrNoContent(r, resolved.Client, http.MethodPost, fmt.Sprintf("/Users/%s/FavoriteItems/%s", resolved.Client.clientUserID(), resolved.OriginalID), nil, body)
@@ -874,14 +900,8 @@ func (a *App) handleFavoriteItemAdd(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleFavoriteItemRemove(w http.ResponseWriter, r *http.Request) {
 	virtualItemID := r.PathValue("itemId")
-	resolved, routeStatus := a.resolveRouteForRequest(requestContextFrom(r.Context()), virtualItemID)
-	if routeStatus != 0 {
-		a.writeRouteAccessError(w, routeStatus)
-		return
-	}
-	body, err := decodeOptionalJSON(r)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Invalid JSON body"})
+	resolved, body := a.prepareUserStateWrite(w, r)
+	if resolved == nil {
 		return
 	}
 	status, payload, err := a.forwardJSONOrNoContent(r, resolved.Client, http.MethodDelete, fmt.Sprintf("/Users/%s/FavoriteItems/%s", resolved.Client.clientUserID(), resolved.OriginalID), nil, body)

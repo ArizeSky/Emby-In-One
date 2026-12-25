@@ -68,23 +68,8 @@ func (a *App) handlePlayedItem(w http.ResponseWriter, r *http.Request) {
 	}
 	virtualItemID := r.PathValue("itemId")
 	reqCtx := requestContextFrom(r.Context())
-	resolved, routeStatus := a.resolveRouteForRequest(reqCtx, virtualItemID)
-	if routeStatus != 0 {
-		a.writeRouteAccessError(w, routeStatus)
-		return
-	}
-	if !a.requireServerAccess(w, r, resolved) {
-		return
-	}
-	// The physical instance is fixed before anything is written: a denied or
-	// unconfirmable rating must not reach the upstream or the local store.
-	allowed, confirmed := a.checkInstanceParentalAccess(r, resolved.Client, resolved.OriginalID)
-	if !allowed {
-		if !confirmed {
-			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Cannot verify content rating"})
-		} else {
-			writeJSON(w, http.StatusForbidden, map[string]any{"message": "Content restricted by parental rating"})
-		}
+	resolved := a.resolveUserStateWrite(w, r, virtualItemID)
+	if resolved == nil {
 		return
 	}
 	local := a.WatchStore != nil && reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role != "admin"
