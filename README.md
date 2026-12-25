@@ -910,6 +910,8 @@ Docker 菜单提供启停、状态、日志、管理员账号与密码修改及�
 | S3 兼容存储 | AWS S3、Cloudflare R2（区域填 `auto`）、Backblaze B2、MinIO、阿里云 OSS、腾讯云 COS 等 |
 | WebDAV | Nextcloud、坚果云（使用应用密码）、群晖等；其他网盘可通过 OpenList 或 `rclone serve webdav` 转接 |
 
+二进制安装使用严格的 systemd 写入限制。若备份目录位于安装目录外，请先创建目录并授予服务用户写权限，运行 `systemctl edit emby-in-one`，在 `[Service]` 下添加 `ReadWritePaths=/mnt/nas/backups`（替换为实际路径），保存后运行 `systemctl restart emby-in-one`。升级只重写主服务文件，会保留此覆盖配置。
+
 备份也可以直接从面板下载到电脑。S3 与 WebDAV 可使用「网络代理」中的代理。
 
 - **定时**：每 1–30 天在指定时间（服务器时区）执行，每个位置各保留最近 N 份定时备份（默认 7 份），手动备份不会自动删除。某个位置失败时自动重试，不影响其他位置。

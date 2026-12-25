@@ -902,6 +902,8 @@ Configure it under "备份与恢复" (Backup and Restore) in the admin panel. Sc
 | S3-compatible storage | AWS S3, Cloudflare R2 (region `auto`), Backblaze B2, MinIO, Alibaba Cloud OSS, Tencent Cloud COS and others |
 | WebDAV | Nextcloud, Jianguoyun (with an app password), Synology and others; other cloud drives through OpenList or `rclone serve webdav` |
 
+Binary installs use strict systemd write restrictions. For backups outside the installation directory, create the directory and grant the service user write access. Run `systemctl edit emby-in-one`, add `ReadWritePaths=/mnt/nas/backups` under `[Service]` using your actual path, save and run `systemctl restart emby-in-one`. Upgrades rewrite only the main unit and preserve this drop-in.
+
 Backups can also be downloaded to your computer from the panel. S3 and WebDAV can use a proxy from "Network Proxies".
 
 - **Schedule**: runs every 1–30 days at a set time (server time zone). Each destination keeps the latest N scheduled backups (7 by default); manual backups are never deleted automatically. A failed destination is retried without affecting the others.

@@ -250,9 +250,10 @@ backup(){
   cp -p "$COMPOSE" "$BACKUP/compose.yml" || return 1
   tar -cpf "$BACKUP/data.tar" -C "$PROJECT_DIR" config data || return 1
   tar -tf "$BACKUP/data.tar" >/dev/null || return 1
-  docker tag "$IMAGE_ID" "eio-rollback:${PROJECT}-$(date +%s)-$$" || return 1
+  ROLLBACK_TAG="eio-rollback:${PROJECT}-$(date +%s)-$$"
+  docker tag "$IMAGE_ID" "$ROLLBACK_TAG" || return 1
 }
-SWITCHING=false BACKUP='' OLD_RUNNING=false
+SWITCHING=false BACKUP='' OLD_RUNNING=false ROLLBACK_TAG=''
 restore(){
   SWITCHING=false
   printf 'Deployment failed; restoring paired pre-upgrade image/config/data snapshot.\n' >&2
@@ -270,12 +271,19 @@ restore(){
   printf 'Rollback verified; failed-stage evidence: %s\n' "$BACKUP" >&2
 }
 on_exit(){
-  local code=$?; trap - EXIT INT TERM
+  local code=$?
+  trap - EXIT
+  trap '' HUP INT TERM
+  # Before the snapshot is complete the original files are still live.
+  if [[ "$SWITCHING" == backup && "$OLD_RUNNING" == true ]]; then
+    dc start "$SERVICE" >/dev/null && health || { printf 'Old service did not recover health.\n' >&2; code=1; }
+  fi
   if [[ "$SWITCHING" == true ]]; then restore || { printf 'ROLLBACK FAILED; preserve evidence at %s\n' "$BACKUP" >&2; code=1; }; fi
   if [[ -n "$UPDATE_TMP" ]]; then rm -rf "$UPDATE_TMP" 2>/dev/null || true; fi
   exit "$code"
 }
 trap on_exit EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 if [[ -f "$STATE" ]]; then state_load; fi
@@ -303,13 +311,9 @@ apply(){
   if [[ "$exists" == true ]]; then
     old_id=$(cid); check_writers "$old_id"
     if is_running "$old_id"; then OLD_RUNNING=true; fi
+    SWITCHING=backup
     stop_checked || fail 'old service did not stop; backup/switch refused'
-    if ! backup; then
-      if [[ "$OLD_RUNNING" == true ]]; then
-        dc start "$SERVICE" >/dev/null && health || fail 'backup failed and old service did not recover health'
-      fi
-      fail 'backup failed; target not applied'
-    fi
+    backup || fail 'backup failed; target not applied'
     SWITCHING=true
   else
     check_writers
@@ -344,11 +348,17 @@ prune_recovery_artifacts(){
     if (( index > keep )); then rm -rf "$dir" 2>/dev/null || true; fi
   done < <(ls -1dt "$PROJECT_DIR"/.eio-recovery-* 2>/dev/null || true)
   local image
+  index=0
+  if [[ -n "$ROLLBACK_TAG" ]]; then index=1; fi
   while IFS= read -r image; do
-    [[ -n "$image" ]] || continue
-    docker rmi "$image" >/dev/null 2>&1 || true
-  done < <(docker images --format '{{.CreatedAt}} {{.Repository}}:{{.Tag}}' 2>/dev/null \
-    | grep " eio-rollback:${PROJECT}-" | sort -r | tail -n +$((keep + 1)) | awk '{print $2}')
+    [[ "$image" != "$ROLLBACK_TAG" ]] || continue
+    index=$((index + 1))
+    if (( index > keep )); then docker rmi "$image" >/dev/null 2>&1 || true; fi
+  done < <(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null \
+    | awk -v prefix="eio-rollback:${PROJECT}-" 'index($0,prefix)==1 {
+        suffix=substr($0,length(prefix)+1)
+        if (suffix ~ /^[0-9]+-[0-9]+$/) { split(suffix,parts,"-"); print parts[1],parts[2],$0 }
+      }' | sort -k1,1nr -k2,2nr | cut -d ' ' -f3)
 }
 reset_password(){
   local pw old=false id rc=0

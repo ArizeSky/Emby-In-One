@@ -174,34 +174,40 @@ if version_lte "${RELEASE_TAG}" "V1.4.3"; then
 fi
 
 # ── 目标识别（任何写入/停服之前完成） ──
-# 目录已存在即视为已有安装: Docker 部署（或上次安装失败残留）的目录里没有
-# emby-in-one 二进制，只按二进制判断会把它们误判为全新安装，
-# 回滚时整目录删除，用户的 config/data 一并丢失。
+# 预建空目录按新安装处理。保留数据重装与升级共用快照和回滚流程。
 IS_UPGRADE=false
 _DIR_PREEXISTED=false
-if [[ -d "${PROJECT_DIR}" ]]; then
-  _DIR_PREEXISTED=true
-  IS_UPGRADE=true
-  warn "检测到已有安装目录 ${PROJECT_DIR}，将执行覆盖安装升级"
+if [[ ( -e "$PROJECT_DIR" || -L "$PROJECT_DIR" ) && ! -d "$PROJECT_DIR" ]]; then
+  error "安装目标不是有效目录：${PROJECT_DIR}"
 fi
-
-# 解析真实路径，拒绝把项目目录指向系统根等危险位置。
-PROJECT_REAL=$(readlink -f "${PROJECT_DIR}" 2>/dev/null || printf '%s' "${PROJECT_DIR}")
-if [[ -z "${PROJECT_REAL}" || "${PROJECT_REAL}" == "/" || "${PROJECT_REAL}" == "/usr" || "${PROJECT_REAL}" == "/var" ]]; then
+PROJECT_REAL=$(readlink -f -- "$PROJECT_DIR") || error "无法解析安装目录 ${PROJECT_DIR}"
+if [[ -z "$PROJECT_REAL" || "$PROJECT_REAL" == / || "$PROJECT_REAL" == /usr || "$PROJECT_REAL" == /var ]]; then
   error "拒绝在危险路径 ${PROJECT_DIR} 上安装"
 fi
 
-# 托管 Docker 布局检测（eio-docker.sh 管理）: 这些目录由管理器维护，
-# 二进制安装会与同一份 config/data 形成两套更新路径。
-if [[ "$IS_UPGRADE" == true && ! -f "${PROJECT_DIR}/emby-in-one" ]]; then
-  if [[ -f "${PROJECT_DIR}/.eio-deployment.json" || -f "${PROJECT_DIR}/.eio-compose.yml" ]]; then
-    error "检测到 ${PROJECT_DIR} 由 Emby-In-One Docker 管理器托管（.eio-deployment.json）。\n  请使用 eio-docker.sh 或 emby-in-one 菜单更新；如确需转换为二进制部署，请先卸载或迁移。"
-  fi
-  if [[ -f "${PROJECT_DIR}/docker-compose.yml" ]]; then
-    if command -v docker &>/dev/null && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'emby-in-one'; then
-      error "检测到 Docker 部署的容器 emby-in-one 正在运行，并行安装二进制部署会端口冲突。\n  请先停止容器 (docker stop emby-in-one) 或继续使用 Docker 方式更新。"
+if [[ -d "$PROJECT_DIR" ]]; then
+  _DIR_PREEXISTED=true
+  _FIRST_ENTRY=$(find "$PROJECT_REAL" -mindepth 1 -maxdepth 1 -print -quit) || error "无法检查安装目录"
+  if [[ -z "$_FIRST_ENTRY" ]]; then
+    [[ ! -L "$PROJECT_DIR" ]] || error "新安装请选择非符号链接的空目录"
+  else
+    [[ ! -L "${PROJECT_DIR}/emby-in-one" ]] || error "拒绝升级符号链接指向的二进制"
+    if [[ -f "${PROJECT_DIR}/.eio-deployment.json" || -f "${PROJECT_DIR}/.eio-compose.yml" ]]; then
+      error "检测到 ${PROJECT_DIR} 由 Emby-In-One Docker 管理器托管（.eio-deployment.json）。\n  请使用 eio-docker.sh 或 emby-in-one 菜单更新；如确需转换为二进制部署，请先卸载或迁移。"
     fi
-    warn "检测到 ${PROJECT_DIR} 为 Docker 部署布局（容器未在运行），将安装二进制部署"
+    if [[ ! -f "${PROJECT_DIR}/emby-in-one" ]]; then
+      if [[ ! -f "${PROJECT_DIR}/config/config.yaml" || -L "${PROJECT_DIR}/config/config.yaml" ]]; then
+        error "安装目录非空且无法识别已有安装，请选择空目录。"
+      fi
+      if [[ -f "${PROJECT_DIR}/docker-compose.yml" ]]; then
+        if command -v docker &>/dev/null && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'emby-in-one'; then
+          error "检测到 Docker 部署的容器 emby-in-one 正在运行，并行安装二进制部署会端口冲突。\n  请先停止容器 (docker stop emby-in-one) 或继续使用 Docker 方式更新。"
+        fi
+        warn "检测到 ${PROJECT_DIR} 为 Docker 部署布局（容器未在运行），将安装二进制部署"
+      fi
+    fi
+    IS_UPGRADE=true
+    warn "检测到已有安装目录 ${PROJECT_DIR}，将执行覆盖安装升级"
   fi
 fi
 
@@ -830,7 +836,7 @@ backup_path system "/usr/local/bin/emby-in-one" || error "备份旧 /usr/local/b
 # ── 安装阶段 ──
 _INSTALL_STARTED=true
 mkdir -p "${PROJECT_DIR}"/{config,data,log,public}
-if [[ "$IS_UPGRADE" != true ]]; then
+if [[ "$_DIR_PREEXISTED" != true ]]; then
   _FRESH_DIR_CREATED=true
 fi
 
@@ -949,14 +955,14 @@ if ! id -u "${SERVICE_USER}" &>/dev/null; then
 fi
 
 # 升级既有 root 部署时，把属主迁移到专用用户（含 config/data/log）
-_OLD_OWNER=$(stat -c '%U' "${PROJECT_DIR}" 2>/dev/null || echo "")
+_OLD_OWNER=$(stat -c '%U' "${PROJECT_REAL}" 2>/dev/null || echo "")
 if [[ "$_DIR_PREEXISTED" == true && -n "$_OLD_OWNER" && "$_OLD_OWNER" != "${SERVICE_USER}" ]]; then
   _MIGRATED_FROM_ROOT=true
   info "检测到旧部署属主为 ${_OLD_OWNER}，正在迁移到 ${SERVICE_USER}"
 fi
 chown "${SERVICE_USER}:${SERVICE_USER}" "${PROJECT_DIR}" \
   || error "无法将 ${PROJECT_DIR} 属主改为 ${SERVICE_USER}"
-find "${PROJECT_DIR}" -mindepth 1 -maxdepth 1 ! -name '.eio-install-backup-*' \
+find "${PROJECT_REAL}" -mindepth 1 -maxdepth 1 ! -name '.eio-install-backup-*' \
   -exec chown -R "${SERVICE_USER}:${SERVICE_USER}" {} + \
   || error "无法变更安装文件属主，将回滚"
 # 运行期数据目录只给服务用户可写，其他本地用户不可读（库内含口令哈希与观看历史）。
