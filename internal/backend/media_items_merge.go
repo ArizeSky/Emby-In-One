@@ -1,6 +1,8 @@
 package backend
 
 import (
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -534,6 +536,46 @@ func copyPrimaryImageFields(dst, src map[string]any) {
 	if ar, ok := src["PrimaryImageAspectRatio"]; ok {
 		dst["PrimaryImageAspectRatio"] = ar
 	}
+}
+
+type imageTagRef struct{ imageType, tag string }
+
+// fillMissingImages copies the image types dst lacks from src and returns the
+// copied tags, whose owner the caller must record so that image requests reach
+// it. Images dst already has are never replaced.
+func fillMissingImages(dst, src map[string]any) []imageTagRef {
+	var added []imageTagRef
+	existing, _ := dst["ImageTags"].(map[string]any)
+	tags := maps.Clone(existing)
+	if tags == nil {
+		tags = map[string]any{}
+	}
+	srcTags, _ := src["ImageTags"].(map[string]any)
+	for imageType, raw := range srcTags {
+		tag, _ := raw.(string)
+		if have := tags[imageType]; tag == "" || have != nil && have != "" && have != false {
+			continue
+		}
+		tags[imageType] = tag
+		added = append(added, imageTagRef{imageType, tag})
+		if ratio, ok := src["PrimaryImageAspectRatio"]; ok && imageType == "Primary" {
+			dst["PrimaryImageAspectRatio"] = ratio
+		}
+	}
+	if len(added) > 0 {
+		dst["ImageTags"] = tags
+	}
+	if have, _ := dst["BackdropImageTags"].([]any); len(have) == 0 {
+		if backdrops, _ := src["BackdropImageTags"].([]any); len(backdrops) > 0 {
+			dst["BackdropImageTags"] = slices.Clone(backdrops)
+			for _, raw := range backdrops {
+				if tag, _ := raw.(string); tag != "" {
+					added = append(added, imageTagRef{"Backdrop", tag})
+				}
+			}
+		}
+	}
+	return added
 }
 
 // recordImageSourceTags records per-tag ownership for every non-Primary image

@@ -309,6 +309,8 @@ metadataDone:
 	// Keep version order stable across varying response times, including two
 	// copies on the same server. Track indices always belong to their version.
 	var aliases *idWriteBatch
+	var baseIndex int
+	accepted := make([]*instanceResult, 0, len(ordered))
 	for _, res := range ordered {
 		if res == nil {
 			continue
@@ -325,8 +327,9 @@ metadataDone:
 			aliases.AssociateAdditionalInstance(r.PathValue("itemId"), instances[res.index].OriginalID, res.serverID)
 		}
 		if base == nil || isBetterMetadata(base, baseServerID, res.data, res.serverID, cfg) {
-			base, baseServerID = cloneCatalogRawMap(res.data), res.serverID
+			base, baseServerID, baseIndex = cloneCatalogRawMap(res.data), res.serverID, res.index
 		}
+		accepted = append(accepted, res)
 		allMediaSources = append(allMediaSources, res.mediaSources...)
 	}
 	if aliases != nil && aliases.commit() != nil {
@@ -348,6 +351,20 @@ metadataDone:
 		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream request failed"})
 		return
+	}
+	// The copy with the best text may lack a logo or another image that a sibling
+	// has. Every accepted copy already passed this viewer's access checks.
+	images := a.IDStore.beginWriteBatch()
+	for _, res := range accepted {
+		if res.index != baseIndex {
+			for _, image := range fillMissingImages(base, res.data) {
+				images.SetImageSource(r.PathValue("itemId"), image.imageType, image.tag, res.serverID, instances[res.index].OriginalID)
+			}
+		}
+	}
+	if err := images.commit(); err != nil && a.Logger != nil {
+		// The hints are in memory already; losing them on disk only costs a retry.
+		a.Logger.Warnf("item detail image sources not persisted: %v", err)
 	}
 	// Restrict a non-admin viewer's MediaSources: the file path and upstream
 	// direct URLs are intentionally separate from the container/track data
