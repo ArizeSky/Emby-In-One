@@ -31,8 +31,11 @@ func decodeOutboundResponse(resp *http.Response) {
 	if resp.Request.Method == http.MethodHead || resp.StatusCode == http.StatusPartialContent || resp.Body == nil || resp.Body == http.NoBody {
 		return
 	}
+	// Several header lines mean several layers, like a comma-separated list, and
+	// neither is decoded.
+	encoding := strings.Join(resp.Header.Values("Content-Encoding"), ",")
 	var open func(io.Reader) (io.Reader, func(), error)
-	switch strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding"))) {
+	switch strings.ToLower(strings.TrimSpace(encoding)) {
 	case "gzip", "x-gzip":
 		open = func(r io.Reader) (io.Reader, func(), error) {
 			decoder, err := gzip.NewReader(r)

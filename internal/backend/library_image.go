@@ -715,7 +715,7 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.Header().Set("Cache-Control", "public, max-age=0, must-revalidate")
 	}
-	forwarded := []string{"Content-Type", "Content-Length", "Content-Range"}
+	forwarded := []string{"Content-Type", "Content-Length", "Content-Range", "Content-Encoding"}
 	if fromTagOwner {
 		forwarded = append(forwarded, "ETag", "Last-Modified")
 	}

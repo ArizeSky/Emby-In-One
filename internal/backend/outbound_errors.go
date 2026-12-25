@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -167,7 +168,11 @@ func withoutUpstreamToken(payload []byte, token string) []byte {
 	if token == "" {
 		return payload
 	}
-	return bytes.ReplaceAll(payload, []byte(token), []byte("***"))
+	escaped := url.QueryEscape(token)
+	for _, form := range []string{token, escaped, strings.ReplaceAll(escaped, "+", "%20")} {
+		payload = bytes.ReplaceAll(payload, []byte(form), []byte("***"))
+	}
+	return payload
 }
 
 // trimErrorDetail bounds an upstream error body for inclusion in a message. It

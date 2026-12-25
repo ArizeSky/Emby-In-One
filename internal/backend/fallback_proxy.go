@@ -155,6 +155,9 @@ func (a *App) handleFallbackProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
+	// Media responses arrive undecoded, but text must be readable here.
+	decodeOutboundResponse(resp)
+	encoded := resp.Header.Get("Content-Encoding") != "" && r.Method != http.MethodHead
 
 	// Content-Length is deliberately not copied here. Every buffered path below
 	// re-serializes the payload (JSON is re-encoded after ID rewriting, HTML errors are
@@ -183,6 +186,7 @@ func (a *App) handleFallbackProxy(w http.ResponseWriter, r *http.Request) {
 		if contentLength := resp.Header.Get("Content-Length"); contentLength != "" {
 			w.Header().Set("Content-Length", contentLength)
 		}
+		copySelectedHeaders(w.Header(), resp.Header, []string{"Content-Encoding"})
 		w.WriteHeader(resp.StatusCode)
 		deadline.Stop()
 		idle := streamCopyIdleTimeout(a)
@@ -191,6 +195,16 @@ func (a *App) handleFallbackProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		result := copyStreamBody(w, streamCopyRequest{Ctx: r.Context(), Body: resp.Body, ExpectedLen: streamCopyExpectedLength(resp), IdleTimeout: idle, CancelRead: cancel})
 		a.logStreamCopy(r, "fallback", result)
+		return
+	}
+
+	if encoded {
+		// Forwarding it with its encoding would skip the ID rewriting and the
+		// parental rules below.
+		for _, name := range fallbackHeaders {
+			w.Header().Del(name)
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Unsupported upstream content encoding"})
 		return
 	}
 
