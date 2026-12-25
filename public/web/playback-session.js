@@ -135,7 +135,7 @@
     let player = null;
     let playSessionId = null;
     const seekQueue = seekQueueFactory.create({
-      getPlayer: () => player,
+      getPlayer: activePlayer,
       isBlocked: () => roomSeam.roomTransportBlocked(),
       onPosition: seconds => { wasmTime.value = seconds; },
       onLoading: (loading, instance) => {
@@ -219,8 +219,8 @@
     // playerUI: one instance per setup, fed the shared engine snapshot, no
     // timers of its own.
     const rateUI = EIOPlaybackRateUI.create({
-      getPlayer: () => player,
-      isActive: () => navPage.value === 'player' && page.value === 'app',
+      getPlayer: activePlayer,
+      isActive: () => navPage.value === 'player' && page.value === 'app' && (!player || !!activePlayer()),
       onActivity: () => playerUI.activity(),
       onSuccess: () => playerUI.closeMenu(),
     });
@@ -383,7 +383,10 @@
         }
         item = resolution.episode; options = {}; mediaSourceId = null;
       }
-      if (playingItem.value?.Id !== item.Id) clearSource();
+      if (playingItem.value?.Id !== item.Id) {
+        seekQueue.cancel('stale-generation');
+        clearSource();
+      }
       playItemId.value = item.Id;
       playingItem.value = item;
       pendingSelection.set(mediaSourceId, options);
@@ -539,8 +542,6 @@
           roomSeam.rememberFailure(e);
         }
         handlePlaybackFailure(e, generation, buildRetryContext(item || { Id: id }, sourceId, options));
-      } finally {
-        if (generation === playbackGeneration) pendingSelection.clear();
       }
     }
 
@@ -592,14 +593,14 @@
       clearTimeout(endedWait.timer); endedWait = null;
     }
     function stillEnded(instance, generation, endPosition) {
-      if (player !== instance || generation !== playbackGeneration) return false;
+      if (activePlayer() !== instance || generation !== playbackGeneration) return false;
       const video = instance.video || instance.host?.querySelector?.('video') || null;
       if (video && typeof video.ended === 'boolean') return video.ended;
       // Decoder-only paths expose no ended flag: a backward move is the proof.
       return !(endPosition > 0 && (Number(instance.positionTicks) || 0) < endPosition - 10000000);
     }
     function handlePlaybackEnded(instance, generation) {
-      if (player !== instance || generation !== playbackGeneration) return;
+      if (activePlayer() !== instance || generation !== playbackGeneration) return;
       if (!episodeQueueLoading.value) {
         cancelEndedWait();
         if (!playerExperience.ended()) exitPlayer();
@@ -632,7 +633,7 @@
       instance.eioGeneration = generation;
       instance.sessionId = attempt.playSessionId;
       instance.eioReporting = EIOPlaybackReporting.watch(instance, extra => {
-        if (player !== instance || generation !== playbackGeneration) return;
+        if (activePlayer() !== instance || generation !== playbackGeneration) return;
         reportPlaybackEvent(instance, 'Progress', extra)
           .catch(error => reportEventFailure(instance, error));
       });
@@ -643,7 +644,7 @@
       lastAudioError = '';
       instance.onEngineReset = () => playerExperience.resetEngine(instance);
       instance.onState = (state) => {
-        if (player !== instance || generation !== playbackGeneration) return;
+        if (activePlayer() !== instance || generation !== playbackGeneration) return;
         playerTelemetry.update(state);
         if (Object.hasOwn(state, 'playbackInfo')) latestEngine = state.playbackInfo;
         const telemetryOnly = state.timeTick || state.bufferOnly;
@@ -674,14 +675,14 @@
         if (playbackStarted && state.playing) episodes.started();
       };
       instance.onProgress = (ticks) => {
-        if (player !== instance || generation !== playbackGeneration || !playbackStarted) return;
+        if (activePlayer() !== instance || generation !== playbackGeneration || !playbackStarted) return;
         reportPlaybackEvent(instance, 'Progress',
           { PositionTicks: ticks, IsPaused: !instance.playing })
           .catch(error => reportEventFailure(instance, error));
       };
       instance.onEnded = () => handlePlaybackEnded(instance, generation);
       instance.onError = (msg) => {
-        if (player !== instance || generation !== playbackGeneration) return;
+        if (activePlayer() !== instance || generation !== playbackGeneration) return;
         handlePlaybackFailure(new Error(msg), generation,
           buildRetryContext(playingItem.value, playMediaSourceId.value, {},
             instance.positionTicks / 10000000, !instance.playing));
@@ -695,10 +696,9 @@
       if (startupSubtitleError && startupSubtitleError.instance === instance
           && startupSubtitleError.generation === generation) {
         await attemptSubtitleSelection(instance, -1, generation);
+        if (activePlayer() !== instance || generation !== playbackGeneration) return;
         wasmSubTrack.value = -1;
-        if (player === instance && generation === playbackGeneration) {
-          toasts.push({ message: '默认字幕加载失败，可重新选择', kind: 'error' });
-        }
+        toasts.push({ message: '默认字幕加载失败，可重新选择', kind: 'error' });
       } else if (reportedSubtitleIndex != null) {
         wasmSubTrack.value = reportedSubtitleIndex;
         if (reportedSubtitleIndex >= 0) lastSubtitleIndex = reportedSubtitleIndex;
@@ -800,14 +800,15 @@
           ...dualCacheBudget(),
         } } : {}),
       });
-      if (player !== instance || generation !== playbackGeneration) return;
+      if (activePlayer() !== instance || generation !== playbackGeneration) return;
       const video = instance.video;
       if (instance.mode === 'native' && video?.readyState < 2) {
         video.addEventListener('loadeddata', () => {
-          if (player === instance && instance.video === video) loadEpisodeQueue();
+          if (activePlayer() === instance && instance.video === video) loadEpisodeQueue();
         }, { once: true, signal });
       } else loadEpisodeQueue();
       await syncStartupSubtitle(instance, generation);
+      if (activePlayer() !== instance || generation !== playbackGeneration) return;
       const seconds = options.startSeconds ?? (item.UserData?.PlaybackPositionTicks || 0) / 10000000;
       if (seconds > 0 && seconds < instance.duration) {
         try {
@@ -826,17 +827,19 @@
           throw error;
         }
       }
+      if (activePlayer() !== instance || generation !== playbackGeneration) return;
       // Speed is user state like volume: apply it before the paused branch
       // so a version switch or compatibility retry keeps the chosen rate.
       if (options.playbackRate != null && options.playbackRate !== 1) {
         await rateUI.selectPlaybackRate(options.playbackRate);
       }
-      if (player !== instance || generation !== playbackGeneration) return;
+      if (activePlayer() !== instance || generation !== playbackGeneration) return;
       if (options.paused) await instance.pause();
+      if (activePlayer() !== instance || generation !== playbackGeneration) return;
       // Volume is user state: a compatibility retry or version switch must
       // not reset it to the engine default.
       instance.setVolume(playerVolume.value);
-      if (player !== instance || generation !== playbackGeneration) return;
+      if (activePlayer() !== instance || generation !== playbackGeneration) return;
       playerExperience.start(instance, item, latestEngine, playMediaSourceId.value);
       // A protocol rejection of Playing is observable: it propagates to the
       // entry point, which reports it through handlePlaybackFailure, so the
@@ -845,7 +848,7 @@
       // reporting semantics (it does not fail an already loaded stream).
       await reportPlaybackEvent(instance, 'Playing',
         { PositionTicks: instance.positionTicks, IsPaused: !instance.playing }, { signal });
-      if (player === instance && generation === playbackGeneration) {
+      if (activePlayer() === instance && generation === playbackGeneration) {
         playbackStarted = true;
         if (instance.playing) episodes.started();
         instance.eioReporting.start();
@@ -949,42 +952,28 @@
     }
 
     /* ---- track / version switching ---- */
-    async function switchVersion(id) {
-      if (!player || id === playMediaSourceId.value) return;
-      if (playerUI.busy || trackBusy.value) return;
-      const instance = player;
-      trackBusy.value = true;
-      playerUI.begin('version');
-      try {
-        await playItem(playingItem.value, id, { startSeconds: instance.positionTicks / 10000000,
-          paused: !instance.playing, playbackRate: rateUI.playbackRate.value });
-      } catch (e) {
-        toasts.push({ message: '版本切换失败：' + safeError(e), kind: 'error' });
-      } finally {
-        trackBusy.value = false;
-      }
+    // playItem changes the item before the browser delivers hashchange.
+    function activePlayer() {
+      return playerItemId === playItemId.value ? player : null;
     }
 
-    async function selectAudio(index) {
-      if (!player || index === playAudioIndex.value) return;
-      if (playerUI.busy || trackBusy.value) return;
-      const instance = player;
-      trackBusy.value = true;
-      try {
-        let switched = false;
-        try { switched = await instance.selectAudio(index); } catch (e) { switched = false; }
-        if (switched) { playAudioIndex.value = index; playerUI.end(); return; }
-        playerUI.begin('audio');
-        await playItem(playingItem.value, playMediaSourceId.value, { audioIndex: index,
-          subtitleIndex: wasmSubTrack.value, startSeconds: instance.positionTicks / 10000000,
-          paused: !instance.playing, forceTranscode: !!instance.core?.isHls?.(),
-          playbackRate: rateUI.playbackRate.value });
-      } catch (e) {
-        toasts.push({ message: '音轨切换失败：' + safeError(e), kind: 'error' });
-      } finally {
-        trackBusy.value = false;
-      }
+    function captureSelection() {
+      const instance = activePlayer();
+      const generation = playbackGeneration;
+      const serial = playItemSerial;
+      const item = playingItem.value;
+      const source = playSrc.value;
+      const sourceId = playMediaSourceId.value;
+      if (!instance || !item || !source) return null;
+      const ownsPlayer = () => player === instance && generation === playbackGeneration;
+      const current = () => ownsPlayer() && serial === playItemSerial && item === playingItem.value
+        && item.Id === playItemId.value && source === playSrc.value && sourceId === playMediaSourceId.value;
+      return { instance, generation, item, sourceId, ownsPlayer, current };
     }
+
+    const { switchVersion, selectAudio } = window.EIOPlayback.createTrackSwitches({
+      captureSelection, playItem, playerUI, rateUI, trackBusy, playAudioIndex, wasmSubTrack, toasts, safeError,
+    });
 
     /* ---- subtitles ---- */
     function handleAudioError(instance, generation, message) {
@@ -1035,15 +1024,15 @@
     }
 
     async function selectSubtitle(idx) {
-      const instance = player;
-      if (!instance || !playSrc.value || subtitleBusy.value) return;
+      const selection = captureSelection();
+      if (!selection || subtitleBusy.value) return;
+      const { instance, generation, current, ownsPlayer } = selection;
       const oldIndex = wasmSubTrack.value;
       if (idx === oldIndex) return;
       subtitleBusy.value = true;
-      const generation = playbackGeneration;
       try {
         const result = await attemptSubtitleSelection(instance, idx, generation);
-        if (instance !== player || generation !== playbackGeneration) return;
+        if (!current()) return;
         if (result.ok) {
           wasmSubTrack.value = idx;
           if (idx >= 0) lastSubtitleIndex = idx;
@@ -1051,15 +1040,15 @@
         }
         // Failed: restore the previously confirmed track, else turn subtitles off.
         const restore = await attemptSubtitleSelection(instance, oldIndex, generation);
-        if (instance !== player || generation !== playbackGeneration) return;
+        if (!current()) return;
         if (restore.ok) { wasmSubTrack.value = oldIndex; return; }
         const closed = await attemptSubtitleSelection(instance, -1, generation);
-        if (instance !== player || generation !== playbackGeneration) return;
+        if (!current()) return;
         wasmSubTrack.value = -1;
         toasts.push({ message: closed.ok ? '字幕切换失败，已关闭字幕' : '字幕切换失败', kind: 'error' });
       } finally {
-        if (generation === playbackGeneration) subtitleBusy.value = false;
-        refreshIcons();
+        if (ownsPlayer()) subtitleBusy.value = false;
+        if (current()) refreshIcons();
       }
     }
 
@@ -1104,7 +1093,7 @@
 
     function commitScrubValue(seconds) {
       if (roomSeam.roomTransportBlocked()) { roomSeam.notifyRoomLocked(); return; }
-      if (!Number.isFinite(seconds)) return;
+      if (!activePlayer() || !Number.isFinite(seconds)) return;
       seekPreview.value = null;
       wasmTime.value = seconds;
       commitSeek(seconds);

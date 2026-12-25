@@ -197,6 +197,7 @@
       playerUI.reset();
       playItem(item, target, {
         startSeconds: retry?.startSeconds, paused: retry?.paused,
+        playbackRate: retry?.playbackRate,
         audioIndex: same ? retry?.audioIndex : undefined,
         subtitleIndex: same ? retry?.subtitleIndex : undefined,
         forceTranscode: compatible ? true : undefined,
@@ -206,7 +207,56 @@
     return { retryPlayback, selectErrorSource };
   }
 
+  function createTrackSwitches({
+    captureSelection, playItem, playerUI, rateUI, trackBusy, playAudioIndex, wasmSubTrack, toasts, safeError,
+  }) {
+    async function switchVersion(id) {
+      const selection = captureSelection();
+      if (!selection || id === selection.sourceId) return;
+      if (playerUI.busy || trackBusy.value) return;
+      const { instance, item, current, ownsPlayer } = selection;
+      trackBusy.value = true;
+      playerUI.begin('version');
+      try {
+        await playItem(item, id, { startSeconds: instance.positionTicks / 10000000,
+          paused: !instance.playing, playbackRate: rateUI.playbackRate.value });
+      } catch (e) {
+        if (!current()) return;
+        toasts.push({ message: '版本切换失败：' + safeError(e), kind: 'error' });
+      } finally {
+        if (ownsPlayer()) trackBusy.value = false;
+      }
+    }
+
+    async function selectAudio(index) {
+      const selection = captureSelection();
+      if (!selection || index === playAudioIndex.value) return;
+      if (playerUI.busy || trackBusy.value) return;
+      const { instance, item, current, ownsPlayer } = selection;
+      trackBusy.value = true;
+      try {
+        let switched = false;
+        try { switched = await instance.selectAudio(index); } catch (e) { switched = false; }
+        if (!current()) return;
+        if (switched) { playAudioIndex.value = index; playerUI.end(); return; }
+        playerUI.begin('audio');
+        await playItem(item, selection.sourceId, { audioIndex: index,
+          subtitleIndex: wasmSubTrack.value, startSeconds: instance.positionTicks / 10000000,
+          paused: !instance.playing, forceTranscode: !!instance.core?.isHls?.(),
+          playbackRate: rateUI.playbackRate.value });
+      } catch (e) {
+        if (!current()) return;
+        toasts.push({ message: '音轨切换失败：' + safeError(e), kind: 'error' });
+      } finally {
+        if (ownsPlayer()) trackBusy.value = false;
+      }
+    }
+
+    return { switchVersion, selectAudio };
+  }
+
   window.EIOPlayback = {
+    createTrackSwitches,
     createRetry,
     DEFAULT_CLEANUP_BUDGET_MS,
     isPartialResults,
