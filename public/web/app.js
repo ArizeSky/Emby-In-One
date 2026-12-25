@@ -785,7 +785,7 @@
         return `/Items/${encodeURIComponent(item.Id)}/Images/Backdrop/0?tag=${encodeURIComponent(tag)}&maxWidth=1920&quality=85&api_key=${imageApiKey.value}`;
       }
       // Hero background requires a real backdrop tag; otherwise CSS gradient.
-      function heroImageUrl(item) { return item?.BackdropImageTags?.length ? backdropUrl(item) : ''; }
+      function heroImageUrl(item) { return hero.hasImage(item) ? backdropUrl(item) : ''; }
       const logoErrors = reactive({});
       function logoFor(item) {
         if (!item || appearance?.state.titleStyle === 'text' || logoErrors[item.Id]) return '';

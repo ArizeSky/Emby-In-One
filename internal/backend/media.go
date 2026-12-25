@@ -190,7 +190,16 @@ func (a *App) rewriteItems(items []map[string]any, serverID string, clientUserID
 	batch := a.IDStore.beginWriteBatch()
 	defer batch.commit()
 	for _, item := range items {
+		originalID, _ := item["Id"].(string)
 		rewriteResponseIDsInto(item, serverID, a.IDStore, cfg.Server.ID, clientUserID, batch)
+		// The images belong to this server's copy. Without the record, an item that
+		// other servers also have loses its tag and asks the copies in turn.
+		if virtualID, _ := item["Id"].(string); virtualID != originalID {
+			recordImageSourceTags(batch, virtualID, serverID, originalID, item)
+			if tag, ok := primaryImageTag(item); ok && !batch.store.isSolePhysicalCopy(virtualID, serverID, originalID) {
+				batch.SetImageSource(virtualID, "Primary", tag, serverID, originalID)
+			}
+		}
 	}
 	return items
 }

@@ -127,7 +127,7 @@
       <div v-if="navPage==='home'" class="eio-page">
         <div v-if="hero.item" class="eio-hero" @mouseenter="hero.hold" @mouseleave="hero.release" @focusin="hero.hold" @focusout="hero.release">
           <div class="eio-hero-media">
-            <img v-if="heroImageUrl(hero.item)" :fetchpriority="hero.index === 0 ? 'high' : 'auto'" :src="heroImageUrl(hero.item)" :alt="hero.item.Name" @load="onHeroImageLoad">
+            <img v-if="heroImageUrl(hero.item)" :fetchpriority="hero.index === 0 ? 'high' : 'auto'" :src="heroImageUrl(hero.item)" :alt="hero.item.Name" @load="onHeroImageLoad" @error="hero.imageFailed(hero.item.Id)">
             <div v-else class="eio-hero-fallback"></div>
           </div>
           <div class="eio-hero-shade"></div>
@@ -1049,7 +1049,7 @@
 <script src="/web/web/player-libmedia.js?v=eio-buffer-seek-2"></script>
 <script src="/web/web/playback-orchestrator.js?v=eio-mux-3"></script>
 <script src="/web/web/data.js?v=eio-track-default-1"></script>
-<script src="/web/web/ui.js?v=eio-mux-3"></script>
+<script src="/web/web/ui.js?v=eio-hero-1"></script>
 <script src="/web/web/library-query.js?v=v1.4.4"></script>
 <script src="/web/web/home-library-rows.js?v=eio-mux-3"></script>
 <script src="/web/web/page-state.js?v=eio-mux-3"></script>
@@ -1080,6 +1080,6 @@
 <script src="/web/web/pwa-install.js?v=v1.4.4"></script>
 <script src="/web/web/artwork.js?v=eio-polish-3"></script>
 <script src="/web/web/ui-nav.js?v=eio-mux-3"></script>
-<script src="/web/web/app.js?v=eio-mux-3"></script>
+<script src="/web/web/app.js?v=eio-hero-1"></script>
 </body>
 </html>

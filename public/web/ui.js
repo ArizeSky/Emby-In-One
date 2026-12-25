@@ -79,22 +79,30 @@
     const { ref, computed } = window.Vue;
     const index = ref(0);
     const paused = ref(false);
+    const failedImages = ref(new Set());
     const interval = options.interval || 8000;
     let timer = null;
     let disposed = false;
 
     const candidates = computed(() => {
       const seen = new Set();
-      const out = [];
+      const withImage = [];
+      const withoutImage = [];
       for (const item of (options.getItems?.() || [])) {
         if (!item || seen.has(item.Id)) continue;
         if (item.Type !== 'Movie' && item.Type !== 'Series') continue;
         seen.add(item.Id);
-        out.push(item);
-        if (out.length >= 5) break;
+        (hasImage(item) ? withImage : withoutImage).push(item);
+        if (withImage.length >= 5) break;
       }
-      return out;
+      // Items without a usable backdrop only appear when no other is left.
+      return (withImage.length ? withImage : withoutImage).slice(0, 5);
     });
+    function hasImage(item) { return !!item?.BackdropImageTags?.length && !failedImages.value.has(item.Id); }
+    function imageFailed(id) {
+      failedImages.value = new Set(failedImages.value).add(id);
+      clamp(); emit(); schedule();
+    }
     const item = computed(() => candidates.value[index.value] || null);
 
     function clearTimer() { if (timer != null) { clearInterval(timer); timer = null; } }
@@ -123,7 +131,7 @@
     function hold() { paused.value = true; clearTimer(); }
     function release() { paused.value = false; schedule(); }
     function setAuto(enabled) { if (enabled) release(); else hold(); }
-    function reset() { clamp(); emit(); schedule(); }
+    function reset() { failedImages.value = new Set(); clamp(); emit(); schedule(); }
     function onVisibility() { schedule(); }
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
     schedule();
@@ -133,7 +141,7 @@
       clearTimer();
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
     }
-    return { index, item, candidates, paused, select, hold, release, setAuto, reset, dispose };
+    return { index, item, candidates, paused, hasImage, imageFailed, select, hold, release, setAuto, reset, dispose };
   }
 
   /* Recent searches, scoped per user id. Storage failures stay in memory. */
