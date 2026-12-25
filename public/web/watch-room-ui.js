@@ -98,7 +98,7 @@
       var pendingJoin = ref(null);
       var joinRoomId = ref('');
 
-      var engine = mod.create({
+      var engineOptions = {
         api: apiFn,
         fetch: deps.fetch,
         now: deps.now,
@@ -107,7 +107,8 @@
         playback: playback,
         location: locationRef,
         onCorrection: deps.onCorrection
-      });
+      };
+      var engine = mod.create(engineOptions);
 
       function applyState(state) {
         room.status = state.status;
@@ -344,12 +345,15 @@
       function toggleReady() {
         if (busy.value) return Promise.resolve(false);
         busy.value = true;
+        var generation = session;
         var action = room.ready ? engine.sendReady(false) : engine.userReady();
         return Promise.resolve(action).then(function (ok) {
+          if (generation !== session) return false;
           busy.value = false;
           if (!ok && !room.ready) error.value = '准备失败，请稍后重试';
           return ok;
         }).catch(function () {
+          if (generation !== session) return false;
           busy.value = false;
           return false;
         });
@@ -377,6 +381,7 @@
       }
 
       function leaveRoom(exitPlayerPage) {
+        var generation = session;
         pendingJoin.value = null;
         panel.value = null;
         var promise = engine.leaveRoom();
@@ -384,23 +389,33 @@
           try { playback.exitPlayer(); } catch (e) {}
         }
         return promise.then(function () {
-          pushToast('已退出一看房间');
+          if (generation !== session) return false;
+          pushToast('已退出一起看房间');
           return true;
+        }, function (error) {
+          if (generation !== session) return false;
+          throw error;
         });
       }
 
       function closeRoom() {
+        var generation = session;
         var promise = engine.closeRoom();
         return promise.then(function (ok) {
+          if (generation !== session) return false;
           if (ok) {
             panel.value = null;
             pushToast('房间已关闭');
           }
           return ok;
+        }, function (error) {
+          if (generation !== session) return false;
+          throw error;
         });
       }
 
       function copyInvite() {
+        var generation = session;
         var link = room.inviteLink;
         if (!link) { inviteInput.value = room.invite || ''; return Promise.resolve(false); }
         copied.value = false;
@@ -409,10 +424,12 @@
           return Promise.resolve(false);
         }
         return Promise.resolve(clipboard.writeText(link)).then(function () {
+          if (generation !== session) return false;
           copied.value = true;
           pushToast('邀请链接已复制（短期有效，请勿公开分享）');
           return true;
         }).catch(function () {
+          if (generation !== session) return false;
           inviteInput.value = link;
           return false;
         });
@@ -470,18 +487,22 @@
         joinRoomId.value = '';
       }
 
-      // Session ended (logout/expired): the server-side member must go too, but
-      // no API call carries a token any more, so only local state is cleared.
-      function onSessionEnded() {
+      function onSessionEnded(localOnly) {
         session++;
         busy.value = false;
-        try { engine.leaveRoom(); } catch (e) {}
-        // The engine's leave path emits an idle state that normally unlocks the
-        // local player controls; force it again because the session token is
-        // already gone and this hook must not depend on an emit landing.
+        // A late close can emit through the subscription before its promise
+        // settles. Retire the old engine together with its playback adapter.
+        unsubscribe();
+        if (!localOnly) {
+          try { Promise.resolve(engine.leaveRoom()).catch(function () {}); } catch (e) {}
+        }
+        engine.setPlayback(null);
+        engine.destroy();
         syncLocalControlLock(false);
         reset();
         enabled.value = false;
+        engine = mod.create(engineOptions);
+        unsubscribe = engine.subscribe(applyState);
       }
 
       function handleVisibilityChange() {
@@ -495,6 +516,7 @@
       }
 
       function dispose() {
+        session++;
         if (documentRef && typeof documentRef.removeEventListener === 'function') {
           documentRef.removeEventListener('visibilitychange', handleVisibilityChange);
         }

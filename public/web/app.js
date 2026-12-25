@@ -1090,7 +1090,7 @@
       }, { flush: 'post' });
 
       let accountId = storageGet('eio_user_id');
-      function leavePagesToLogin(reason = 'route-leave') {
+      function leavePagesToLogin(reason = 'route-leave', localOnly = false) {
         accountEpoch++;
         accountId = null;
         featureRequest = featureToken = null;
@@ -1102,7 +1102,7 @@
         page.value = 'login';
         currentUser.value = null;
         loginLoading.value = false;
-        watchRoom?.onSessionEnded();
+        watchRoom?.onSessionEnded(localOnly);
         closeDetailLayers();
         handoff?.close();
         toasts.clear();
@@ -1125,7 +1125,12 @@
 
       function onAccountStorage(event) {
         syncImageToken(event);
-        if (accountId && (!storageGet('eio_token') || accountId !== storageGet('eio_user_id'))) leavePagesToLogin();
+        if (accountId && (!storageGet('eio_token') || accountId !== storageGet('eio_user_id'))) {
+          // Shared storage may already contain the next account's credentials.
+          leavePagesToLogin('route-leave', true);
+          appearance?.leaveSession();
+          setHash('#/');
+        }
       }
 
       function syncFromHash() {
