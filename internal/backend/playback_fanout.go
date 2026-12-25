@@ -97,7 +97,9 @@ func (a *App) fetchPlaybackCandidates(r *http.Request, instances []seriesInstanc
 			if instBody == nil {
 				instBody = map[string]any{}
 			}
-			instBody["UserId"] = inst.Client.clientUserID()
+			if _, sent := instBody["UserId"]; sent {
+				instBody["UserId"] = inst.Client.clientUserID()
+			}
 			translateCurrentPlaySession(instBody, inst.Client.ID, a.IDStore)
 			c.payload, c.binding, c.err = a.fetchPlaybackCandidate(fr, inst.Client, inst.OriginalID, instQuery, instBody)
 			if restricted && c.err == nil {

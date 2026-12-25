@@ -122,7 +122,7 @@ func (c *UpstreamClient) requestHeadersWithOverride(reqCtx *RequestContext, iden
 // passthroughRequestHeaders resolves the identity a passthrough upstream should
 // see and installs that snapshot's credential. The device parameters are kept in
 // the compound header so the upstream still receives the client's real device
-// identity; its UserId and Token are replaced by the snapshot's own.
+// identity; its UserId and Token are dropped.
 func (c *UpstreamClient) passthroughRequestHeaders(reqCtx *RequestContext, identity *ClientIdentityService) http.Header {
 	return c.passthroughRequestHeadersWithOverride(reqCtx, identity, nil)
 }
@@ -141,12 +141,9 @@ func (c *UpstreamClient) passthroughRequestHeadersWithOverride(reqCtx *RequestCo
 	headers.Del("X-Emby-Authorization")
 	if compound != "" {
 		if parsed, ok := parseAuthorizationIdentityStrict(compound); ok {
-			headers.Set("X-Emby-Authorization", canonicalAuthorizationHeader(snapshot.UserID,
+			headers.Set("X-Emby-Authorization", canonicalAuthorizationHeader(
 				parsed["Device"], parsed["DeviceId"], parsed["Version"], parsed["Client"]))
 		}
-	}
-	if headers.Get("X-Emby-Authorization") == "" && snapshot.UserID != "" {
-		headers.Set("X-Emby-Authorization", canonicalAuthorizationHeader(snapshot.UserID, "", "", "", ""))
 	}
 	return headers
 }

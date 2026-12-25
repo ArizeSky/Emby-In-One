@@ -512,14 +512,14 @@ func decodeJSONBodyMap(data []byte, contentType string) (map[string]any, error) 
 
 // canonicalAuthorizationHeader builds the single X-Emby-Authorization value an
 // upstream should see. Every quoted parameter is escaped, so a client-supplied
-// value containing a quote or comma cannot forge another parameter.
-func canonicalAuthorizationHeader(userID, deviceName, deviceID, version, client string) string {
+// value containing a quote or comma cannot forge another parameter. The user ID
+// and token have carriers of their own and are never part of it.
+func canonicalAuthorizationHeader(deviceName, deviceID, version, client string) string {
 	var parts []string
 	for _, field := range []struct {
 		name  string
 		value string
 	}{
-		{"UserId", userID},
 		{"Client", client},
 		{"Device", deviceName},
 		{"DeviceId", deviceID},
@@ -529,6 +529,9 @@ func canonicalAuthorizationHeader(userID, deviceName, deviceID, version, client 
 			continue
 		}
 		parts = append(parts, fmt.Sprintf("%s=%s", field.name, quoteHeaderParam(field.value)))
+	}
+	if len(parts) == 0 {
+		return ""
 	}
 	return "Emby " + strings.Join(parts, ", ")
 }
@@ -617,7 +620,9 @@ func prepareOutboundHeaders(headers http.Header, reqCtx *RequestContext, auth up
 	if mode != authModePasswordLogin && auth.AccessToken != "" {
 		prepared.Set("X-Emby-Token", auth.AccessToken)
 	}
-	prepared.Set("X-Emby-Authorization", canonicalAuthorizationHeader(auth.UserID, deviceName, deviceID, version, client))
+	if compound := canonicalAuthorizationHeader(deviceName, deviceID, version, client); compound != "" {
+		prepared.Set("X-Emby-Authorization", compound)
+	}
 	return prepared
 }
 

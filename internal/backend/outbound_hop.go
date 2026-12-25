@@ -162,11 +162,11 @@ func (c *UpstreamClient) prefilterProxiedOutboundTarget(ctx context.Context, tar
 	if c == nil || target == nil {
 		return errUnsupportedOutboundTarget
 	}
-	transport, ok := c.transport.(*http.Transport)
-	if !ok || transport.Proxy == nil {
+	transport, ok := c.transport.(*outboundTransport)
+	if !ok {
 		return nil
 	}
-	proxyURL, err := transport.Proxy(&http.Request{URL: target})
+	proxyURL, err := transport.proxyFor(target)
 	if err != nil || proxyURL == nil {
 		return nil
 	}
@@ -321,7 +321,7 @@ func (c *UpstreamClient) sendOutboundHop(ctx context.Context, reqCtx *RequestCon
 		return nil, err
 	}
 
-	request, err := http.NewRequestWithContext(ctx, method, target.String(), nil)
+	request, err := http.NewRequestWithContext(withIssuedOutboundStyle(ctx, target.Path), method, target.String(), nil)
 	if err != nil {
 		return nil, &redactedError{err: errUnsupportedOutboundTarget}
 	}

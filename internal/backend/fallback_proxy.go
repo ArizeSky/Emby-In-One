@@ -200,6 +200,7 @@ func (a *App) handleFallbackProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if resp.StatusCode >= http.StatusBadRequest {
+		bodyBytes = withoutUpstreamToken(bodyBytes, targetClient.authSnapshot().AccessToken)
 		if a.Logger != nil {
 			a.Logger.Debugf("Fallback upstream error: %d for %s %s", resp.StatusCode, r.Method, r.URL.Path)
 		}

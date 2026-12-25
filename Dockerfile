@@ -1,7 +1,8 @@
 FROM golang:1.27.5-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY go.mod ./
+# go.sum* also accepts older source trees that have no go.sum.
+COPY go.mod go.sum* ./
 COPY third_party ./third_party
 COPY cmd ./cmd
 COPY internal ./internal

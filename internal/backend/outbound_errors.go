@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net/http"
@@ -160,11 +161,20 @@ func asUpstreamResponseError(err error) (*upstreamResponseError, bool) {
 	return nil, false
 }
 
+// withoutUpstreamToken hides this upstream's token in its own error body: an
+// error page may repeat the request URL, which carries the token.
+func withoutUpstreamToken(payload []byte, token string) []byte {
+	if token == "" {
+		return payload
+	}
+	return bytes.ReplaceAll(payload, []byte(token), []byte("***"))
+}
+
 // trimErrorDetail bounds an upstream error body for inclusion in a message. It
 // keeps the first 512 bytes only; a scanner never parses this text.
-func trimErrorDetail(payload []byte) string {
+func trimErrorDetail(payload []byte, token string) string {
 	const max = 512
-	trimmed := payload
+	trimmed := withoutUpstreamToken(payload, token)
 	if len(trimmed) > max {
 		trimmed = trimmed[:max]
 	}

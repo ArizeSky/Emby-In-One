@@ -415,7 +415,6 @@ func (a *App) negotiateHandoffStream(r *http.Request, reqCtx *RequestContext, ta
 	query := url.Values{}
 	setQueryValue(query, "UserId", target.Client.clientUserID())
 	body := map[string]any{
-		"UserId":             target.Client.clientUserID(),
 		"EnableTranscoding":  false,
 		"AutoOpenLiveStream": false,
 	}

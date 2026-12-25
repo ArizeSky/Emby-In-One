@@ -633,6 +633,7 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
+		imageHop := withOutboundStyle(r.Context(), &outboundStyle{kind: outboundImage, issued: true})
 		for hop := 0; isRedirectStatus(resp.StatusCode) && hop < maxStreamRedirectHops; hop++ {
 			location := resp.Header.Get("Location")
 			if location == "" {
@@ -646,7 +647,7 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 			if rerr != nil || abs == nil {
 				break
 			}
-			followed, ferr := client.fetchRedirectTargetMethod(r.Context(), reqCtx, method, abs.String(), snapshot, transport)
+			followed, ferr := client.fetchRedirectTargetMethod(imageHop, reqCtx, method, abs.String(), snapshot, transport)
 			if ferr != nil {
 				resp.Body.Close()
 				if errors.Is(ferr, context.Canceled) || errors.Is(ferr, context.DeadlineExceeded) {

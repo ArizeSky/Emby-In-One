@@ -457,6 +457,7 @@ func (c *UpstreamClient) performLogin(ctx context.Context, parent context.Contex
 func (c *UpstreamClient) performPasswordLogin(ctx context.Context, parent context.Context, reqCtx *RequestContext, identity *ClientIdentityService, snapshot identitySnapshot) upstreamLoginOutcome {
 	body := map[string]any{
 		"Username": c.Config.Username,
+		"Password": c.Config.Password,
 		"Pw":       c.Config.Password,
 	}
 	headers := cloneHeader(snapshot.Headers)

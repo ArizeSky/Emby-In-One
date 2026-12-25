@@ -139,7 +139,7 @@ func (d *outboundDiagnosticTransport) RoundTrip(r *http.Request) (*http.Response
 	started := time.Now()
 	base := d.base
 	if base == nil {
-		base = http.DefaultTransport
+		base = sharedTransport // never Go's default handshake
 	}
 	response, err := base.RoundTrip(r)
 	status, redirect := 0, "none"

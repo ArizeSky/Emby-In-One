@@ -1036,7 +1036,7 @@ Emby-In-One/
 ├── .github/workflows/      Build checks, Release and Docker workflows
 ├── docs/                   Theme formats and example packages
 ├── legacy/                 V1.2.1 Node.js reference; excluded from the current Go build
-├── go.mod                  Go module and required Go version
+├── go.mod / go.sum         Go module, required Go version and dependency checksums
 ├── package.json            Panel CSS build command
 ├── tailwind.config.js      Tailwind scanning and stylesheet build configuration
 ├── Dockerfile              Container build for Go and embedded static assets

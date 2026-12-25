@@ -2,7 +2,6 @@ package backend
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -16,7 +15,7 @@ import (
 // an IP literal to the forward proxy. The proxy cannot resolve the target again.
 // The configured proxy itself uses the existing upstream transport policy.
 type proxyProbeTransport struct {
-	base   *http.Transport
+	base   *outboundTransport
 	lookup func(context.Context, string) ([]net.IPAddr, error)
 }
 
@@ -79,47 +78,14 @@ func (p *proxyProbeTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		// than virtual-host content. HTTPS keeps the original Host and TLS SNI.
 		pinned.Host = address
 	}
-	transport := p.base.Clone()
-	transport.DisableKeepAlives = true
-	if transport.Proxy != nil {
-		proxyURL, err := transport.Proxy(pinned)
-		if err != nil {
-			return nil, err
-		}
-		if proxyURL != nil && proxyURL.Scheme == "https" {
-			transport.DialTLSContext = probeProxyTLSDialer(p.base, proxyURL.Hostname())
-		}
-	}
-	if transport.TLSClientConfig == nil {
-		transport.TLSClientConfig = &tls.Config{}
-	} else {
-		transport.TLSClientConfig = transport.TLSClientConfig.Clone()
-	}
-	transport.TLSClientConfig.ServerName = req.URL.Hostname()
+	// The target keeps its own name in SNI and certificate checks although the
+	// proxy is given an address.
+	transport := p.base.derive(func(t *outboundTransport) {
+		t.singleUse = true
+		t.serverName = req.URL.Hostname()
+	})
 	defer transport.CloseIdleConnections()
 	return transport.RoundTrip(pinned)
-}
-
-// HTTPS forward proxies need their own TLS identity before the CONNECT tunnel
-// establishes a separate TLS session using the target's original DNS name.
-func probeProxyTLSDialer(base *http.Transport, host string) func(context.Context, string, string) (net.Conn, error) {
-	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		conn, err := base.DialContext(ctx, network, address)
-		if err != nil {
-			return nil, err
-		}
-		config := &tls.Config{ServerName: host}
-		if base.TLSClientConfig != nil {
-			config = base.TLSClientConfig.Clone()
-			config.ServerName = host
-		}
-		secure := tls.Client(conn, config)
-		if err := secure.HandshakeContext(ctx); err != nil {
-			conn.Close()
-			return nil, err
-		}
-		return secure, nil
-	}
 }
 
 // probeErrorSummary turns a failed connectivity probe into a stable message that

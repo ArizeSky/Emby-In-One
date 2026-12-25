@@ -1044,7 +1044,7 @@ Emby-In-One/
 ├── .github/workflows/      构建校验、Release 与 Docker 工作流
 ├── docs/                   主题格式与主题包示例
 ├── legacy/                 V1.2.1 Node.js 参考实现，不参与当前 Go 构建
-├── go.mod                  Go 模块与 Go 版本要求
+├── go.mod / go.sum         Go 模块、版本要求与依赖校验
 ├── package.json            面板 CSS 构建命令
 ├── tailwind.config.js      Tailwind 扫描与样式构建配置
 ├── Dockerfile              Go 程序及内置静态资源的容器构建

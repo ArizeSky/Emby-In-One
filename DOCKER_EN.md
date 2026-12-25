@@ -202,7 +202,7 @@ EIO_HTTP_PORT=<port>` explicitly and configure firewall/TLS. The template carrie
 `stop_grace_period: 60s` so the application's 10-second drain window fits inside
 Docker's stop timeout.
 
-For a local build, the context needs `go.mod`, `cmd/`, `internal/`, `third_party/`, `public/` and Dockerfile. Go/C compilation runs inside the builder, but needs host build resources and access to base images/Debian packages. Prepare config/data as above in a reviewed clean checkout:
+For a local build, the context needs `go.mod`, `go.sum`, `cmd/`, `internal/`, `third_party/`, `public/` and Dockerfile. Go/C compilation runs inside the builder, but needs host build resources and access to base images/Debian packages. Prepare config/data as above in a reviewed clean checkout:
 
 ```bash
 VERSION="local-$(git rev-parse --short=12 HEAD)"

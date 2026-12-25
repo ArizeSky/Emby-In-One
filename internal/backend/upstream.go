@@ -3,11 +3,10 @@ package backend
 import (
 	"bytes"
 	"cmp"
-	"compress/gzip"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -23,30 +22,12 @@ import (
 // timeouts are normally much shorter.
 const upstreamHeaderTimeout = 5 * time.Minute
 
-var sharedTransport = &http.Transport{
-	Proxy:                 http.ProxyFromEnvironment,
-	ForceAttemptHTTP2:     true,
-	MaxIdleConns:          256,
-	MaxIdleConnsPerHost:   64,
-	IdleConnTimeout:       90 * time.Second,
-	TLSHandshakeTimeout:   10 * time.Second,
-	ExpectContinueTimeout: 1 * time.Second,
-	ResponseHeaderTimeout: upstreamHeaderTimeout,
-	// Refuse link-local destinations (cloud instance metadata) while keeping
-	// loopback and RFC1918 upstreams reachable.
-	DialContext: upstreamTransportDialer(),
-	// Disable automatic decompression to ensure we don't return decompressed bytes
-	// with mismatching Content-Length headers back to the client.
-	DisableCompression: true,
-}
+var sharedTransport = newOutboundTransport(http.ProxyFromEnvironment, 256, 64)
 
 var lowSharedTransport = lowIdleTransport(sharedTransport)
 
-func lowIdleTransport(base *http.Transport) *http.Transport {
-	transport := base.Clone()
-	transport.MaxIdleConns = 32
-	transport.MaxIdleConnsPerHost = 8
-	return transport
+func lowIdleTransport(base *outboundTransport) *outboundTransport {
+	return base.derive(func(t *outboundTransport) { t.maxIdle, t.maxIdlePerHost = 32, 8 })
 }
 
 const recoveryDebounce = 30 * time.Second
@@ -307,7 +288,7 @@ func redactProxyURLForLog(raw string) string {
 	return "<unparsable-url>"
 }
 
-// buildProxyTransport creates an http.Transport that routes requests through the given proxy URL.
+// buildProxyTransport creates a transport that routes requests through the given proxy URL.
 // Returns (transport, true) on success, or (blockedProxyTransport, false) on failure.
 func buildProxyTransport(proxyURL string, logger *Logger, serverName string) (http.RoundTripper, bool) {
 	parsed, err := url.Parse(proxyURL)
@@ -331,18 +312,7 @@ func buildProxyTransport(proxyURL string, logger *Logger, serverName string) (ht
 		}
 		return blockedProxyTransport{}, false
 	}
-	return &http.Transport{
-		Proxy:                 http.ProxyURL(parsed),
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          256,
-		MaxIdleConnsPerHost:   64,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-		ResponseHeaderTimeout: upstreamHeaderTimeout,
-		DialContext:           upstreamTransportDialer(),
-		DisableCompression:    true,
-	}, true
+	return newOutboundTransport(http.ProxyURL(parsed), 256, 64), true
 }
 
 func newUpstreamClient(cfg Config, upstream UpstreamConfig, index int, logger *Logger) *UpstreamClient {
@@ -366,7 +336,7 @@ func newUpstreamClient(cfg Config, upstream UpstreamConfig, index int, logger *L
 	if cfg.Server.ResourceProfile == lowProfile {
 		if transport == sharedTransport {
 			transport = lowSharedTransport
-		} else if proxy, ok := transport.(*http.Transport); ok {
+		} else if proxy, ok := transport.(*outboundTransport); ok {
 			transport = lowIdleTransport(proxy)
 		}
 	}
@@ -650,44 +620,25 @@ func (c *UpstreamClient) getListJSON(ctx context.Context, reqCtx *RequestContext
 }
 
 func (c *UpstreamClient) requestJSON(ctx context.Context, reqCtx *RequestContext, identity *ClientIdentityService, method, path string, params url.Values, body any, list bool) (any, error) {
-	// Opt in at the JSON consumer so raw responses can share the connection pool.
-	headers := c.requestHeaders(reqCtx, identity)
-	if method != http.MethodHead && headers.Get("Range") == "" {
-		headers.Set("Accept-Encoding", "gzip")
-	}
-	resp, err := c.doRequest(ctx, reqCtx, method, path, params, body, headers, false)
+	resp, err := c.doRequest(ctx, reqCtx, method, path, params, body, c.requestHeaders(reqCtx, identity), false)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	success := resp.StatusCode >= 200 && resp.StatusCode < 300
-	reader := io.Reader(resp.Body)
-	var compressed *gzip.Reader
-	if resp.StatusCode != http.StatusPartialContent && strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
-		compressed, err = gzip.NewReader(resp.Body)
-		if err == nil {
-			defer compressed.Close()
-			reader = compressed
-		} else if success {
-			return nil, err
-		} else {
-			reader = http.NoBody
-		}
-	}
-	if !success {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// The body is only echoed into the error message, so a bounded read is enough.
 		// The structured error carries the status code so a scanner can branch on a
 		// window-too-large 400 without string matching (plan §6.2).
-		payload, _ := io.ReadAll(io.LimitReader(reader, 64*1024))
-		return nil, &upstreamResponseError{StatusCode: resp.StatusCode, Method: method, Path: path, Detail: trimErrorDetail(payload)}
+		payload, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		return nil, &upstreamResponseError{StatusCode: resp.StatusCode, Method: method, Path: path, Detail: trimErrorDetail(payload, c.authSnapshot().AccessToken)}
 	}
-	decoded, err := decodeUpstreamJSON(reader)
+	decoded, err := decodeUpstreamJSON(resp.Body)
 	if err != nil {
 		return nil, err
 	}
-	if compressed != nil {
+	if resp.Uncompressed {
 		// Consume the footer to check the checksum and release the connection.
-		if _, err := io.Copy(io.Discard, compressed); err != nil {
+		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
 			return nil, err
 		}
 	}
@@ -961,6 +912,10 @@ func (c *UpstreamClient) BuildURLForMode(path string, params url.Values, stream 
 			projection.projectIdentityQuery(query)
 		}
 	}
+	if stream {
+		// The caller hands this URL out and later sends it as it stands.
+		maps.DeleteFunc(query, func(name string, _ []string) bool { return isOutboundIdentityField(name) })
+	}
 	fullURL.RawQuery = query.Encode()
 
 	businessPath := strings.TrimPrefix(fullURL.Path, urlPathPrefix(base))
@@ -1095,27 +1050,15 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 		return nil, err
 	}
 
+	style := newOutboundStyle(path, method, stream, mode, auth.UserID)
+	ctx = withOutboundStyle(ctx, style)
+	encoded, err := encodeOutboundBody(style.kind, preparedBody, requestHeaders)
+	if err != nil {
+		return nil, err
+	}
 	var reader io.Reader
-	bodyContentType := ""
-	switch typed := preparedBody.(type) {
-	case nil:
-	case rawRequestBody:
-		reader = bytes.NewReader(typed.data)
-		bodyContentType = typed.contentType
-	case *rawRequestBody:
-		if typed != nil {
-			reader = bytes.NewReader(typed.data)
-			bodyContentType = typed.contentType
-		}
-	default:
-		// The map decoder loses typed numbers, so an already-object body is
-		// re-serialized directly rather than through the generic path.
-		encoded, encodeErr := json.Marshal(preparedBody)
-		if encodeErr != nil {
-			return nil, encodeErr
-		}
+	if encoded != nil {
 		reader = bytes.NewReader(encoded)
-		bodyContentType = "application/json"
 	}
 	if reqCtx != nil {
 		ctx = context.WithValue(ctx, requestContextKey{}, reqCtx)
@@ -1123,9 +1066,6 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 	request, err := http.NewRequestWithContext(ctx, method, preparedURL.url.String(), reader)
 	if err != nil {
 		return nil, err
-	}
-	if bodyContentType != "" && requestHeaders.Get("Content-Type") == "" {
-		requestHeaders.Set("Content-Type", bodyContentType)
 	}
 	for key, values := range requestHeaders {
 		for _, value := range values {

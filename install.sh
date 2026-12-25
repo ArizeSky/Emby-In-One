@@ -203,7 +203,7 @@ FROM golang:1.27.5-bookworm AS builder
 ARG VERSION=dev
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum* ./
 COPY third_party ./third_party
 COPY cmd ./cmd
 COPY internal ./internal
@@ -262,7 +262,7 @@ copy_distribution_layout() {
   done
 
   info "从 ${base} 复制 Go 独立发行目录文件..."
-  for item in cmd internal third_party public go.mod README.md README_EN.md Update.md emby-in-one-cli.sh .dockerignore LICENSE; do
+  for item in cmd internal third_party public go.mod go.sum README.md README_EN.md Update.md emby-in-one-cli.sh .dockerignore LICENSE; do
     copy_item "${base}/${item}" "${PROJECT_DIR}/"
   done
   # 已有 Dockerfile/docker-compose.yml 不自动覆盖（用户可能改过端口/挂载/构建
