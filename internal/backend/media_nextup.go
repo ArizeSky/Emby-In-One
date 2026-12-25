@@ -46,14 +46,22 @@ func (a *App) handleShowsNextUp(w http.ResponseWriter, r *http.Request) {
 		for _, inst := range instances {
 			originalIDs[inst.OriginalID] = struct{}{}
 		}
+		var lastFailure error
+		succeeded := false
 		for _, inst := range instances {
 			instQuery := cloneValues(query)
 			setQueryValue(instQuery, "SeriesId", inst.OriginalID)
 			setQueryValue(instQuery, "StartIndex", "0")
 			setQueryValue(instQuery, "Limit", strconv.Itoa(a.limits().scan))
-			payload, err := inst.Client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Shows/NextUp", instQuery, nil)
+			payload, err := inst.Client.getListJSON(r.Context(), reqCtx, a.Identity, "/Shows/NextUp", instQuery)
 			if err != nil {
+				lastFailure = err
+				markIncompleteResultsHeader(w)
 				continue
+			}
+			succeeded = true
+			if block, _ := payload.(map[string]any); payloadMarksIncomplete(block) {
+				markIncompleteResultsHeader(w)
 			}
 			raw := asItems(payload)
 			if a.scanCapped(payload, len(raw), a.limits().scan) {
@@ -77,6 +85,10 @@ func (a *App) handleShowsNextUp(w http.ResponseWriter, r *http.Request) {
 				a.writeParentalItemsResponse(w, r, paginateItems(filtered, r.URL.Query()))
 				return
 			}
+		}
+		if !succeeded && lastFailure != nil {
+			a.writeUpstreamReadFailure(w, r, lastFailure)
+			return
 		}
 		if !seriesResolution.ParentFactsComplete {
 			markIncompleteResultsHeader(w)
@@ -134,7 +146,12 @@ func (a *App) handleLocalNextUp(w http.ResponseWriter, r *http.Request, reqCtx *
 			a.writeLocalNextUpPage(w, r, empty, false)
 			return
 		}
-		nextEp, serverID, incomplete := a.fetchNextEpisodeAcrossCopies(r, reqCtx, seriesProgress)
+		nextEp, serverID, availability := a.fetchNextEpisodeAcrossCopies(r, reqCtx, seriesProgress)
+		if availability.incomplete && !availability.confirmed {
+			a.writeUpstreamReadFailure(w, r, nil)
+			return
+		}
+		incomplete := availability.incomplete
 		if nextEp == nil {
 			a.writeLocalNextUpPage(w, r, empty, incomplete)
 			return
@@ -198,7 +215,9 @@ func (a *App) handleLocalNextUp(w http.ResponseWriter, r *http.Request, reqCtx *
 			wg.Add(1)
 			go func(i int, progress WatchProgress) {
 				defer wg.Done()
-				episodes[i], serverIDs[i], partial[i] = a.fetchNextEpisodeAcrossCopies(r, reqCtx, &progress)
+				var availability showListAvailability
+				episodes[i], serverIDs[i], availability = a.fetchNextEpisodeAcrossCopies(r, reqCtx, &progress)
+				partial[i] = availability.incomplete
 			}(i, batch[i])
 		}
 		wg.Wait()
@@ -210,7 +229,8 @@ func (a *App) handleLocalNextUp(w http.ResponseWriter, r *http.Request, reqCtx *
 			rewriteResponseIDsInto(nextEp, serverIDs[i], a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r), writeBatch)
 			a.filterListVersions(r, nextEp)
 			if id := itemID(nextEp); id != "" && !a.strictSanitizedUserData(w, r, id, nextEp) {
-				continue
+				_ = writeBatch.commit()
+				return
 			}
 			nextUpItems = append(nextUpItems, nextEp)
 		}

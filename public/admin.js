@@ -377,6 +377,7 @@ createApp({
     // §3）。口令字段仅在确实要修改时提交。
     settingsPayload() {
       const payload = {
+        expectedRevision: this.settings.revision,
         serverName: this.settings.serverName,
         resourceProfile: this.settings.resourceProfile,
         playbackMode: this.settings.playbackMode,
@@ -407,6 +408,7 @@ createApp({
         const res = await this.api('/admin/api/settings', { method:'PUT', body:JSON.stringify(this.settingsPayload()) });
         // 保存途中退出/被踢：迟到的成功响应既不能写表单，也不能弹“保存成功”。
         if (this.staleSession(epoch)) return;
+        this.settings.revision = res.revision;
         this.adminUsernameOriginal = this.settings.adminUsername || this.adminUsernameOriginal;
         this.settings.adminPassword = ''; this.settings.currentPassword = '';
         // 改密会吊销包括本次会话在内的全部令牌，下一个请求必然 401：保存成功
@@ -416,7 +418,7 @@ createApp({
         setTimeout(()=>this.saveSuccess=false,3000);
       } catch(e) {
         if (this.staleSession(epoch)) return; // 会话已结束（含 401 已提示过期），不再二次报错
-        alert('保存失败：' + (e.message || '未知错误'));
+        alert(e.status === 409 ? '设置已在别处修改，请刷新后重试' : '保存失败：' + (e.message || '未知错误'));
       }
     },
     async refreshLogs(signal) {

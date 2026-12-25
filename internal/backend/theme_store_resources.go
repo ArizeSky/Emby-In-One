@@ -763,37 +763,20 @@ func (s *ThemeStore) InstallUpdate(pkg *ThemePackage, expectedRevision int64) (T
 	if !sameCurrent && s.versions[version.ContentHash] == nil {
 		newBytes = themeStoreVersionPayloadBytes(version)
 	}
-	reclaimedHash := ""
 	if newBytes > 0 {
 		used, err := themeStoreDiskUsage(s.root)
 		if err != nil {
 			return ThemeCatalogEntry{}, fmt.Errorf("theme store usage: %w", err)
 		}
+		// Leave the previous directory intact until the catalog commit. The
+		// normal startup sweep removes the unreferenced side after a crash.
+		if used+newBytes > themeStoreMaxBytes && existing != nil && existing.previous != nil &&
+			oldCurrent != nil && oldPreviousHash != oldCurrent.ContentHash &&
+			oldPreviousHash == existing.previous.ContentHash && oldPreviousHash != version.ContentHash {
+			used -= themeStoreTreeBytes(themeStoreVersionDir(s.root, oldPreviousHash))
+		}
 		if used+newBytes > themeStoreMaxBytes {
-			// Old previous versions are recovery aids, not the live version.
-			// Reclaim one before staging so a successful publish can never
-			// exceed the byte budget; failing to reclaim rejects the install.
-			if existing != nil && existing.previous != nil && oldCurrent != nil &&
-				existing.previous.ContentHash != oldCurrent.ContentHash &&
-				existing.previous.ContentHash != version.ContentHash {
-				reclaim := existing.previous.ContentHash
-				if err := themeStoreRemoveTree(s.root, themeStoreVersionDir(s.root, reclaim)); err != nil {
-					return ThemeCatalogEntry{}, fmt.Errorf("%w: cannot reclaim previous version: %v", ErrThemeQuota, err)
-				}
-				delete(s.versions, reclaim)
-				existing.previous = nil
-				existing.row.PreviousHash = ""
-				reclaimedHash = reclaim
-				s.noteProblemLocked("reclaimed previous version %s of %s for quota", reclaim, version.ThemeID)
-				used, err = themeStoreDiskUsage(s.root)
-				if err != nil {
-					return ThemeCatalogEntry{}, fmt.Errorf("theme store usage: %w", err)
-				}
-			}
-			if used+newBytes > themeStoreMaxBytes {
-				return ThemeCatalogEntry{}, fmt.Errorf("%w: theme resources need %d bytes, %d used of %d",
-					ErrThemeQuota, newBytes, used, themeStoreMaxBytes)
-			}
+			return ThemeCatalogEntry{}, fmt.Errorf("%w: theme resources need %d bytes, %d retained of %d", ErrThemeQuota, newBytes, used, themeStoreMaxBytes)
 		}
 	}
 
@@ -818,20 +801,7 @@ func (s *ThemeStore) InstallUpdate(pkg *ThemePackage, expectedRevision int64) (T
 		Revision:     nextThemeRevision(oldRevision),
 		InstalledAt:  installedAt,
 	}
-	prune := make([]string, 0, 2)
-	addPrune := func(hash string) {
-		if hash == "" || hash == version.ContentHash || hash == nextPrevious {
-			return
-		}
-		for _, existingHash := range prune {
-			if existingHash == hash {
-				return
-			}
-		}
-		prune = append(prune, hash)
-	}
-	addPrune(oldPreviousHash)
-	addPrune(reclaimedHash)
+	prunePrevious := oldPreviousHash != "" && oldPreviousHash != version.ContentHash && oldPreviousHash != nextPrevious
 
 	directory, created, err := s.themeStoreStageVersionLocked(version)
 	if err != nil {
@@ -858,8 +828,8 @@ func (s *ThemeStore) InstallUpdate(pkg *ThemePackage, expectedRevision int64) (T
 		if err := themeStoreUpsertCatalogRow(s.db, newRow); err != nil {
 			return err
 		}
-		for _, hash := range prune {
-			if err := themeStoreDeleteVersion(s.db, hash); err != nil {
+		if prunePrevious {
+			if err := themeStoreDeleteVersion(s.db, oldPreviousHash); err != nil {
 				return err
 			}
 		}
@@ -889,9 +859,9 @@ func (s *ThemeStore) InstallUpdate(pkg *ThemePackage, expectedRevision int64) (T
 	entry.problem = ""
 	s.versions[version.ContentHash] = version
 	s.themeStorePruneVersionIndexLocked()
-	for _, hash := range prune {
-		if err := themeStoreRemoveTree(s.root, themeStoreVersionDir(s.root, hash)); err != nil {
-			s.noteProblemLocked("cannot remove pruned theme version %s: %v", hash, err)
+	if prunePrevious {
+		if err := themeStoreRemoveTree(s.root, themeStoreVersionDir(s.root, oldPreviousHash)); err != nil {
+			s.noteProblemLocked("cannot remove pruned theme version %s: %v", oldPreviousHash, err)
 		}
 	}
 	return themeStoreCatalogEntryFromMirror(entry), nil

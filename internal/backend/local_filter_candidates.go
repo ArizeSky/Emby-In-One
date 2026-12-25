@@ -441,6 +441,9 @@ func (a *App) fetchLocalFilterTarget(ctx context.Context, reqCtx *RequestContext
 // An upstream total that promises more rows than the batch can contain is
 // likewise a lower bound, while missing requested IDs alone are tolerated.
 func validateLocalFilterBatch(payload any, requested []string) (items []map[string]any, suspicious bool, short bool) {
+	if block, _ := payload.(map[string]any); payloadMarksIncomplete(block) {
+		short = true
+	}
 	wanted := make(map[string]struct{}, len(requested))
 	for _, id := range requested {
 		wanted[id] = struct{}{}

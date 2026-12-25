@@ -8,7 +8,7 @@ import (
 )
 
 // A forbidden resource says nothing about the validity of the shared login.
-// Probe with a frozen credential and no recovery hook or redirects.
+// Probe with a frozen credential and no recovery hook.
 func (c *UpstreamClient) probeForbidden(auth upstreamAuthSnapshot, headers http.Header) {
 	if c.onAuthError == nil || auth.UserID == "" || auth.AccessToken == "" {
 		return
@@ -28,7 +28,6 @@ func (c *UpstreamClient) probeForbidden(auth upstreamAuthSnapshot, headers http.
 	c.lastForbiddenProbe = time.Now()
 	c.probeGeneration = auth.Generation
 	c.recoveryMu.Unlock()
-	probe.Config.FollowRedirects = false
 	headers = normalizeCapturedHeaders(headers)
 	go func() {
 		defer func() {
@@ -48,7 +47,7 @@ func (c *UpstreamClient) probeForbidden(auth upstreamAuthSnapshot, headers http.
 			return
 		}
 		if c.recoveryPool != nil {
-			c.recoveryPool.recoverUpstreamAuth(c, &auth.Generation)
+			c.recoveryPool.recoverUpstreamAuth(c, auth)
 		} else if c.authSnapshot().Generation == auth.Generation {
 			c.onAuthError(c)
 		}

@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -235,9 +236,16 @@ func (ws *WatchStore) SetFavorite(proxyUserID, virtualItemID string, favorite bo
 // SetFavoriteAliases updates all verified public IDs in one transaction. In
 // particular, removing a favorite must clear the old alias that contributed it.
 func (ws *WatchStore) SetFavoriteAliases(userID string, aliases []string, favorite bool) error {
+	return ws.writeFavoriteAliases(userID, aliases, favorite, false)
+}
+
+// Exercise the same writes before forwarding, rolling them back so an upstream
+// refusal leaves no local change. Never hold the database lock over HTTP.
+func (ws *WatchStore) writeFavoriteAliases(userID string, aliases []string, favorite, probe bool) error {
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
-	return ws.db.withWriteTx(func() error {
+	rollbackProbe := errors.New("rollback favorite probe")
+	err := ws.db.withWriteTx(func() error {
 		for _, id := range aliases {
 			if err := ws.db.execParams(`
     INSERT INTO user_watch_progress (proxy_user_id, virtual_item_id, server_id, is_favorite, last_played)
@@ -247,8 +255,15 @@ func (ws *WatchStore) SetFavoriteAliases(userID string, aliases []string, favori
 				return err
 			}
 		}
+		if probe {
+			return rollbackProbe
+		}
 		return nil
 	})
+	if err == rollbackProbe {
+		return nil
+	}
+	return err
 }
 
 // GetResumeItems returns items with position > 0 and not fully played, ordered by

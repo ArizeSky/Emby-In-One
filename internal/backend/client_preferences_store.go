@@ -25,6 +25,7 @@ package backend
 // Partial 不会互相覆盖，也不会与目录新 ID 写入互相阻塞到死锁。
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"time"
@@ -33,6 +34,7 @@ import (
 // Namespaces of the two client preference families. They are stored rather than
 // inferred so a future family can share the table without changing the schema.
 const (
+	maxDisplayPreferencesPerUser     = 1000
 	clientPreferenceNamespaceDisplay = "displaypreferences"
 	clientPreferenceNamespaceUser    = "usersettings"
 )
@@ -199,7 +201,7 @@ func (s *clientPreferencesStore) Patch(userID, namespace, targetID, client strin
 		var oldJSON []byte
 		baseRevision := int64(0)
 		if found {
-			oldJSON = old.JSON
+			oldJSON = bytes.Clone(old.JSON)
 			baseRevision = old.Revision
 		}
 		// 2) 锁外合并/规范化：回调可能需要 IDStore（另一把 mutex、会写同一个
@@ -227,7 +229,8 @@ func (s *clientPreferencesStore) Patch(userID, namespace, targetID, client strin
 			if currentFound != found {
 				return errClientPreferenceRevisionChanged
 			}
-			if currentFound && current.Revision != baseRevision {
+			// Eviction and recreation can reuse the same revision.
+			if currentFound && (current.Revision != baseRevision || !bytes.Equal(current.JSON, old.JSON)) {
 				return errClientPreferenceRevisionChanged
 			}
 			return s.writeLocked(record)
@@ -245,6 +248,14 @@ func (s *clientPreferencesStore) Patch(userID, namespace, targetID, client strin
 
 // writeLocked upserts one row under an already-held write transaction.
 func (s *clientPreferencesStore) writeLocked(record *clientPreferenceRecord) error {
+	if record.Namespace == clientPreferenceNamespaceDisplay && record.Revision == 1 {
+		// Reserve one slot for this new key. rowid breaks ties within a millisecond.
+		if err := s.db.execParams(`DELETE FROM client_preferences WHERE rowid IN (
+ SELECT rowid FROM client_preferences WHERE user_id=? AND namespace=?
+ ORDER BY updated_at DESC,rowid DESC LIMIT -1 OFFSET ?)`, record.UserID, record.Namespace, maxDisplayPreferencesPerUser-1); err != nil {
+			return err
+		}
+	}
 	return s.db.execParams(`INSERT INTO client_preferences
 			(user_id, namespace, target_id, client, json, revision, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)

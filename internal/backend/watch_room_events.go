@@ -187,10 +187,20 @@ func (a *App) watchRoomAccessRevoked(r *http.Request, reqCtx *RequestContext, id
 	}
 	session := a.liveParentalReadSession(reqCtx)
 	policy := a.watchRoomPolicy(reqCtx, session)
-	status := a.watchRoomFrozenAccess(r, reqCtx, checked.Source, session)
-	// A settings change during the read invalidates the proof as well.
-	if a.watchRoomLocalRevoked(reqCtx, identity, checked.Source) || !policy.equal(a.watchRoomPolicy(reqCtx, a.liveParentalReadSession(reqCtx))) {
-		status = watchAccessRevoked
+	status := watchAccessUnknown
+	for attempt := 0; attempt < 2; attempt++ {
+		status = a.watchRoomFrozenAccess(r, reqCtx, checked.Source, session)
+		if a.watchRoomLocalRevoked(reqCtx, identity, checked.Source) {
+			status = watchAccessRevoked
+			break
+		}
+		session = a.liveParentalReadSession(reqCtx)
+		latest := a.watchRoomPolicy(reqCtx, session)
+		if policy.equal(latest) {
+			break
+		}
+		// A changed policy invalidates both positive and negative proofs.
+		policy, status = latest, watchAccessUnknown
 	}
 	return a.WatchRooms.applyAccess(roomID, identity, checked.SourceEpoch, status, policy)
 }

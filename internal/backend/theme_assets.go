@@ -103,11 +103,12 @@ func (a *App) handleThemePreviewImageJPG(w http.ResponseWriter, r *http.Request)
 // handleThemeAssetImage answers /web/themes/{hash}/assets/{asset...}.
 func (a *App) handleThemeAssetImage(w http.ResponseWriter, r *http.Request) {
 	asset := r.PathValue("asset")
-	if asset == "" || strings.Contains(asset, "..") {
+	name, err := validateThemePackagePath(themeAssetPrefix + asset)
+	if err != nil || !themePackageEntryAllowed(name) {
 		themeAPIResourceError(w, http.StatusNotFound, themeAPIMsgResourceNotFound)
 		return
 	}
-	a.serveThemeImage(w, r, "assets/"+asset)
+	a.serveThemeImage(w, r, name)
 }
 
 // serveThemeImage serves one registered image descriptor.

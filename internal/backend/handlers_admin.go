@@ -14,6 +14,8 @@ import (
 )
 
 type adminSettingsInput struct {
+	Revision              *string                    `json:"revision"` // Echoed by older clients that submit the entire view.
+	ExpectedRevision      *string                    `json:"expectedRevision"`
 	ResourceProfile       *string                    `json:"resourceProfile"`
 	ResourceHintDismissed *bool                      `json:"resourceHintDismissed"`
 	ServerName            *string                    `json:"serverName"`
@@ -390,29 +392,6 @@ func (a *App) handleAdminProxyTest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
-func (a *App) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
-	cfg := a.ConfigStore.Snapshot()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"serverName":      cfg.Server.Name,
-		"resourceProfile": cfg.Server.ResourceProfile,
-		"port":            cfg.Server.Port,
-		"playbackMode":    cfg.Playback.Mode,
-		"dualCache":       cfg.Playback.DualCacheEnabled,
-		"adminUsername":   cfg.Admin.Username,
-		"timeouts": map[string]any{
-			"api":                 cfg.Timeouts.API,
-			"global":              cfg.Timeouts.Global,
-			"login":               cfg.Timeouts.Login,
-			"healthCheck":         cfg.Timeouts.HealthCheck,
-			"healthInterval":      cfg.Timeouts.HealthInterval,
-			"retryJitterPercent":  cfg.Timeouts.RetryJitterPercent,
-			"searchGracePeriod":   cfg.Timeouts.SearchGracePeriod,
-			"metadataGracePeriod": cfg.Timeouts.MetadataGracePeriod,
-			"latestGracePeriod":   cfg.Timeouts.LatestGracePeriod,
-		},
-	})
-}
-
 func (a *App) handleAdminSettingsUpdate(w http.ResponseWriter, r *http.Request) {
 	var body adminSettingsInput
 	if err := decodeStrictAdminJSON(r, &body); err != nil {
@@ -420,6 +399,10 @@ func (a *App) handleAdminSettingsUpdate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	cfg := a.ConfigStore.Snapshot()
+	if body.ExpectedRevision != nil && *body.ExpectedRevision != adminSettingsRevision(cfg) {
+		writeJSON(w, http.StatusConflict, map[string]any{"conflict": true, "error": "设置已在别处修改，请刷新后重试"})
+		return
+	}
 	nextCfg := cfg
 
 	if body.ResourceProfile != nil {
@@ -551,7 +534,7 @@ func (a *App) handleAdminSettingsUpdate(w http.ResponseWriter, r *http.Request) 
 			a.Logger.Infof("Admin password changed — all proxy tokens revoked")
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "revision": adminSettingsRevision(a.ConfigStore.Snapshot())})
 }
 
 func (a *App) handleAdminLogs(w http.ResponseWriter, r *http.Request) {

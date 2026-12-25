@@ -184,10 +184,13 @@ func (p *UpstreamPool) Reload(cfg Config) {
 		// unchanged config/identity continues the existing backoff window while a
 		// changed key starts a fresh one (upstream_login_retry.go).
 		newClient.loginRetry = retryStore
-		newClient.inheritLogin(oldByID[newClient.ID])
 		clients = append(clients, newClient)
 	}
 	p.mu.Lock()
+	// Publish the exact generation observed under the same lock as recovery.
+	for _, client := range clients {
+		client.inheritLogin(oldByID[client.ID])
+	}
 	if p.identity == nil {
 		p.identity = activeIdentityService()
 	}
@@ -230,7 +233,7 @@ func (p *UpstreamPool) Reload(cfg Config) {
 // not spawn a goroutine per response; only the first answer in each debounce
 // window pays for the spawn. The goroutine re-checks the debounce itself, so a
 // racing spawn from another request still collapses there.
-func (c *UpstreamClient) requestAuthRecovery() {
+func (c *UpstreamClient) requestAuthRecovery(auth upstreamAuthSnapshot) {
 	if c.onAuthError == nil {
 		return
 	}
@@ -240,25 +243,22 @@ func (c *UpstreamClient) requestAuthRecovery() {
 	if within {
 		return
 	}
+	if c.recoveryPool != nil {
+		go c.recoveryPool.recoverUpstreamAuth(c, auth)
+		return
+	}
 	go c.onAuthError(c)
 }
 
 func (p *UpstreamPool) handleUpstreamAuthError(c *UpstreamClient) {
-	p.recoverUpstreamAuth(c, nil)
+	p.recoverUpstreamAuth(c, c.authSnapshot())
 }
 
-func (p *UpstreamPool) recoverUpstreamAuth(c *UpstreamClient, generation *uint64) {
-	c.recoveryMu.Lock()
-	if time.Since(c.lastRecovery) < recoveryDebounce {
-		c.recoveryMu.Unlock()
+func (p *UpstreamPool) recoverUpstreamAuth(source *UpstreamClient, auth upstreamAuthSnapshot) {
+	c := p.beginAuthRecovery(source, auth)
+	if c == nil {
 		return
 	}
-	if !c.setOfflineIfCurrent("upstream auth expired", generation) {
-		c.recoveryMu.Unlock()
-		return
-	}
-	c.lastRecovery = time.Now()
-	c.recoveryMu.Unlock()
 	if !p.canAttemptIdentityLogin(c) {
 		if p.logger != nil {
 			p.logger.Warnf("[%s] Upstream auth error but passthrough recovery skipped — waiting for real client", c.Name)
@@ -1116,6 +1116,9 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 		redirectPolicy = c.strictPlaybackRedirectPolicy(redirectPolicy, reqCtx)
 	}
 	timeout := c.httpClient.Timeout
+	if ctx.Value(fallbackDeadlineKey{}) == true {
+		timeout = 0
+	}
 	if stream {
 		// Timeout stays 0 on purpose: a stream is supposed to stay open for the length of a
 		// film, and the overall deadline would cut long playback short. What is bounded is
@@ -1173,7 +1176,7 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 	if !isUpstreamLoginPath(path) {
 		switch resp.StatusCode {
 		case http.StatusUnauthorized:
-			c.requestAuthRecovery()
+			c.requestAuthRecovery(auth)
 		case http.StatusForbidden:
 			c.probeForbidden(auth, requestHeaders)
 		}
@@ -1191,5 +1194,5 @@ func (c *UpstreamClient) scheduleRecoveryForPreparationError(err error) {
 	if !ok || prep.Kind != "missing-upstream-auth-state" {
 		return
 	}
-	c.requestAuthRecovery()
+	c.requestAuthRecovery(c.authSnapshot())
 }

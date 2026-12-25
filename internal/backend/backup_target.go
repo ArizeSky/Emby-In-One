@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -40,8 +41,56 @@ const (
 
 type localBackupTarget struct{ dir string }
 
+const backupDirectoryHint = "本机备份目录无法写入，请检查目录权限或 Docker 挂载是否带 :ro"
+
+func backupDirectoryError(err error) error {
+	if errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EROFS) {
+		return fmt.Errorf("%s：%w", backupDirectoryHint, err)
+	}
+	return err
+}
+
+func (t localBackupTarget) ensureWritableDir() error {
+	if err := os.MkdirAll(t.dir, 0700); err != nil {
+		return err
+	}
+	info, err := os.Stat(t.dir)
+	if err != nil {
+		return err
+	}
+	// A privileged container may bypass a directory's read-only mode.
+	if !info.IsDir() || info.Mode().Perm()&0222 == 0 {
+		return errors.New(backupDirectoryHint)
+	}
+	return nil
+}
+
+func (t localBackupTarget) checkWritable() error {
+	if err := t.ensureWritableDir(); err != nil {
+		return backupDirectoryError(err)
+	}
+	probe, err := os.CreateTemp(t.dir, ".write-test-*")
+	if err != nil {
+		return backupDirectoryError(err)
+	}
+	if err := errors.Join(probe.Close(), os.Remove(probe.Name())); err != nil {
+		return backupDirectoryError(err)
+	}
+	// Backups are verified by listing the target after each write.
+	dir, err := os.Open(t.dir)
+	if err != nil {
+		return backupDirectoryError(err)
+	}
+	defer dir.Close()
+	if _, err = dir.Readdirnames(1); err != nil && !errors.Is(err, io.EOF) {
+		return backupDirectoryError(err)
+	}
+	return nil
+}
+
 func (t localBackupTarget) Put(ctx context.Context, name string, file *os.File, _ int64, _ string) (retErr error) {
-	if err := os.MkdirAll(t.dir, 0o700); err != nil {
+	defer func() { retErr = backupDirectoryError(retErr) }()
+	if err := t.ensureWritableDir(); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(t.dir, ".partial-*")
@@ -79,7 +128,7 @@ func (t localBackupTarget) List(context.Context) ([]backupEntry, error) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, backupDirectoryError(err)
 	}
 	var entries []backupEntry
 	for _, file := range files {
@@ -91,7 +140,7 @@ func (t localBackupTarget) List(context.Context) ([]backupEntry, error) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, backupDirectoryError(err)
 		}
 		entries = append(entries, backupEntry{Name: file.Name(), Size: info.Size()})
 	}
@@ -101,18 +150,18 @@ func (t localBackupTarget) List(context.Context) ([]backupEntry, error) {
 func (t localBackupTarget) Open(_ context.Context, name string) (io.ReadCloser, int64, error) {
 	file, err := os.Open(filepath.Join(t.dir, name))
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, backupDirectoryError(err)
 	}
 	info, err := file.Stat()
 	if err != nil {
 		_ = file.Close()
-		return nil, 0, err
+		return nil, 0, backupDirectoryError(err)
 	}
 	return file, info.Size(), nil
 }
 
 func (t localBackupTarget) Delete(_ context.Context, name string) error {
-	return os.Remove(filepath.Join(t.dir, name))
+	return backupDirectoryError(os.Remove(filepath.Join(t.dir, name)))
 }
 
 // --- HTTP shared by S3 and WebDAV --------------------------------------------

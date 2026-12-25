@@ -32,10 +32,7 @@ type streamVersionSelection struct {
 }
 
 func versionSelection(q url.Values) streamVersionSelection {
-	if id := queryValue(q, "MediaSourceId"); id != "" {
-		return streamVersionSelection{source: id}
-	}
-	return streamVersionSelection{session: queryValue(q, "PlaySessionId")}
+	return streamVersionSelection{source: queryValue(q, "MediaSourceId"), session: queryValue(q, "PlaySessionId")}
 }
 
 // Native clients can retain a source ID after the user's rating policy changes.
@@ -46,8 +43,12 @@ func (a *App) allowStreamVersion(w http.ResponseWriter, r *http.Request, client 
 	var sources []string
 	if id := selection.source; id != "" {
 		sources = append(sources, id)
-	} else if session := selection.session; session != "" {
-		sources = a.IDStore.resourceParentIDs("session-source", client.ID, session)
+	}
+	if session := selection.session; session != "" {
+		registered := a.IDStore.resourceParentIDs("session-source", client.ID, session)
+		if selection.source == "" || !slices.Contains(registered, selection.source) {
+			sources = append(sources, registered...)
+		}
 	}
 	if head, tail, ok := strings.Cut(rest, "/"); ok {
 		kind, _, _ := strings.Cut(tail, "/")

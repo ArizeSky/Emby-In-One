@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 type adminUpstreamInput struct {
@@ -52,8 +53,7 @@ type adminIdentityBinding struct {
 
 func (a *App) handleAdminUpstreamCreate(w http.ResponseWriter, r *http.Request) {
 	var body adminUpstreamInput
-	if err := decodeStrictAdminJSON(r, &body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
+	if !decodeUpstreamInput(w, r, &body) {
 		return
 	}
 
@@ -177,8 +177,7 @@ func (a *App) handleAdminUpstreamUpdate(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var body adminUpstreamInput
-	if err := decodeStrictAdminJSON(r, &body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
+	if !decodeUpstreamInput(w, r, &body) {
 		return
 	}
 
@@ -358,8 +357,57 @@ func (a *App) checkedUpstreamCommit(before Config, existing *UpstreamConfig, dra
 	if !reflect.DeepEqual(findProxy(before.Proxies, draft.ProxyID), findProxy(latest.Proxies, draft.ProxyID)) {
 		return latest, -1, false
 	}
-	if duplicateUpstream(latest.Upstream, index, draft) {
+	if (existing == nil || upstreamInstanceKey(*existing) != upstreamInstanceKey(draft)) && duplicateUpstream(latest.Upstream, index, draft) {
 		return latest, -1, false
 	}
 	return latest, index, true
+}
+
+func decodeUpstreamInput(w http.ResponseWriter, r *http.Request, body *adminUpstreamInput) bool {
+	if err := decodeStrictAdminJSON(r, body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
+		return false
+	}
+	// Check the submitted text before trimming, including credentials which
+	// must never be echoed in the diagnostic.
+	check := func(name string, value *string) bool {
+		if value == nil || strings.IndexFunc(*value, unicode.IsControl) < 0 {
+			return true
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": name + " 不能包含控制字符"})
+		return false
+	}
+	for _, field := range []struct {
+		name  string
+		value *string
+	}{
+		{"name", body.Name},
+		{"url", body.URL},
+		{"username", body.Username},
+		{"password", body.Password},
+		{"apiKey", body.APIKey},
+		{"authType", body.AuthType},
+		{"playbackMode", body.PlaybackMode},
+		{"spoofClient", body.SpoofClient},
+		{"proxyId", body.ProxyID},
+		{"uaProfileId", body.UAProfileID},
+		{"customUserAgent", body.CustomUserAgent},
+		{"customClient", body.CustomClient},
+		{"customClientVersion", body.CustomClientVersion},
+		{"customDeviceName", body.CustomDeviceName},
+		{"customDeviceId", body.CustomDeviceId},
+		{"streamingUrl", body.StreamingURL},
+	} {
+		if !check(field.name, field.value) {
+			return false
+		}
+	}
+	if body.StreamingURLs != nil {
+		for i, value := range *body.StreamingURLs {
+			if !check("streamingUrls["+strconv.Itoa(i)+"]", &value) {
+				return false
+			}
+		}
+	}
+	return true
 }

@@ -212,12 +212,21 @@ func (a *App) episodeInventorySources(reqCtx *RequestContext, targetVirtualID st
 		}
 		for _, parent := range a.seriesScopeCopies(reqCtx, a.seasonParentFamily(seasons), now) {
 			ids := seasons[parent]
-			if len(ids) == 0 {
-				return nil, unknownEpisodeUnplayed("season-parent-unconfirmed", nil)
-			}
 			source, failure := a.episodeInventorySourceFor(parent.ServerID, parent.OriginalID)
 			if source == nil {
 				return nil, failure
+			}
+			if len(ids) == 0 {
+				if a.EpisodeInventory == nil {
+					return nil, unknownEpisodeUnplayed("season-parent-unconfirmed", nil)
+				}
+				head, found, err := a.EpisodeInventory.head(source.key)
+				if err != nil || !found || !head.freshAt(a.EpisodeInventory.clock()) {
+					if err == nil && reqCtx != nil && reqCtx.ProxyUser != nil {
+						a.enqueueEpisodeInventoryRefresh(reqCtx.ProxyUser.UserID, source.key)
+					}
+					return nil, unknownEpisodeUnplayed("season-parent-unconfirmed", err)
+				}
 			}
 			for _, id := range ids {
 				source.seasonIDs[id] = struct{}{}
@@ -331,6 +340,33 @@ func (a *App) episodeInventorySourceRange(ctx context.Context, reqCtx *RequestCo
 	return episodeUnplayedReasonDiscoveryIncomplete
 }
 
+// Numbers can prove absence on a complete copy, but never establish ownership.
+func missingSeasonCopiesConfirmed(sources []episodeInventorySource, snapshots []episodeInventorySnapshot) bool {
+	number := -1
+	for i, source := range sources {
+		for _, entry := range snapshots[i].Entries {
+			if _, ok := source.seasonIDs[entry.SeasonOriginalID]; !ok {
+				continue
+			}
+			if entry.SeasonNumber < 0 || number >= 0 && number != entry.SeasonNumber {
+				return false
+			}
+			number = entry.SeasonNumber
+		}
+	}
+	for i, source := range sources {
+		if len(source.seasonIDs) > 0 {
+			continue
+		}
+		for _, entry := range snapshots[i].Entries {
+			if number < 0 || entry.SeasonNumber < 0 || entry.SeasonNumber == number {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // episodeInventoryGroups applies hidden-library, parental and season-parent
 // filtering, then reduces the physical entries to logical episodes with the same
 // identity judgement the merge path uses.
@@ -363,7 +399,15 @@ func (a *App) episodeInventoryGroups(reqCtx *RequestContext, sources []episodeIn
 			}
 		}
 	}
+	checkedMissing := false
 	for index, source := range sources {
+		if kind == episodeCountSeason && len(source.seasonIDs) == 0 {
+			if !checkedMissing && !missingSeasonCopiesConfirmed(sources, snapshots) {
+				return nil, "season-parent-unconfirmed"
+			}
+			checkedMissing = true
+			continue
+		}
 		for _, entry := range snapshots[index].Entries {
 			visible, unproven := a.episodeInventoryEntryVisible(entry, source, kind, hidden, maxRating, blockUnrated, restricted)
 			if unproven != "" {

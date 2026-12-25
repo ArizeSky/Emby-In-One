@@ -22,14 +22,14 @@ func (a *App) nextUpProgress(userID, seriesID string) (*WatchProgress, error) {
 
 // Fetch the verified copies together, keeping each DTO paired with its actual
 // server. A stale remembered series ID or a slow copy cannot hide a healthy one.
-func (a *App) fetchNextEpisodeAcrossCopies(r *http.Request, reqCtx *RequestContext, progress *WatchProgress) (map[string]any, string, bool) {
+func (a *App) fetchNextEpisodeAcrossCopies(r *http.Request, reqCtx *RequestContext, progress *WatchProgress) (map[string]any, string, showListAvailability) {
 	// Reconcile watched state across item aliases before deciding whether the
 	// remembered coordinate is resumable or its successor is next.
 	current := *progress
 	if reqCtx != nil && reqCtx.ProxyUser != nil {
 		state, err := a.localUserState(reqCtx.ProxyUser.UserID, privacyItem{virtualID: current.VirtualItemID, aliases: a.privacyAliases(current.VirtualItemID)})
 		if err != nil {
-			return nil, "", true
+			return nil, "", showListAvailability{incomplete: true}
 		}
 		if state != nil {
 			current.Played, current.PositionTicks = state.Played, state.PositionTicks
@@ -38,7 +38,7 @@ func (a *App) fetchNextEpisodeAcrossCopies(r *http.Request, reqCtx *RequestConte
 	progress = &current
 	instances := a.watchSeriesInstances(reqCtx, progress)
 	if len(instances) == 0 {
-		return nil, "", true
+		return nil, "", showListAvailability{incomplete: true}
 	}
 	q := url.Values{
 		"Fields": {"BasicSyncInfo,PrimaryImageAspectRatio,Overview,MediaSources,SortName,OfficialRating,CustomRating,Type,SeriesId,SeasonId,ParentId,ProviderIds"},
@@ -52,7 +52,7 @@ func (a *App) fetchNextEpisodeAcrossCopies(r *http.Request, reqCtx *RequestConte
 		pages, state = a.collectShowPages(r, instances, "Episodes", q)
 		item, server = a.chooseNextEpisode(r, pages, progress)
 	}
-	return item, server, state.incomplete
+	return item, server, state
 }
 
 func (a *App) chooseNextEpisode(r *http.Request, pages []showInstancePage, progress *WatchProgress) (map[string]any, string) {

@@ -2,6 +2,7 @@ package backend
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,7 +12,12 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
+
+// Fallback requests use the API endpoint and redirect policy. The handler
+// owns the deadline because only the response headers identify a download.
+type fallbackDeadlineKey struct{}
 
 var fallbackVirtualIDPattern = regexp.MustCompile(`(?i)[a-f0-9]{32}`)
 
@@ -104,7 +110,15 @@ func (a *App) handleFallbackProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Invalid request body"})
 		return
 	}
-	resp, err := a.performUpstreamRequest(r, targetClient, r.Method, rewrittenPath, query, body)
+	fetchCtx, cancel := context.WithCancel(context.WithValue(r.Context(), fallbackDeadlineKey{}, true))
+	defer cancel()
+	apiTimeout := targetClient.httpClient.Timeout
+	if apiTimeout <= 0 {
+		apiTimeout = 30 * time.Second
+	}
+	deadline := time.AfterFunc(apiTimeout, cancel)
+	defer deadline.Stop()
+	resp, err := a.performUpstreamRequest(r.WithContext(fetchCtx), targetClient, r.Method, rewrittenPath, query, body)
 	if err != nil {
 		if writePreparationError(w, err) {
 			return
@@ -139,13 +153,19 @@ func (a *App) handleFallbackProxy(w http.ResponseWriter, r *http.Request) {
 	mediaLower := strings.ToLower(contentType)
 	if resp.StatusCode < http.StatusBadRequest && contentType != "" &&
 		!isJSONContentType(contentType) && !strings.HasPrefix(mediaLower, "text/") {
-		// io.Copy forwards the upstream bytes untouched, so the upstream length still
+		// The binary path forwards the upstream bytes untouched, so the upstream length still
 		// applies and can be passed through for exact framing.
 		if contentLength := resp.Header.Get("Content-Length"); contentLength != "" {
 			w.Header().Set("Content-Length", contentLength)
 		}
 		w.WriteHeader(resp.StatusCode)
-		_, _ = io.Copy(w, resp.Body)
+		deadline.Stop()
+		idle := streamCopyIdleTimeout(a)
+		if idle == 0 {
+			idle = apiTimeout
+		}
+		result := copyStreamBody(w, streamCopyRequest{Ctx: r.Context(), Body: resp.Body, ExpectedLen: streamCopyExpectedLength(resp), IdleTimeout: idle, CancelRead: cancel})
+		a.logStreamCopy(r, "fallback", result)
 		return
 	}
 

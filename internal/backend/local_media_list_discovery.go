@@ -71,7 +71,7 @@ func localContainerQueryList(query url.Values, name string) []string {
 func localContainerDiscoveryTypes(query url.Values) (playlists, boxSets bool) {
 	types := localContainerQueryList(query, "IncludeItemTypes")
 	if len(types) == 0 {
-		return true, true
+		playlists, boxSets = true, true
 	}
 	for _, itemType := range types {
 		switch strings.ToLower(itemType) {
@@ -79,6 +79,14 @@ func localContainerDiscoveryTypes(query url.Values) (playlists, boxSets bool) {
 			playlists = true
 		case "boxset":
 			boxSets = true
+		}
+	}
+	for _, itemType := range localContainerQueryList(query, "ExcludeItemTypes") {
+		switch strings.ToLower(itemType) {
+		case "playlist":
+			playlists = false
+		case "boxset":
+			boxSets = false
 		}
 	}
 	return playlists, boxSets

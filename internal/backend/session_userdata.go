@@ -32,11 +32,15 @@ func (a *App) registerSessionAndUserStateRoutes(mux *http.ServeMux) {
 	// Per-viewer HideFromResume (design E.2): a local decision for regular users,
 	// the existing upstream mode for the administrator's shared account.
 	mux.HandleFunc("POST /Users/{userId}/Items/{itemId}/HideFromResume", a.withContext(a.requireAuth(a.handleHideFromResume)))
-	mux.HandleFunc("POST /Users/{userId}/FavoriteItems/{itemId}", a.withContext(a.requireAuth(a.handleFavoriteItemAdd)))
-	mux.HandleFunc("DELETE /Users/{userId}/FavoriteItems/{itemId}", a.withContext(a.requireAuth(a.handleFavoriteItemRemove)))
+	mux.HandleFunc("POST /Users/{userId}/FavoriteItems/{itemId}", a.withContext(a.requireAuth(a.handleFavoriteItem)))
+	mux.HandleFunc("DELETE /Users/{userId}/FavoriteItems/{itemId}", a.withContext(a.requireAuth(a.handleFavoriteItem)))
 }
 
 func decodeOptionalJSON(r *http.Request) (any, error) {
+	return decodeOptionalBody(r, false)
+}
+
+func decodeOptionalBody(r *http.Request, exactNumbers bool) (any, error) {
 	if r.Body == nil {
 		return nil, nil
 	}
@@ -50,8 +54,15 @@ func decodeOptionalJSON(r *http.Request) (any, error) {
 		return nil, nil
 	}
 	var payload any
-	if err := json.Unmarshal(raw, &payload); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if exactNumbers {
+		decoder.UseNumber()
+	}
+	if err := decoder.Decode(&payload); err != nil {
 		return nil, err
+	}
+	if decoder.Decode(new(any)) != io.EOF {
+		return nil, errors.New("trailing JSON")
 	}
 	return payload, nil
 }
@@ -801,7 +812,7 @@ func (a *App) resolveUserStateWrite(w http.ResponseWriter, r *http.Request, virt
 }
 
 func (a *App) prepareUserStateWrite(w http.ResponseWriter, r *http.Request) (*routeResolution, any) {
-	payload, err := decodeOptionalJSON(r)
+	payload, err := decodeOptionalBody(r, true)
 	body, ok := asBodyMap(payload)
 	if err != nil || !ok {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Invalid JSON body"})
@@ -814,121 +825,137 @@ func (a *App) prepareUserStateWrite(w http.ResponseWriter, r *http.Request) (*ro
 	return a.resolveUserStateWrite(w, r, r.PathValue("itemId")), payload
 }
 
+type userStatePatch struct {
+	played, favorite *bool
+	position         *int64
+}
+
+func parseUserStatePatch(body map[string]any) (userStatePatch, bool) {
+	var patch userStatePatch
+	for field, dest := range map[string]**bool{"Played": &patch.played, "IsFavorite": &patch.favorite} {
+		if raw := body[field]; raw != nil {
+			value, ok := raw.(bool)
+			if !ok {
+				return patch, false
+			}
+			*dest = &value
+		}
+	}
+	if raw := body["PlaybackPositionTicks"]; raw != nil {
+		n, ok := raw.(json.Number)
+		if !ok {
+			return patch, false
+		}
+		value, err := n.Int64()
+		if err != nil || value < 0 {
+			return patch, false
+		}
+		patch.position = &value
+	}
+	return patch, true
+}
+
 func (a *App) handleUserItemUserData(w http.ResponseWriter, r *http.Request) {
-	virtualItemID := r.PathValue("itemId")
 	resolved, body := a.prepareUserStateWrite(w, r)
 	if resolved == nil {
 		return
 	}
-	var playedValue *bool
-	if bodyMap, ok := body.(map[string]any); ok {
-		if played, ok := bodyMap["Played"].(bool); ok {
-			playedValue = &played
+	fields, _ := asBodyMap(body)
+	patch, ok := parseUserStatePatch(fields)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Invalid Played, IsFavorite or PlaybackPositionTicks"})
+		return
+	}
+	path := fmt.Sprintf("/Users/%s/Items/%s/UserData", resolved.Client.clientUserID(), resolved.OriginalID)
+	a.forwardUserState(w, r, resolved, path, body, patch)
+}
+
+func (a *App) handleFavoriteItem(w http.ResponseWriter, r *http.Request) {
+	resolved, body := a.prepareUserStateWrite(w, r)
+	if resolved == nil {
+		return
+	}
+	favorite := r.Method == http.MethodPost
+	path := fmt.Sprintf("/Users/%s/FavoriteItems/%s", resolved.Client.clientUserID(), resolved.OriginalID)
+	a.forwardUserState(w, r, resolved, path, body, userStatePatch{favorite: &favorite})
+}
+
+func writeUserStateUnavailable(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"message": "Local watch state unavailable", "retryable": true})
+}
+
+func (a *App) forwardUserState(w http.ResponseWriter, r *http.Request, resolved *routeResolution, path string, body any, patch userStatePatch) {
+	virtualItemID := r.PathValue("itemId")
+	reqCtx := requestContextFrom(r.Context())
+	userID := ""
+	if reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role != "admin" {
+		userID = reqCtx.ProxyUser.UserID
+	}
+	var set containerPlaybackSet
+	var aliases []string
+	if userID != "" {
+		if a.WatchStore == nil {
+			writeUserStateUnavailable(w)
+			return
+		}
+		if patch.favorite != nil {
+			aliases = a.IDStore.AliasVirtualIDs(virtualItemID)
+			if err := a.WatchStore.writeFavoriteAliases(userID, aliases, *patch.favorite, true); err != nil {
+				writeUserStateUnavailable(w)
+				return
+			}
+		}
+		if patch.played != nil {
+			var ok bool
+			set, ok = a.verifyContainerPlayed(w, r, reqCtx, userID, virtualItemID)
+			if !ok {
+				return
+			}
 		}
 	}
-	reqCtx := requestContextFrom(r.Context())
-	localPlayed := a.WatchStore != nil && reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role != "admin" && playedValue != nil
-	var set containerPlaybackSet
-	if localPlayed {
-		var ok bool
-		set, ok = a.verifyContainerPlayed(w, r, reqCtx, reqCtx.ProxyUser.UserID, virtualItemID)
-		if !ok {
+	status, payload, err := a.forwardJSONOrNoContent(r, resolved.Client, r.Method, path, nil, body)
+	if err != nil {
+		a.writeUserdataForwardError(w, err)
+		return
+	}
+	if userID != "" {
+		if patch.favorite != nil {
+			if err := a.WatchStore.SetFavoriteAliases(userID, aliases, *patch.favorite); err != nil {
+				writeUserStateUnavailable(w)
+				return
+			}
+		}
+		if patch.played != nil && !a.applyContainerPlayed(w, userID, virtualItemID, *patch.played, set, time.Time{}) {
+			return
+		}
+		if patch.position != nil {
+			fields, _ := asBodyMap(body)
+			event := map[string]any{"ItemId": resolved.OriginalID, "PositionTicks": *patch.position}
+			if a.recordSessionWatchProgress(r, virtualItemID, event, resolved.ServerID, playbackEventProgress, playbackSessionIdentityFromBody(fields), "", false) == progressCommitWriteFailed {
+				writeUserStateUnavailable(w)
+				return
+			}
+		}
+	}
+	if payload == nil {
+		if status == 0 {
+			status = http.StatusNoContent
+		}
+		w.WriteHeader(status)
+		return
+	}
+	cfg := a.ConfigStore.Snapshot()
+	rewriteResponseIDs(payload, resolved.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
+	// Favorite acknowledgements can also contain a single UserData field.
+	if a.responsePrivacyMode(r) != privacyPassThrough {
+		sanitizer := a.privacySanitizer(r)
+		sanitizer.forceRootUserData = true
+		sanitizer.sanitize(payload, sanitizer.identity(virtualItemID))
+		if sanitizer.err != nil {
+			a.writeLocalWatchReadError(w, sanitizer.err)
 			return
 		}
 	}
-	status, payload, err := a.forwardJSONOrNoContent(r, resolved.Client, http.MethodPost, fmt.Sprintf("/Users/%s/Items/%s/UserData", resolved.Client.clientUserID(), resolved.OriginalID), nil, body)
-	if err != nil {
-		a.writeUserdataForwardError(w, err)
-		return
-	}
-	if localPlayed && !a.applyContainerPlayed(w, reqCtx.ProxyUser.UserID, virtualItemID, *playedValue, set, time.Time{}) {
-		return
-	}
-	if payload == nil {
-		if status == 0 {
-			status = http.StatusNoContent
-		}
-		w.WriteHeader(status)
-		return
-	}
-	// Overlay local UserData for non-admin users. A local read failure must
-	// never leave the shared upstream state in the body: it answers 502 the
-	// same way an unverifiable upstream read already does.
-	if err := a.sanitizeResponseUserDataScoped(r, virtualItemID, payload); err != nil {
-		a.writeLocalWatchReadError(w, err)
-		return
-	}
-	cfg := a.ConfigStore.Snapshot()
-	rewriteResponseIDs(payload, resolved.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
-	writeJSON(w, status, payload)
-}
-
-func (a *App) handleFavoriteItemAdd(w http.ResponseWriter, r *http.Request) {
-	virtualItemID := r.PathValue("itemId")
-	resolved, body := a.prepareUserStateWrite(w, r)
-	if resolved == nil {
-		return
-	}
-	status, payload, err := a.forwardJSONOrNoContent(r, resolved.Client, http.MethodPost, fmt.Sprintf("/Users/%s/FavoriteItems/%s", resolved.Client.clientUserID(), resolved.OriginalID), nil, body)
-	if err != nil {
-		a.writeUserdataForwardError(w, err)
-		return
-	}
-	// Dual-write favorite
-	if a.WatchStore != nil {
-		if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role != "admin" {
-			if err := a.WatchStore.SetFavoriteAliases(reqCtx.ProxyUser.UserID, a.IDStore.AliasVirtualIDs(virtualItemID), true); err != nil && a.Logger != nil {
-				a.Logger.Warnf("WatchStore SetFavorite(true) error: %s", redactURLInError(err))
-			}
-		}
-	}
-	if payload == nil {
-		if status == 0 {
-			status = http.StatusNoContent
-		}
-		w.WriteHeader(status)
-		return
-	}
-	if err := a.sanitizeResponseUserDataScoped(r, virtualItemID, payload); err != nil {
-		a.writeLocalWatchReadError(w, err)
-		return
-	}
-	cfg := a.ConfigStore.Snapshot()
-	rewriteResponseIDs(payload, resolved.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
-	writeJSON(w, status, payload)
-}
-
-func (a *App) handleFavoriteItemRemove(w http.ResponseWriter, r *http.Request) {
-	virtualItemID := r.PathValue("itemId")
-	resolved, body := a.prepareUserStateWrite(w, r)
-	if resolved == nil {
-		return
-	}
-	status, payload, err := a.forwardJSONOrNoContent(r, resolved.Client, http.MethodDelete, fmt.Sprintf("/Users/%s/FavoriteItems/%s", resolved.Client.clientUserID(), resolved.OriginalID), nil, body)
-	if err != nil {
-		a.writeUserdataForwardError(w, err)
-		return
-	}
-	// Dual-write favorite removal
-	if a.WatchStore != nil {
-		if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role != "admin" {
-			if err := a.WatchStore.SetFavoriteAliases(reqCtx.ProxyUser.UserID, a.IDStore.AliasVirtualIDs(virtualItemID), false); err != nil && a.Logger != nil {
-				a.Logger.Warnf("WatchStore SetFavorite(false) error: %s", redactURLInError(err))
-			}
-		}
-	}
-	if payload == nil {
-		if status == 0 {
-			status = http.StatusNoContent
-		}
-		w.WriteHeader(status)
-		return
-	}
-	if err := a.sanitizeResponseUserDataScoped(r, virtualItemID, payload); err != nil {
-		a.writeLocalWatchReadError(w, err)
-		return
-	}
-	cfg := a.ConfigStore.Snapshot()
-	rewriteResponseIDs(payload, resolved.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
 	writeJSON(w, status, payload)
 }

@@ -187,7 +187,11 @@ func (s *backupService) handleSettings(w http.ResponseWriter, r *http.Request) {
 	next, err := mergeBackupSettings(current, input, time.Now())
 	if err == nil {
 		for _, name := range enabledBackupTargets(next) {
-			if _, targetErr := s.target(next, name); targetErr != nil {
+			target, targetErr := s.target(next, name)
+			if local, ok := target.(localBackupTarget); ok && targetErr == nil {
+				targetErr = local.checkWritable()
+			}
+			if targetErr != nil {
 				err = fmt.Errorf("%s：%w", strings.TrimSpace(backupTargetLabel(name)), targetErr)
 				break
 			}
