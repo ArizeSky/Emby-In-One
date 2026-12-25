@@ -45,7 +45,7 @@
     libmedia() {
       if (typeof root.AVPlayer === 'function') return Promise.resolve();
       return libmedia ||= Promise.all(chunks.map(path => loadScript('libmedia/' + path)))
-        .then(() => loadScript('libmedia/avplayer.js?v=eio-http-recovery-1', () => typeof root.AVPlayer === 'function'))
+        .then(() => loadScript('libmedia/avplayer.js?v=eio-http-recovery-2', () => typeof root.AVPlayer === 'function'))
         .catch(error => { libmedia = null; throw error; });
     },
     ass() {

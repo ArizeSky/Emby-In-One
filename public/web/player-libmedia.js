@@ -334,6 +334,7 @@
           error.wedged = true;
           error.generation = generation;
           error.engineExit = exit;
+          if (this._teardownToken === token) this._wedgeEngine(error);
           reject(error);
         }, timeout);
         timer.unref?.();
@@ -1217,7 +1218,10 @@
       let teardownError = null;
       if (core) {
         try { await this._releaseCore(core, generation, startup); }
-        catch (error) { teardownError = error; this._wedgeEngine(error); }
+        catch (error) {
+          teardownError = error;
+          if (!error?.engineExit) this._wedgeEngine(error);
+        }
       }
       // Join an earlier teardown that is still waiting for its own decoder.
       if (previous) await previous;
@@ -1232,41 +1236,37 @@
       return (typeof window !== 'undefined' ? window.EIOPLayerRealmLifecycle : null);
     }
 
-    _releaseSharedOwnershipDomain() {
-      const lifecycle = this._realmLifecycle();
-      if (!lifecycle || typeof lifecycle.releaseOwnershipDomain !== 'function') return false;
-      return lifecycle.releaseOwnershipDomain(this);
+    _finishEngineCleanup(deferred = false) {
+      if (this._finishing) return this._finishing;
+      this._finishing = this._finishRelease(deferred).finally(() => { this._finishing = null; });
+      return this._finishing;
     }
 
-    _retainDomainRelease(message) {
+    async _finishRelease(deferred) {
       const lifecycle = this._realmLifecycle();
-      if (lifecycle && typeof lifecycle.retainDomainRelease === 'function') {
-        lifecycle.retainDomainRelease(this, message);
-      }
-    }
-
-    _destroyReleasedDomainDescriptor(domain) {
-      const lifecycle = this._realmLifecycle();
-      if (!lifecycle || typeof lifecycle.destroyReleasedDomainDescriptor !== 'function') return false;
-      return lifecycle.destroyReleasedDomainDescriptor(this, domain);
-    }
-
-    async _finishEngineCleanup(deferred = false) {
       try {
-        await this._realmLifecycle()?.stopIdlePipelines(this);
-        this._retryPipelineStop = false;
-      } catch (error) {
-        this._retryPipelineStop = true;
+        await lifecycle?.stopIdlePipelines(this);
+      } catch (cause) {
+        // Each failed attempt rejects, but all wait for the same real release.
+        this._pipelineRetry ||= new Promise(resolve => { this._pipelineReleased = resolve; });
+        const error = new Error(cause?.message || '播放器管线停止失败', { cause });
+        error.name = 'PipelineStopError';
+        error.cleanupComplete = this._pipelineRetry;
         throw error;
       }
-      if (!this._releaseSharedOwnershipDomain() && deferred && this._eioOwnershipDomain) {
-        return new Promise(resolve => { this._domainReleased = resolve; });
+      if (!lifecycle?.releaseOwnershipDomain?.(this) && this._eioOwnershipDomain && (deferred || this._pipelineRetry)) {
+        await new Promise(resolve => { this._domainReleased = resolve; });
       }
+      if (deferred || this._pipelineRetry) this._cleanup = this._finishing;
+      this._pipelineReleased?.();
+      this._pipelineReleased = null;
+      this._pipelineRetry = null;
     }
 
     destroy() {
       if (this._destroyed) {
-        if (this._retryPipelineStop || (this._domainReleaseDeferred && !this._engineWedged)) {
+        if (this._finishing) return this._finishing;
+        if (this._pipelineRetry || (this._domainReleaseDeferred && !this._engineWedged)) {
           return this._finishEngineCleanup();
         }
         return this._cleanup || Promise.reject(this._engineWedged?.error || abortError());
@@ -1283,9 +1283,9 @@
       this._cleanup = this._resetEngine().then(
         () => this._finishEngineCleanup(),
         error => {
-          this._domainReleaseDeferred = true;
           if (error?.engineExit) {
-            error.cleanupComplete = error.engineExit.then(() => this._finishEngineCleanup(true));
+            error.cleanupComplete = error.engineExit.then(() => this._finishEngineCleanup(true)
+              .catch(failure => failure.name === 'PipelineStopError' ? failure.cleanupComplete : Promise.reject(failure)));
             error.cleanupComplete.catch(failure => console.warn('Deferred cleanup failed', failure));
           }
           throw error;

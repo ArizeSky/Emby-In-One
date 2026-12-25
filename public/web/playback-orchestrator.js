@@ -98,8 +98,8 @@
   // generation a budget and reports a timeout/failure instead of quietly
   // creating another decoder.
   //
-  // Only the matching late exit and its deferred cleanup can clear a deadline
-  // failure. Navigation and unrelated cleanup never release another decoder.
+  // A deadline or pipeline stop failure clears only on its own confirmed
+  // release. Neither navigation nor unrelated cleanup can unblock a decoder.
   function createCleanupGate(options = {}) {
     const budgetMs = Number(options.budgetMs) || DEFAULT_CLEANUP_BUDGET_MS;
     const setTimer = options.setTimeout || setTimeout;
@@ -116,7 +116,8 @@
         error => {
           const failure = { error };
           failures.add(failure);
-          if (error?.name === 'EngineTeardownError' && error.wedged && error.cleanupComplete) {
+          const deadline = error?.name === 'EngineTeardownError' && error.wedged;
+          if ((deadline || error?.name === 'PipelineStopError') && error.cleanupComplete) {
             error.cleanupComplete.then(() => failures.delete(failure), () => {});
           }
           warn(error);
