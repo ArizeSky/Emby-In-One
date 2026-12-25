@@ -81,6 +81,9 @@
           if (old?.libraryType === row.libraryType) row.items = old.items;
         }
       }
+      for (const row of next) {
+        if (!row.items.length) row.items = deps.pageCache?.get(firstPage(row.key, row.libraryType)) || [];
+      }
       rows.value = next;
     }
 
@@ -171,13 +174,12 @@
       }
     }
 
+    function firstPage(id, type) {
+      return window.EIOLibraryQuery.pageParams({ id, type, limit: pageLimit(), startIndex: 0 });
+    }
+
     function request(task) {
-      const params = window.EIOLibraryQuery.pageParams({
-        id: task.key,
-        type: task.libraryType,
-        limit: pageLimit(),
-        startIndex: 0,
-      });
+      const params = firstPage(task.key, task.libraryType);
       return deps.api(deps.query(`/Users/${task.uid}/Items`, params), { signal: task.controller.signal });
     }
 
@@ -202,6 +204,7 @@
       row.error = '';
       row.partial = incomplete;
       row.status = incomplete ? 'partial' : (items.length ? 'ready' : 'empty');
+      if (!incomplete) deps.pageCache?.put(firstPage(task.key, task.libraryType), items);
     }
 
     function fail(task) {

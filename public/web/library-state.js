@@ -72,6 +72,10 @@
     const browseStale = ref(false);
     // Explicit refresh in flight (continue-collecting re-reads the first page).
     const browseRefreshing = ref(false);
+    // The shown items are a stand-in for the first page that is still loading:
+    // no total, no paging, replaced as a whole when the listing answers.
+    const previewing = ref(false);
+    let listing = 0;
     // Round identity for the late-response guard. An id can be empty on older
     // backends, so the epoch — not the id — is what tells two rounds apart.
     let browseEpoch = 0;
@@ -84,6 +88,7 @@
     const view = deps.view;
 
     const countText = computed(() => {
+      if (previewing.value) return '正在更新…';
       if (partial.value) {
         return total.value != null
           ? `至少 ${total.value} 项（部分结果）`
@@ -146,6 +151,7 @@
       const current = request = new AbortController();
       id = nextId; name.value = ''; type = '';
       items.value = []; error.value = '';
+      listing += 1; previewing.value = false;
       resetPaging();
       filter.value = ''; genres.value = [];
       view.disconnect();
@@ -165,8 +171,42 @@
       deps.api(`/Genres?ParentId=${nextId}&UserId=${uid()}&Limit=50`, { signal: current.signal, prefetch: true })
         .then(res => { if (request === current) genres.value = (res.Items || []).map(g => g.Name); })
         .catch(() => { if (request === current) genres.value = []; });
+      await openListing();
+    }
+
+    function firstPage() {
+      return EIOLibraryQuery.pageParams({
+        id, type, sort: sort.value, filter: filter.value, limit: PAGE_LIMIT, startIndex: 0,
+      });
+    }
+
+    // Starts a listing. Its first page needs the whole library collected on the
+    // server, so show what is known at once: the last answer seen in this tab, or
+    // else a quick preview requested next to the listing itself.
+    async function openListing() {
+      const current = listing += 1;
+      const params = firstPage();
+      const cached = deps.pageCache?.get(params);
+      const controller = new AbortController();
+      const show = known => {
+        if (current !== listing || !known?.length || !active()) return;
+        items.value = known.slice();
+        previewing.value = true; loading.value = false;
+        deps.refreshIcons?.();
+      };
+      loading.value = true; previewing.value = false;
+      show(cached);
+      if (!cached && deps.preview) {
+        deps.api(deps.query(`/Users/${uid()}/Items`, { ...params, EioPreview: 1 }), { signal: controller.signal, prefetch: true })
+          .then(res => { if (res?.EioPreview === true && !controller.signal.aborted) show(res.Items); }, () => {});
+      }
       await loadItems(false);
-      if (request === current) { loading.value = false; deps.refreshIcons?.(); }
+      controller.abort();
+      if (current !== listing) return;
+      loading.value = false; previewing.value = false;
+      if (!error.value && !partial.value && active()) deps.pageCache?.put(params, items.value);
+      deps.refreshIcons?.();
+      armObserver();
     }
 
     async function loadItems(append, forcePartial) {
@@ -342,7 +382,7 @@
       target.value = value;
       resetPaging();
       items.value = []; error.value = '';
-      loadItems(false);
+      openListing();
     }
     function setFilter(value) { set('filter', value); }
     function setSort(value) { set('sort', value); }
@@ -352,6 +392,7 @@
       request?.abort(); request = null;
       pageRequest?.abort(); pageRequest = null;
       view.disconnect();
+      listing += 1; previewing.value = false;
       partial.value = false; partialStalled.value = false;
       loading.value = false; pageLoading.value = false;
       browseRefreshing.value = false;
@@ -361,6 +402,7 @@
     }
     function reset() {
       cancel();
+      deps.pageCache?.clear();
       resetPaging();
       id = type = name.value = error.value = filter.value = '';
       items.value = []; genres.value = [];
@@ -369,7 +411,7 @@
     function dispose() { reset(); }
 
     return { name, items, loading, pageLoading, total, retryAppend, filter, sort, genres, hasMore,
-      partial, partialStalled, partialNotice, partialCanContinue, error, pageError, countText, view,
+      previewing, partial, partialStalled, partialNotice, partialCanContinue, error, pageError, countText, view,
       // C-5 browse round: the id/expiry the list is frozen on, whether the
       // server rejected it, and the refresh action the page offers for it.
       browseId, browseExpiresAt, browseStale, refresh,

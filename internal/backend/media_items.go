@@ -267,6 +267,7 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 	query := cloneValues(r.URL.Query())
 	// Our own paging state: consumed here, never forwarded to an upstream.
 	roundID := takeCatalogBrowseID(query)
+	preview := takeCatalogPreview(query)
 	browseStart, browseLimit := catalogBrowseWindow(query)
 	// The local aggregated root is a proxy-owned placeholder. It must never reach
 	// an upstream, and browsing it is the ordinary root listing this endpoint
@@ -293,6 +294,10 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		}
 		if isLocalMediaListContainerID(parentID) {
 			a.writeRouteAccessError(w, http.StatusNotFound)
+			return
+		}
+		if preview {
+			a.serveContainerPreview(w, r, parentID, query, browseLimit)
 			return
 		}
 		a.serveItemsListing(w, r, catalogBrowseListing{

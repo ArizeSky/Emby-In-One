@@ -44,5 +44,24 @@
     return params;
   }
 
-  window.EIOLibraryQuery = { PAGE_LIMIT, FIELDS, pageParams };
+  // First pages already seen in this browser tab, newest last. The library page
+  // and the home rows ask for the same first page, so either can show the
+  // other's answer while its own request runs. Never a substitute for it.
+  function createPageCache({ getUserId, limit = 40 }) {
+    const pages = new Map();
+    const keyOf = params => JSON.stringify([getUserId?.() || '', params]);
+    return {
+      get(params) { return pages.get(keyOf(params)) || null; },
+      put(params, items) {
+        const key = keyOf(params);
+        pages.delete(key);
+        if (!getUserId?.() || !items?.length) return;
+        pages.set(key, items.slice(0, PAGE_LIMIT));
+        if (pages.size > limit) pages.delete(pages.keys().next().value);
+      },
+      clear() { pages.clear(); },
+    };
+  }
+
+  window.EIOLibraryQuery = { PAGE_LIMIT, FIELDS, pageParams, createPageCache };
 })();

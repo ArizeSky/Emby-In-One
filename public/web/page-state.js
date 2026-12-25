@@ -50,6 +50,7 @@
       query: deps.query,
       getUserId: deps.getUserId,
       isActive: deps.isActive,
+      pageCache: deps.pageCache,
     });
     const viewsSlow = slowFlag();
     const resumeSlow = slowFlag();

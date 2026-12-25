@@ -325,6 +325,7 @@
   display: flex;
   flex-direction: column;
   gap: 3px;
+  text-align: center;
 }
 
 .eio-card-title {
@@ -384,6 +385,7 @@
   flex: 1;
   min-width: 0;
   padding: 0;
+  text-align: left;
 }
 
 .eio-grid.list .eio-card-play {

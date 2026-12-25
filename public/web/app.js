@@ -492,11 +492,12 @@
         return libraries.value.filter(l => libraryServerName(l) === libServerFilter.value);
       });
       const latestSections = ref([]);
+      const pageCache = window.EIOLibraryQuery.createPageCache({ getUserId: () => storageGet('eio_user_id') });
       const home = reactive(EIOPages.createHome({
         api, query,
         getUserId: () => storageGet('eio_user_id'),
         isActive: () => navPage.value === 'home' && page.value === 'app',
-        libraries, latestSections,
+        libraries, latestSections, pageCache,
       }));
 
       const hero = reactive(EIOUI.createHero({
@@ -516,13 +517,13 @@
       const { collectionItems, collectionLoading, collectionError, collectionNotice, loadCollection } = collection;
 
       /* ---- library ---- */
-      const libraryScrolled = ref(false);
       const libraryView = reactive(EIOUI.createLibraryView());
       const library = EIOLibrary.create({
         api, query, nextTick,
         formatError: safeError,
         getUserId: () => storageGet('eio_user_id'),
         isActive: () => navPage.value === 'library',
+        pageCache, preview: true,
         libraries, view: libraryView, refreshIcons,
       });
       const latestErrors = computed(() => libraries.value
@@ -1109,7 +1110,7 @@
         home.reset(); hero.reset(); search.reset();
         recentSearches.forget();
         libServerFilter.value = ''; libExpanded.value = false;
-        library.reset(); libraryScrolled.value = false;
+        library.reset();
         collection.reset();
         itemRequest?.abort(); itemRequest = null;
         itemDetail.value = null; itemDetailLoading.value = false;
@@ -1162,12 +1163,9 @@
         else if (r === 'play') startPlayerFromRoute(param);
       }
 
-      function onScroll() { libraryScrolled.value = window.scrollY > 8; }
-
       onMounted(async () => {
         window.addEventListener('storage', onAccountStorage);
         window.addEventListener('hashchange', onHashChange);
-        window.addEventListener('scroll', onScroll, { passive: true });
         window.addEventListener('resize', repositionDetailLayers, { passive: true });
         lucide.createIcons();
         if (storageGet('eio_token')) {
@@ -1220,7 +1218,6 @@
       onBeforeUnmount(() => {
         window.removeEventListener('storage', onAccountStorage);
         window.removeEventListener('hashchange', onHashChange);
-        window.removeEventListener('scroll', onScroll);
         window.removeEventListener('resize', repositionDetailLayers);
         if (notifySessionExpired === handleSessionExpired) notifySessionExpired = null;
         if (handoff) handoff.dispose();
@@ -1244,7 +1241,7 @@
         libraryPageLoading: library.pageLoading, libraryTotal: library.total, libraryRetryAppend: library.retryAppend,
         libFilter: library.filter, libSort: library.sort, libGenres: library.genres, libraryHasMore: library.hasMore,
         libraryError: library.error, libraryPageError: library.pageError, libraryCountText: library.countText,
-        libraryScrolled, libraryView, loadLibrary: loadLibraryPage, loadLibraryMore: library.loadMore,
+        libraryPreviewing: library.previewing, libraryView, loadLibrary: loadLibraryPage, loadLibraryMore: library.loadMore,
         retryLibraryPage: library.retryPage, retryLibrary: library.retry,
         // Package E owns the library partial state (library-state.js); package A
         // only re-exports it so the shared template can bind to it without E

@@ -10,8 +10,8 @@
 <link rel="stylesheet" href="/web/vendor/tailwind.css?v=v1.4.4">
 <link rel="stylesheet" href="/web/web/ui.css?v=eio-polish-3">
 <link rel="stylesheet" href="/web/web/ui-hero.css?v=eio-polish-3">
-<link rel="stylesheet" href="/web/web/ui-cards.css?v=eio-polish-4">
-<link rel="stylesheet" href="/web/web/ui-views.css?v=eio-polish-4">
+<link rel="stylesheet" href="/web/web/ui-cards.css?v=eio-lib-1">
+<link rel="stylesheet" href="/web/web/ui-views.css?v=eio-lib-1">
 <link rel="stylesheet" href="/web/web/ui-mobile.css?v=eio-polish-6">
 <link rel="stylesheet" href="/web/web/detail-config.css?v=eio-polish-4">
 <link rel="stylesheet" href="/web/web/floating-panels.css?v=v1.4.4">
@@ -249,7 +249,7 @@
 
       <!-- ===== LIBRARY ===== -->
       <div v-if="navPage==='library'" class="eio-page">
-        <div class="eio-toolbar" :class="{ scrolled: libraryScrolled }">
+        <div class="eio-toolbar">
           <span class="eio-toolbar-title">{{ libraryName || '媒体库' }}</span>
           <span v-if="!libraryLoading" class="eio-toolbar-count">{{ libraryCountText }}</span>
           <span class="eio-toolbar-spacer"></span>
@@ -286,7 +286,7 @@
           <div v-if="libraryPageLoading" class="eio-hint" style="margin-top:16px">正在加载更多…</div>
           <div :ref="libraryView.setSentinel" style="height:1px"></div>
           <div v-if="libraryHasMore && !libraryPageLoading && !libraryPartial" class="eio-state"><button class="eio-btn eio-btn-sm" @click="loadLibraryMore()">加载更多</button></div>
-          <div v-else-if="!libraryHasMore && !libraryPageError && !libraryPartial" class="eio-hint" style="margin-top:16px;text-align:center">已加载全部</div>
+          <div v-else-if="!libraryHasMore && !libraryPageError && !libraryPartial" class="eio-hint" style="margin-top:16px;text-align:center">{{ libraryPreviewing ? '正在加载完整列表…' : '已加载全部' }}</div>
         </template>
       </div>
 
@@ -1050,11 +1050,11 @@
 <script src="/web/web/playback-orchestrator.js?v=eio-mux-3"></script>
 <script src="/web/web/data.js?v=eio-track-default-1"></script>
 <script src="/web/web/ui.js?v=eio-hero-1"></script>
-<script src="/web/web/library-query.js?v=v1.4.4"></script>
-<script src="/web/web/home-library-rows.js?v=eio-mux-3"></script>
-<script src="/web/web/page-state.js?v=eio-hero-2"></script>
+<script src="/web/web/library-query.js?v=eio-lib-1"></script>
+<script src="/web/web/home-library-rows.js?v=eio-lib-1"></script>
+<script src="/web/web/page-state.js?v=eio-lib-1"></script>
 <script src="/web/web/player-ui.js?v=eio-buffer-seek-2"></script>
-<script src="/web/web/library-state.js?v=eio-mux-3"></script>
+<script src="/web/web/library-state.js?v=eio-lib-1"></script>
 <script src="/web/web/resume-card.js?v=v1.4.4"></script>
 <script src="/web/web/ui-components.js?v=eio-polish-6"></script>
 <script src="/web/web/home-library-row.js?v=v1.4.4"></script>
@@ -1080,6 +1080,6 @@
 <script src="/web/web/pwa-install.js?v=v1.4.4"></script>
 <script src="/web/web/artwork.js?v=eio-polish-3"></script>
 <script src="/web/web/ui-nav.js?v=eio-mux-3"></script>
-<script src="/web/web/app.js?v=eio-hero-1"></script>
+<script src="/web/web/app.js?v=eio-lib-1"></script>
 </body>
 </html>
