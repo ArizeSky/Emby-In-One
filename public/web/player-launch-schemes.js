@@ -13,8 +13,8 @@
  *
  * Only the absolute, already-validated ticket address is passed in. Query-style
  * schemes (`?url=`) and mpv's own `mpv://` protocol encode it exactly once;
- * `potplayer:` takes the verified absolute URL as-is, keeping its own `%`
- * escapes. An unknown scheme id or an unsupported platform yields `null`, so
+ * PotPlayer is told to read the address from the clipboard, which the
+ * controller fills with `clipboardText()` first. An unknown scheme id or an unsupported platform yields `null`, so
  * the controller can keep refusing anything outside this table.
  *
  * Platform detection is intentionally tiny and dependency-free: an iPadOS 13+
@@ -73,10 +73,14 @@
         id: 'potplayer',
         label: 'PotPlayer',
         platforms: Object.freeze([PLATFORM.WINDOWS]),
-        // No `//` after the scheme: browsers parse `potplayer://https://host` as
-        // host "https" with an empty port and drop the colon (`https//host`),
-        // so PotPlayer would receive a broken address.
-        build: function (url) { return 'potplayer:' + url; }
+        // The address cannot travel in the link itself. Browsers parse
+        // `potplayer://https://host` as host "https" with an empty port and drop
+        // the colon (`https//host`), while PotPlayer only strips `potplayer://`
+        // and tries to open `potplayer:https://host` as a file name. So the
+        // link carries PotPlayer's own `/current /clipboard` switches and the
+        // address goes through the clipboard.
+        clipboard: function (url) { return 'potplayer://' + url; },
+        build: function () { return 'potplayer:///current/clipboard'; }
       }),
       mpv: Object.freeze({
         id: 'mpv',
@@ -111,7 +115,7 @@
     // `absoluteTicketUrl` is the controller-validated same-origin ticket URL.
     // The http(s) shape check keeps a malformed value from being pasted into a
     // raw `scheme://` launch string; callers never pass anything else.
-    function buildScheme(id, platform, absoluteTicketUrl) {
+    function resolveScheme(id, platform, absoluteTicketUrl) {
       var scheme = typeof id === 'string' && Object.prototype.hasOwnProperty.call(SCHEMES, id)
         ? SCHEMES[id]
         : null;
@@ -119,7 +123,19 @@
       if (typeof absoluteTicketUrl !== 'string' || !/^https?:\/\/\S+$/i.test(absoluteTicketUrl)) {
         return null;
       }
-      return scheme.build(absoluteTicketUrl);
+      return scheme;
+    }
+
+    function buildScheme(id, platform, absoluteTicketUrl) {
+      var scheme = resolveScheme(id, platform, absoluteTicketUrl);
+      return scheme ? scheme.build(absoluteTicketUrl) : null;
+    }
+
+    // Text the clipboard must hold before the launch address is opened, or null
+    // when the launch address already carries the media URL.
+    function clipboardText(id, platform, absoluteTicketUrl) {
+      var scheme = resolveScheme(id, platform, absoluteTicketUrl);
+      return scheme && scheme.clipboard ? scheme.clipboard(absoluteTicketUrl) : null;
     }
 
     // Pure navigator probe kept separate so the UI can be tested with an
@@ -158,6 +174,7 @@
       ORDER: ORDER,
       listSchemes: listSchemes,
       buildScheme: buildScheme,
+      clipboardText: clipboardText,
       detectPlatform: detectPlatform
     });
   }

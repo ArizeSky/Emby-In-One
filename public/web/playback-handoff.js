@@ -166,9 +166,32 @@
       return typeof navigator !== 'undefined' && isObject(navigator) ? navigator : null;
     }
 
+    // Browsers expose navigator.clipboard on HTTPS and localhost only; a site
+    // opened over plain HTTP still copies through a temporary selection.
+    function legacyWriteText(value) {
+      var area = document.createElement('textarea');
+      var focused = document.activeElement;
+      area.value = value;
+      area.setAttribute('readonly', '');
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      var copied = false;
+      try {
+        area.select();
+        copied = document.execCommand('copy');
+      } finally {
+        area.remove();
+        if (focused && typeof focused.focus === 'function') focused.focus({ preventScroll: true });
+      }
+      return copied ? Promise.resolve() : Promise.reject(new Error('copy refused'));
+    }
+
     function defaultClipboard(nav) {
-      if (!nav || !isObject(nav.clipboard)) return null;
-      return typeof nav.clipboard.writeText === 'function' ? nav.clipboard : null;
+      if (nav && isObject(nav.clipboard) && typeof nav.clipboard.writeText === 'function') return nav.clipboard;
+      return typeof document !== 'undefined' && typeof document.execCommand === 'function'
+        ? { writeText: legacyWriteText }
+        : null;
     }
 
     function defaultOpen(url) {
@@ -586,7 +609,45 @@
         });
       }
 
-      /** Launches one allowed external scheme; returns whether it was built. */
+      function launch(schemeId, url, notice) {
+        try {
+          opener(url);
+        } catch (error) {
+          state.notice.value = '无法唤起外部播放器，请改为复制链接';
+          return false;
+        }
+        state.launchedScheme.value = schemeId;
+        state.notice.value = notice;
+        return true;
+      }
+
+      // The player reads the address from the clipboard, so it is only launched
+      // once the copy succeeded and the panel still shows that same link.
+      function launchThroughClipboard(schemeId, url, content) {
+        var target = state.link.value;
+        var refused = function () {
+          if (state.link.value !== target) return false;
+          state.notice.value = '浏览器不允许写入剪贴板，无法唤起；请手动复制下方链接到播放器中打开';
+          return false;
+        };
+        if (!isObject(clipboard) || typeof clipboard.writeText !== 'function') return refused();
+        var copied;
+        try {
+          copied = clipboard.writeText(content);
+        } catch (error) {
+          return refused();
+        }
+        return Promise.resolve(copied).then(function () {
+          if (state.link.value !== target || revokedLink()) return false;
+          state.copyState.value = '';
+          return launch(schemeId, url, '已请求唤起外部播放器，播放地址通过剪贴板传递；网页不会上报外部播放进度');
+        }, refused);
+      }
+
+      /**
+       * Launches one allowed external scheme; returns whether it was launched,
+       * as a promise when the address has to go through the clipboard first.
+       */
       function openWith(schemeId) {
         if (state.status.value !== STATUS.READY || !state.link.value) return false;
         if (revokedLink()) {
@@ -600,15 +661,11 @@
         }
         var url = buildSchemeUrl(schemeId);
         if (!url) return false;
-        try {
-          opener(url);
-        } catch (error) {
-          state.notice.value = '无法唤起外部播放器，请改为复制链接';
-          return false;
-        }
-        state.launchedScheme.value = schemeId;
-        state.notice.value = '已请求唤起外部播放器；网页不会上报外部播放进度';
-        return true;
+        var content = typeof launchSchemes.clipboardText === 'function'
+          ? launchSchemes.clipboardText(schemeId, platform, state.link.value)
+          : null;
+        if (content) return launchThroughClipboard(schemeId, url, content);
+        return launch(schemeId, url, '已请求唤起外部播放器；网页不会上报外部播放进度');
       }
 
       function applyRevokeFailure(message, requestGeneration, targetLinkId) {
