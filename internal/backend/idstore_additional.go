@@ -100,9 +100,9 @@ func (s *IDStore) AssociateAdditionalInstance(virtualID, originalID, serverID st
 	s.associateAdditionalInstance(virtualID, originalID, serverID, nil)
 }
 
-func (s *IDStore) associateAdditionalInstance(virtualID, originalID, serverID string, batch *idWriteBatch) {
+func (s *IDStore) associateAdditionalInstance(virtualID, originalID, serverID string, batch *idWriteBatch) bool {
 	if virtualID == "" || originalID == "" {
-		return
+		return false
 	}
 	pair := AdditionalInstance{OriginalID: originalID, ServerID: serverID}
 	key := compositeKey(originalID, serverID)
@@ -112,20 +112,20 @@ func (s *IDStore) associateAdditionalInstance(virtualID, originalID, serverID st
 		s.originalToVirtual[key] == virtualID && containsString(s.originalIDToVirtual[originalID], virtualID)
 	s.mu.RUnlock()
 	if known {
-		return
+		return true
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry, ok := s.virtualToOriginal[virtualID]
-	if !ok {
-		return
+	if !ok || s.separatedLocked(virtualID, s.originalToVirtual[key]) {
+		return false
 	}
 	// An additional row only means something while the primary row exists: load
 	// drops additional instances whose virtual ID has no primary mapping. So the
 	// entry's own primary row goes out with the same batch (or before this returns).
 	s.persistEntryLocked(virtualID, batch)
 	if entry.OriginalID == originalID && s.serverIDLocked(entry.server) == serverID {
-		return
+		return true
 	}
 	i, changed := s.ensureAdditionalLocked(entry, pair)
 	s.persistAdditionalLocked(virtualID, entry, i, batch)
@@ -137,6 +137,7 @@ func (s *IDStore) associateAdditionalInstance(virtualID, originalID, serverID st
 	if changed {
 		s.bumpAliasFamiliesLocked(s.pairHoldersLocked([]string{virtualID}, originalID))
 	}
+	return true
 }
 
 func appendIfMissing(instances []AdditionalInstance, candidate AdditionalInstance) []AdditionalInstance {

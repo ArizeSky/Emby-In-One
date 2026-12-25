@@ -190,10 +190,11 @@ func (a *App) buildItemsContainerBrowse(w http.ResponseWriter, r *http.Request, 
 
 		var results []upstreamItemsResult
 		var incomplete bool
+		if localFilter && filter.contradictory() {
+			return []map[string]any{}, false, true
+		}
 		if localFilter && filter.positive() {
-			// A positive local record set already names every candidate; keep the
-			// virtual ParentId so the ID-driven collector translates it per server.
-			results, incomplete = a.fetchLocalFilterCandidates(r, cloneValues(requested), "/Users/%s/Items", "", filter)
+			results, incomplete = a.fetchScopedLocalFilterCandidates(r, base, "/Users/%s/Items", "", filter, instances)
 		} else {
 			// A plain browse and the pure-negative IsUnplayed filter both need the
 			// directory candidate set, so both scan each copy with its own ParentId.
@@ -224,6 +225,19 @@ func (a *App) buildItemsContainerBrowse(w http.ResponseWriter, r *http.Request, 
 			results, incomplete = a.runCatalogFetchTasks(r.Context(), reqCtx, clients, tasks, nil)
 		}
 
+		if !localFilter || !filter.positive() {
+			usable := false
+			for _, result := range results {
+				if result.Err == nil || len(result.Items) != 0 {
+					usable = true
+					break
+				}
+			}
+			if !usable {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Failed to load item candidates"})
+				return nil, false, false
+			}
+		}
 		merged, items, incompleteOut, ok := a.finalizeCatalogRootCandidates(r, results, incomplete, false)
 		if !ok || !a.parentalResponseReady(w, r, merged) {
 			return nil, false, false

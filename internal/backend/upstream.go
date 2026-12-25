@@ -634,7 +634,7 @@ func (c *UpstreamClient) requestJSON(ctx context.Context, reqCtx *RequestContext
 		// The structured error carries the status code so a scanner can branch on a
 		// window-too-large 400 without string matching (plan §6.2).
 		payload, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-		return nil, &upstreamResponseError{StatusCode: resp.StatusCode, Method: method, Path: path, Detail: trimErrorDetail(payload, c.authSnapshot().AccessToken)}
+		return nil, &upstreamResponseError{StatusCode: resp.StatusCode, Method: method, Path: path, Detail: trimErrorDetail(payload, upstreamErrorToken(resp))}
 	}
 	decoded, err := decodeUpstreamJSON(resp.Body)
 	if err != nil {
@@ -1145,7 +1145,11 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 	if c.logger != nil {
 		c.logger.Debugf("[%s] <- %s %s %d", c.Name, method, formatOutboundURLForLog(preparedURL.url.String()), resp.StatusCode)
 	}
-	if !isUpstreamLoginPath(path) {
+	if resp.StatusCode >= 300 && resp.Request != nil {
+		// A concurrent login may replace the credential before the error body is read.
+		resp.Request = resp.Request.WithContext(context.WithValue(resp.Request.Context(), upstreamErrorTokenKey{}, auth.AccessToken))
+	}
+	if !isUpstreamLoginPath(path) && (resp.StatusCode == 401 || resp.StatusCode == 403) && c.trustedResponse(resp) {
 		switch resp.StatusCode {
 		case http.StatusUnauthorized:
 			c.requestAuthRecovery(auth)

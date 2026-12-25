@@ -94,9 +94,10 @@ func (a *App) fetchShowPages(ctx context.Context, reqCtx *RequestContext, inst s
 }
 
 type showListAvailability struct {
-	persistErr error
-	confirmed  bool
-	incomplete bool
+	completeServers map[string]bool
+	persistErr      error
+	confirmed       bool
+	incomplete      bool
 	// episodeSources records, per physical series scanned for episodes, whether
 	// this request's unfiltered whole-series scan published a complete shared
 	// episode inventory. A scan that could not prove completeness keeps its

@@ -256,14 +256,24 @@ const (
 	maxUpstreamSessionBodySize = 1 << 20  // 1 MiB
 )
 
-func readUpstreamJSONOrNoContent(resp *http.Response) (int, any, error) {
+type upstreamErrorTokenKey struct{}
+
+func upstreamErrorToken(resp *http.Response) string {
+	if resp.Request == nil {
+		return ""
+	}
+	token, _ := resp.Request.Context().Value(upstreamErrorTokenKey{}).(string)
+	return token
+}
+
+func readUpstreamJSONOrNoContent(resp *http.Response, token string) (int, any, error) {
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		payload, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorBodySize))
 		return resp.StatusCode, nil, &upstreamHTTPError{
 			StatusCode: resp.StatusCode,
 			Status:     resp.Status,
-			Body:       string(bytes.TrimSpace(payload)),
+			Body:       string(bytes.TrimSpace(withoutUpstreamToken(payload, token))),
 		}
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamSessionBodySize+1))
@@ -289,7 +299,7 @@ func (a *App) forwardNoContent(r *http.Request, client *UpstreamClient, method, 
 	if err != nil {
 		return err
 	}
-	_, _, err = readUpstreamJSONOrNoContent(resp)
+	_, _, err = readUpstreamJSONOrNoContent(resp, upstreamErrorToken(resp))
 	return err
 }
 
@@ -298,7 +308,7 @@ func (a *App) forwardJSONOrNoContent(r *http.Request, client *UpstreamClient, me
 	if err != nil {
 		return 0, nil, err
 	}
-	return readUpstreamJSONOrNoContent(resp)
+	return readUpstreamJSONOrNoContent(resp, upstreamErrorToken(resp))
 }
 
 // writeUserdataForwardError maps a forwarded userdata error to the status the

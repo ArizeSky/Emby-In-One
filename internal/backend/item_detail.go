@@ -324,7 +324,9 @@ metadataDone:
 			if aliases == nil {
 				aliases = a.IDStore.beginWriteBatch()
 			}
-			aliases.AssociateAdditionalInstance(r.PathValue("itemId"), instances[res.index].OriginalID, res.serverID)
+			if !aliases.AssociateAdditionalInstance(r.PathValue("itemId"), instances[res.index].OriginalID, res.serverID) {
+				continue
+			}
 		}
 		if base == nil || isBetterMetadata(base, baseServerID, res.data, res.serverID, cfg) {
 			base, baseServerID, baseIndex = cloneCatalogRawMap(res.data), res.serverID, res.index

@@ -66,12 +66,12 @@ func (a *App) containerPreviewItems(r *http.Request, parentID string, query url.
 	if status != 0 || resolved == nil {
 		return nil, false
 	}
-	// Copies on several servers must be merged before their order is known.
-	clients := a.containerClients(reqCtx, resolved)
-	if len(clients) != 1 || clients[0].ID != resolved.ServerID {
+	// Even copies on the same server may have different contents.
+	instances := a.collectAllowedInstances(reqCtx, resolved)
+	if len(instances) != 1 || instances[0].ServerID != resolved.ServerID {
 		return nil, false
 	}
-	client := clients[0]
+	client := instances[0].Client
 	if limit <= 0 || limit > catalogPreviewMaxItems {
 		limit = catalogPreviewMaxItems
 	}

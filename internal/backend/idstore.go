@@ -79,8 +79,9 @@ type IDStore struct {
 	// aliasChanges is the bounded log of recent generation steps, oldest first;
 	// aliasChangeFloor is the newest generation no longer covered by it. Both
 	// are guarded by mu.
-	aliasChanges     []aliasChange
-	aliasChangeFloor uint64
+	episodeSeparations map[string]map[string]bool
+	aliasChanges       []aliasChange
+	aliasChangeFloor   uint64
 }
 
 func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore, error) {
@@ -209,6 +210,10 @@ func newIDStoreWithProfile(dataDir string, logger *Logger, p resourceProfile, up
 		return nil, fmt.Errorf("sqlite file permissions: %w", err)
 	}
 	if err := store.load(); err != nil {
+		_ = closeSQLite(db)
+		return nil, err
+	}
+	if err := store.loadEpisodeSeparations(); err != nil {
 		_ = closeSQLite(db)
 		return nil, err
 	}
@@ -344,8 +349,9 @@ type idWriteBatch struct {
 	deferred   bool
 	pageScoped bool // defer ownership and images as well as mappings
 
-	mu      sync.Mutex
-	pending []idBatchRow
+	mu           sync.Mutex
+	pending      []idBatchRow
+	episodeFacts *episodeRepairInput
 	// relations are the ownership edges of the same operation. They are written by
 	// the same commit: a page registers one edge per episode, and each of them used
 	// to cost its own fsync.
@@ -370,8 +376,8 @@ func (b *idWriteBatch) GetOrCreateVirtualID(originalID, serverID string) string 
 }
 
 // AssociateAdditionalInstance is the batched form of the store method.
-func (b *idWriteBatch) AssociateAdditionalInstance(virtualID, originalID, serverID string) {
-	b.store.associateAdditionalInstance(virtualID, originalID, serverID, b)
+func (b *idWriteBatch) AssociateAdditionalInstance(virtualID, originalID, serverID string) bool {
+	return b.store.associateAdditionalInstance(virtualID, originalID, serverID, b)
 }
 
 // enqueue records a row for the batch commit. It reports false once the batch has
@@ -410,6 +416,8 @@ func (b *idWriteBatch) commit() error {
 		return nil
 	}
 	b.mu.Lock()
+	facts := b.episodeFacts
+	b.episodeFacts = nil
 	pending := b.pending
 	relations := b.relations
 	b.pending = nil
@@ -418,10 +426,10 @@ func (b *idWriteBatch) commit() error {
 	b.images = nil
 	b.closed = true
 	b.mu.Unlock()
-	if len(pending) == 0 && len(relations) == 0 && len(images) == 0 {
+	if facts == nil && len(pending) == 0 && len(relations) == 0 && len(images) == 0 {
 		return nil
 	}
-	return b.store.commitBatch(pending, relations, images)
+	return b.store.commitBatch(pending, relations, images, facts)
 }
 
 // commitBatch persists the identities one batch touched from their live in-memory
@@ -440,10 +448,16 @@ func (b *idWriteBatch) commit() error {
 // Serializing and writing under the store lock is what keeps two committers and a
 // concurrent RemoveByServerID from interleaving: whoever writes last sees the live
 // entry, and INSERT OR IGNORE keeps the overlapping writes idempotent.
-func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRow, images map[string]imageSourceRow) error {
+func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRow, images map[string]imageSourceRow, facts *episodeRepairInput) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	repair := s.planEpisodeRepairLocked(facts)
+	if repair != nil {
+		for id := range repair.entries {
+			pending = append(pending, idBatchRow{virtualID: id})
+		}
+	}
 	touched := make([]string, 0, len(pending))
 	seen := make(map[string]bool, len(pending))
 	for _, row := range pending {
@@ -458,6 +472,9 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 	var primaryRows, additionalRows []idBatchRow
 	for _, virtualID := range touched {
 		entry, ok := s.virtualToOriginal[virtualID]
+		if repair != nil && repair.entries[virtualID] != nil {
+			entry, ok = repair.entries[virtualID], true
+		}
 		if !ok {
 			continue
 		}
@@ -498,18 +515,19 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 			delete(images, key) // a newer hint, a prune, or an earlier commit won
 		}
 	}
-	if len(primaryRows)+len(additionalRows)+len(liveRelations)+len(images) == 0 {
+	if repair == nil && len(primaryRows)+len(additionalRows)+len(liveRelations)+len(images) == 0 {
 		return nil
 	}
 	if s.db == nil {
 		// Memory-only store: there is nothing to write, so stop asking the next
 		// resolve to retry. Ownership edges are memory-only in this mode anyway.
+		s.publishEpisodeRepairLocked(repair)
 		for _, row := range primaryRows {
 			s.virtualToOriginal[row.virtualID].persisted = true
 		}
 		return nil
 	}
-	if err := s.writeBatchRows(primaryRows, additionalRows, liveRelations, images); err != nil {
+	if err := s.writeBatchRows(primaryRows, additionalRows, liveRelations, images, repair); err != nil {
 		// Same contract as the unbatched path: the mapping keeps resolving in this
 		// process and the durability loss is reported, never swallowed. The entries
 		// stay unpersisted, so the next caller that hands out the ID retries.
@@ -519,6 +537,7 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 		}
 		return err
 	}
+	s.publishEpisodeRepairLocked(repair)
 	for _, row := range primaryRows {
 		entry := s.virtualToOriginal[row.virtualID]
 		entry.markPersisted(row.lastSeen)
@@ -539,8 +558,11 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 
 // writeBatchRows persists the serialized rows of one batch: one transaction for
 // the whole batch, or one autocommit write for a single row.
-func (s *IDStore) writeBatchRows(primary, additional []idBatchRow, relations []resourceParentRow, images map[string]imageSourceRow) error {
+func (s *IDStore) writeBatchRows(primary, additional []idBatchRow, relations []resourceParentRow, images map[string]imageSourceRow, repair *episodeRepair) error {
 	write := func() error {
+		if err := s.writeEpisodeRepair(repair); err != nil {
+			return err
+		}
 		if len(primary) > 0 {
 			stmt, err := s.db.prepare(sqliteUpsertIDMapping)
 			if err != nil {
@@ -579,7 +601,7 @@ func (s *IDStore) writeBatchRows(primary, additional []idBatchRow, relations []r
 		}
 		return s.writeBatchImageSources(images)
 	}
-	if len(primary)+len(additional)+len(relations)+len(images) == 1 {
+	if repair == nil && len(primary)+len(additional)+len(relations)+len(images) == 1 {
 		return s.db.writeStatements(write)
 	}
 	return s.db.withWriteTx(write)

@@ -358,15 +358,22 @@ func (a *App) mergeRoundRobinItemsInto(results []upstreamItemsResult, clientUser
 		}
 	}
 
+	// Only servers contributing several results can have overlapping containers.
+	owners := make(map[string]map[string]int)
 	maxLen := 0
 	for _, result := range results {
+		if ids, seen := owners[result.ServerID]; !seen {
+			owners[result.ServerID] = nil
+		} else if ids == nil {
+			owners[result.ServerID] = make(map[string]int)
+		}
 		if len(result.Items) > maxLen {
 			maxLen = len(result.Items)
 		}
 	}
 
 	for i := 0; i < maxLen; i++ {
-		for _, result := range results {
+		for source, result := range results {
 			if i >= len(result.Items) {
 				continue
 			}
@@ -378,6 +385,13 @@ func (a *App) mergeRoundRobinItemsInto(results []upstreamItemsResult, clientUser
 				continue
 			}
 
+			if ids := owners[result.ServerID]; ids != nil {
+				// Repeated playlist entries within the owning result are intentional.
+				if owner, seen := ids[originalID]; seen && owner != source {
+					continue
+				}
+				ids[originalID] = source
+			}
 			facts := dedupFactsOf(item)
 			if facts.typ == "Episode" {
 				if signature, ok := episodeSeriesSignature(item, result.ServerID, seriesGroups); ok {
@@ -422,7 +436,7 @@ func (a *App) mergeRoundRobinItemsInto(results []upstreamItemsResult, clientUser
 				case "Episode":
 					matches = episodeMatch(facts, candidate.facts)
 				}
-				if matches {
+				if matches && batch.AssociateAdditionalInstance(candidate.virtualID, originalID, result.ServerID) {
 					entry = candidate
 					break
 				}
@@ -432,8 +446,6 @@ func (a *App) mergeRoundRobinItemsInto(results []upstreamItemsResult, clientUser
 				if !opts.identityOnly {
 					registerResponseRelations(item, result.ServerID, a.IDStore, batch)
 				}
-				// Duplicate: associate as an additional instance of the same item.
-				batch.AssociateAdditionalInstance(entry.virtualID, originalID, result.ServerID)
 				base := merged[entry.mergedIndex]
 				baseHasImage := hasPrimaryImage(base)
 				candidateHasImage := hasPrimaryImage(item)

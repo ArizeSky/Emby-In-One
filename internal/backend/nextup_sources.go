@@ -58,13 +58,14 @@ func (a *App) fetchNextEpisodeAcrossCopies(r *http.Request, reqCtx *RequestConte
 func (a *App) chooseNextEpisode(r *http.Request, pages []showInstancePage, progress *WatchProgress) (map[string]any, string) {
 	var best map[string]any
 	var server string
-	identities := showIdentityGroups{}
+
 	cfg := a.ConfigStore.Snapshot()
 	batch := a.IDStore.beginWriteBatch()
 	defer batch.commit()
+	a.registerEpisodePages(pages, batch, nil)
 	for _, page := range pages {
 		inst := page.instance
-		a.registerShowIdentities(page.rows, inst.ServerID, true, identities, batch)
+
 		// Confirm only upcoming coordinates, in bounded batches. Rechecking an
 		// entire watched season can exhaust the metadata budget before next-up.
 		candidates := nextEpisodeCandidates(page.rows, progress)

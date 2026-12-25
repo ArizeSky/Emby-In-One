@@ -105,6 +105,13 @@ func (s *IDStore) removeServer(serverID string, inventory *episodeInventoryStore
 		inventory.forgetServer(serverID, bytes, series)
 	}
 	for id := range removedVirtualIDs {
+		for peer := range s.episodeSeparations[id] {
+			delete(s.episodeSeparations[peer], id)
+			if len(s.episodeSeparations[peer]) == 0 {
+				delete(s.episodeSeparations, peer)
+			}
+		}
+		delete(s.episodeSeparations, id)
 		delete(s.virtualToOriginal, id)
 	}
 	for id, entry := range replacements {
@@ -180,6 +187,8 @@ func (s *IDStore) removeServerRows(serverID string, groups []serverIDRemovalGrou
 	}
 	if err := db.exec(`DELETE FROM id_additional_instances WHERE virtual_id IN (SELECT virtual_id FROM removal_groups WHERE removed = 1);
 		DELETE FROM id_mappings WHERE virtual_id IN (SELECT virtual_id FROM removal_groups WHERE removed = 1);
+		DELETE FROM id_episode_separations WHERE first_id IN (SELECT virtual_id FROM removal_groups WHERE removed = 1)
+		OR second_id IN (SELECT virtual_id FROM removal_groups WHERE removed = 1);
 		DROP TABLE temp.removal_groups;`); err != nil {
 		return err
 	}

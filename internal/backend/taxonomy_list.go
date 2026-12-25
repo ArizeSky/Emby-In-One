@@ -50,6 +50,7 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 		query := cloneValues(query)
 		deleteQueryValues(query, "StartIndex", "Limit")
 		query.Set("StartIndex", "0")
+		addCatalogSortFields(query, url.Values{"SortBy": {"SortName"}})
 		query.Set("UserId", c.clientUserID())
 		// Taxonomies scoped to a library arrive with a *virtual* ParentId. Translate it
 		// per upstream and skip servers that do not own that library, otherwise the
@@ -93,7 +94,13 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 	}
 	kind := taxonomyListKind(endpoint)
 	batch := a.IDStore.beginWriteBatch()
-	ordered := a.taxonomyListGroups(kind, clients, groups, batch, query, fan)
+	participants := 0
+	for _, prefix := range prefixes {
+		if prefix.query != nil {
+			participants++
+		}
+	}
+	ordered := a.taxonomyListGroups(kind, clients, groups, batch, query, fan, participants > 1)
 	visible := ordered
 	if restricted {
 		visible = a.proveTaxonomyList(fanOutR, kind, ordered, window, fan)
@@ -193,7 +200,7 @@ func taxonomyListKind(endpoint string) taxonomyDetailKind {
 // Lists can contain thousands of candidates. Index identity evidence so
 // grouping does not need pairwise comparisons. Same-name people and artists
 // remain distinct unless their providers or existing aliases prove a match.
-func (a *App) taxonomyListGroups(kind taxonomyDetailKind, clients []*UpstreamClient, rows [][]map[string]any, batch *idWriteBatch, query url.Values, fan *libraryFanOut) [][]*taxonomyDetailCandidate {
+func (a *App) taxonomyListGroups(kind taxonomyDetailKind, clients []*UpstreamClient, rows [][]map[string]any, batch *idWriteBatch, query url.Values, fan *libraryFanOut, mergeOrder bool) [][]*taxonomyDetailCandidate {
 	var candidates []*taxonomyDetailCandidate
 	for i, items := range rows {
 		for _, dto := range items {
@@ -225,6 +232,10 @@ func (a *App) taxonomyListGroups(kind taxonomyDetailKind, clients []*UpstreamCli
 			}
 		}
 	})
+	// Growing prefixes are only stable in the order chosen by their server.
+	if !mergeOrder {
+		return groups
+	}
 	// Use the same order and virtual-ID tie breaker as ordinary catalog pages.
 	keys := make([]map[string]any, 0, len(groups))
 	byID := make(map[string][]*taxonomyDetailCandidate, len(groups))

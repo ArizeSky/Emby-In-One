@@ -25,8 +25,9 @@ const localFilterBatchMaxIDBytes = 3000
 // localFilterTarget is one allowed upstream plus the physical IDs the local
 // positive set resolves to on that upstream.
 type localFilterTarget struct {
-	client *UpstreamClient
-	ids    []string
+	client   *UpstreamClient
+	ids      []string
+	parentID string
 }
 
 // fetchLocalFilterCandidates collects the upstream items that back the local
@@ -45,6 +46,10 @@ type localFilterTarget struct {
 // are not by themselves incomplete: they may be deleted, filtered or
 // inaccessible on that upstream, and their local state must be preserved.
 func (a *App) fetchLocalFilterCandidates(r *http.Request, query url.Values, pathTemplate, onlyServerID string, f userStateFilter) ([]upstreamItemsResult, bool) {
+	return a.fetchScopedLocalFilterCandidates(r, query, pathTemplate, onlyServerID, f, nil)
+}
+
+func (a *App) fetchScopedLocalFilterCandidates(r *http.Request, query url.Values, pathTemplate, onlyServerID string, f userStateFilter, instances []seriesInstance) ([]upstreamItemsResult, bool) {
 	// Only a positive local predicate names its candidates. IsUnplayed is a
 	// complement and must be answered from the visible directory instead (design
 	// E.3), so this ID-driven collector is never used for it.
@@ -84,6 +89,19 @@ func (a *App) fetchLocalFilterCandidates(r *http.Request, query url.Values, path
 	}
 	if predicates := localFilterClientIDPredicates(base); len(predicates) > 0 {
 		targets = a.intersectLocalFilterTargets(targets, predicates)
+	}
+	if instances != nil {
+		byServer := make(map[string]localFilterTarget, len(targets))
+		for _, target := range targets {
+			byServer[target.client.ID] = target
+		}
+		targets = nil
+		for _, inst := range instances {
+			if target, ok := byServer[inst.ServerID]; ok {
+				target.parentID = inst.OriginalID
+				targets = append(targets, target)
+			}
+		}
 	}
 	if len(targets) == 0 {
 		return nil, unresolved
@@ -392,6 +410,9 @@ func (a *App) fetchLocalFilterTarget(ctx context.Context, reqCtx *RequestContext
 		// The taxonomy names another server's ID: this server's contribution is a
 		// complete empty set, not a failure worth querying for.
 		return result
+	}
+	if target.parentID != "" {
+		setQueryValue(serverQuery, "ParentId", target.parentID)
 	}
 	typeFilters := parseMetadataTypeFilters(serverQuery)
 	path := strings.Replace(pathTemplate, "%s", target.client.clientUserID(), 1)

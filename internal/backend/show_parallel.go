@@ -17,10 +17,11 @@ type showInstancePage struct {
 }
 
 type showPageEvent struct {
-	index int
-	rows  []map[string]any
-	done  bool
-	err   error
+	index    int
+	rows     []map[string]any
+	done     bool
+	complete bool
+	err      error
 }
 
 // Request-owned, bounded parallel reads. Pages are published as soon as they
@@ -66,6 +67,7 @@ func (a *App) collectShowPages(r *http.Request, instances []seriesInstance, suff
 					events <- showPageEvent{index: index, done: true, err: ctx.Err()}
 					continue
 				}
+				completeScan := false
 				inst := instances[index]
 				query, skip, err := a.showInstanceQuery(ctx, reqCtx, inst, allInstances, base, budget)
 				if err == nil && !skip {
@@ -86,6 +88,7 @@ func (a *App) collectShowPages(r *http.Request, instances []seriesInstance, suff
 							// fetchShowPages independently scans from zero to the end.
 							// Remove only the client window, preserving all filters.
 							deleteQueryValues(query, "Limit", "StartIndex")
+							completeScan = episodeInventoryScanPublishable(suffix, query)
 							outcome.Published, outcome.Reason = a.publishScannedEpisodeInventory(ctx, inst, query, rows, budget)
 						} else {
 							outcome.Reason = "scan-incomplete"
@@ -94,7 +97,7 @@ func (a *App) collectShowPages(r *http.Request, instances []seriesInstance, suff
 					}
 				}
 				<-slots
-				events <- showPageEvent{index: index, done: true, err: err}
+				events <- showPageEvent{index: index, done: true, err: err, complete: completeScan}
 			}
 		}()
 	}
@@ -102,7 +105,11 @@ func (a *App) collectShowPages(r *http.Request, instances []seriesInstance, suff
 	for i, inst := range instances {
 		pages[i].instance = inst
 	}
-	state := showListAvailability{}
+	state := showListAvailability{completeServers: map[string]bool{}}
+	pending := map[string]int{}
+	for _, inst := range instances {
+		pending[inst.ServerID]++
+	}
 	received := 0
 	var grace *time.Timer
 	var graceC <-chan time.Time
@@ -122,6 +129,14 @@ func (a *App) collectShowPages(r *http.Request, instances []seriesInstance, suff
 		}
 		if event.done {
 			received++
+			// Skipped queries have no error, but cannot prove a missing primary.
+			if event.complete {
+				server := instances[event.index].ServerID
+				pending[server]--
+				if pending[server] == 0 {
+					state.completeServers[server] = true
+				}
+			}
 			state.confirmed = state.confirmed || event.err == nil
 			state.incomplete = state.incomplete || event.err != nil
 			if event.err != nil && a.Logger != nil {

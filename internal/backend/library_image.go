@@ -257,11 +257,11 @@ func (a *App) collectShowSeasons(r *http.Request, resolved *routeResolution) ([]
 	batch := a.IDStore.beginWriteBatch()
 	merged := map[int]*indexedItem{}
 	unknown := []indexedItem{}
-	identities := showIdentityGroups{}
+	identities := map[int]string{}
 	pages, availability := a.collectShowPages(r, instances, "Seasons", r.URL.Query())
 	for _, page := range pages {
 		inst, rows := page.instance, page.rows
-		a.registerShowIdentities(rows, inst.ServerID, false, identities, batch)
+		a.registerSeasonIdentities(rows, inst.ServerID, identities, batch)
 		rows = a.parentalFilterServerItems(r, inst.Client, rows)
 		for _, item := range rows {
 			season := cloneCatalogRawMap(item)
@@ -344,17 +344,24 @@ func (a *App) collectShowEpisodes(r *http.Request, resolved *routeResolution) ([
 	}
 	instances := a.collectAllowedInstances(reqCtx, resolved)
 	cfg := a.ConfigStore.Snapshot()
-	// Same write unit as the seasons page: one commit for the whole list, issued
-	// before the response (see handleShowsSeasons).
+	// Repair conflicting mappings before the list batch chooses display sources.
 	batch := a.IDStore.beginWriteBatch()
 	merged := map[*showIdentityGroup]int{}
 	var entries []indexedItem
 	var unkeyed []indexedItem
-	identities := showIdentityGroups{}
-	pages, availability := a.collectShowPages(r, instances, "Episodes", r.URL.Query())
+	query := r.URL.Query()
+	fields := splitQueryList(strings.Join(query[queryKey(query, "Fields")], ","))
+	if !containsString(fields, "ProviderIds") {
+		setQueryValue(query, "Fields", strings.Join(append(fields, "ProviderIds"), ","))
+	}
+	pages, availability := a.collectShowPages(r, instances, "Episodes", query)
+	availability.incomplete = availability.incomplete || seriesResolution.showListIncomplete()
+	byID := a.registerEpisodePages(pages, batch, &availability)
+	if availability.persistErr != nil {
+		return nil, availability
+	}
 	for _, page := range pages {
 		inst, rows := page.instance, page.rows
-		byID := a.registerShowIdentities(rows, inst.ServerID, true, identities, batch)
 		rows = a.parentalFilterServerItems(r, inst.Client, rows)
 		for _, item := range rows {
 			episode := cloneCatalogRawMap(item)
@@ -368,10 +375,13 @@ func (a *App) collectShowEpisodes(r *http.Request, resolved *routeResolution) ([
 				continue
 			}
 			originalID := itemID(episode)
-			group := byID[originalID]
+			group := byID[AdditionalInstance{originalID, inst.ServerID}]
 			if group == nil {
 				continue
 			}
+			// Metadata can come from a differently numbered copy.
+			seasonNum, episodeNum = group.coordinate.season, group.coordinate.number
+			episode["ParentIndexNumber"], episode["IndexNumber"] = seasonNum, episodeNum
 			episode["_originalId"] = originalID
 			episode["Id"] = group.virtualID
 			if index, found := merged[group]; found {
@@ -389,8 +399,14 @@ func (a *App) collectShowEpisodes(r *http.Request, resolved *routeResolution) ([
 		return entries[i].SortB < entries[j].SortB
 	})
 	items := make([]map[string]any, 0, len(entries)+len(unkeyed))
-	for _, entry := range entries {
+	emitted := make(map[string]bool, len(entries)+len(unkeyed))
+	for _, entry := range append(entries, unkeyed...) {
 		preservedID, _ := entry.Item["Id"].(string)
+		if emitted[preservedID] {
+			availability.incomplete = true
+			continue
+		}
+		emitted[preservedID] = true
 		a.recordShowDisplaySource(entry.Item, preservedID, entry.ServerID, batch)
 		entry.borrowMissingImages(preservedID, batch)
 		delete(entry.Item, "_originalId")
@@ -398,18 +414,6 @@ func (a *App) collectShowEpisodes(r *http.Request, resolved *routeResolution) ([
 		rewriteResponseIDsInto(entry.Item, entry.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r), batch)
 		entry.Item["Id"] = preservedID
 		items = append(items, entry.Item)
-	}
-	for _, entry := range unkeyed {
-		preservedID, _ := entry.Item["Id"].(string)
-		a.recordShowDisplaySource(entry.Item, preservedID, entry.ServerID, batch)
-		delete(entry.Item, "_originalId")
-		delete(entry.Item, "Id")
-		rewriteResponseIDsInto(entry.Item, entry.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r), batch)
-		entry.Item["Id"] = preservedID
-		items = append(items, entry.Item)
-	}
-	if seriesResolution.showListIncomplete() {
-		availability.incomplete = true
 	}
 	availability.persistErr = batch.commit()
 	return items, availability

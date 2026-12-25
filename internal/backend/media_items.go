@@ -309,7 +309,7 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			ViewServers: a.browseContainerViewServers(requestContextFrom(r.Context()), parentID),
 			ScopedView:  true,
 			RelatedIDs:  []string{parentID},
-			Build:       a.buildUserContainerBrowse(w, r, parentID, query),
+			Build:       a.buildItemsContainerBrowse(w, r, parentID, query),
 		})
 		return
 	}

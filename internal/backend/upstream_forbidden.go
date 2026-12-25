@@ -7,6 +7,10 @@ import (
 	"time"
 )
 
+func (c *UpstreamClient) trustedResponse(resp *http.Response) bool {
+	return resp.Request != nil && c.classifyOutboundTarget(resp.Request.URL) == outboundTargetTrusted
+}
+
 // A forbidden resource says nothing about the validity of the shared login.
 // Probe with a frozen credential and no recovery hook.
 func (c *UpstreamClient) probeForbidden(auth upstreamAuthSnapshot, headers http.Header) {
@@ -43,7 +47,7 @@ func (c *UpstreamClient) probeForbidden(auth upstreamAuthSnapshot, headers http.
 			return
 		}
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden {
+		if !probe.trustedResponse(resp) || (resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden) {
 			return
 		}
 		if c.recoveryPool != nil {
