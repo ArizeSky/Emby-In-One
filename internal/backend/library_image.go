@@ -19,6 +19,36 @@ type indexedItem struct {
 	ServerID string
 	SortA    int
 	SortB    int
+	// siblings are the merged copies whose metadata was not chosen.
+	siblings []showCopy
+}
+
+type showCopy struct {
+	item     map[string]any
+	serverID string
+}
+
+// addShowCopy merges another copy of the same season or episode. The one with
+// the better metadata is displayed; the other is kept for its images.
+func (e *indexedItem) addShowCopy(item map[string]any, serverID string, cfg Config) {
+	other := showCopy{item, serverID}
+	if isBetterMetadata(e.Item, e.ServerID, item, serverID, cfg) {
+		other = showCopy{e.Item, e.ServerID}
+		e.Item, e.ServerID = item, serverID
+	}
+	e.siblings = append(e.siblings, other)
+}
+
+// borrowMissingImages fills images the displayed copy lacks from its siblings.
+// Call it after recordShowDisplaySource, which assigns every image already in
+// the item to the displayed copy.
+func (e *indexedItem) borrowMissingImages(virtualID string, batch *idWriteBatch) {
+	for _, sibling := range e.siblings {
+		originalID, _ := sibling.item["_originalId"].(string)
+		for _, image := range fillMissingImages(e.Item, sibling.item) {
+			batch.SetImageSource(virtualID, image.imageType, image.tag, sibling.serverID, originalID)
+		}
+	}
 }
 
 func (a *App) registerLibraryAndImageRoutes(mux *http.ServeMux) {
@@ -255,13 +285,9 @@ func (a *App) collectShowSeasons(r *http.Request, resolved *routeResolution) ([]
 				if originalID, _ := season["Id"].(string); virtualID != "" && originalID != "" {
 					batch.AssociateAdditionalInstance(virtualID, originalID, inst.ServerID)
 				}
-				// Check if candidate has better metadata; if so, replace
-				if isBetterMetadata(existing.Item, existing.ServerID, season, inst.ServerID, cfg) {
-					season["_originalId"], _ = season["Id"].(string)
-					season["Id"] = virtualID
-					existing.Item = season
-					existing.ServerID = inst.ServerID
-				}
+				season["_originalId"], _ = season["Id"].(string)
+				season["Id"] = virtualID
+				existing.addShowCopy(season, inst.ServerID, cfg)
 				continue
 			}
 			originalID, _ := season["Id"].(string)
@@ -280,6 +306,7 @@ func (a *App) collectShowSeasons(r *http.Request, resolved *routeResolution) ([]
 		item := merged[idx].Item
 		preservedID, _ := item["Id"].(string)
 		a.recordShowDisplaySource(item, preservedID, merged[idx].ServerID, batch)
+		merged[idx].borrowMissingImages(preservedID, batch)
 		delete(item, "_originalId")
 		delete(item, "Id")
 		rewriteResponseIDsInto(item, merged[idx].ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r), batch)
@@ -348,11 +375,7 @@ func (a *App) collectShowEpisodes(r *http.Request, resolved *routeResolution) ([
 			episode["_originalId"] = originalID
 			episode["Id"] = group.virtualID
 			if index, found := merged[group]; found {
-				existing := &entries[index]
-				if isBetterMetadata(existing.Item, existing.ServerID, episode, inst.ServerID, cfg) {
-					existing.Item = episode
-					existing.ServerID = inst.ServerID
-				}
+				entries[index].addShowCopy(episode, inst.ServerID, cfg)
 				continue
 			}
 			merged[group] = len(entries)
@@ -369,6 +392,7 @@ func (a *App) collectShowEpisodes(r *http.Request, resolved *routeResolution) ([
 	for _, entry := range entries {
 		preservedID, _ := entry.Item["Id"].(string)
 		a.recordShowDisplaySource(entry.Item, preservedID, entry.ServerID, batch)
+		entry.borrowMissingImages(preservedID, batch)
 		delete(entry.Item, "_originalId")
 		delete(entry.Item, "Id")
 		rewriteResponseIDsInto(entry.Item, entry.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r), batch)
