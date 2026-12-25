@@ -44,6 +44,7 @@
   // cannot touch page/login state itself. It is the only authority allowed to
   // end a browsing session on a 401 (W-3).
   let notifySessionExpired = null;
+  let accountEpoch = 0;
   // A 401 from the login request itself means "wrong credentials", not "the
   // session expired", and must keep its own message.
   const AUTHENTICATE_PATH = '/Users/AuthenticateByName';
@@ -128,6 +129,7 @@
   }
 
   async function api(path, opts = {}) {
+    const epoch = accountEpoch;
     const token = storageGet('eio_token');
     // Anonymous theme-site reads deliberately carry no token; every other
     // request authenticates with X-Emby-Token only. The web client sends no
@@ -172,7 +174,7 @@
       // that is no longer current (switched account/logged out in the
       // meantime) cannot end the newer session. The error is still thrown so
       // the caller's own state stays truthful; non-401 errors are untouched.
-      if (res.status === 401 && token && !anonymous && !prefetch && !path.startsWith(AUTHENTICATE_PATH)
+      if (epoch === accountEpoch && res.status === 401 && token && !anonymous && !prefetch && !path.startsWith(AUTHENTICATE_PATH)
           && storageGet('eio_token') === token
           && typeof notifySessionExpired === 'function') {
         try { notifySessionExpired(); } catch (e) { /* the login view still wins */ }
@@ -185,14 +187,14 @@
     // as a complete list (review 06/F-01).
     const headerIncomplete = res.headers.get('X-EIO-Results-Incomplete') === 'true';
     if (res.status === 204) {
-      if (!prefetch && headerIncomplete && typeof notifyPartialResults === 'function') notifyPartialResults();
+      if (epoch === accountEpoch && !prefetch && headerIncomplete && typeof notifyPartialResults === 'function') notifyPartialResults();
       return null;
     }
     const data = await res.json();
     const bodyIncomplete = !!(data && typeof data === 'object' && data.EioIncompleteResults);
     // A partial merged candidate set is still usable; surface it lightly rather
     // than rendering the failure as an empty library (plan §8.9).
-    if (!prefetch && (bodyIncomplete || headerIncomplete) && typeof notifyPartialResults === 'function') {
+    if (epoch === accountEpoch && !prefetch && (bodyIncomplete || headerIncomplete) && typeof notifyPartialResults === 'function') {
       notifyPartialResults();
     }
     return data;
@@ -359,6 +361,8 @@
 
       async function doLogin() {
         if (!loginForm.value.user || !loginForm.value.pass) return;
+        if (loginLoading.value) return;
+        const epoch = accountEpoch;
         loginLoading.value = true; loginError.value = '';
         try {
           // The marker tells the server this login comes from the web player, so
@@ -369,10 +373,13 @@
             headers: { 'X-EIO-Web-Client': '1' },
             body: JSON.stringify({ Username: loginForm.value.user, Pw: loginForm.value.pass }),
           });
+          if (epoch !== accountEpoch) return;
           if (res.User?.Policy?.IsAdministrator) {
             loginError.value = '管理员账号请使用 /admin 管理面板登录。';
             loginLoading.value = false; return;
           }
+          if (accountId && accountId !== res.User.Id) leavePagesToLogin();
+          accountId = res.User.Id;
           storageSet('eio_token', res.AccessToken);
           storageSet('eio_user_id', res.User.Id);
           if (appearance) appearance.enterSession(res.User.Id);
@@ -390,6 +397,7 @@
             watchRoom.joinPending();
           }
         } catch (e) {
+          if (epoch !== accountEpoch) return;
           loginError.value = '登录失败：' + safeError(e);
           loginShake.value = true;
           setTimeout(() => { loginShake.value = false; }, 400);
@@ -414,12 +422,7 @@
       function handleSessionExpired() {
         leavePagesToLogin();
         if (appearance) appearance.leaveSession();
-        currentUser.value = null;
         storageRemove('eio_token'); storageRemove('eio_user_id');
-        // A shared device must not be able to reveal the previous account's
-        // password through the show-password control after a passive logout.
-        loginForm.value = { user: '', pass: '' };
-        passwordVisible.value = false;
         loginError.value = '登录状态已失效，请重新登录。';
         setHash('#/');
       }
@@ -430,11 +433,7 @@
         // keep a live token while the server round-trip is pending; the explicit
         // revocation below carries the token it captured before clearing.
         const token = storageGet('eio_token');
-        if (watchRoom) watchRoom.onSessionEnded();
-        home.cancel(); search.cancel();
-        if (handoff) handoff.close();
-        toasts.clear();
-        stopPlayer('logout'); playerUI.reset(); playerUI.detach();
+        leavePagesToLogin('logout');
         // Drop back to the anonymous appearance before clearing the token so a
         // later logout cannot expose the previous account's cached choice.
         if (appearance) appearance.leaveSession();
@@ -513,48 +512,8 @@
       }
 
       /* ---- collection (resume / favorites) ---- */
-      const collectionItems = ref([]);
-      const collectionLoading = ref(false);
-      const collectionError = ref('');
-      // A partial (incomplete) list is shown with a non-blocking notice; it is
-      // never pretended to be the complete collection.
-      const collectionNotice = ref('');
-      let collectionRequest = null;
-
-      async function loadCollection(kind) {
-        collectionRequest?.abort();
-        const request = collectionRequest = new AbortController();
-        collectionLoading.value = true; collectionError.value = ''; collectionNotice.value = '';
-        collectionItems.value = [];
-        const path = `/Users/${storageGet('eio_user_id')}/Items`;
-        try {
-          const params = {
-            Fields: kind === 'resume'
-              ? 'PrimaryImageAspectRatio,RunTimeTicks,UserData,SeriesName,SeriesId,SeasonId,IndexNumber,ParentIndexNumber'
-              : 'PrimaryImageAspectRatio,RunTimeTicks,UserData,SeriesName',
-            Recursive: true,
-          };
-          if (kind === 'favorites') { params.Filters = 'IsFavorite'; params.IncludeItemTypes = 'Movie,Series,Episode'; }
-          let items;
-          try {
-            items = await allItems(api, kind === 'resume' ? path + '/Resume' : path, params, { signal: request.signal });
-          } catch (e) {
-            // A partial candidate set is still usable; show it with a notice
-            // instead of an empty page or an exact-looking total (W04 handoff).
-            if (!isPartialResults(e)) throw e;
-            items = e.items.slice();
-            if (collectionRequest === request) collectionNotice.value = '列表可能不完整，可稍后重试补全';
-          }
-          if (collectionRequest === request && !request.signal.aborted) collectionItems.value = items;
-        } catch (e) {
-          if (e.name !== 'AbortError' && collectionRequest === request && !request.signal.aborted) {
-            collectionError.value = '加载失败：' + safeError(e);
-          }
-        } finally {
-          if (collectionRequest === request) collectionLoading.value = false;
-        }
-        refreshIcons();
-      }
+      const collection = EIOPages.createCollection({ api, allItems, storageGet, isPartialResults, safeError, refreshIcons });
+      const { collectionItems, collectionLoading, collectionError, collectionNotice, loadCollection } = collection;
 
       /* ---- library ---- */
       const libraryScrolled = ref(false);
@@ -775,19 +734,22 @@
       async function toggleFavorite(item, remove) {
         const id = item?.Id;
         if (!id || favoriteBusyId.value === id) return;
+        const epoch = accountEpoch;
         favoriteBusyId.value = id;
         const previous = item.UserData?.IsFavorite;
         try {
           if (remove) await api(`/Users/${storageGet('eio_user_id')}/FavoriteItems/${id}`, { method: 'DELETE' });
           else await api(`/Users/${storageGet('eio_user_id')}/FavoriteItems/${id}`, { method: 'POST' });
+          if (epoch !== accountEpoch) return;
           item.UserData = { ...(item.UserData || {}), IsFavorite: !remove };
           toasts.push(remove ? '已取消收藏' : '已加入收藏');
           if (navPage.value === 'favorites' && remove) loadCollection('favorites');
         } catch (e) {
+          if (epoch !== accountEpoch && !(e.status === 401 && !accountId)) return;
           if (item.UserData) item.UserData.IsFavorite = previous;
           toasts.push({ message: '收藏操作失败：' + safeError(e), kind: 'error' });
         } finally {
-          favoriteBusyId.value = ''; refreshIcons();
+          if (epoch === accountEpoch) { favoriteBusyId.value = ''; refreshIcons(); }
         }
       }
 
@@ -860,7 +822,7 @@
         episodeQueuePartial, queueError, trackBusy, subtitleBusy, playerVolume, lastNonZeroVolume,
         seekPreview, previousEpisode, nextEpisode, audioTracks, subtitleTracks, versionOptions,
         audioOptions, subtitleOptions, playerLoadingText, seekTitle, seekPercent, rateUI,
-        playItem, startPlayerFromRoute, stopPlayer, exitPlayer, retryPlayback, selectErrorSource,
+        playItem, startPlayerFromRoute, stopPlayer, resetPlayback, exitPlayer, retryPlayback, selectErrorSource,
         retryEpisodeQueue, toggleEpisodeMenu, refreshPlaybackInfo, switchVersion, selectAudio, selectSubtitle, previewSeek, endScrub,
         cancelScrub, onWasmSeek, changeVolume, toggleMute, toggleFullscreen, wasmTogglePause,
         playAdjacent, selectPlaybackRate, roomTransportLocked, setWatchRoomControl,
@@ -912,6 +874,10 @@
           },
           getToken: () => storageGet('eio_token'),
           features: () => playbackFeatures,
+          onInvalidInvite(message) {
+            if (storageGet('eio_token')) toasts.push({ message, kind: 'error' });
+            else loginError.value = message;
+          },
           toasts,
           location: window.location,
           history: window.history,
@@ -919,7 +885,7 @@
         : null;
       // Consume the invite fragment before the router sees it: a reload never
       // falls back to the login page because of an invite fragment.
-      if (watchRoom) watchRoom.consumeInviteFragment();
+      const inviteOpened = watchRoom && watchRoom.consumeInviteFragment();
 
       /* ---- external playback handoff (plan §A2) ---- */
       // A1 issues short-lived tickets; the new module owns request/validation/
@@ -1123,13 +1089,43 @@
         try { lucide.createIcons(); } catch (e) {}
       }, { flush: 'post' });
 
-      function leavePagesToLogin() {
-        if (watchRoom) watchRoom.onSessionEnded();
-        home.cancel(); search.cancel();
-        library.cancel(); itemRequest?.abort(); collectionRequest?.abort();
-        if (handoff) handoff.close();
-        stopPlayer('route-leave'); playerUI.reset(); playerUI.detach(); pendingSelection.clear();
+      let accountId = storageGet('eio_user_id');
+      function leavePagesToLogin(reason = 'route-leave') {
+        accountEpoch++;
+        accountId = null;
+        featureRequest = featureToken = null;
+        Object.assign(playbackFeatures, { dualCache: false, dualCacheBudget: null, watchParty: false });
+        window.EIONav?.closePosterMenu();
+        window.EIONav?.markPosterSource(null);
+        loginForm.value = { user: '', pass: '' };
+        passwordVisible.value = false;
         page.value = 'login';
+        currentUser.value = null;
+        loginLoading.value = false;
+        watchRoom?.onSessionEnded();
+        closeDetailLayers();
+        handoff?.close();
+        toasts.clear();
+        home.reset(); hero.reset(); search.reset();
+        recentSearches.forget();
+        libServerFilter.value = ''; libExpanded.value = false;
+        library.reset(); libraryScrolled.value = false;
+        collection.reset();
+        itemRequest?.abort(); itemRequest = null;
+        itemDetail.value = null; itemDetailLoading.value = false;
+        itemError.value = ''; favoriteBusyId.value = '';
+        seriesSeasons.value = []; seasonEpisodes.value = {};
+        seriesLoading.value = false; seriesError.value = '';
+        seasonLoading.value = {}; seasonErrors.value = {};
+        currentMediaSourceId.value = null;
+        detailAudioIndex.value = detailSubtitleIndex.value = -1;
+        detailView.reset();
+        resetPlayback(reason);
+      }
+
+      function onAccountStorage(event) {
+        syncImageToken(event);
+        if (accountId && (!storageGet('eio_token') || accountId !== storageGet('eio_user_id'))) leavePagesToLogin();
       }
 
       function syncFromHash() {
@@ -1139,13 +1135,14 @@
         if (handoff) handoff.close();
         if (r === '' || r === 'login') { leavePagesToLogin(); return; }
         if (!storageGet('eio_token')) { leavePagesToLogin(); return; }
+        accountId = storageGet('eio_user_id');
         const target = routeMap[r];
         if (!target) return;
         if (target !== 'home') home.cancel();
         if (target !== 'search') search.cancel();
         if (target !== 'library') library.cancel();
         if (target !== 'item') itemRequest?.abort();
-        if (target !== 'resume' && target !== 'favorites') collectionRequest?.abort();
+        if (target !== 'resume' && target !== 'favorites') collection.cancel();
         if (navPage.value === 'player' && target !== 'player') {
           stopPlayer('route-leave'); playerUI.reset(); playerUI.detach(); pendingSelection.clear();
         }
@@ -1163,14 +1160,16 @@
       function onScroll() { libraryScrolled.value = window.scrollY > 8; }
 
       onMounted(async () => {
-        window.addEventListener('storage', syncImageToken);
+        window.addEventListener('storage', onAccountStorage);
         window.addEventListener('hashchange', onHashChange);
         window.addEventListener('scroll', onScroll, { passive: true });
         window.addEventListener('resize', repositionDetailLayers, { passive: true });
         lucide.createIcons();
         if (storageGet('eio_token')) {
+          const epoch = accountEpoch;
           try {
             const me = await api(`/Users/${storageGet('eio_user_id')}`);
+            if (epoch !== accountEpoch) return;
             // An admin token must not keep a web session alive: /admin is the
             // only supported admin entry point.
             if (me.Policy?.IsAdministrator) {
@@ -1192,7 +1191,9 @@
             const hadHash = !!window.location.hash;
             window.location.hash = window.location.hash || '#/home';
             if (hadHash) syncFromHash();
+            watchRoom?.joinPending();
           } catch (e) {
+            if (epoch !== accountEpoch) return;
             // Only an explicit 401 ends the session. A transient failure (a
             // restarting server, a network blip, a 502) must not destroy a
             // valid token: the user stays on the login form with the session
@@ -1206,13 +1207,13 @@
             setHash('#/');
           }
         } else {
-          syncFromHash();
+          if (!inviteOpened) syncFromHash();
           refreshAppearanceRemote();
         }
       });
 
       onBeforeUnmount(() => {
-        window.removeEventListener('storage', syncImageToken);
+        window.removeEventListener('storage', onAccountStorage);
         window.removeEventListener('hashchange', onHashChange);
         window.removeEventListener('scroll', onScroll);
         window.removeEventListener('resize', repositionDetailLayers);
@@ -1221,7 +1222,7 @@
         if (watchRoom) watchRoom.dispose();
         home.dispose(); search.dispose(); hero.dispose(); toasts.dispose();
         libraryView.dispose(); library.dispose(); playerUI.dispose(); rateUI.dispose();
-        itemRequest?.abort(); collectionRequest?.abort();
+        itemRequest?.abort(); collection.cancel();
         stopPlayer('unmount');
         if (appearance) appearance.destroy();
         if (themeTransport) themeTransport.destroy();

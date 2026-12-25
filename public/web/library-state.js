@@ -160,6 +160,7 @@
         if (e.name === 'AbortError') return;
         if (request === current) error.value = '媒体库信息加载失败';
       }
+      if (request !== current || current.signal.aborted) return;
       // Genres are decorative chips: a failure here must never block items.
       deps.api(`/Genres?ParentId=${nextId}&UserId=${uid()}&Limit=50`, { signal: current.signal })
         .then(res => { if (request === current) genres.value = (res.Items || []).map(g => g.Name); })
@@ -358,7 +359,14 @@
       browseStale.value = false;
       dropBrowseRound();
     }
-    function dispose() { cancel(); seenIds.clear(); items.value = []; }
+    function reset() {
+      cancel();
+      resetPaging();
+      id = type = name.value = error.value = filter.value = '';
+      items.value = []; genres.value = [];
+      sort.value = 'DateCreated,Descending';
+    }
+    function dispose() { reset(); }
 
     return { name, items, loading, pageLoading, total, retryAppend, filter, sort, genres, hasMore,
       partial, partialStalled, partialNotice, partialCanContinue, error, pageError, countText, view,
@@ -366,7 +374,7 @@
       // server rejected it, and the refresh action the page offers for it.
       browseId, browseExpiresAt, browseStale, refresh,
       load, loadMore, retryPage, continuePartial, retry,
-      setFilter, setSort, clearFilter, cancel, dispose };
+      setFilter, setSort, clearFilter, cancel, reset, dispose };
   }
 
   window.EIOLibrary = { create };

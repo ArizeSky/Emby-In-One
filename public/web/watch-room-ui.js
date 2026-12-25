@@ -85,6 +85,7 @@
       var documentRef = deps.document || (typeof document !== 'undefined' ? document : null);
       var clipboard = deps.clipboard || (typeof navigator !== 'undefined' ? navigator.clipboard : null);
 
+      var session = 0;
       var enabled = ref(false);
       var panel = ref(null);
       var busy = ref(false);
@@ -162,18 +163,20 @@
       }
 
       function refreshEnabled() {
+        var generation = session;
         var current = features();
         if (current && current.watchParty === true) {
           enabled.value = true;
           return Promise.resolve(true);
         }
         return apiFn('/System/PlaybackFeatures').then(function (payload) {
+          if (generation !== session) return false;
           var on = !!(payload && payload.watchParty === true);
           enabled.value = on;
           if (current && typeof current === 'object') current.watchParty = on;
           return on;
         }).catch(function () {
-          enabled.value = false;
+          if (generation === session) enabled.value = false;
           return false;
         });
       }
@@ -247,6 +250,7 @@
       function createRoom() {
         var context = itemContext.value;
         if (!context || busy.value) return Promise.resolve(null);
+        var generation = session;
         busy.value = true;
         clearTransient();
         return engine.createRoom({
@@ -254,6 +258,7 @@
           mediaSourceId: context.mediaSourceId,
           positionTicks: context.positionTicks
         }).then(function (state) {
+          if (generation !== session) return null;
           busy.value = false;
           if (state) {
             panel.value = 'room';
@@ -263,6 +268,7 @@
           }
           return state;
         }).catch(function () {
+          if (generation !== session) return null;
           busy.value = false;
           return null;
         });
@@ -275,46 +281,42 @@
         engine.setPlayback(playback);
       }
 
-      // inviterCandidate accepts a pasted invite link, a bare roomId/invite pair
-      // or a fragment; only the two opaque values are kept.
+      function decodeInvite(match) {
+        try {
+          if (match) return { roomId: decodeURIComponent(match[1]), invite: decodeURIComponent(match[2]) };
+        } catch (e) { /* malformed percent encoding */ }
+        error.value = '邀请链接无效';
+        return null;
+      }
+
       function inviterCandidate(prefill) {
         var text = String(prefill || '').trim();
         joinRoomId.value = '';
-        if (!text) { inviteInput.value = ''; return; }
-        var match = INVITE_FRAGMENT.exec('#' + text.replace(/^#/, ''));
-        if (!match) {
-          var parts = text.split(':');
-          if (parts.length === 2 && /^[A-Za-z0-9_]+$/.test(parts[0]) && /^[A-Za-z0-9]+$/.test(parts[1])) {
-            joinRoomId.value = parts[0];
-            inviteInput.value = parts[1];
-            return;
-          }
-          inviteInput.value = text;
-          return;
-        }
-        joinRoomId.value = decodeURIComponent(match[1]);
-        inviteInput.value = decodeURIComponent(match[2]);
+        inviteInput.value = text;
+        if (!text) return;
+        var hash = text.indexOf('#');
+        var fragment = hash < 0 ? '#' + text : text.slice(hash);
+        var parsed = decodeInvite(INVITE_FRAGMENT.exec(fragment) || /^([^:]+):([^:]+)$/.exec(text));
+        if (!parsed) return;
+        joinRoomId.value = parsed.roomId;
+        inviteInput.value = parsed.invite;
       }
 
       function joinRoom() {
         if (busy.value) return Promise.resolve(null);
-        var invite = String(inviteInput.value || '').trim();
-        var roomId = joinRoomId.value;
-        if (!invite) {
+        if (!String(inviteInput.value || '').trim()) {
           error.value = '请填写邀请链接或邀请码';
           return Promise.resolve(null);
         }
-        if (!roomId) {
-          var parsed = invite.split(':');
-          if (parsed.length === 2) { roomId = parsed[0]; invite = parsed[1]; }
-        }
-        if (!roomId) {
-          error.value = '邀请链接无效';
-          return Promise.resolve(null);
-        }
+        if (!joinRoomId.value || /[:#]/.test(inviteInput.value)) inviterCandidate(inviteInput.value);
+        var roomId = joinRoomId.value;
+        var invite = inviteInput.value;
+        if (!roomId) return Promise.resolve(null);
+        var generation = session;
         busy.value = true;
         clearTransient();
         return engine.joinRoom(roomId, invite).then(function (state) {
+          if (generation !== session) return null;
           busy.value = false;
           if (state) {
             panel.value = 'room';
@@ -325,6 +327,7 @@
           }
           return state;
         }).catch(function () {
+          if (generation !== session) return null;
           busy.value = false;
           return null;
         });
@@ -431,17 +434,19 @@
       function consumeInviteFragment() {
         if (!locationRef || typeof locationRef.hash !== 'string') return false;
         var hash = locationRef.hash;
-        if (hash.indexOf('eio-watch=') < 0) return false;
+        var parameter = /(?:^#|&)eio-watch=[^&]*/;
+        if (!parameter.test(hash)) return false;
         var match = INVITE_FRAGMENT.exec(hash);
-        if (!match) return false;
-        pendingJoin.value = {
-          roomId: decodeURIComponent(match[1]),
-          invite: decodeURIComponent(match[2])
-        };
-        joinRoomId.value = pendingJoin.value.roomId;
-        inviteInput.value = pendingJoin.value.invite;
-        panel.value = 'join';
-        var clean = hash.replace(INVITE_FRAGMENT, '').replace(/#$/, '');
+        pendingJoin.value = decodeInvite(match);
+        if (pendingJoin.value) {
+          joinRoomId.value = pendingJoin.value.roomId;
+          inviteInput.value = pendingJoin.value.invite;
+          panel.value = 'join';
+        } else {
+          if (deps.onInvalidInvite) deps.onInvalidInvite(error.value);
+          else pushToast(error.value, 'error');
+        }
+        var clean = hash.replace(parameter, '').replace(/#$/, '');
         if (!clean || clean === '#') clean = '#/home';
         try {
           if (historyRef && typeof historyRef.replaceState === 'function') {
@@ -468,6 +473,8 @@
       // Session ended (logout/expired): the server-side member must go too, but
       // no API call carries a token any more, so only local state is cleared.
       function onSessionEnded() {
+        session++;
+        busy.value = false;
         try { engine.leaveRoom(); } catch (e) {}
         // The engine's leave path emits an idle state that normally unlocks the
         // local player controls; force it again because the session token is

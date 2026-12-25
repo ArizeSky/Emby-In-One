@@ -1047,7 +1047,10 @@ var __eioPacketOwnership = __webpack_require__(90193);
           if (stale(ticket)) throw codedError('EIO_MUX_PULL_STALE');
           firstDts = readDts(stream.backPacket);
           firstPts = readPts(stream.backPacket);
-          if (startTime > firstPts) duration += startTime - native.scaleInt(firstDts, timeBase, native.millisecondsTimeBase);
+          if (firstPts !== native.noTimestamp && firstDts !== native.noTimestamp &&
+              startTime > native.scaleInt(firstPts, timeBase, native.millisecondsTimeBase)) {
+            duration += startTime - native.scaleInt(firstDts, timeBase, native.millisecondsTimeBase);
+          }
           native.writeI32(stream.backPacket + 32, outputOf(stream).index);
           host.eioProbeWrite(stream, stream.backPacket);
           if (stale(ticket)) throw codedError('EIO_MUX_PULL_STALE');

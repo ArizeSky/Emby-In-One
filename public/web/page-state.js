@@ -52,7 +52,7 @@
     let controller = null;
 
     function uid() { return deps.getUserId?.(); }
-    function live(gen, signal) { return gen === generation && !signal.aborted && !!deps.isActive?.(); }
+    function live(gen, signal) { return gen === generation && owner === uid() && !signal.aborted && !!deps.isActive?.(); }
 
     async function loadResume(gen, signal) {
       resumeLoading.value = true; resumeError.value = ''; resumeSlow.start();
@@ -75,9 +75,8 @@
         if (!live(gen, signal)) return;
         const items = res.Items || [];
         deps.libraries.value = items;
-        // Rows are rebuilt only from a committed Views response. A failed or
-        // stale Views keeps them empty (load() already cancelled them).
-        libraryRows.reset(items);
+        // Keep same-account previews visible until the visible rows refresh.
+        libraryRows.reset(items, true);
       } catch (e) {
         if (e.name === 'AbortError' || !live(gen, signal)) return;
         viewsError.value = '媒体库加载失败';
@@ -119,17 +118,30 @@
       await Promise.allSettled(targets.map(lib => loadLatest(gen, signal, lib)));
     }
 
-    function cancel() {
+    function cancel(keepRows = false) {
       generation++;
       controller?.abort();
       controller = null;
-      libraryRows.cancel();
+      if (!keepRows) libraryRows.cancel();
       viewsSlow.stop(); resumeSlow.stop(); latestSlow.stop();
       viewsLoading.value = false; resumeLoading.value = false;
     }
 
-    function load() {
+    let owner = uid();
+    function reset() {
       cancel();
+      deps.libraries.value = [];
+      deps.latestSections.value = [];
+      resumeItems.value = [];
+      viewsError.value = resumeError.value = '';
+      latestLoading.value = {}; latestError.value = {};
+      owner = null;
+    }
+
+    function load() {
+      if (owner !== uid()) reset();
+      else cancel(true);
+      owner = uid();
       const gen = generation;
       const ctrl = controller = new AbortController();
       const signal = ctrl.signal;
@@ -159,7 +171,7 @@
 
     return { resumeItems, viewsLoading, viewsError, resumeLoading, resumeError,
       latestLoading, latestError, viewsSlow, resumeSlow, latestSlow, libraryRows,
-      load, cancel, retryResume, retryLatest, dispose };
+      load, cancel, reset, retryResume, retryLatest, dispose };
   }
 
   /* Search: generation-guarded debounce + request, grouped results. */
@@ -246,10 +258,73 @@
       return run(term);
     }
 
+    function reset() {
+      cancel();
+      deps.searchQuery.value = submittedQuery.value = error.value = '';
+      clearResults();
+    }
     function dispose() { cancel(); }
 
-    return { error, submittedQuery, waiting, slow, movieResults, seriesResults, schedule, retry, cancel, dispose };
+    return { error, submittedQuery, waiting, slow, movieResults, seriesResults, schedule, retry, cancel, reset, dispose };
   }
 
-  window.EIOPages = { createHome, createSearch };
+  function createCollection({ api, allItems, storageGet, isPartialResults, safeError, refreshIcons }) {
+    const { ref } = window.Vue;
+    const collectionItems = ref([]);
+    const collectionLoading = ref(false);
+    const collectionError = ref('');
+    // A partial (incomplete) list is shown with a non-blocking notice; it is
+    // never pretended to be the complete collection.
+    const collectionNotice = ref('');
+    let collectionRequest = null;
+
+    async function loadCollection(kind) {
+      collectionRequest?.abort();
+      const request = collectionRequest = new AbortController();
+      collectionLoading.value = true; collectionError.value = ''; collectionNotice.value = '';
+      collectionItems.value = [];
+      const path = `/Users/${storageGet('eio_user_id')}/Items`;
+      try {
+        const params = {
+          Fields: kind === 'resume'
+            ? 'PrimaryImageAspectRatio,RunTimeTicks,UserData,SeriesName,SeriesId,SeasonId,IndexNumber,ParentIndexNumber'
+            : 'PrimaryImageAspectRatio,RunTimeTicks,UserData,SeriesName',
+          Recursive: true,
+        };
+        if (kind === 'favorites') { params.Filters = 'IsFavorite'; params.IncludeItemTypes = 'Movie,Series,Episode'; }
+        let items;
+        try {
+          items = await allItems(api, kind === 'resume' ? path + '/Resume' : path, params, { signal: request.signal });
+        } catch (e) {
+          // A partial candidate set is still usable; show it with a notice
+          // instead of an empty page or an exact-looking total (W04 handoff).
+          if (!isPartialResults(e)) throw e;
+          items = e.items.slice();
+          if (collectionRequest === request) collectionNotice.value = '列表可能不完整，可稍后重试补全';
+        }
+        if (collectionRequest === request && !request.signal.aborted) collectionItems.value = items;
+      } catch (e) {
+        if (e.name !== 'AbortError' && collectionRequest === request && !request.signal.aborted) {
+          collectionError.value = '加载失败：' + safeError(e);
+        }
+      } finally {
+        if (collectionRequest === request) collectionLoading.value = false;
+      }
+      refreshIcons();
+    }
+
+    function cancel() {
+      collectionRequest?.abort();
+      collectionRequest = null;
+      collectionLoading.value = false;
+    }
+    function reset() {
+      cancel();
+      collectionItems.value = [];
+      collectionNotice.value = collectionError.value = '';
+    }
+    return { collectionItems, collectionLoading, collectionError, collectionNotice, loadCollection, cancel, reset };
+  }
+
+  window.EIOPages = { createHome, createSearch, createCollection };
 })();

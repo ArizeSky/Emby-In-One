@@ -24,6 +24,7 @@
 
   function closePosterMenu() {
     menuState.open = false;
+    menuState.item = null;
   }
 
   function markPosterSource(element) {

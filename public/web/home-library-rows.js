@@ -70,10 +70,18 @@
 
     /* ================= public state transitions ================= */
 
-    function reset(libraries) {
+    function reset(libraries, keepPreviews = false) {
       if (disposed) return;
       invalidate();
-      rows.value = buildRows(libraries);
+      const next = buildRows(libraries);
+      if (keepPreviews) {
+        const previous = new Map(rows.value.map(row => [row.key, row]));
+        for (const row of next) {
+          const old = previous.get(row.key);
+          if (old?.libraryType === row.libraryType) row.items = old.items;
+        }
+      }
+      rows.value = next;
     }
 
     function ensure(id) {

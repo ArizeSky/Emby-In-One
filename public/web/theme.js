@@ -390,6 +390,7 @@
 
     const subscribers = new Set();
     const catalog = new Map([['builtin', BUILTIN]]);
+    let catalogReady = false;
     let siteDefault = normalizeSite(options.siteDefault) || { ...DEFAULT_SITE };
     let matchMedia = options.matchMedia !== undefined
       ? options.matchMedia
@@ -581,14 +582,15 @@
       if (destroyed) return publicResolved();
       next = next || {};
       const current = state.preference || defaultPreference(state.identity ? 'user' : 'anon', state.identity);
-      let themeId = Object.prototype.hasOwnProperty.call(next, 'themeId') ? next.themeId : current.themeId;
+      const explicitTheme = Object.prototype.hasOwnProperty.call(next, 'themeId');
+      let themeId = explicitTheme ? next.themeId : current.themeId;
       let mode = Object.prototype.hasOwnProperty.call(next, 'mode') ? next.mode : current.mode;
       state.forcedNotice = '';
 
       if (themeId !== null && !validThemeId(themeId)) {
         state.forcedNotice = '无效主题，已恢复内置主题';
         themeId = 'builtin';
-      } else if (themeId !== null && !catalog.has(themeId)) {
+      } else if (themeId !== null && (explicitTheme || catalogReady) && !catalog.has(themeId)) {
         state.forcedNotice = '主题不可用，已恢复内置主题';
         themeId = 'builtin';
       }
@@ -631,6 +633,7 @@
       state.identity = identity;
       state.forcedNotice = '';
       state.remoteError = '';
+      if (deps.loadCatalog) catalogReady = false;
       state.remoteStatus = 'local';
       const cached = readCached(identity);
       if (cached.invalid) state.forcedNotice = '外观缓存无效，已恢复内置主题';
@@ -652,6 +655,7 @@
         if (!theme || theme.id === 'builtin' || next.has(theme.id)) continue;
         next.set(theme.id, theme);
       }
+      catalogReady = true;
       catalog.clear();
       for (const [id, theme] of next) catalog.set(id, theme);
       applyPreference(state.preference, 'catalog');
@@ -712,6 +716,7 @@
       pending = controller;
       pendingKind = 'refresh';
       state.remoteError = '';
+      if (deps.loadCatalog) catalogReady = false;
       state.remoteStatus = 'loading';
       emit('remote-start');
       const current = function () {

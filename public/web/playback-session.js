@@ -367,7 +367,7 @@
       // A series has no media sources of its own: PlaybackInfo against a
       // series fails upstream. Resolve to NextUp or the first episode.
       if (item?.Type === 'Series') {
-        const resolution = await resolveSeriesEpisode(item.Id);
+        const resolution = await resolveSeriesEpisode(item.Id, serial);
         if (serial !== playItemSerial) return; // superseded by a newer playItem call
         if (!resolution.episode) {
           // A partial episode list must not be turned into a silent "first
@@ -383,6 +383,7 @@
         }
         item = resolution.episode; options = {}; mediaSourceId = null;
       }
+      if (playingItem.value?.Id !== item.Id) clearSource();
       playItemId.value = item.Id;
       playingItem.value = item;
       pendingSelection.set(mediaSourceId, options);
@@ -394,12 +395,13 @@
       }
     }
 
-    async function resolveSeriesEpisode(seriesId) {
+    async function resolveSeriesEpisode(seriesId, serial) {
       const uid = storageGet('eio_user_id');
       try {
         const next = await api(`/Shows/NextUp?SeriesId=${seriesId}&UserId=${uid}&Limit=1`);
         if (next.Items?.length) return { episode: next.Items[0], partial: false };
       } catch (e) { console.error('NextUp', e); }
+      if (serial !== playItemSerial) return;
       try {
         const eps = await allItems(api, `/Shows/${seriesId}/Episodes`, { UserId: uid, Fields: 'PrimaryImageAspectRatio,RunTimeTicks,SeriesId' });
         return { episode: eps.sort(episodeOrder)[0] || null, partial: false };
@@ -412,8 +414,10 @@
     function buildRetryContext(item, mediaSourceId, options, seconds, paused) {
       return {
         item, mediaSourceId: mediaSourceId || null,
-        audioIndex: options?.audioIndex ?? playAudioIndex.value,
-        subtitleIndex: options?.subtitleIndex ?? wasmSubTrack.value,
+        trackSourceId: options?.audioIndex != null || options?.subtitleIndex != null
+          ? mediaSourceId || item?.MediaSources?.[0]?.Id : playSrc.value?.Id,
+        audioIndex: options?.audioIndex ?? (playSrc.value ? playAudioIndex.value : undefined),
+        subtitleIndex: options?.subtitleIndex ?? (playSrc.value ? wasmSubTrack.value : undefined),
         startSeconds: seconds ?? options?.startSeconds,
         paused: paused ?? options?.paused,
         forceTranscode: options?.forceTranscode,
@@ -493,7 +497,13 @@
       playerUI.begin(operation || 'loading');
       playerUI.attach();
       seekPreview.value = null;
-      let item = playingItem.value && playingItem.value.Id === id ? playingItem.value : null;
+      if (playingItem.value?.Id !== id) {
+        clearSource();
+        playingItem.value = null;
+        playVersions.value = [];
+        playItemId.value = id;
+      }
+      let item = playingItem.value;
       const exact = !!(options.requireExactSource || sourceId);
       episodes.prepare(id, item, exact, signal);
       try {
@@ -528,7 +538,7 @@
           startup.fail(e);
           roomSeam.rememberFailure(e);
         }
-        handlePlaybackFailure(e, generation, buildRetryContext(item || playingItem.value, sourceId, options));
+        handlePlaybackFailure(e, generation, buildRetryContext(item || { Id: id }, sourceId, options));
       } finally {
         if (generation === playbackGeneration) pendingSelection.clear();
       }
@@ -728,6 +738,7 @@
         { itemId: item.Id, mediaSourceId: selected.Id });
       if (!resolved.ok) throw resolved.error;
       const attempt = resolved.attempt;
+      if (playSrc.value?.Id !== selected.Id) clearSource();
       playMediaSourceId.value = selected.Id;
       playSrc.value = identity.strictMediaSource(attempt, selected);
       playAudioIndex.value = options.audioIndex >= 0 ? options.audioIndex : defaultAudio(playSrc.value);
@@ -913,42 +924,30 @@
         ? '#/item/' + (playingItem.value?.SeriesId || playingItem.value?.Id) : playerReturnRoute;
     }
 
-    // `playerUI` is wrapped in reactive(): the browser unwraps its refs while
-    // the VM harness keeps the ref object. Accept either shape so the error
-    // context is never lost between them.
-    function playerError() {
-      const current = playerUI.error;
-      return current && typeof current === 'object' && 'value' in current ? current.value : current;
+    const { retryPlayback, selectErrorSource } = window.EIOPlayback.createRetry({
+      playerUI, roomSeam, playingItem, playSrc, playItem,
+    });
+
+    function clearSource() {
+      playSrc.value = null;
+      playMediaSourceId.value = null;
+      playAudioIndex.value = wasmSubTrack.value = lastSubtitleIndex = -1;
     }
 
-    function retryPlayback(compatible = false) {
-      // A room member must restart through the room command channel: a local
-      // retry would pick a non-frozen source and desync the room's attempt/Ready
-      // state (review 06b/W-04).
-      if (roomSeam.roomTransportBlocked()) { roomSeam.notifyRoomLocked(); return; }
-      const context = playerError()?.retryContext;
-      const item = context?.item || playingItem.value;
-      if (!item) return;
+    function resetPlayback(reason) {
+      playItemSerial++;
+      stopPlayer(reason);
+      pendingSelection.clear();
+      roomSeam.clearRememberedFailure();
       playerUI.reset();
-      // Compatibility playback keeps the selected source, resume position,
-      // pause intent, volume and track preferences, but re-negotiates with
-      // direct play/stream disabled and only the refreshed TranscodingUrl.
-      playItem(item, compatible
-        ? (playSrc.value?.Id || context?.mediaSourceId || null)
-        : (context?.mediaSourceId || null), {
-        startSeconds: context?.startSeconds, paused: context?.paused,
-        audioIndex: context?.audioIndex, subtitleIndex: context?.subtitleIndex,
-        // The failed selection is consumed: a plain retry negotiates the
-        // normal profile again, while "兼容播放" is the explicit forced
-        // transcode (A2/W08). Otherwise 重试 would silently repeat a failing
-        // forced transcode.
-        forceTranscode: compatible ? true : undefined,
-      });
-    }
-
-    function selectErrorSource(id) {
-      const context = playerError()?.retryContext;
-      if (context) context.mediaSourceId = id;
+      playerUI.detach();
+      clearSource();
+      playingItem.value = null;
+      playItemId.value = '';
+      playVersions.value = [];
+      playerReturnRoute = '#/home';
+      wasmTime.value = wasmDuration.value = 0;
+      wasmPlaying.value = false;
     }
 
     /* ---- track / version switching ---- */
@@ -1275,7 +1274,7 @@
       playerUI, rateUI, playerTelemetry, playerPlaybackInfo,
       playerExperience: playerExperience.controls, playerChapters: playerExperience.chapters,
       // Entry / teardown / retry.
-      playItem, startPlayerFromRoute, stopPlayer, exitPlayer, retryPlayback, selectErrorSource,
+      playItem, startPlayerFromRoute, stopPlayer, resetPlayback, exitPlayer, retryPlayback, selectErrorSource,
       retryEpisodeQueue, toggleEpisodeMenu, refreshPlaybackInfo, switchVersion, selectAudio, selectSubtitle,
       // Transport controls driven by the template and playerUI actions.
       previewSeek, endScrub, cancelScrub, onWasmSeek, changeVolume, toggleMute, toggleFullscreen,

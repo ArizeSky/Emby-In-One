@@ -172,7 +172,44 @@
     };
   }
 
+  // Track indexes are local to one media source. The error card can change
+  // its target without changing which source supplied the stored indexes.
+  function createRetry({ playerUI, roomSeam, playingItem, playSrc, playItem }) {
+    function context() {
+      const error = playerUI.error;
+      return (error && 'value' in error ? error.value : error)?.retryContext;
+    }
+
+    function selectErrorSource(id) {
+      const retry = context();
+      if (!retry) return;
+      if (!('trackSourceId' in retry)) retry.trackSourceId = retry.mediaSourceId || playSrc.value?.Id;
+      retry.mediaSourceId = id;
+    }
+
+    function retryPlayback(compatible = false) {
+      if (roomSeam.roomTransportBlocked()) { roomSeam.notifyRoomLocked(); return; }
+      const retry = context();
+      const item = retry?.item || playingItem.value;
+      if (!item) return;
+      const previous = item.Id === playingItem.value?.Id ? playSrc.value?.Id : null;
+      const target = retry?.mediaSourceId || (compatible && previous) || null;
+      const tracks = retry?.trackSourceId || retry?.mediaSourceId || previous;
+      const same = tracks === (target || item.MediaSources?.[0]?.Id || previous);
+      playerUI.reset();
+      playItem(item, target, {
+        startSeconds: retry?.startSeconds, paused: retry?.paused,
+        audioIndex: same ? retry?.audioIndex : undefined,
+        subtitleIndex: same ? retry?.subtitleIndex : undefined,
+        forceTranscode: compatible ? true : undefined,
+      });
+    }
+
+    return { retryPlayback, selectErrorSource };
+  }
+
   window.EIOPlayback = {
+    createRetry,
     DEFAULT_CLEANUP_BUDGET_MS,
     isPartialResults,
     partialItems,

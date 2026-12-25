@@ -177,7 +177,8 @@
       const key = storageKey();
       if (key) { try { localStorage.removeItem(key); } catch (e) { /* ignore */ } }
     }
-    return { terms, read, add, remove, clear };
+    function forget() { terms.value = []; }
+    return { terms, read, add, remove, clear, forget };
   }
 
   /* Grid/list mode plus a bounded IntersectionObserver over a sentinel. */
