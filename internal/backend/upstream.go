@@ -934,9 +934,9 @@ func (c *UpstreamClient) BuildURLForMode(path string, params url.Values, stream 
 			base = c.StreamBaseURL
 		}
 	}
-	fullURL, err := url.Parse(base + path)
+	fullURL, err := parseUpstreamURL(base, path)
 	if err != nil {
-		return "", newClientInputPreparationError("unparsable-url", "path")
+		return "", err
 	}
 	query := fullURL.Query()
 	for key, values := range params {
@@ -1036,9 +1036,9 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 	}
 	policy := resolveOutboundPolicy(path, method, stream, mode, base)
 
-	fullURL, err := url.Parse(base + path)
+	fullURL, err := parseUpstreamURL(base, path)
 	if err != nil {
-		return nil, newClientInputPreparationError("unparsable-url", "path")
+		return nil, err
 	}
 	query := fullURL.Query()
 	for key, values := range params {

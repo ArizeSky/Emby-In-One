@@ -2,6 +2,7 @@ package backend
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -13,8 +14,8 @@ type User struct {
 	Username       string
 	Password       string // scrypt hash
 	Enabled        bool
-	AllowedServers []string
-	CreatedAt      int64 // Unix milliseconds
+	AllowedServers []string // nil grants all servers; a non-nil empty slice grants none.
+	CreatedAt      int64    // Unix milliseconds
 	// MaxParentalRating hides items whose Emby parental score exceeds this
 	// value (see parental.go). 0 = no restriction.
 	MaxParentalRating int
@@ -53,7 +54,8 @@ func NewUserStore(db *sqliteDB, logger *Logger) (*UserStore, error) {
 			created_at INTEGER NOT NULL,
 			max_parental_rating INTEGER NOT NULL DEFAULT 0,
 			block_unrated_items INTEGER NOT NULL DEFAULT 0,
-			credential_version INTEGER NOT NULL DEFAULT 0
+			credential_version INTEGER NOT NULL DEFAULT 0,
+			servers_restricted INTEGER NOT NULL DEFAULT 0
 		);
 		CREATE TABLE IF NOT EXISTS user_servers (
 			user_id TEXT NOT NULL,
@@ -129,7 +131,17 @@ func migrateUsersTable(db *sqliteDB) error {
 			return err
 		}
 	}
-	return nil
+	return db.withWriteTx(func() error { return migrateServerScope(db) })
+}
+
+// Called inside the schema transaction, before any legacy grant rows are replaced.
+func migrateServerScope(db *sqliteDB) error {
+	exists, err := tableHasColumn(db, "users", "servers_restricted")
+	if err != nil || exists {
+		return err
+	}
+	return db.exec(`ALTER TABLE users ADD COLUMN servers_restricted INTEGER NOT NULL DEFAULT 0;
+		UPDATE users SET servers_restricted=1 WHERE id IN (SELECT user_id FROM user_servers);`)
 }
 
 // SetMaxParentalRating updates a user's parental ceiling (0 = unrestricted).
@@ -170,7 +182,7 @@ func (s *UserStore) loadAll() error {
 	s.users = make(map[string]*User)
 	s.byName = make(map[string]*User)
 
-	stmt, err := s.db.prepare(`SELECT id, username, password, enabled, created_at, max_parental_rating, block_unrated_items, credential_version FROM users`)
+	stmt, err := s.db.prepare(`SELECT id, username, password, enabled, created_at, max_parental_rating, block_unrated_items, credential_version, servers_restricted FROM users`)
 	if err != nil {
 		return err
 	}
@@ -192,6 +204,9 @@ func (s *UserStore) loadAll() error {
 			MaxParentalRating: stmt.columnInt(5),
 			BlockUnratedItems: stmt.columnInt(6) != 0,
 			CredentialVersion: stmt.columnInt64(7),
+		}
+		if stmt.columnInt(8) != 0 {
+			user.AllowedServers = []string{}
 		}
 		s.users[user.ID] = user
 		s.byName[strings.ToLower(user.Username)] = user
@@ -265,7 +280,7 @@ func (s *UserStore) CreateWithPolicy(username, password string, allowedServers [
 		Username:          username,
 		Password:          hashed,
 		Enabled:           true,
-		AllowedServers:    append([]string(nil), allowedServers...),
+		AllowedServers:    slices.Clone(allowedServers),
 		CreatedAt:         now,
 		MaxParentalRating: maxRating,
 		BlockUnratedItems: blockUnrated,
@@ -403,7 +418,7 @@ func (s *UserStore) LiveGrants(id string) (allowed []string, found bool) {
 	if !ok || !user.Enabled {
 		return nil, false
 	}
-	return append([]string(nil), user.AllowedServers...), true
+	return slices.Clone(user.AllowedServers), true
 }
 
 // Update applies basic field changes without touching the parental policy. It
@@ -529,7 +544,7 @@ func (s *UserStore) UpdateWithPolicyAndHidden(id string, username *string, passw
 		user.Enabled = *enabled
 	}
 	if allowedServers != nil {
-		user.AllowedServers = append([]string(nil), *allowedServers...)
+		user.AllowedServers = slices.Clone(*allowedServers)
 	}
 	if maxRating != nil {
 		user.MaxParentalRating = *maxRating
@@ -580,12 +595,21 @@ func (s *UserStore) RemoveServerGrants(serverID string) error {
 	defer s.mu.Unlock()
 
 	if s.db != nil {
-		if err := s.db.writeParams(`DELETE FROM user_servers WHERE server_id = ?`, serverID); err != nil {
+		if err := s.db.withWriteTx(func() error {
+			// A previous binary may have written rows without setting the flag.
+			if err := s.db.execParams(`UPDATE users SET servers_restricted=1 WHERE id IN (SELECT user_id FROM user_servers WHERE server_id=?)`, serverID); err != nil {
+				return err
+			}
+			return s.db.execParams(`DELETE FROM user_servers WHERE server_id = ?`, serverID)
+		}); err != nil {
 			return err
 		}
 	}
 
 	for _, user := range s.users {
+		if user.AllowedServers == nil {
+			continue
+		}
 		kept := make([]string, 0, len(user.AllowedServers))
 		for _, id := range user.AllowedServers {
 			if id != serverID {
@@ -600,6 +624,9 @@ func (s *UserStore) RemoveServerGrants(serverID string) error {
 // replaceAllowedServersParams replaces a user's stored server list using the caller's
 // transaction or write lock. The caller holds the store lock.
 func (s *UserStore) replaceAllowedServersParams(id string, servers []string) error {
+	if err := s.db.execParams(`UPDATE users SET servers_restricted=? WHERE id=?`, boolToInt(servers != nil), id); err != nil {
+		return err
+	}
 	if err := s.db.execParams(`DELETE FROM user_servers WHERE user_id = ?`, id); err != nil {
 		return err
 	}
@@ -620,7 +647,7 @@ func (s *UserStore) copyUser(user *User) *User {
 		Username:          user.Username,
 		Password:          user.Password,
 		Enabled:           user.Enabled,
-		AllowedServers:    append([]string(nil), user.AllowedServers...),
+		AllowedServers:    slices.Clone(user.AllowedServers),
 		CreatedAt:         user.CreatedAt,
 		MaxParentalRating: user.MaxParentalRating,
 		BlockUnratedItems: user.BlockUnratedItems,

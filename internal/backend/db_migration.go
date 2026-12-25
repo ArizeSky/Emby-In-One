@@ -1063,6 +1063,9 @@ func rewriteLegacyServerIndexTables(db *sqliteDB, inventory legacyInventory, pro
 	}
 
 	if usage, exists := inventory.table("user_servers"); exists {
+		if err := migrateServerScope(db); err != nil {
+			return err
+		}
 		if err := replaceLegacyTableRows(db, usage, `
 			CREATE TABLE user_servers_new (
 				user_id TEXT NOT NULL,

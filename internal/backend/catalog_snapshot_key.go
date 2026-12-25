@@ -12,7 +12,7 @@ import (
 
 // catalogSnapshotKeyVersion is part of the hash material. Bump it whenever the
 // key composition or fill semantics change so old entries cannot be reused.
-const catalogSnapshotKeyVersion = "catalog-snapshot-key-v3"
+const catalogSnapshotKeyVersion = "catalog-snapshot-key-v4"
 
 // catalogSnapshotKey hashes everything that can change one upstream's raw
 // candidate set. It deliberately returns only a hex digest: callers may log or
@@ -49,6 +49,10 @@ func catalogSnapshotKey(a *App, reqCtx *RequestContext, c *UpstreamClient, pathT
 
 	var key strings.Builder
 	writeCatalogKeyField(&key, "version", catalogSnapshotKeyVersion)
+	// Keep denied requests out of the namespace shared by authorized scans.
+	if reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.AllowedServers != nil && len(reqCtx.ProxyUser.AllowedServers) == 0 {
+		writeCatalogKeyField(&key, "grants", "none")
+	}
 	writeCatalogKeyField(&key, "path.template", pathTemplate)
 	writeCatalogKeyField(&key, "path", resolvedPath)
 	writeCatalogKeyField(&key, "body", bodyCanonical)

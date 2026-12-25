@@ -69,7 +69,7 @@ createApp({
       showModal: false, editIndex: null, serverForm: {},
       showProxyModal: false, proxyForm: { name: '', url: '' },
       proxyTestState: { loading: false, result: null },
-      userList: [], showUserModal: false, editUserId: null, userForm: { username: '', password: '', enabled: true, allowedServers: [], maxParentalRating: 0, blockUnratedItems: false },
+      userList: [], showUserModal: false, editUserId: null, userForm: { username: '', password: '', enabled: true, serversRestricted: false, allowedServers: [], maxParentalRating: 0, blockUnratedItems: false },
       userLibraryGroups: [], adminHomeOpen: false, adminLibraryGroups: [], libraryGroupsLoading: false, adminHomeError: '',
       uaTab: 'resident', uaRecent: [], uaResident: [], uaServers: [],
       uaLoading: false, uaLoadedOnce: false, uaRequestID: 0, uaError: '', uaDetail: null,
@@ -86,7 +86,13 @@ createApp({
       reorderPanel: reorderModule ? reorderModule.newState() : null,
     };
   },
-  computed: { pageTitle() { return this.pages.find(p => p.id === this.currentPage)?.name || '管理面板'; },
+  computed: {
+    visibleUserLibraryGroups() {
+      return this.userForm.serversRestricted
+        ? this.userLibraryGroups.filter(g => this.userForm.allowedServers.includes(g.serverId))
+        : this.userLibraryGroups;
+    },
+    pageTitle() { return this.pages.find(p => p.id === this.currentPage)?.name || '管理面板'; },
     pageIndex() { return this.pages.findIndex(p => p.id === this.currentPage); },
     dashStats() { return [
       {label:'上游节点', val:this.stats.upstreamCount, icon:'server', bg:'bg-blue-50 text-blue-600'},
@@ -265,7 +271,7 @@ createApp({
       this.settings = emptySettings();
       this.settingsLoadState = 'loading'; this.settingsLoadedOnce = false; this.settingsError = ''; this.adminUsernameOriginal = '';
       this.loginForm.pass = ''; // 登录框里只清口令；用户名是下次登录的便利预填
-      this.userForm = { username: '', password: '', enabled: true, allowedServers: [], maxParentalRating: 0, blockUnratedItems: false };
+      this.userForm = { username: '', password: '', enabled: true, serversRestricted: false, allowedServers: [], maxParentalRating: 0, blockUnratedItems: false };
       this.editUserId = null; this.showUserModal = false;
       this.proxyForm = { name: '', url: '' }; this.proxyTestState = { loading: false, result: null }; this.showProxyModal = false;
       this.serverForm = {}; this.showModal = false; this.editID = null; this.editIndex = null;
@@ -735,40 +741,37 @@ createApp({
         this.refreshUpstream(signal),
       ]);
     },
-    openAddUser() { this.editUserId = null; this.userForm = { username:'', password:'', enabled:true, allowedServers:[], maxParentalRating:0, blockUnratedItems:false }; this.userLibraryGroups = []; this.showUserModal = true; },
+    openAddUser() { this.editUserId = null; this.userForm = { username:'', password:'', enabled:true, serversRestricted:false, allowedServers:[], maxParentalRating:0, blockUnratedItems:false }; this.userLibraryGroups = []; this.showUserModal = true; },
     editUser(u) {
       this.editUserId = u.id;
-      this.userForm = { username:u.username, password:'', enabled:u.enabled, allowedServers: u.allowedServers ? [...u.allowedServers] : [], maxParentalRating: u.maxParentalRating || 0, blockUnratedItems: !!u.blockUnratedItems };
+      this.userForm = { username:u.username, password:'', enabled:u.enabled, serversRestricted: u.serversRestricted ?? !!u.allowedServers?.length, allowedServers: u.allowedServers ? [...u.allowedServers] : [], maxParentalRating: u.maxParentalRating || 0, blockUnratedItems: !!u.blockUnratedItems };
       this.showUserModal = true;
       // 折叠列表：只渲染服务器骨架，点击条目时才按需拉取库列表，避免服务器多时打开卡顿。
-      const scope = this.userForm.allowedServers.length > 0
-        ? this.upstreamList.filter(s => this.userForm.allowedServers.includes(s.id))
-        : this.upstreamList;
-      this.userLibraryGroups = this.buildLibraryGroupSkeletons(scope, u.hiddenLibraries);
+      this.userLibraryGroups = this.buildLibraryGroupSkeletons(this.upstreamList, u.hiddenLibraries);
     },
     async saveUser() {
       if (this._savingUser) return;
       this._savingUser = true;
+      const serversRestricted = this.userForm.serversRestricted;
+      const allowedServers = serversRestricted ? [...this.userForm.allowedServers] : [];
       try {
         if (this.editUserId) {
           // 清空用户名时后端收不到该键会保持原名，界面却弹“保存成功”：先中止并提示。
           const username = (this.userForm.username || '').trim();
           if (!username) { alert('用户名不能为空'); return; }
-          const body = { username };
+          const body = { username, serversRestricted, allowedServers };
           if (this.userForm.password && (this.userForm.password.length < 8 || this.userForm.password.length > 128)) { alert('密码长度必须介于 8 和 128 之间'); return; }
           if (this.userForm.password) body.password = this.userForm.password;
           body.enabled = this.userForm.enabled;
-          // 始终按数组提交勾选结果：空数组表示允许全部服务器；null 会被后端视为“不修改”，旧限制无法清除。
-          body.allowedServers = [...this.userForm.allowedServers];
           body.maxParentalRating = parseInt(this.userForm.maxParentalRating || 0, 10);
           body.blockUnratedItems = !!this.userForm.blockUnratedItems;
           // 离线服务器不提交 key（后端保持原配置），在线服务器提交勾选结果（含空数组 = 全部显示）。
-          body.hiddenLibraries = this.groupHiddenPayload(this.userLibraryGroups);
+          body.hiddenLibraries = this.groupHiddenPayload(this.visibleUserLibraryGroups);
           await this.api('/admin/api/users/' + this.editUserId, { method:'PUT', body:JSON.stringify(body) });
         } else {
           if (!this.userForm.username || !this.userForm.password) { alert('用户名和密码不能为空'); return; }
           if (this.userForm.password.length < 8 || this.userForm.password.length > 128) { alert('密码长度必须介于 8 和 128 之间'); return; }
-          const body = { username:this.userForm.username, password:this.userForm.password, allowedServers: this.userForm.allowedServers.length > 0 ? this.userForm.allowedServers : null, maxParentalRating: parseInt(this.userForm.maxParentalRating || 0, 10), blockUnratedItems: !!this.userForm.blockUnratedItems };
+          const body = { username:this.userForm.username, password:this.userForm.password, serversRestricted, allowedServers, maxParentalRating: parseInt(this.userForm.maxParentalRating || 0, 10), blockUnratedItems: !!this.userForm.blockUnratedItems };
           await this.api('/admin/api/users', { method:'POST', body:JSON.stringify(body) });
         }
         this.showUserModal = false; await this.refreshUsers();

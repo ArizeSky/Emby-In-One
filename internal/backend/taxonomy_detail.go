@@ -207,6 +207,10 @@ func (a *App) handleTaxonomyDetail(w http.ResponseWriter, r *http.Request, kind 
 // the verified physical copies, so the image handler keeps all of its source
 // authorization and fallback rules instead of a second image implementation.
 func (a *App) handleTaxonomyDetailImage(w http.ResponseWriter, r *http.Request, kind taxonomyDetailKind) {
+	if !validImagePath(r) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	entity, ok := a.resolveTaxonomyDetail(w, r, kind)
 	if !ok {
 		return
@@ -221,7 +225,7 @@ func (a *App) handleTaxonomyDetailImage(w http.ResponseWriter, r *http.Request, 
 // and address a different entity, so the value is used as-is.
 func taxonomyDetailNameFromRequest(r *http.Request) (string, bool) {
 	name := r.PathValue("name")
-	if name == "" || len(name) > maxTaxonomyDetailNameBytes {
+	if name == "" || len(name) > maxTaxonomyDetailNameBytes || !safeDecodedPath(name, false) {
 		return "", false
 	}
 	runes := 0

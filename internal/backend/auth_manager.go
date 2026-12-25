@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 )
@@ -18,7 +19,7 @@ type tokenInfo struct {
 	UserID         string   `json:"userId"`
 	Username       string   `json:"username"`
 	Role           string   `json:"role"`
-	AllowedServers []string `json:"allowedServers,omitempty"`
+	AllowedServers []string `json:"allowedServers"`
 	CreatedAt      int64    `json:"createdAt"`
 	// CredentialVersion is the local user's persisted credential generation at
 	// the moment this token was issued (User.CredentialVersion). A token that
@@ -56,6 +57,7 @@ func (t *tokenInfo) UnmarshalJSON(data []byte) error {
 	t.CredentialVersion = raw.CredentialVersion
 	t.AdminCredentialHash = raw.AdminCredentialHash
 
+	t.AllowedServers = nil
 	if len(raw.AllowedServers) > 0 && string(raw.AllowedServers) != "null" {
 		var strServers []string
 		if err := json.Unmarshal(raw.AllowedServers, &strServers); err == nil {
@@ -426,6 +428,7 @@ func (m *AuthManager) ValidateToken(token string) *tokenInfo {
 		return nil
 	}
 	infoCopy := info
+	infoCopy.AllowedServers = slices.Clone(info.AllowedServers)
 	// An administrator password change is committed to config.yaml before the
 	// token revocation runs. When that revocation could not be persisted the old
 	// token is still in tokens.json, so bind each admin token to the credential
@@ -502,7 +505,7 @@ func (m *AuthManager) AuthenticateUser(user *User) (map[string]any, string, erro
 		UserID:            user.ID,
 		Username:          user.Username,
 		Role:              "user",
-		AllowedServers:    append([]string(nil), user.AllowedServers...),
+		AllowedServers:    slices.Clone(user.AllowedServers),
 		CreatedAt:         time.Now().UnixMilli(),
 		CredentialVersion: &credentialVersion,
 	}); err != nil {

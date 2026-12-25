@@ -152,7 +152,37 @@ func (l *Logger) Close() error {
 	return nil
 }
 
+func logControl(r rune) bool { return r < 0x20 || r == 0x7f || r == 0x2028 || r == 0x2029 }
+
+func singleLineMessage(message string) string {
+	first := strings.IndexFunc(message, logControl)
+	if first < 0 {
+		return message
+	}
+	var b strings.Builder
+	b.Grow(len(message))
+	b.WriteString(message[:first])
+	for _, r := range message[first:] {
+		switch r {
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case 0x2028, 0x2029:
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			if logControl(r) {
+				fmt.Fprintf(&b, `\x%02x`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	return b.String()
+}
+
 func (l *Logger) log(level, message string) {
+	message = singleLineMessage(message)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 

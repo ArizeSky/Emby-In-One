@@ -54,6 +54,10 @@ func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, route streamRo
 	}
 
 	rest := r.PathValue("rest")
+	if !safeDecodedPath(rest, true) || strings.Contains(strings.ToLower(r.URL.EscapedPath()), "%2f") {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	// Resource handles are bound to their serving instance in StreamResources.
 	// Let that handler validate the bound user/server directly rather than first
 	// routing the parent item through an unrelated global primary.
@@ -71,10 +75,6 @@ func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, route streamRo
 			a.Logger.Warnf("%s: itemId=%s not found in mappings", route.label, virtualItemID)
 		}
 		a.writeRouteAccessError(w, routeStatus)
-		return
-	}
-	if rest == "" {
-		writeJSON(w, http.StatusNotFound, map[string]any{"message": "Stream not found"})
 		return
 	}
 	// Resolve a virtual MediaSourceId embedded in subtitle/attachment paths:
@@ -124,7 +124,7 @@ func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, route streamRo
 	}
 	a.resolvePlaySessionID(query)
 
-	upstreamPath := route.pathPrefix + "/" + originalID + "/" + rest
+	upstreamPath := route.pathPrefix + "/" + originalID + "/" + escapeStreamRest(rest)
 	reqCtx := requestContextFrom(r.Context())
 	if a.Logger != nil {
 		a.Logger.Infof("%s: %s/%s/%s -> [%s] %s",
@@ -230,7 +230,7 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return // client disconnected or timed out — not a server error
 		}
-		if reqCtx != nil && reqCtx.Playback != nil && writePreparationError(w, err) {
+		if writePreparationError(w, err) {
 			return
 		}
 		if a.Logger != nil {

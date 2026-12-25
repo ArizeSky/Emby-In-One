@@ -268,6 +268,9 @@ func (c *UpstreamClient) sendOutboundHop(ctx context.Context, reqCtx *RequestCon
 	if class == outboundTargetRejected {
 		return nil, errUnsupportedOutboundTarget
 	}
+	if class == outboundTargetTrusted && !safeDecodedPath(target.Path, false) {
+		return nil, newClientInputPreparationError("invalid-path", "path")
+	}
 	if err := c.prefilterProxiedOutboundTarget(ctx, target); err != nil {
 		return nil, err
 	}
@@ -381,6 +384,9 @@ func (c *UpstreamClient) redirectPolicyForMedia(follow bool, mode outboundAuthMo
 		class := c.classifyOutboundTarget(req.URL)
 		if class == outboundTargetRejected {
 			return errUnsupportedOutboundTarget
+		}
+		if class == outboundTargetTrusted && !safeDecodedPath(req.URL.Path, false) {
+			return newClientInputPreparationError("invalid-path", "path")
 		}
 		// A followed redirect is the second real path to an arbitrary destination.
 		// The classification above only decides which headers may be projected; when

@@ -869,6 +869,7 @@ func (a *App) handleAdminUsersList(w http.ResponseWriter, r *http.Request) {
 			"username":          u.Username,
 			"enabled":           u.Enabled,
 			"allowedServers":    u.AllowedServers,
+			"serversRestricted": u.AllowedServers != nil,
 			"hiddenLibraries":   a.hiddenLibrariesJSONFor(u.ID),
 			"maxParentalRating": u.MaxParentalRating,
 			"blockUnratedItems": u.BlockUnratedItems,
@@ -885,14 +886,20 @@ func (a *App) handleAdminUsersCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Username          string   `json:"username"`
-		Password          string   `json:"password"`
-		AllowedServers    []string `json:"allowedServers"`
-		MaxParentalRating int      `json:"maxParentalRating"`
-		BlockUnratedItems bool     `json:"blockUnratedItems"`
+		Username          string    `json:"username"`
+		Password          string    `json:"password"`
+		AllowedServers    *[]string `json:"allowedServers"`
+		ServersRestricted *bool     `json:"serversRestricted"`
+		MaxParentalRating int       `json:"maxParentalRating"`
+		BlockUnratedItems bool      `json:"blockUnratedItems"`
 	}
 	if err := decodeStrictAdminJSON(r, &input); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
+		return
+	}
+	servers, err := adminServerScope(input.AllowedServers, input.ServersRestricted)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
 	if err := validateAccountUsername(input.Username); err != nil {
@@ -917,7 +924,10 @@ func (a *App) handleAdminUsersCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "非法的分级限制值"})
 		return
 	}
-	user, err := a.UserStore.CreateWithPolicy(username, input.Password, input.AllowedServers, input.MaxParentalRating, input.BlockUnratedItems)
+	if servers == nil {
+		servers = new([]string)
+	}
+	user, err := a.UserStore.CreateWithPolicy(username, input.Password, *servers, input.MaxParentalRating, input.BlockUnratedItems)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") || strings.Contains(err.Error(), "already exists") {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "用户名已存在"})
@@ -940,12 +950,18 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 		Password          *string              `json:"password"`
 		Enabled           *bool                `json:"enabled"`
 		AllowedServers    *[]string            `json:"allowedServers"`
+		ServersRestricted *bool                `json:"serversRestricted"`
 		HiddenLibraries   map[string]*[]string `json:"hiddenLibraries"`
 		MaxParentalRating *int                 `json:"maxParentalRating"`
 		BlockUnratedItems *bool                `json:"blockUnratedItems"`
 	}
 	if err := decodeStrictAdminJSON(r, &input); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
+		return
+	}
+	servers, err := adminServerScope(input.AllowedServers, input.ServersRestricted)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
 	// The stored record supplies the current name, which decides whether the echoed
@@ -1028,7 +1044,7 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 	// One transaction for the user row, its grants, the parental policy and the
 	// hidden-library rows. A failure here changes nothing, and the token
 	// revocation below therefore only runs for a change that actually committed.
-	if err := a.UserStore.UpdateWithPolicyAndHidden(id, input.Username, input.Password, input.Enabled, input.AllowedServers, input.MaxParentalRating, input.BlockUnratedItems, hiddenPatch); err != nil {
+	if err := a.UserStore.UpdateWithPolicyAndHidden(id, input.Username, input.Password, input.Enabled, servers, input.MaxParentalRating, input.BlockUnratedItems, hiddenPatch); err != nil {
 		switch {
 		case strings.Contains(err.Error(), "not found"):
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "用户不存在"})
@@ -1064,15 +1080,10 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	hiddenChanged := hiddenPatch != nil
 	if a.HiddenLibraries != nil {
-		// Prune only under an explicit non-empty server list: an empty
-		// AllowedServers means "all servers" in this project's permission
-		// model, and pruning under it would wipe the user's whole config. Pruning
-		// is needed even when only the grants changed (narrowing the server list
-		// must drop hidden-library rows for the removed servers).
 		pruned := false
-		if input.AllowedServers != nil && len(*input.AllowedServers) > 0 {
-			allowed := make(map[string]bool, len(*input.AllowedServers))
-			for _, serverID := range *input.AllowedServers {
+		if servers != nil && *servers != nil {
+			allowed := make(map[string]bool, len(*servers))
+			for _, serverID := range *servers {
 				allowed[serverID] = true
 			}
 			if err := a.HiddenLibraries.PruneUserServers(id, func(serverID string) bool { return allowed[serverID] }); err != nil && a.Logger != nil {

@@ -312,9 +312,7 @@ func (s *HiddenLibraryStore) RemoveUser(userID string) error {
 }
 
 // PruneUserServers drops every server for which keep returns false. Callers
-// must only invoke it with an explicit allow list: in this project's
-// permission model an empty AllowedServers means "all servers", and pruning
-// under such a list would wipe the user's whole config.
+// skip nil (unrestricted) grants. An explicit empty list prunes every server.
 func (s *HiddenLibraryStore) PruneUserServers(userID string, keep func(serverID string) bool) error {
 	if userID == "" || keep == nil {
 		return nil

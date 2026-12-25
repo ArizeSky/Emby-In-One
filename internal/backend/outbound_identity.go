@@ -226,6 +226,9 @@ func prepareOutboundURLWithReport(
 			rewritten := replaceUserIDSegment(businessPath, segment, auth.UserID)
 			if rewritten != businessPath {
 				final.Path = joinBusinessPath(prefix, rewritten)
+				if !safeDecodedPath(final.Path, false) {
+					return result, newClientInputPreparationError("invalid-path", "path")
+				}
 				final.RawPath = ""
 				result.changed = append(result.changed, carrierPath)
 			}

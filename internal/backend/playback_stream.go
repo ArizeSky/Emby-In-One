@@ -62,10 +62,6 @@ func (a *App) proxyStrictPlaybackStream(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	rest := r.PathValue("rest")
-	if rest == "" || strings.Contains(rest, "..") {
-		w.WriteHeader(400)
-		return
-	}
 	if head, tail, found := strings.Cut(rest, "/"); found && (strings.HasPrefix(tail, "Subtitles/") || strings.HasPrefix(tail, "Attachments/")) {
 		pathSource := head
 		if resolved := a.IDStore.ResolveVirtualID(head); resolved != nil {
@@ -83,5 +79,5 @@ func (a *App) proxyStrictPlaybackStream(w http.ResponseWriter, r *http.Request, 
 	rest = resolveMediaSourceInPathForServer(rest, a.IDStore, client.ID, original)
 	// Strict attempts stay proxied even when native requests use direct mode:
 	// browser-direct fetches cannot present the selected upstream identity.
-	a.forwardStream(w, r, client, route.pathPrefix+"/"+original+"/"+rest, query, rest, item, original)
+	a.forwardStream(w, r, client, route.pathPrefix+"/"+original+"/"+escapeStreamRest(rest), query, rest, item, original)
 }

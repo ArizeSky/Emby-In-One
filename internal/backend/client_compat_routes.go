@@ -522,7 +522,7 @@ func (a *App) itemAccessForLocalUser(r *http.Request, resolved *routeResolution,
 		if !a.isServerAggregationEnabled(instance.ServerID) {
 			continue
 		}
-		if entry.user == nil || len(entry.user.AllowedServers) == 0 {
+		if entry.user == nil || entry.user.AllowedServers == nil {
 			serverAllowed = true
 			break
 		}

@@ -614,7 +614,7 @@
         <li v-for="u in userList" :key="u.id" class="record record-short">
           <div class="record-main record-title"><span class="record-name">{{ u.username }}</span><span class="badge badge-dot" :class="u.enabled ? 'badge-ok' : 'badge-bad'">{{ u.enabled ? '启用' : '禁用' }}</span></div>
           <dl class="record-fields">
-            <div><dt>允许服务器</dt><dd><span v-if="!u.allowedServers || u.allowedServers.length === 0">全部</span><span v-else>{{ (u.serverNames || []).join(', ') || u.allowedServers.join(', ') }}</span></dd></div>
+            <div><dt>允许服务器</dt><dd><span v-if="!u.serversRestricted">全部</span><span v-else-if="!u.allowedServers?.length">无（未授权任何服务器）</span><span v-else>{{ (u.serverNames || []).join(', ') || u.allowedServers.join(', ') }}</span></dd></div>
             <div><dt>创建时间</dt><dd>{{ new Date(u.createdAt).toLocaleString() }}</dd></div>
           </dl>
           <div class="record-actions">
@@ -882,8 +882,12 @@
         <label class="check"><input type="checkbox" v-model="userForm.blockUnratedItems"><span>拦截未分级内容</span></label>
         <label v-if="editUserId" class="check"><input type="checkbox" v-model="userForm.enabled"><span>启用</span></label>
         <div><label class="field-label">允许访问的服务器</label>
-          <p class="text-xs text-slate-500 mb-2">不勾选任何服务器表示允许访问全部</p>
-          <div class="space-y-2">
+          <div class="flex flex-wrap gap-3 mb-2">
+            <label class="check"><input type="radio" v-model="userForm.serversRestricted" :value="false">全部服务器</label>
+            <label class="check"><input type="radio" v-model="userForm.serversRestricted" :value="true">仅指定服务器</label>
+          </div>
+          <div v-if="userForm.serversRestricted" class="space-y-2">
+            <p v-if="!userForm.allowedServers.length" class="text-xs text-slate-500">未勾选服务器时，该用户无法访问任何服务器。</p>
             <label v-for="s in upstreamList" :key="s.id || s.index" class="check check-row">
               <input type="checkbox" :value="s.id" v-model="userForm.allowedServers">
               <span class="text-sm">{{ s.name }}</span>
@@ -894,9 +898,9 @@
         <div v-if="editUserId">
           <label class="field-label">首页隐藏库</label>
           <p class="text-xs text-slate-500 mb-2">勾选 = 从该用户首页隐藏。隐藏仅影响首页库入口；搜索、最新添加、继续观看不受影响。</p>
-          <div v-if="userLibraryGroups.length === 0" class="text-sm text-slate-500 py-2">暂无已配置的上游服务器</div>
+          <div v-if="visibleUserLibraryGroups.length === 0" class="text-sm text-slate-500 py-2">当前范围内暂无服务器</div>
           <div v-else class="space-y-2">
-            <div v-for="g in userLibraryGroups" :key="g.serverId" class="library-group">
+            <div v-for="g in visibleUserLibraryGroups" :key="g.serverId" class="library-group">
               <button type="button" @click="toggleLibraryGroup(g)" :aria-expanded="g.expanded ? 'true' : 'false'">
                 <span class="flex flex-1 items-center gap-2 min-w-0">
                   <ui-icon :name="g.expanded ? 'chevron-down' : 'chevron-right'" class="text-slate-400"></ui-icon>

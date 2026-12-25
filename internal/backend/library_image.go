@@ -502,6 +502,10 @@ func (a *App) imageSourceUsable(reqCtx *RequestContext, authenticated bool, serv
 }
 
 func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
+	if !validImagePath(r) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	reqCtx := requestContextFrom(r.Context())
 	// Distinguish "no credentials" from "credentials present but invalid or
 	// disabled". Anonymous image requests stay public (existing behaviour), but a
@@ -652,6 +656,10 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		resp, err = client.StreamMethodWithIdentity(r.Context(), reqCtx, method, imagePath, imageQuery, snapshot, transport)
 		if err != nil {
 			if r.Context().Err() != nil {
+				return
+			}
+			if status, ok := preparationErrorStatus(err); ok && status == http.StatusBadRequest {
+				writePreparationError(w, err)
 				return
 			}
 			resp, recoverableStatus = nil, http.StatusBadGateway
