@@ -162,7 +162,7 @@
       }
       if (request !== current || current.signal.aborted) return;
       // Genres are decorative chips: a failure here must never block items.
-      deps.api(`/Genres?ParentId=${nextId}&UserId=${uid()}&Limit=50`, { signal: current.signal })
+      deps.api(`/Genres?ParentId=${nextId}&UserId=${uid()}&Limit=50`, { signal: current.signal, prefetch: true })
         .then(res => { if (request === current) genres.value = (res.Items || []).map(g => g.Name); })
         .catch(() => { if (request === current) genres.value = []; });
       await loadItems(false);
