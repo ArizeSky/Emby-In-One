@@ -14,15 +14,17 @@ const (
 )
 
 type streamResourceEntry struct {
-	UserID        string
-	VirtualItemID string
-	ServerID      string
-	OriginalID    string
-	VersionID     string
-	SourceID      string
-	PlaybackMedia bool
-	observed      bool
-	ResourceURL   string
+	UserID            string
+	VirtualItemID     string
+	ServerID          string
+	OriginalID        string
+	VersionID         string
+	DeclaredVersionID string
+	Selection         streamVersionSelection
+	SourceID          string
+	PlaybackMedia     bool
+	observed          bool
+	ResourceURL       string
 	// Provenance is the immutable registration authority for ResourceURL. It is
 	// copied by pointer with the entry and never edited; request-scoped additions
 	// derive a new value.
@@ -47,10 +49,13 @@ func (s *streamResourceStore) observePlayback(id string) bool {
 	return true
 }
 
-type resourceSessionKey struct{ user, item, server, original, timeline, attempt, version string }
+type resourceSessionKey struct {
+	user, item, server, original, timeline, attempt, version, declared string
+	selection                                                          streamVersionSelection
+}
 
 func (e streamResourceEntry) sessionKey() resourceSessionKey {
-	return resourceSessionKey{e.UserID, e.VirtualItemID, e.ServerID, e.OriginalID, e.TimelineSession, e.AttemptID, e.VersionID}
+	return resourceSessionKey{e.UserID, e.VirtualItemID, e.ServerID, e.OriginalID, e.TimelineSession, e.AttemptID, e.VersionID, e.DeclaredVersionID, e.Selection}
 }
 
 type resourceSession struct {

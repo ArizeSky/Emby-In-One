@@ -283,8 +283,7 @@ func registerResponseRelations(item map[string]any, serverID string, store *IDSt
 		store.registerResourceParent("season", serverID, season, series, batch)
 	}
 	for _, source := range asItems(map[string]any{"Items": item["MediaSources"]}) {
-		sourceID, _ := source["Id"].(string)
-		store.registerResourceParent("source", serverID, sourceID, id, batch)
+		store.registerVersion(serverID, id, mediaSourceVersionOf(source), batch)
 	}
 }
 

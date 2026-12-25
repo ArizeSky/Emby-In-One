@@ -196,6 +196,7 @@ func (a *App) handleTaxonomyDetail(w http.ResponseWriter, r *http.Request, kind 
 	if !ok {
 		return
 	}
+	a.filterListVersions(r, entity.DTO)
 	if !a.strictSanitizedUserData(w, r, entity.VirtualID, entity.DTO) {
 		return
 	}

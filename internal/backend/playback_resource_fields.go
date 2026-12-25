@@ -117,7 +117,7 @@ func (a *App) registerStrictPlaybackFields(r *http.Request, sources []map[string
 			continue
 		}
 		fields = append(fields, field)
-		entries = append(entries, streamResourceEntry{UserID: streamResourceUserID(req), VirtualItemID: r.PathValue("itemId"), ServerID: field.plan.serverID, OriginalID: field.plan.originalID, ResourceURL: field.plan.resourceURL, AttemptID: field.attempt, TimelineSession: field.plan.serverID + "\x00" + r.PathValue("itemId") + "\x00" + field.attempt, Provenance: field.plan.provenance.withKnownPrivate(req.ProxyToken, field.capability)})
+		entries = append(entries, streamResourceEntry{UserID: streamResourceUserID(req), VirtualItemID: r.PathValue("itemId"), ServerID: field.plan.serverID, OriginalID: field.plan.originalID, DeclaredVersionID: field.plan.versionID, ResourceURL: field.plan.resourceURL, AttemptID: field.attempt, TimelineSession: field.plan.serverID + "\x00" + r.PathValue("itemId") + "\x00" + field.attempt, Provenance: field.plan.provenance.withKnownPrivate(req.ProxyToken, field.capability)})
 	}
 	if len(entries) == 0 {
 		return nil

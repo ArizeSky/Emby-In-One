@@ -45,6 +45,7 @@ func (a *App) fetchMergedItemsFromUpstream(ctx context.Context, reqCtx *RequestC
 	buildQuery := func(startIndex, window int) (url.Values, error) {
 		pageQuery := cloneValues(query)
 		prepareUpstreamCatalogRandom(pageQuery)
+		setQueryValue(pageQuery, "EnableTotalRecordCount", "true")
 		setQueryValue(pageQuery, "UserId", c.clientUserID())
 		if hasBatchIDQuery(pageQuery) {
 			translated := translateBatchIDQueryForServer(pageQuery, c.ID, a.IDStore)
@@ -98,9 +99,10 @@ func (a *App) fetchMergedItemsFromUpstream(ctx context.Context, reqCtx *RequestC
 		}
 		page := asItems(payload)
 		total, hasTotal := totalRecordCount(payload)
+		invalidTotal := hasTotal && len(page) > 0 && total < offset+len(page)
 		// RequestJSON decoded a fresh tree. Neither the envelope nor the
 		// nested rows escape this fetcher except through the returned page.
-		return catalogSnapshotPage{Items: page, TransferItems: true, Total: total, HasTotal: hasTotal}, nil
+		return catalogSnapshotPage{Items: page, TransferItems: true, Total: total, HasTotal: hasTotal && !invalidTotal, InvalidTotal: invalidTotal}, nil
 	}
 
 	key, keyErr := catalogSnapshotKey(a, reqCtx, c, pathTemplate, query, body)

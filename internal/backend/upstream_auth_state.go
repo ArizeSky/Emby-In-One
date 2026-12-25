@@ -46,10 +46,38 @@ func (c *UpstreamClient) setOnline(token, userID string) {
 }
 
 func (c *UpstreamClient) setOffline(message string) {
+	c.setOfflineIfCurrent(message, nil)
+}
+
+func (c *UpstreamClient) setOfflineIfCurrent(message string, generation *uint64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if generation != nil && c.authGeneration != *generation {
+		return false
+	}
 	c.authGeneration++
 	c.authCompatibility = playbackIdentityAuth{}
 	c.Online = false
 	c.LastError = message
+	return true
+}
+
+// The old client is read once under its lock. The replacement has not yet
+// been published, so the attestation and credential move as one unit.
+func (next *UpstreamClient) inheritLogin(old *UpstreamClient) {
+	if old == nil || next.ID == "" || next.ID != old.ID {
+		return
+	}
+	old.mu.RLock()
+	defer old.mu.RUnlock()
+	a, b := old.Config, next.Config
+	if old.BaseURL != next.BaseURL || a.Username != b.Username || a.Password != b.Password || a.APIKey != b.APIKey || a.SpoofClient != b.SpoofClient || residentIdentityChanged(old, next) {
+		return
+	}
+	if b.SpoofClient == "custom" && (a.CustomUserAgent != b.CustomUserAgent || a.CustomClient != b.CustomClient || a.CustomClientVersion != b.CustomClientVersion || a.CustomDeviceName != b.CustomDeviceName || a.CustomDeviceId != b.CustomDeviceId) {
+		return
+	}
+	next.AccessToken, next.UserID = old.AccessToken, old.UserID
+	next.Online, next.LastError = old.Online, old.LastError
+	next.authGeneration, next.authCompatibility = old.authGeneration, old.authCompatibility
 }

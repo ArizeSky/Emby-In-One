@@ -186,9 +186,16 @@ func (a *App) recordShowDisplaySource(item map[string]any, virtualID, serverID s
 	}
 }
 
+type showIdentityGroup struct {
+	virtualID string
+	members   []dedupFacts
+}
+type showIdentityGroups map[string][]*showIdentityGroup
+
 // Identity registration includes denied copies; only visible metadata is filtered.
 // This preserves the original virtual ID when the first copy is restricted.
-func (a *App) registerShowIdentities(rows []map[string]any, serverID string, episodes bool, identities map[string]string, batch *idWriteBatch) {
+func (a *App) registerShowIdentities(rows []map[string]any, serverID string, episodes bool, identities showIdentityGroups, batch *idWriteBatch) map[string]*showIdentityGroup {
+	byID := make(map[string]*showIdentityGroup, len(rows))
 	for _, item := range rows {
 		registerResponseRelations(item, serverID, a.IDStore, batch)
 		index, ok := numericInt(item["IndexNumber"])
@@ -204,12 +211,29 @@ func (a *App) registerShowIdentities(rows []map[string]any, serverID string, epi
 			}
 			key = strconv.Itoa(season) + ":" + key
 		}
-		if virtualID := identities[key]; virtualID != "" {
-			batch.AssociateAdditionalInstance(virtualID, id, serverID)
+		var facts dedupFacts
+		if episodes {
+			facts = dedupFactsOf(item)
+		}
+		var group *showIdentityGroup
+		for _, candidate := range identities[key] {
+			if !episodes || episodeGroupAccepts(candidate.members, facts) {
+				group = candidate
+				break
+			}
+		}
+		if group == nil {
+			group = &showIdentityGroup{virtualID: batch.GetOrCreateVirtualID(id, serverID)}
+			identities[key] = append(identities[key], group)
 		} else {
-			identities[key] = batch.GetOrCreateVirtualID(id, serverID)
+			batch.AssociateAdditionalInstance(group.virtualID, id, serverID)
+		}
+		if episodes {
+			group.members = append(group.members, facts)
+			byID[id] = group
 		}
 	}
+	return byID
 }
 
 // Register identity facts before filtering, then build the visible metadata

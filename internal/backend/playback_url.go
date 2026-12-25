@@ -50,6 +50,7 @@ const directStreamField = "DirectStreamUrl"
 // is collected while the PlaybackInfo response is assembled and applied after
 // the whole candidate set is known, so registration is atomic.
 type playbackDirectStream struct {
+	versionID   string
 	mediaSource map[string]any
 	serverID    string
 	originalID  string
@@ -87,6 +88,7 @@ func planPlaybackDirectStream(mediaSource map[string]any, directURL string, clie
 	plan := playbackDirectStream{
 		mediaSource: mediaSource,
 		originalID:  originalItemID,
+		versionID:   version.otherItem(originalItemID),
 		container:   directStreamContainer(directURL, mediaSource),
 		routeRoot:   "Videos",
 	}
@@ -449,16 +451,17 @@ func (a *App) applyPlaybackDirectStreams(w http.ResponseWriter, virtualItemID, p
 			continue
 		}
 		entries = append(entries, streamResourceEntry{
-			UserID:          userID,
-			VirtualItemID:   virtualItemID,
-			ServerID:        plan.serverID,
-			OriginalID:      plan.originalID,
-			SourceID:        playbackStringField(plan.mediaSource, "Id"),
-			PlaybackMedia:   plan.clientField() != subtitleDeliveryField,
-			ResourceURL:     plan.resourceURL,
-			Provenance:      plan.provenance.withKnownPrivate(proxyToken),
-			AttemptID:       playbackStringField(plan.mediaSource, "EioAttemptId"),
-			TimelineSession: a.directStreamTimelineSession(plan, virtualItemID, timelineSession),
+			UserID:            userID,
+			VirtualItemID:     virtualItemID,
+			ServerID:          plan.serverID,
+			OriginalID:        plan.originalID,
+			DeclaredVersionID: plan.versionID,
+			SourceID:          playbackStringField(plan.mediaSource, "Id"),
+			PlaybackMedia:     plan.clientField() != subtitleDeliveryField,
+			ResourceURL:       plan.resourceURL,
+			Provenance:        plan.provenance.withKnownPrivate(proxyToken),
+			AttemptID:         playbackStringField(plan.mediaSource, "EioAttemptId"),
+			TimelineSession:   a.directStreamTimelineSession(plan, virtualItemID, timelineSession),
 		})
 		order = append(order, i)
 	}

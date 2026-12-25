@@ -33,14 +33,16 @@ func streamResourceUserID(reqCtx *RequestContext) string {
 // resourceRewriteContext identifies the item a manifest belongs to so every
 // rewritten resource can be re-authorized per request (plan §8.6.1).
 type resourceRewriteContext struct {
-	UserID          string
-	VirtualItemID   string
-	ServerID        string
-	OriginalID      string
-	VersionID       string
-	TimelineSession string
-	AttemptID       string
-	Capability      string
+	UserID            string
+	VirtualItemID     string
+	ServerID          string
+	OriginalID        string
+	VersionID         string
+	DeclaredVersionID string
+	Selection         streamVersionSelection
+	TimelineSession   string
+	AttemptID         string
+	Capability        string
 	// ManifestKey identifies the authorized fetch before any redirect. Resource
 	// resolution still uses the final URL; rotating CDN signatures do not move
 	// a stable origin request or resource handle to a different playlist window.
@@ -118,7 +120,7 @@ func (a *App) RewriteM3U8ForItemWithResources(content, upstreamBase, proxyToken 
 			resourceURL := resolved.String()
 			entries = append(entries, streamResourceEntry{
 				UserID: ctx.UserID, VirtualItemID: ctx.VirtualItemID, ServerID: ctx.ServerID,
-				OriginalID: ctx.OriginalID, VersionID: ctx.VersionID, ResourceURL: resourceURL, TimelineSession: ctx.TimelineSession,
+				OriginalID: ctx.OriginalID, VersionID: ctx.VersionID, DeclaredVersionID: ctx.DeclaredVersionID, Selection: ctx.Selection, ResourceURL: resourceURL, TimelineSession: ctx.TimelineSession,
 				AttemptID:  ctx.AttemptID,
 				Provenance: newResourceQueryProvenance(resourceQueryProvenanceManifest, resourceURL, privateTokens...),
 			})
@@ -210,7 +212,13 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 	allowed, confirmed := a.checkInstanceParentalAccess(r, client, entry.OriginalID)
 	versionID := entry.VersionID
 	if allowed && a.parentalSessionFor(r).restricted() {
-		if versionID != "" {
+		if entry.Selection != (streamVersionSelection{}) && !a.allowStreamVersion(w, r, client, entry.OriginalID, entry.Selection, "") {
+			return
+		}
+		if entry.DeclaredVersionID != "" {
+			allowed, confirmed = a.checkInstanceParentalAccess(r, client, entry.DeclaredVersionID)
+		}
+		if allowed && versionID != "" {
 			allowed, confirmed = a.checkInstanceParentalAccess(r, client, versionID)
 		}
 		if target := versionResourceItem(client, entry.OriginalID, entry.ResourceURL); allowed && target != "" && target != versionID {
@@ -297,11 +305,12 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 			base = resp.Request.URL.String()
 		}
 		rewritten, rerr := a.RewriteM3U8ForItemWithResources(string(body), base, reqCtx.ProxyToken, resourceRewriteContext{
-			UserID:          entry.UserID,
-			VirtualItemID:   entry.VirtualItemID,
-			ServerID:        entry.ServerID,
-			OriginalID:      entry.OriginalID,
-			VersionID:       versionID,
+			UserID:            entry.UserID,
+			VirtualItemID:     entry.VirtualItemID,
+			ServerID:          entry.ServerID,
+			OriginalID:        entry.OriginalID,
+			VersionID:         versionID,
+			DeclaredVersionID: entry.DeclaredVersionID, Selection: entry.Selection,
 			TimelineSession: entry.TimelineSession,
 			AttemptID:       entry.AttemptID,
 			Capability:      playbackCapabilityFromContext(reqCtx),

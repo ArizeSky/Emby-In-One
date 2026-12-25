@@ -112,18 +112,21 @@ func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, route streamRo
 			return
 		}
 	}
-	// Authorization passed: commit the playback-slot switch to the target server.
-	if client.ID != resolved.ServerID {
-		if !a.switchPlaybackSlot(w, r, client.ID, resolved.ServerID, virtualItemID) {
-			return
-		}
-	}
 	rest, ok = a.selectedSubtitlePath(w, rest, virtualItemID, client.ID, originalID, query)
 	if !ok {
 		return
 	}
 	a.resolvePlaySessionID(query)
 
+	if !a.allowStreamVersion(w, r, client, originalID, versionSelection(query), rest) {
+		return
+	}
+	// Authorization passed: commit the playback-slot switch to the target server.
+	if client.ID != resolved.ServerID {
+		if !a.switchPlaybackSlot(w, r, client.ID, resolved.ServerID, virtualItemID) {
+			return
+		}
+	}
 	upstreamPath := route.pathPrefix + "/" + originalID + "/" + escapeStreamRest(rest)
 	reqCtx := requestContextFrom(r.Context())
 	if a.Logger != nil {
@@ -407,6 +410,7 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 				VirtualItemID:   virtualItemID,
 				ServerID:        client.ID,
 				OriginalID:      originalID,
+				Selection:       versionSelection(query),
 				TimelineSession: timelineSession,
 				AttemptID:       playbackAttemptFromContext(reqCtx),
 				Capability:      playbackCapabilityFromContext(reqCtx),

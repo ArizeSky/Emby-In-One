@@ -6,6 +6,32 @@ import (
 	"strings"
 )
 
+func (v mediaSourceVersion) ownerID() string {
+	if v.itemID != "" {
+		return v.itemID
+	}
+	id, ok := strings.CutPrefix(v.sourceID, "mediasource_")
+	if !ok {
+		return ""
+	}
+	return id
+}
+
+func (v mediaSourceVersion) otherItem(original string) string {
+	id := v.ownerID()
+	if id == original {
+		return ""
+	}
+	return id
+}
+
+func (a *App) checkVersionOwner(r *http.Request, client *UpstreamClient, original string, version mediaSourceVersion) (bool, bool) {
+	if id := version.otherItem(original); id != "" {
+		return a.checkInstanceParentalAccess(r, client, id)
+	}
+	return true, true
+}
+
 // A validated MediaSource may advertise another item's address. Its source
 // association proves ownership, but the rating belongs to the addressed item.
 func versionResourceItem(client *UpstreamClient, original, raw string) string {
@@ -44,6 +70,9 @@ func (a *App) checkVersionAddress(r *http.Request, client *UpstreamClient, origi
 
 func (a *App) versionRatingAllowed(r *http.Request, client *UpstreamClient, original string, source map[string]any) (bool, bool) {
 	v := mediaSourceVersionOf(source)
+	if ok, confirmed := a.checkVersionOwner(r, client, original, v); !ok {
+		return false, confirmed
+	}
 	for _, field := range []string{directStreamField, transcodingField} {
 		if ok, confirmed := a.checkVersionAddress(r, client, original, playbackStringField(source, field), v); !ok {
 			return false, confirmed
@@ -58,7 +87,8 @@ func (a *App) versionRatingAllowed(r *http.Request, client *UpstreamClient, orig
 }
 
 // Filter before the copy can start the fan-out grace timer or receive
-// playback capabilities. A pinned version cannot fall back to a sibling.
+// playback capabilities. Only a returned, disallowed selection blocks fallback.
+// Some upstreams replace source IDs when they rescan the library.
 func (a *App) filterPlaybackVersions(r *http.Request, client *UpstreamClient, original, selected string, payload any) (bool, bool) {
 	data, _ := payload.(map[string]any)
 	sources := asItems(data["MediaSources"])

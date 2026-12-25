@@ -110,6 +110,7 @@ type catalogSnapshotPage struct {
 	Items           []map[string]any
 	Total           int
 	HasTotal        bool
+	InvalidTotal    bool
 	BadRequest      bool
 	BudgetExhausted bool
 }
@@ -129,6 +130,7 @@ type catalogSnapshotView struct {
 }
 
 type catalogSnapshotEntry struct {
+	distrustTotal   bool
 	key             string
 	seq             uint64
 	items           []map[string]any
@@ -401,6 +403,14 @@ func (s *catalogSnapshotStore) runFill(ctx context.Context, e *catalogSnapshotEn
 		}
 
 		items := page.Items
+		// Once the upstream contradicts the observed offset, only an empty
+		// page can prove the end, including on a later continuation.
+		if page.InvalidTotal || page.HasTotal && len(items) > 0 && page.Total < offset+len(items) {
+			e.distrustTotal = true
+		}
+		if e.distrustTotal {
+			page.HasTotal = false
+		}
 		overflowed := len(items) > limit
 		if overflowed {
 			items = items[:limit]
@@ -438,6 +448,9 @@ func (s *catalogSnapshotStore) runFill(ctx context.Context, e *catalogSnapshotEn
 			break
 		}
 
+		if e.distrustTotal {
+			continue
+		}
 		if !spec.Paged {
 			// A stock upstream answers one 5000-row request. A short page that
 			// still owes rows is a partial prefix; the next Fill continues
@@ -702,7 +715,7 @@ func (s *catalogSnapshotStore) byteSize() int64 {
 func catalogSnapshotCanonicalQuery(query url.Values) string {
 	cloned := cloneValues(query)
 	for key := range cloned {
-		if strings.EqualFold(key, "StartIndex") || strings.EqualFold(key, "Limit") {
+		if strings.EqualFold(key, "StartIndex") || strings.EqualFold(key, "Limit") || strings.EqualFold(key, "EnableTotalRecordCount") {
 			delete(cloned, key)
 		}
 	}

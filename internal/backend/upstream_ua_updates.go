@@ -51,6 +51,7 @@ func (p *UpstreamPool) prepareUAChanges(cfg Config, ids []string, profiles map[s
 		upstream := cfg.Upstream[index]
 		newClient := newUpstreamClient(cfg, upstream, index, p.logger)
 		newClient.onAuthError = p.handleUpstreamAuthError
+		newClient.recoveryPool = p
 		newClient.loginRetry = retryStore
 		if upstream.SpoofClient == "resident" {
 			if profile, ok := profiles[upstream.UAProfileID]; ok {
@@ -60,16 +61,7 @@ func (p *UpstreamPool) prepareUAChanges(cfg Config, ids []string, profiles map[s
 			}
 		}
 		if old, exists := oldByID[id]; exists {
-			// A changed identity must not inherit the old session's token and
-			// user; an unchanged one keeps the session alive.
-			if !residentIdentityChanged(old, newClient) {
-				old.mu.RLock()
-				newClient.AccessToken = old.AccessToken
-				newClient.UserID = old.UserID
-				newClient.Online = old.Online
-				newClient.LastError = old.LastError
-				old.mu.RUnlock()
-			}
+			newClient.inheritLogin(old)
 			change.replacements = append(change.replacements, newClient)
 		} else {
 			change.additions = append(change.additions, newClient)
@@ -142,7 +134,7 @@ func (a *App) startUAReconnectJobs(serverIDs []string) {
 				defer batch.Done()
 				defer func() { <-sem }()
 				client := a.Upstream.ClientByID(serverID)
-				if client == nil {
+				if client == nil || client.IsOnline() {
 					return
 				}
 				client.Login(a.uaJobsCtx, nil, a.Identity)

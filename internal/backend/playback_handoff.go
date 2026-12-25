@@ -172,6 +172,7 @@ type handoffTarget struct {
 
 // handoffStream is the validated direct-play target behind one ticket.
 type handoffStream struct {
+	DeclaredItemID   string
 	OriginalSourceID string
 	VirtualSourceID  string
 	ResourceURL      string
@@ -255,6 +256,7 @@ func (a *App) handlePlaybackHandoffIssue(w http.ResponseWriter, r *http.Request)
 		VirtualItemID:  itemID,
 		OriginalItemID: target.OriginalItemID,
 		SourceID:       stream.OriginalSourceID,
+		DeclaredItemID: stream.DeclaredItemID,
 		AttemptID:      binding.AttemptID,
 		Filename:       stream.Filename,
 		ResourceURL:    stream.ResourceURL,
@@ -393,7 +395,10 @@ func (a *App) resolveHandoffTarget(r *http.Request, reqCtx *RequestContext, item
 // handoffParentalFailure applies the per-instance parental decision. An
 // unconfirmable rating fails closed with a retryable 502.
 func (a *App) handoffParentalFailure(r *http.Request, client *UpstreamClient, originalItemID string) *handoffFailure {
-	allowed, confirmed := a.checkInstanceParentalAccess(r, client, originalItemID)
+	return handoffRatingFailure(a.checkInstanceParentalAccess(r, client, originalItemID))
+}
+
+func handoffRatingFailure(allowed, confirmed bool) *handoffFailure {
 	if allowed {
 		return nil
 	}
@@ -440,17 +445,18 @@ func (a *App) negotiateHandoffStream(r *http.Request, reqCtx *RequestContext, ta
 		if target.SourceID != "" && playbackStringField(source, "Id") != target.SourceID {
 			continue
 		}
+		if a.parentalSessionFor(r).restricted() {
+			if failure := handoffRatingFailure(a.versionRatingAllowed(r, target.Client, target.OriginalItemID, source)); failure != nil {
+				if target.SourceID != "" {
+					return handoffStream{}, failure
+				}
+				denied = failure
+				continue
+			}
+		}
 		planned, ok := planHandoffStream(source, target.Client, target.OriginalItemID)
 		if !ok {
 			continue
-		}
-		if a.parentalSessionFor(r).restricted() {
-			if id := versionResourceItem(target.Client, target.OriginalItemID, planned.ResourceURL); id != "" {
-				if failure := a.handoffParentalFailure(r, target.Client, id); failure != nil {
-					denied = failure
-					continue
-				}
-			}
 		}
 		chosen, found = planned, true
 		break
@@ -472,7 +478,7 @@ func (a *App) negotiateHandoffStream(r *http.Request, reqCtx *RequestContext, ta
 		return handoffStream{}, &handoffFailure{Status: http.StatusUnsupportedMediaType, Kind: "handoff-source-unsupported", Message: "no version of this item can be handed to an external player"}
 	}
 	if chosen.OriginalSourceID != "" {
-		a.IDStore.RegisterResourceParent("source", target.ServerID, chosen.OriginalSourceID, target.OriginalItemID)
+		a.IDStore.registerVersion(target.ServerID, target.OriginalItemID, mediaSourceVersion{sourceID: chosen.OriginalSourceID, itemID: chosen.DeclaredItemID}, nil)
 	}
 	chosen.VirtualSourceID = a.IDStore.GetOrCreateVirtualID(chosen.OriginalSourceID, target.ServerID)
 	if chosen.VirtualSourceID == "" {
@@ -526,6 +532,7 @@ func planHandoffStream(source map[string]any, client *UpstreamClient, originalIt
 	}
 	return handoffStream{
 		OriginalSourceID: originalSourceID,
+		DeclaredItemID:   playbackStringField(source, "ItemId"),
 		ResourceURL:      plan.resourceURL,
 		Provenance:       plan.provenance,
 		Container:        container,
@@ -797,6 +804,10 @@ func (a *App) validateHandoffBinding(r *http.Request, reqCtx *RequestContext, cl
 		return failure
 	}
 	if a.parentalSessionFor(r).restricted() {
+		version := mediaSourceVersion{sourceID: entry.sourceID, itemID: entry.declaredItemID}
+		if failure := handoffRatingFailure(a.checkVersionOwner(r, client, originalItemID, version)); failure != nil {
+			return failure
+		}
 		if id := versionResourceItem(client, originalItemID, entry.resourceURL); id != "" {
 			if failure := a.handoffParentalFailure(r, client, id); failure != nil {
 				return failure

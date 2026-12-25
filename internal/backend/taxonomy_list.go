@@ -32,6 +32,7 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 
 	fetch := func(c *UpstreamClient, q url.Values, size int) taxonomyPrefix {
 		q.Set("Limit", strconv.Itoa(size))
+		setQueryValue(q, "EnableTotalRecordCount", "true")
 		payload, err := c.getListJSON(fanOutR.Context(), reqCtx, a.Identity, "/"+endpoint, q)
 		check := &libraryFanOut{windowed: true}
 		items := check.items(payload, err, false)
@@ -274,8 +275,6 @@ func (a *App) proveTaxonomyList(r *http.Request, kind taxonomyDetailKind, groups
 		}
 		if len(proven) > 0 {
 			kept = append(kept, proven)
-		} else {
-			fan.incomplete.Store(true)
 		}
 	}
 	if ctx.Err() != nil || rc.Parental.catalog.wasDenied() {

@@ -198,6 +198,7 @@ func (a *App) handleUserViews(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	batch.commit()
+	a.filterListVersions(r, allViews)
 	payload := map[string]any{
 		"Items":            toAnySlice(allViews),
 		"TotalRecordCount": len(allViews),

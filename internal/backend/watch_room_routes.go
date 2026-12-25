@@ -154,6 +154,7 @@ func (a *App) handleWatchRoomCreate(w http.ResponseWriter, r *http.Request) {
 		writeWatchRoomError(w, http.StatusBadRequest, "watch-room-invalid-request", "缺少条目或媒体源")
 		return
 	}
+	identity.policy = a.watchRoomPolicy(reqCtx, a.parentalSessionFor(r))
 	source, status, kind, message := a.resolveWatchRoomSource(r, reqCtx, body.ItemID, body.MediaSourceID)
 	if status != 0 {
 		writeWatchRoomError(w, status, kind, message)
@@ -326,7 +327,12 @@ func (a *App) handleWatchRoomJoin(w http.ResponseWriter, r *http.Request) {
 	// A joining account must be able to reach the very same frozen source. The
 	// check happens before the seat is consumed; the source epoch captured in
 	// JoinContext makes a source change during the IO a stale-source conflict.
+	if joinCtx.AlreadyMember && a.watchRoomAccessRevoked(r, reqCtx, identity) {
+		a.writeWatchRoomStoreError(w, errWatchRoomNotFound)
+		return
+	}
 	if !joinCtx.AlreadyMember {
+		identity.policy = a.watchRoomPolicy(reqCtx, a.parentalSessionFor(r))
 		if status, kind, message := a.validateWatchRoomGuestSource(r, reqCtx, joinCtx.Source); status != 0 {
 			writeWatchRoomError(w, status, kind, message)
 			return

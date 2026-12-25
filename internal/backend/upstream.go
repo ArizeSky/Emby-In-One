@@ -75,17 +75,21 @@ type UpstreamClient struct {
 	residentIdentity *residentIdentitySnapshot
 	// Published atomically with token/UserID. Unknown legacy/test credentials
 	// have zero compatibility metadata and cannot authenticate a strict attempt.
-	authCompatibility playbackIdentityAuth
-	authGeneration    uint64
-	serverKey         string
-	httpClient        *http.Client
-	transport         http.RoundTripper // per-client transport (shared or proxy-specific)
-	logger            *Logger
-	timeouts          TimeoutsConfig
-	recoveryMu        sync.Mutex
-	loginMu           sync.Mutex
-	lastRecovery      time.Time
-	onAuthError       func(c *UpstreamClient)
+	authCompatibility  playbackIdentityAuth
+	authGeneration     uint64
+	serverKey          string
+	httpClient         *http.Client
+	transport          http.RoundTripper // per-client transport (shared or proxy-specific)
+	logger             *Logger
+	timeouts           TimeoutsConfig
+	recoveryMu         sync.Mutex
+	loginMu            sync.Mutex
+	lastRecovery       time.Time
+	forbiddenProbe     chan struct{}
+	lastForbiddenProbe time.Time
+	probeGeneration    uint64
+	recoveryPool       *UpstreamPool
+	onAuthError        func(c *UpstreamClient)
 	// loginRetry is the in-memory failed-login backoff store this client commits
 	// to (upstream_login_retry.go). Pool clients share the pool's registry so a
 	// rebuild with the same config/identity keeps the running window; clients
@@ -132,6 +136,9 @@ func (p *UpstreamPool) LoginAll() {
 	p.mu.RUnlock()
 	identity := p.identityService()
 	for _, client := range clients {
+		if client.IsOnline() {
+			continue
+		}
 		if client.Config.SpoofClient == "passthrough" {
 			if identity == nil || !identity.HasCapturedHeaders(client.serverKey) {
 				if p.logger != nil {
@@ -159,10 +166,10 @@ func (p *UpstreamPool) Reload(cfg Config) {
 	oldClients := append([]*UpstreamClient(nil), p.clients...)
 	p.mu.RUnlock()
 
-	oldByKey := make(map[string]*UpstreamClient, len(oldClients))
+	oldByID := make(map[string]*UpstreamClient, len(oldClients))
 	for _, c := range oldClients {
 		if c != nil {
-			oldByKey[c.serverKey] = c
+			oldByID[c.ID] = c
 		}
 	}
 
@@ -172,27 +179,12 @@ func (p *UpstreamPool) Reload(cfg Config) {
 	for i, upstream := range cfg.Upstream {
 		newClient := newUpstreamClient(cfg, upstream, i, p.logger)
 		newClient.onAuthError = p.handleUpstreamAuthError
+		newClient.recoveryPool = p
 		// Each rebuilt client commits to the same pool registry, so a reload with
 		// unchanged config/identity continues the existing backoff window while a
 		// changed key starts a fresh one (upstream_login_retry.go).
 		newClient.loginRetry = retryStore
-		if old, ok := oldByKey[newClient.serverKey]; ok {
-			// A resident identity change (new profile or new identity version) must
-			// not inherit the old session's token/user, or a new identity would be
-			// paired with credentials issued to a different client identity.
-			if !residentIdentityChanged(old, newClient) {
-				old.mu.RLock()
-				newClient.AccessToken = old.AccessToken
-				newClient.UserID = old.UserID
-				newClient.Online = old.Online
-				newClient.LastError = old.LastError
-				// Login attestation belongs to the inherited credential. Keep the
-				// tuple atomic; strict senders still reject a changed configuration.
-				newClient.authCompatibility = old.authCompatibility
-				newClient.authGeneration = old.authGeneration
-				old.mu.RUnlock()
-			}
-		}
+		newClient.inheritLogin(oldByID[newClient.ID])
 		clients = append(clients, newClient)
 	}
 	p.mu.Lock()
@@ -234,7 +226,7 @@ func (p *UpstreamPool) Reload(cfg Config) {
 }
 
 // requestAuthRecovery schedules the debounced recovery re-login. The cheap
-// debounce check under the lock runs inline, so a burst of 401/403 answers does
+// debounce check under the lock runs inline, so a burst of 401 answers does
 // not spawn a goroutine per response; only the first answer in each debounce
 // window pays for the spawn. The goroutine re-checks the debounce itself, so a
 // racing spawn from another request still collapses there.
@@ -252,8 +244,16 @@ func (c *UpstreamClient) requestAuthRecovery() {
 }
 
 func (p *UpstreamPool) handleUpstreamAuthError(c *UpstreamClient) {
+	p.recoverUpstreamAuth(c, nil)
+}
+
+func (p *UpstreamPool) recoverUpstreamAuth(c *UpstreamClient, generation *uint64) {
 	c.recoveryMu.Lock()
 	if time.Since(c.lastRecovery) < recoveryDebounce {
+		c.recoveryMu.Unlock()
+		return
+	}
+	if !c.setOfflineIfCurrent("upstream auth expired", generation) {
 		c.recoveryMu.Unlock()
 		return
 	}
@@ -263,13 +263,11 @@ func (p *UpstreamPool) handleUpstreamAuthError(c *UpstreamClient) {
 		if p.logger != nil {
 			p.logger.Warnf("[%s] Upstream auth error but passthrough recovery skipped — waiting for real client", c.Name)
 		}
-		c.setOffline("upstream auth expired")
 		return
 	}
 	if p.logger != nil {
 		p.logger.Warnf("[%s] Upstream auth error on normal request, triggering recovery re-login", c.Name)
 	}
-	c.setOffline("upstream auth expired")
 	c.Login(context.Background(), nil, p.identityService())
 	if c.IsOnline() && p.logger != nil {
 		p.logger.Infof("[%s] Recovery re-login succeeded", c.Name)
@@ -1172,16 +1170,20 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 	if c.logger != nil {
 		c.logger.Debugf("[%s] <- %s %s %d", c.Name, method, formatOutboundURLForLog(preparedURL.url.String()), resp.StatusCode)
 	}
-	if (resp.StatusCode == 401 || resp.StatusCode == 403) &&
-		!isUpstreamLoginPath(path) {
-		c.requestAuthRecovery()
+	if !isUpstreamLoginPath(path) {
+		switch resp.StatusCode {
+		case http.StatusUnauthorized:
+			c.requestAuthRecovery()
+		case http.StatusForbidden:
+			c.probeForbidden(auth, requestHeaders)
+		}
 	}
 	return resp, nil
 }
 
 // scheduleRecoveryForPreparationError handles a preparation error that never
 // reached the upstream. A missing authentication state has no upstream response
-// to trigger the existing 401/403 recovery, so the debounced recovery callback is
+// to trigger the existing authentication recovery, so the debounced recovery callback is
 // scheduled here instead. Client-input errors and unclassified values never
 // trigger a reconnect.
 func (c *UpstreamClient) scheduleRecoveryForPreparationError(err error) {

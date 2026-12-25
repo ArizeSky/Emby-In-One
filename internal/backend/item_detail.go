@@ -156,6 +156,8 @@ func itemDetailQuery(r *http.Request, client *UpstreamClient) url.Values {
 }
 
 type fetchedItemDetail struct {
+	confirmedCopies      int
+	inventoryMembers     []dedupFacts
 	serverID, originalID string
 	data                 map[string]any
 	incomplete           bool
@@ -220,6 +222,9 @@ func (a *App) handleMergedItemDetail(w http.ResponseWriter, r *http.Request, ins
 					resultCh <- nil
 					return
 				}
+			}
+			if a.parentalSessionFor(r).restricted() {
+				a.filterPlaybackVersions(r.WithContext(bgCtx), si.Client, si.OriginalID, "", data)
 			}
 			// One commit for this copy's relations and source IDs, before they are
 			// handed to the response.
@@ -303,14 +308,30 @@ metadataDone:
 	bgCancel()
 	// Keep version order stable across varying response times, including two
 	// copies on the same server. Track indices always belong to their version.
+	var aliases *idWriteBatch
 	for _, res := range ordered {
 		if res == nil {
 			continue
+		}
+		if primary != nil && res.index >= primary.confirmedCopies {
+			facts := dedupFactsOf(res.data)
+			if !episodeGroupAccepts(primary.inventoryMembers, facts) {
+				continue
+			}
+			primary.inventoryMembers = append(primary.inventoryMembers, facts)
+			if aliases == nil {
+				aliases = a.IDStore.beginWriteBatch()
+			}
+			aliases.AssociateAdditionalInstance(r.PathValue("itemId"), instances[res.index].OriginalID, res.serverID)
 		}
 		if base == nil || isBetterMetadata(base, baseServerID, res.data, res.serverID, cfg) {
 			base, baseServerID = cloneCatalogRawMap(res.data), res.serverID
 		}
 		allMediaSources = append(allMediaSources, res.mediaSources...)
+	}
+	if aliases != nil && aliases.commit() != nil {
+		writeDetailPersistenceFailure(w)
+		return
 	}
 	if base == nil {
 		// Local identity persistence failed and no copy could be returned.

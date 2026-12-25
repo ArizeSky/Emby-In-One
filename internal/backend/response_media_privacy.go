@@ -27,6 +27,7 @@ import "net/http"
 // DTO in an arbitrary decoded JSON payload (array, object envelope or single
 // item) for a restricted viewer.
 func (a *App) sanitizeRestrictedResponseMedia(r *http.Request, payload any) {
+	a.filterListVersions(r, payload)
 	if !isUserRestricted(r) {
 		return
 	}

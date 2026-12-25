@@ -23,8 +23,7 @@ import (
 type taxonomyVisibility int
 
 const (
-	// taxonomyVisibilityHidden 表示实体不可见：扫描完整且没有任何可见作品，或该
-	// 类型没有作品过滤条件、无法由作品证明（按「做不到证明直接丢弃」处理）。
+	// taxonomyVisibilityHidden 表示没有该服务器授权，或完整扫描已确认没有可见作品。
 	taxonomyVisibilityHidden taxonomyVisibility = iota
 	// taxonomyVisibilityProven 表示实体由至少一条可见作品证明可见。
 	taxonomyVisibilityProven
@@ -39,7 +38,7 @@ func (a *App) proveTaxonomyInstanceVisible(r *http.Request, kind taxonomyDetailK
 	if kind.worksFilter == "" {
 		// 音乐类型等没有已确认的作品过滤条件：无法用作品证明，按不可证明丢弃，
 		// 不猜一个未确认的过滤条件去扫上游。
-		return taxonomyVisibilityHidden
+		return taxonomyVisibilityUnconfirmed
 	}
 	if a == nil || a.IDStore == nil || a.Upstream == nil || r == nil ||
 		instance.ServerID == "" || instance.OriginalID == "" {

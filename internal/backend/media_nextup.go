@@ -208,6 +208,7 @@ func (a *App) handleLocalNextUp(w http.ResponseWriter, r *http.Request, reqCtx *
 				continue
 			}
 			rewriteResponseIDsInto(nextEp, serverIDs[i], a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r), writeBatch)
+			a.filterListVersions(r, nextEp)
 			if id := itemID(nextEp); id != "" && !a.strictSanitizedUserData(w, r, id, nextEp) {
 				continue
 			}

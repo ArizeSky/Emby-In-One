@@ -23,7 +23,7 @@ func itemRatingState(item map[string]any) (score int, ok bool) {
 // treat it as unconfirmable rather than allowing playback.
 func (a *App) fetchItemForParentalCheck(r *http.Request, client *UpstreamClient, originalID string) (map[string]any, error) {
 	payload, err := client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity,
-		http.MethodGet, "/Users/"+client.clientUserID()+"/Items/"+originalID,
+		http.MethodGet, "/Users/"+client.clientUserID()+"/Items/"+url.PathEscape(originalID),
 		url.Values{"Fields": []string{"OfficialRating,CustomRating,Type,SeriesId,SeasonId,ParentId"}}, nil)
 	if err != nil {
 		return nil, err

@@ -116,6 +116,7 @@ func (s *watchRoomStore) AttachSubscriber(roomID string, identity watchRoomIdent
 	}
 	member.Connections++
 	member.LastSeenMs = nowMs
+	s.revalidateGateLocked(room, nowMs)
 	room.lastActivityMs = nowMs
 	if member.Owner && room.hostGraceUntilMs > 0 {
 		// The host came back inside the grace window: keep the paused anchor and

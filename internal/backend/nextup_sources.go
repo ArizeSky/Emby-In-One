@@ -58,7 +58,7 @@ func (a *App) fetchNextEpisodeAcrossCopies(r *http.Request, reqCtx *RequestConte
 func (a *App) chooseNextEpisode(r *http.Request, pages []showInstancePage, progress *WatchProgress) (map[string]any, string) {
 	var best map[string]any
 	var server string
-	identities := map[string]string{}
+	identities := showIdentityGroups{}
 	cfg := a.ConfigStore.Snapshot()
 	batch := a.IDStore.beginWriteBatch()
 	defer batch.commit()

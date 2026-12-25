@@ -115,6 +115,7 @@ type playbackHandoffIssueRequest struct {
 	VirtualItemID  string
 	OriginalItemID string
 	SourceID       string
+	DeclaredItemID string
 	AttemptID      string
 	Filename       string
 	ResourceURL    string
@@ -168,6 +169,7 @@ type playbackHandoffEntry struct {
 	virtualItemID  string
 	originalItemID string
 	sourceID       string
+	declaredItemID string
 	resourceURL    string
 	provenance     *resourceQueryProvenance
 
@@ -357,6 +359,7 @@ func (s *playbackHandoffStore) issue(req playbackHandoffIssueRequest) (playbackH
 		virtualItemID:  req.VirtualItemID,
 		originalItemID: req.OriginalItemID,
 		sourceID:       req.SourceID,
+		declaredItemID: req.DeclaredItemID,
 		resourceURL:    req.ResourceURL,
 		provenance:     req.Provenance,
 		state:          playbackHandoffPending,

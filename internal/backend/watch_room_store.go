@@ -110,6 +110,7 @@ func (systemWatchRoomClock) Now() time.Time { return time.Now() }
 // watchRoomIdentity is the authenticated handle of one member: local account,
 // hashed local session and the only display name a room may show.
 type watchRoomIdentity struct {
+	policy        watchRoomPolicy
 	UserID        string
 	SessionDigest string
 	DisplayName   string
@@ -153,8 +154,8 @@ func (t watchRoomTimeline) positionAt(nowMs, runtimeTicks int64) int64 {
 }
 
 // watchRoomPendingTransition is a scheduled Play/Pause/Seek. It is committed at
-// AtServerMs only if the room revision and source epoch are still the ones it
-// was booked against.
+// AtServerMs for the same source epoch. Readiness changes withdraw gated
+// transitions explicitly; unrelated membership revisions do not cancel a pause.
 type watchRoomPendingTransition struct {
 	Kind                string
 	AtServerMs          int64
@@ -166,6 +167,8 @@ type watchRoomPendingTransition struct {
 // watchRoomMember is one joined participant. MemberID is a server-assigned
 // opaque value; UserID/SessionDigest are never serialized.
 type watchRoomMember struct {
+	policy        watchRoomPolicy
+	unknownSince  time.Time
 	ID            string
 	UserID        string
 	SessionDigest string
@@ -342,6 +345,7 @@ func (s *watchRoomStore) Create(identity watchRoomIdentity, source watchRoomSour
 		ID:            "wm_" + randomHex(12),
 		UserID:        identity.UserID,
 		SessionDigest: identity.SessionDigest,
+		policy:        identity.policy,
 		DisplayName:   safeWatchRoomName(identity.DisplayName),
 		Owner:         true,
 		JoinedOrder:   room.memberOrder,
@@ -392,6 +396,7 @@ func (s *watchRoomStore) Join(roomID, invite string, identity watchRoomIdentity,
 	}
 	if member := room.memberForSession(identity); member != nil {
 		member.LastSeenMs = nowMs
+		s.revalidateGateLocked(room, nowMs)
 		room.lastActivityMs = nowMs
 		return watchRoomJoinResult{RoomID: room.id, MemberID: member.ID, Snapshot: room.snapshot(s.bootID, nowMs)}, nil
 	}
@@ -405,6 +410,7 @@ func (s *watchRoomStore) Join(roomID, invite string, identity watchRoomIdentity,
 		ID:            "wm_" + randomHex(12),
 		UserID:        identity.UserID,
 		SessionDigest: identity.SessionDigest,
+		policy:        identity.policy,
 		DisplayName:   safeWatchRoomName(identity.DisplayName),
 		JoinedOrder:   room.memberOrder,
 		JoinedAtMs:    nowMs,
@@ -536,6 +542,7 @@ func (s *watchRoomStore) SetReady(roomID string, identity watchRoomIdentity, sou
 	member.LastSeenMs = nowMs
 	room.lastActivityMs = nowMs
 	if member.Ready == ready && (attemptID == "" || member.AttemptID == attemptID) {
+		s.revalidateGateLocked(room, nowMs)
 		return room.snapshot(s.bootID, nowMs), nil
 	}
 	if ready && !member.Ready {
@@ -576,6 +583,7 @@ func (s *watchRoomStore) Command(roomID string, identity watchRoomIdentity, expe
 	}
 	member.LastSeenMs = nowMs
 	room.lastActivityMs = nowMs
+	s.revalidateGateLocked(room, nowMs)
 	if !member.Owner {
 		return watchRoomSnapshot{}, errWatchRoomHostOnly
 	}
@@ -874,8 +882,16 @@ func (s *watchRoomStore) reapRoomLocked(room *watchRoom, nowMs int64) {
 		}
 		room.hostGraceUntilMs = 0
 	}
+	for _, member := range room.members {
+		if member.accessExpired(nowMs) {
+			s.removeMemberLocked(room, member, "access-expired", nowMs)
+			if room.closed {
+				return
+			}
+		}
+	}
 	if room.pending != nil && nowMs >= room.pending.AtServerMs {
-		if room.pending.SourceEpoch == room.sourceEpoch && room.pending.Revision == room.revision {
+		if room.pending.SourceEpoch == room.sourceEpoch {
 			s.commitTransitionLocked(room, nowMs)
 		} else {
 			room.pending = nil

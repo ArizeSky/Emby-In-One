@@ -11,6 +11,13 @@ func (a *App) prepareDetailSubtitleURLs(r *http.Request, payload any, server, or
 	if !ok {
 		return
 	}
+	if a.parentalSessionFor(r).restricted() {
+		if client := a.Upstream.ClientByID(server); client != nil {
+			a.filterPlaybackVersions(r, client, original, "", item)
+		} else {
+			delete(item, "MediaSources")
+		}
+	}
 	token := ""
 	if rc := requestContextFrom(r.Context()); rc != nil {
 		token = rc.ProxyToken

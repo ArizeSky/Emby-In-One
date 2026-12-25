@@ -90,7 +90,7 @@ func (a *App) swapUAClients(cfg Config, serverIDs []string, profiles map[string]
 	reconnecting := make([]string, 0, len(serverIDs))
 	for _, id := range serverIDs {
 		client := a.Upstream.ClientByID(id)
-		if client == nil {
+		if client == nil || client.IsOnline() {
 			continue
 		}
 		// A released server switched to passthrough with no captured identity

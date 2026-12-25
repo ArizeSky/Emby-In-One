@@ -495,6 +495,7 @@ func (a *App) sanitizeResponseUserData(r *http.Request, payload any) error {
 // each item's own Id names its record identity; an array element without an Id
 // still gets clean default state for any UserData it carries.
 func (a *App) sanitizeResponseUserDataItems(r *http.Request, items []map[string]any) error {
+	a.filterListVersions(r, items)
 	if a.responsePrivacyMode(r) == privacyPassThrough {
 		return nil
 	}

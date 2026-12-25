@@ -207,7 +207,7 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 			}
 			delete(mediaSource, "ItemId")
 			originalMSID, _ := mediaSource["Id"].(string)
-			a.IDStore.registerResourceParent("source", inst.ServerID, originalMSID, inst.OriginalID, batch)
+			a.IDStore.registerVersion(inst.ServerID, inst.OriginalID, version, batch)
 			if session, _ := data["PlaySessionId"].(string); session != "" && originalMSID != "" {
 				sourceSessions = append(sourceSessions, nativeSourceSession{inst.ServerID, originalMSID, session})
 				a.IDStore.registerResourceParent("session-source", inst.ServerID, session, originalMSID, batch)

@@ -498,17 +498,24 @@ func (a *App) handleUserItemByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if item, ok := payload.(map[string]any); ok {
-			discoveryIncomplete := a.discoverItemCopies(r, resolved, item)
+			var inventory inventoryCopyCheck
+			discoveryIncomplete := a.discoverItemCopies(r, resolved, item, &inventory)
 			refreshed, refreshStatus := a.resolveRouteForRequest(reqCtx, r.PathValue("itemId"))
 			if refreshStatus == 0 {
 				instances = a.collectAllowedInstances(reqCtx, refreshed)
 			}
+			confirmed := len(instances)
+			if refreshStatus == 0 {
+				instances = inventory.appendPending(instances)
+			}
 			if len(instances) > 1 {
 				a.handleMergedItemDetail(w, r, instances, &fetchedItemDetail{
-					serverID:   resolved.ServerID,
-					originalID: resolved.OriginalID,
-					data:       item,
-					incomplete: discoveryIncomplete,
+					serverID:         resolved.ServerID,
+					originalID:       resolved.OriginalID,
+					data:             item,
+					incomplete:       discoveryIncomplete,
+					confirmedCopies:  confirmed,
+					inventoryMembers: inventory.members,
 				})
 				return
 			}

@@ -14,18 +14,16 @@ import (
 // Library-scoped listings intentionally keep their source's content. Discover
 // exact provider matches on detail so a copy outside that library can still
 // contribute versions and episodes, without a whole-catalog scan.
-func (a *App) discoverItemCopies(r *http.Request, primary *routeResolution, item map[string]any) bool {
+func (a *App) discoverItemCopies(r *http.Request, primary *routeResolution, item map[string]any, inventory *inventoryCopyCheck) bool {
 	defer a.logDetailStage(r, "discovery", time.Now())
 	kind, _ := item["Type"].(string)
 	if kind != "Series" && kind != "Movie" && kind != "Episode" {
 		return false
 	}
-	providers, _ := item["ProviderIds"].(map[string]any)
+	providers := dedupFactsOf(item).providers
 	terms := []string{}
-	for key, value := range providers {
-		if id, ok := value.(string); ok && id != "" {
-			terms = append(terms, strings.ToLower(key)+"."+id)
-		}
+	for key, id := range providers {
+		terms = append(terms, key+"."+id)
 	}
 	sort.Strings(terms)
 	reqCtx := requestContextFrom(r.Context())
@@ -38,12 +36,12 @@ func (a *App) discoverItemCopies(r *http.Request, primary *routeResolution, item
 	matches := make([][]string, len(clients))
 	skip := map[string]bool{primary.ServerID: true}
 	if kind == "Episode" {
-		a.findInventoryCopies(r, primary.ServerID, item, clients, matches, skip)
+		a.findInventoryCopies(r, primary.ServerID, item, clients, matches, skip, inventory)
 	}
 	incomplete := false
 	if len(terms) > 0 {
 		query := url.Values{"AnyProviderIdEquals": {strings.Join(terms, ",")}, "IncludeItemTypes": {kind}, "Recursive": {"true"}, "Fields": {"ProviderIds"}, "Limit": {"100"}}
-		incomplete = a.searchItemCopies(r, clients, skip, matches, query, providers)
+		incomplete = a.searchItemCopies(r, clients, skip, matches, query, item)
 	}
 
 	// Commit in allowedClients order, regardless of cache hits or HTTP order,
@@ -65,7 +63,7 @@ func (a *App) discoverItemCopies(r *http.Request, primary *routeResolution, item
 	return incomplete
 }
 
-func (a *App) findInventoryCopies(r *http.Request, serverID string, item map[string]any, clients []*UpstreamClient, matches [][]string, skip map[string]bool) {
+func (a *App) findInventoryCopies(r *http.Request, serverID string, item map[string]any, clients []*UpstreamClient, matches [][]string, skip map[string]bool, inventory *inventoryCopyCheck) {
 	seriesID := itemText(item, "SeriesId")
 	if seriesID == "" {
 		return
@@ -83,6 +81,7 @@ func (a *App) findInventoryCopies(r *http.Request, serverID string, item map[str
 	}
 	season := episodeInventoryCoordinate(item, "ParentIndexNumber")
 	episode := episodeInventoryCoordinate(item, "IndexNumber")
+	inventory.members = []dedupFacts{dedupFactsOf(item)}
 	for i, client := range clients {
 		if skip[client.ID] {
 			continue
@@ -111,17 +110,27 @@ func (a *App) findInventoryCopies(r *http.Request, serverID string, item map[str
 		complete := true
 		for _, id := range copies {
 			key := episodeInventoryKey{ServerID: client.ID, SeriesOriginalID: id, ViewHash: view}
-			ids := a.EpisodeInventory.freshEpisodeIDs(key, season, episode)
-			if len(ids) == 0 {
+			entries := a.EpisodeInventory.freshEpisodes(key, season, episode)
+			if len(entries) == 0 {
 				complete = false
 			}
-			matches[i] = append(matches[i], ids...)
+			for _, entry := range entries {
+				facts := dedupFactsOf(entry.Metadata)
+				if len(facts.providers) == 0 {
+					inventory.pending = append(inventory.pending, seriesInstance{ServerID: client.ID, OriginalID: entry.EpisodeOriginalID, Client: client})
+					continue
+				}
+				if episodeGroupAccepts(inventory.members, facts) {
+					matches[i] = append(matches[i], entry.EpisodeOriginalID)
+					inventory.members = append(inventory.members, facts)
+				}
+			}
 		}
 		skip[client.ID] = complete
 	}
 }
 
-func (a *App) searchItemCopies(r *http.Request, clients []*UpstreamClient, skip map[string]bool, matches [][]string, query url.Values, providers map[string]any) bool {
+func (a *App) searchItemCopies(r *http.Request, clients []*UpstreamClient, skip map[string]bool, matches [][]string, query url.Values, item map[string]any) bool {
 	timeouts := a.ConfigStore.Snapshot().Timeouts
 	global := time.Duration(timeouts.Global) * time.Millisecond
 	if global <= 0 {
@@ -169,14 +178,8 @@ func (a *App) searchItemCopies(r *http.Request, clients []*UpstreamClient, skip 
 				if block, ok := payload.(map[string]any); ok && payloadMarksIncomplete(block) {
 					incomplete.Store(true)
 				}
-				for _, candidate := range asItems(payload) {
-					if candidate["Type"] != kind || !matchingProvider(providers, candidate) {
-						continue
-					}
-					if id, _ := candidate["Id"].(string); id != "" {
-						matches[i] = append(matches[i], id)
-					}
-				}
+				ids := matchingCopyIDs(item, kind, asItems(payload))
+				matches[i] = append(matches[i], ids...)
 			}
 		}()
 	}
@@ -184,18 +187,89 @@ func (a *App) searchItemCopies(r *http.Request, clients []*UpstreamClient, skip 
 	return incomplete.Load()
 }
 
-func matchingProvider(providers map[string]any, candidate map[string]any) bool {
-	other, _ := candidate["ProviderIds"].(map[string]any)
-	for key, value := range providers {
-		id, ok := value.(string)
-		if !ok || id == "" {
-			continue
-		}
-		for otherKey, otherValue := range other {
-			if strings.EqualFold(key, otherKey) && id == otherValue {
-				return true
-			}
+// Compare only shared namespaces. Disjoint providers give no evidence either way.
+func sharedProviders(a, b dedupFacts) (same, different bool) {
+	for key, id := range a.providers {
+		if other, ok := b.providers[key]; ok {
+			same = same || id == other
+			different = different || id != other
 		}
 	}
-	return false
+	return
+}
+
+func matchingCopyIDs(item map[string]any, kind string, candidates []map[string]any) []string {
+	primary := dedupFactsOf(item)
+	known := dedupFacts{providers: make(map[string]string)}
+	primarySeason := episodeInventoryCoordinate(item, "ParentIndexNumber")
+	primaryNumber := episodeInventoryCoordinate(item, "IndexNumber")
+	season, number := primarySeason, primaryNumber
+	var ids []string
+	for _, candidate := range candidates {
+		id := itemID(candidate)
+		if candidate["Type"] != kind || id == "" {
+			continue
+		}
+		facts := dedupFactsOf(candidate)
+		same, different := sharedProviders(primary, facts)
+		if !same || different {
+			continue
+		}
+		if kind == "Episode" {
+			s, n := episodeInventoryCoordinate(candidate, "ParentIndexNumber"), episodeInventoryCoordinate(candidate, "IndexNumber")
+			if coordinateConflict(primarySeason, s) || coordinateConflict(primaryNumber, n) {
+				continue
+			}
+			if coordinateConflict(season, s) || coordinateConflict(number, n) {
+				return nil
+			}
+			season, number = max(season, s), max(number, n)
+		}
+		if _, conflict := sharedProviders(known, facts); conflict {
+			return nil
+		}
+		for key, value := range facts.providers {
+			known.providers[key] = value
+		}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func coordinateConflict(a, b int) bool { return a >= 0 && b >= 0 && a != b }
+
+// A shared season and episode number already anchors the match. Only
+// uniformly contradictory evidence from a member splits the group.
+func episodeGroupAccepts(group []dedupFacts, candidate dedupFacts) bool {
+	for _, member := range group {
+		if same, different := sharedProviders(member, candidate); different && !same {
+			return false
+		}
+	}
+	return true
+}
+
+// Older or sparse episode listings can omit ProviderIds. Let the normal
+// detail fan-out retrieve these copies, but publish no alias until the
+// returned metadata agrees with the whole group.
+type inventoryCopyCheck struct {
+	pending []seriesInstance
+	members []dedupFacts
+}
+
+func (check *inventoryCopyCheck) appendPending(instances []seriesInstance) []seriesInstance {
+	if len(check.pending) == 0 {
+		return instances
+	}
+	seen := make(map[seriesInstance]bool, len(instances))
+	for _, inst := range instances {
+		seen[inst] = true
+	}
+	for _, inst := range check.pending {
+		if !seen[inst] {
+			instances = append(instances, inst)
+			seen[inst] = true
+		}
+	}
+	return instances
 }

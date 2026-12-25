@@ -152,6 +152,7 @@ func (a *App) handleLibraryNamedArray(w http.ResponseWriter, r *http.Request, up
 				stripLibraryPaths(item)
 			}
 			rewriteResponseIDsInto(item, c.ID, a.IDStore, cfg.Server.ID, clientUserID, batch)
+			a.filterListVersions(r, item)
 			if multiSource {
 				if name, _ := item["Name"].(string); name != "" {
 					item["Name"] = name + " (" + c.Name + ")"
@@ -190,6 +191,7 @@ func (a *App) handleLibraryMediaFolders(w http.ResponseWriter, r *http.Request) 
 				stripLibraryPaths(item)
 			}
 			rewriteResponseIDsInto(item, c.ID, a.IDStore, cfg.Server.ID, clientUserID, batch)
+			a.filterListVersions(r, item)
 		}
 		return items
 	})
@@ -225,7 +227,7 @@ func (a *App) collectShowSeasons(r *http.Request, resolved *routeResolution) ([]
 	batch := a.IDStore.beginWriteBatch()
 	merged := map[int]*indexedItem{}
 	unknown := []indexedItem{}
-	identities := map[string]string{}
+	identities := showIdentityGroups{}
 	pages, availability := a.collectShowPages(r, instances, "Seasons", r.URL.Query())
 	for _, page := range pages {
 		inst, rows := page.instance, page.rows
@@ -318,13 +320,14 @@ func (a *App) collectShowEpisodes(r *http.Request, resolved *routeResolution) ([
 	// Same write unit as the seasons page: one commit for the whole list, issued
 	// before the response (see handleShowsSeasons).
 	batch := a.IDStore.beginWriteBatch()
-	merged := map[string]*indexedItem{}
+	merged := map[*showIdentityGroup]int{}
+	var entries []indexedItem
 	var unkeyed []indexedItem
-	identities := map[string]string{}
+	identities := showIdentityGroups{}
 	pages, availability := a.collectShowPages(r, instances, "Episodes", r.URL.Query())
 	for _, page := range pages {
 		inst, rows := page.instance, page.rows
-		a.registerShowIdentities(rows, inst.ServerID, true, identities, batch)
+		byID := a.registerShowIdentities(rows, inst.ServerID, true, identities, batch)
 		rows = a.parentalFilterServerItems(r, inst.Client, rows)
 		for _, item := range rows {
 			episode := cloneCatalogRawMap(item)
@@ -337,37 +340,26 @@ func (a *App) collectShowEpisodes(r *http.Request, resolved *routeResolution) ([
 				unkeyed = append(unkeyed, indexedItem{Item: episode, ServerID: inst.ServerID})
 				continue
 			}
-			key := strconv.Itoa(seasonNum) + ":" + strconv.Itoa(episodeNum)
-			if existing, found := merged[key]; found {
-				virtualID, _ := existing.Item["Id"].(string)
-				if virtualID == "" {
-					if originalID, _ := existing.Item["_originalId"].(string); originalID != "" {
-						virtualID = batch.GetOrCreateVirtualID(originalID, existing.ServerID)
-					}
-				}
-				if originalID, _ := episode["Id"].(string); virtualID != "" && originalID != "" {
-					batch.AssociateAdditionalInstance(virtualID, originalID, inst.ServerID)
-				}
-				// Check if candidate has better metadata; if so, replace
+			originalID := itemID(episode)
+			group := byID[originalID]
+			if group == nil {
+				continue
+			}
+			episode["_originalId"] = originalID
+			episode["Id"] = group.virtualID
+			if index, found := merged[group]; found {
+				existing := &entries[index]
 				if isBetterMetadata(existing.Item, existing.ServerID, episode, inst.ServerID, cfg) {
-					episode["_originalId"], _ = episode["Id"].(string)
-					episode["Id"] = virtualID
 					existing.Item = episode
 					existing.ServerID = inst.ServerID
 				}
 				continue
 			}
-			originalID, _ := episode["Id"].(string)
-			episode["_originalId"] = originalID
-			episode["Id"] = batch.GetOrCreateVirtualID(originalID, inst.ServerID)
-			merged[key] = &indexedItem{Item: episode, ServerID: inst.ServerID, SortA: seasonNum, SortB: episodeNum}
+			merged[group] = len(entries)
+			entries = append(entries, indexedItem{Item: episode, ServerID: inst.ServerID, SortA: seasonNum, SortB: episodeNum})
 		}
 	}
-	entries := make([]indexedItem, 0, len(merged))
-	for _, entry := range merged {
-		entries = append(entries, *entry)
-	}
-	sort.Slice(entries, func(i, j int) bool {
+	sort.SliceStable(entries, func(i, j int) bool {
 		if entries[i].SortA != entries[j].SortA {
 			return entries[i].SortA < entries[j].SortA
 		}
