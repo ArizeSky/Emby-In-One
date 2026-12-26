@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/url"
@@ -586,16 +587,17 @@ func (a *App) handleAdminUsersList(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		result = append(result, map[string]any{
-			"id":                u.ID,
-			"username":          u.Username,
-			"enabled":           u.Enabled,
-			"allowedServers":    u.AllowedServers,
-			"serversRestricted": u.AllowedServers != nil,
-			"hiddenLibraries":   a.hiddenLibrariesJSONFor(u.ID),
-			"maxParentalRating": u.MaxParentalRating,
-			"blockUnratedItems": u.BlockUnratedItems,
-			"serverNames":       serverNames,
-			"createdAt":         u.CreatedAt,
+			"id":                  u.ID,
+			"username":            u.Username,
+			"enabled":             u.Enabled,
+			"allowedServers":      u.AllowedServers,
+			"serversRestricted":   u.AllowedServers != nil,
+			"hiddenLibraries":     a.hiddenLibrariesJSONFor(u.ID),
+			"maxParentalRating":   u.MaxParentalRating,
+			"blockUnratedItems":   u.BlockUnratedItems,
+			"allowDirectPlayback": u.AllowDirectPlayback,
+			"serverNames":         serverNames,
+			"createdAt":           u.CreatedAt,
 		})
 	}
 	writeJSON(w, http.StatusOK, result)
@@ -607,12 +609,13 @@ func (a *App) handleAdminUsersCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Username          string    `json:"username"`
-		Password          string    `json:"password"`
-		AllowedServers    *[]string `json:"allowedServers"`
-		ServersRestricted *bool     `json:"serversRestricted"`
-		MaxParentalRating int       `json:"maxParentalRating"`
-		BlockUnratedItems bool      `json:"blockUnratedItems"`
+		Username            string    `json:"username"`
+		Password            string    `json:"password"`
+		AllowedServers      *[]string `json:"allowedServers"`
+		ServersRestricted   *bool     `json:"serversRestricted"`
+		MaxParentalRating   int       `json:"maxParentalRating"`
+		BlockUnratedItems   bool      `json:"blockUnratedItems"`
+		AllowDirectPlayback bool      `json:"allowDirectPlayback"`
 	}
 	if err := decodeStrictAdminJSON(r, &input); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
@@ -645,11 +648,19 @@ func (a *App) handleAdminUsersCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "非法的分级限制值"})
 		return
 	}
+	if input.AllowDirectPlayback && (input.MaxParentalRating > 0 || input.BlockUnratedItems) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "直连播放不能与分级限制同时启用"})
+		return
+	}
 	if servers == nil {
 		servers = new([]string)
 	}
-	user, err := a.UserStore.CreateWithPolicy(username, input.Password, *servers, input.MaxParentalRating, input.BlockUnratedItems)
+	user, err := a.UserStore.CreateWithPolicyAndDirect(username, input.Password, *servers, input.MaxParentalRating, input.BlockUnratedItems, input.AllowDirectPlayback)
 	if err != nil {
+		if errors.Is(err, ErrDirectPlaybackParentalConflict) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "直连播放不能与分级限制同时启用"})
+			return
+		}
 		if strings.Contains(err.Error(), "UNIQUE") || strings.Contains(err.Error(), "already exists") {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "用户名已存在"})
 			return
@@ -657,7 +668,7 @@ func (a *App) handleAdminUsersCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"id": user.ID, "username": user.Username, "maxParentalRating": input.MaxParentalRating, "blockUnratedItems": input.BlockUnratedItems})
+	writeJSON(w, http.StatusCreated, map[string]any{"id": user.ID, "username": user.Username, "maxParentalRating": input.MaxParentalRating, "blockUnratedItems": input.BlockUnratedItems, "allowDirectPlayback": input.AllowDirectPlayback})
 }
 
 func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
@@ -667,14 +678,15 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	var input struct {
-		Username          *string              `json:"username"`
-		Password          *string              `json:"password"`
-		Enabled           *bool                `json:"enabled"`
-		AllowedServers    *[]string            `json:"allowedServers"`
-		ServersRestricted *bool                `json:"serversRestricted"`
-		HiddenLibraries   map[string]*[]string `json:"hiddenLibraries"`
-		MaxParentalRating *int                 `json:"maxParentalRating"`
-		BlockUnratedItems *bool                `json:"blockUnratedItems"`
+		Username            *string              `json:"username"`
+		Password            *string              `json:"password"`
+		Enabled             *bool                `json:"enabled"`
+		AllowedServers      *[]string            `json:"allowedServers"`
+		ServersRestricted   *bool                `json:"serversRestricted"`
+		HiddenLibraries     map[string]*[]string `json:"hiddenLibraries"`
+		MaxParentalRating   *int                 `json:"maxParentalRating"`
+		BlockUnratedItems   *bool                `json:"blockUnratedItems"`
+		AllowDirectPlayback *bool                `json:"allowDirectPlayback"`
 	}
 	if err := decodeStrictAdminJSON(r, &input); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
@@ -765,8 +777,10 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 	// One transaction for the user row, its grants, the parental policy and the
 	// hidden-library rows. A failure here changes nothing, and the token
 	// revocation below therefore only runs for a change that actually committed.
-	if err := a.UserStore.UpdateWithPolicyAndHidden(id, input.Username, input.Password, input.Enabled, servers, input.MaxParentalRating, input.BlockUnratedItems, hiddenPatch); err != nil {
+	if err := a.UserStore.UpdateWithPolicyHiddenAndDirect(id, input.Username, input.Password, input.Enabled, servers, input.MaxParentalRating, input.BlockUnratedItems, hiddenPatch, input.AllowDirectPlayback); err != nil {
 		switch {
+		case errors.Is(err, ErrDirectPlaybackParentalConflict):
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "直连播放不能与分级限制同时启用"})
 		case strings.Contains(err.Error(), "not found"):
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "用户不存在"})
 		case strings.Contains(err.Error(), "already exists"):

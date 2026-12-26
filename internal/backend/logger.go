@@ -31,6 +31,10 @@ type Logger struct {
 	mu           sync.Mutex
 	consoleLevel int
 	fileLevel    int
+	// level is the active level name shared by console and file; defaultLevel is
+	// the startup console level the configuration returns to after a restart.
+	level        string
+	defaultLevel string
 	maxBuffer    int
 	filePath     string
 	file         *rotatingFile
@@ -69,9 +73,14 @@ func NewLogger(cfg LogConfig) *Logger {
 		maxBuffer = 500
 	}
 
+	console := envOrDefault("LOG_LEVEL", cfg.Level, "info")
+	file := envOrDefault("FILE_LOG_LEVEL", cfg.FileLevel, "info")
+	level := canonicalLogLevel(console)
 	return &Logger{
-		consoleLevel: levelValue(envOrDefault("LOG_LEVEL", cfg.Level, "info")),
-		fileLevel:    levelValue(envOrDefault("FILE_LOG_LEVEL", cfg.FileLevel, "info")),
+		consoleLevel: levelValue(console),
+		fileLevel:    levelValue(file),
+		level:        level,
+		defaultLevel: level,
 		maxBuffer:    maxBuffer,
 		filePath:     filePath,
 		file:         newRotatingFile(filePath, logMaxSize(cfg), logKeepFiles(cfg)),
@@ -139,6 +148,15 @@ func levelValue(level string) int {
 		return v
 	}
 	return logLevels["info"]
+}
+
+// canonicalLogLevel maps an arbitrary configured level to a known level name.
+func canonicalLogLevel(level string) string {
+	normalized := strings.ToLower(level)
+	if _, ok := logLevels[normalized]; ok {
+		return normalized
+	}
+	return "info"
 }
 
 func (l *Logger) Close() error {
@@ -243,6 +261,34 @@ func (l *Logger) FilePath() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.filePath
+}
+
+// LogLevel returns the active console/file level and the startup default.
+func (l *Logger) LogLevel() (level, defaultLevel string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.level, l.defaultLevel
+}
+
+// SetLogLevel changes the console and file thresholds immediately for this
+// process. The setting is not persisted and reverts to the startup level on
+// restart. It reports whether level is known.
+func (l *Logger) SetLogLevel(level string) bool {
+	normalized := strings.ToLower(level)
+	value, ok := logLevels[normalized]
+	if !ok {
+		return false
+	}
+	l.mu.Lock()
+	previous := l.level
+	l.level = normalized
+	l.consoleLevel = value
+	l.fileLevel = value
+	l.mu.Unlock()
+	if previous != normalized {
+		l.Infof("log level changed from %s to %s", previous, normalized)
+	}
+	return true
 }
 
 // ClearFile truncates the log file, removes its rotation backups, and empties the

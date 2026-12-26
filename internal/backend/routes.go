@@ -65,6 +65,8 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("POST /admin/api/ua/resident/{id}/assignments", a.withContext(a.requireAdmin(a.withAdminMutation(a.handleAdminUAResidentAssignments))))
 	mux.HandleFunc("GET /admin/api/playback/active", a.withContext(a.requireAdmin(a.handleAdminPlaybackActive)))
 	mux.HandleFunc("GET /admin/api/logs", a.withContext(a.requireAdmin(a.handleAdminLogs)))
+	mux.HandleFunc("GET /admin/api/logs/level", a.withContext(a.requireAdmin(a.handleAdminLogLevelGet)))
+	mux.HandleFunc("PUT /admin/api/logs/level", a.withContext(a.requireAdmin(a.withAdminMutation(a.handleAdminLogLevelUpdate))))
 	mux.HandleFunc("GET /admin/api/logs/download", a.withContext(a.requireAdmin(a.handleAdminLogsDownload)))
 	mux.HandleFunc("DELETE /admin/api/logs", a.withContext(a.requireAdmin(a.handleAdminLogsClear)))
 	mux.HandleFunc("GET /admin/api/users", a.withContext(a.requireAdmin(a.handleAdminUsersList)))

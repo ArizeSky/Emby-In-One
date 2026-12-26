@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -22,6 +23,9 @@ type User struct {
 	// BlockUnratedItems hides items that carry no recognisable parental rating
 	// when true (plan §8.2). Defaults false, matching Emby.
 	BlockUnratedItems bool
+	// AllowDirectPlayback lets a normal user be redirected to an upstream that
+	// plays directly. It cannot be combined with a parental restriction.
+	AllowDirectPlayback bool
 	// CredentialVersion is the persisted generation of this account's
 	// credentials. It starts at 0 and is incremented inside the same SQLite
 	// transaction that changes the password or the enabled flag, so a proxy
@@ -30,6 +34,14 @@ type User struct {
 	// REVIEW §6). Tokens never expire on their own; this is the durable half of
 	// their invalidation contract.
 	CredentialVersion int64
+}
+
+// ErrDirectPlaybackParentalConflict is returned when the final user state would
+// both allow direct playback and carry a parental restriction.
+var ErrDirectPlaybackParentalConflict = errors.New("direct playback cannot be combined with parental restrictions")
+
+func parentalRestricted(maxRating int, blockUnrated bool) bool {
+	return maxRating > 0 || blockUnrated
 }
 
 type UserStore struct {
@@ -55,7 +67,8 @@ func NewUserStore(db *sqliteDB, logger *Logger) (*UserStore, error) {
 			max_parental_rating INTEGER NOT NULL DEFAULT 0,
 			block_unrated_items INTEGER NOT NULL DEFAULT 0,
 			credential_version INTEGER NOT NULL DEFAULT 0,
-			servers_restricted INTEGER NOT NULL DEFAULT 0
+			servers_restricted INTEGER NOT NULL DEFAULT 0,
+			allow_direct_playback INTEGER NOT NULL DEFAULT 0
 		);
 		CREATE TABLE IF NOT EXISTS user_servers (
 			user_id TEXT NOT NULL,
@@ -95,6 +108,7 @@ func migrateUsersTable(db *sqliteDB) error {
 	hasParental := false
 	hasBlockUnrated := false
 	hasCredentialVersion := false
+	hasAllowDirectPlayback := false
 	for {
 		hasRow, err := stmt.step()
 		if err != nil {
@@ -110,6 +124,8 @@ func migrateUsersTable(db *sqliteDB) error {
 			hasBlockUnrated = true
 		case "credential_version":
 			hasCredentialVersion = true
+		case "allow_direct_playback":
+			hasAllowDirectPlayback = true
 		}
 	}
 	if !hasParental {
@@ -128,6 +144,11 @@ func migrateUsersTable(db *sqliteDB) error {
 		// AuthManager.UserTokenCredentialCurrent), so an upgrade does not log out
 		// every live session.
 		if err := db.exec(`ALTER TABLE users ADD COLUMN credential_version INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if !hasAllowDirectPlayback {
+		if err := db.exec(`ALTER TABLE users ADD COLUMN allow_direct_playback INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return err
 		}
 	}
@@ -155,6 +176,9 @@ func (s *UserStore) SetMaxParentalRating(id string, rating int) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if u, ok := s.users[id]; ok && u.AllowDirectPlayback && rating > 0 {
+		return ErrDirectPlaybackParentalConflict
+	}
 	if err := s.db.execParams(`UPDATE users SET max_parental_rating = ? WHERE id = ?`, rating, id); err != nil {
 		return err
 	}
@@ -172,6 +196,9 @@ func (s *UserStore) SetParentalPolicy(id string, maxRating int, blockUnrated boo
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if u, ok := s.users[id]; ok && u.AllowDirectPlayback && parentalRestricted(maxRating, blockUnrated) {
+		return ErrDirectPlaybackParentalConflict
+	}
 	if err := s.db.execParams(`UPDATE users SET max_parental_rating = ?, block_unrated_items = ? WHERE id = ?`, maxRating, boolToInt(blockUnrated), id); err != nil {
 		return err
 	}
@@ -186,7 +213,7 @@ func (s *UserStore) loadAll() error {
 	s.users = make(map[string]*User)
 	s.byName = make(map[string]*User)
 
-	stmt, err := s.db.prepare(`SELECT id, username, password, enabled, created_at, max_parental_rating, block_unrated_items, credential_version, servers_restricted FROM users`)
+	stmt, err := s.db.prepare(`SELECT id, username, password, enabled, created_at, max_parental_rating, block_unrated_items, credential_version, servers_restricted, allow_direct_playback FROM users`)
 	if err != nil {
 		return err
 	}
@@ -200,14 +227,15 @@ func (s *UserStore) loadAll() error {
 			break
 		}
 		user := &User{
-			ID:                stmt.columnText(0),
-			Username:          stmt.columnText(1),
-			Password:          stmt.columnText(2),
-			Enabled:           stmt.columnInt(3) != 0,
-			CreatedAt:         stmt.columnInt64(4),
-			MaxParentalRating: stmt.columnInt(5),
-			BlockUnratedItems: stmt.columnInt(6) != 0,
-			CredentialVersion: stmt.columnInt64(7),
+			ID:                  stmt.columnText(0),
+			Username:            stmt.columnText(1),
+			Password:            stmt.columnText(2),
+			Enabled:             stmt.columnInt(3) != 0,
+			CreatedAt:           stmt.columnInt64(4),
+			MaxParentalRating:   stmt.columnInt(5),
+			BlockUnratedItems:   stmt.columnInt(6) != 0,
+			CredentialVersion:   stmt.columnInt64(7),
+			AllowDirectPlayback: stmt.columnInt(9) != 0,
 		}
 		if stmt.columnInt(8) != 0 {
 			user.AllowedServers = []string{}
@@ -249,8 +277,18 @@ func (s *UserStore) Create(username, password string, allowedServers []string) (
 // written atomically, so a policy failure can never leave a created account with
 // the wrong (or default) ceiling.
 func (s *UserStore) CreateWithPolicy(username, password string, allowedServers []string, maxRating int, blockUnrated bool) (*User, error) {
+	return s.CreateWithPolicyAndDirect(username, password, allowedServers, maxRating, blockUnrated, false)
+}
+
+// CreateWithPolicyAndDirect also stores the direct-playback grant. The new row
+// may not combine the grant with a parental restriction, because no sequence of
+// edits may ever produce such a record.
+func (s *UserStore) CreateWithPolicyAndDirect(username, password string, allowedServers []string, maxRating int, blockUnrated, allowDirectPlayback bool) (*User, error) {
 	if !validParentalRating(maxRating) {
 		return nil, fmt.Errorf("invalid max parental rating: %d", maxRating)
+	}
+	if allowDirectPlayback && parentalRestricted(maxRating, blockUnrated) {
+		return nil, ErrDirectPlaybackParentalConflict
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -269,8 +307,8 @@ func (s *UserStore) CreateWithPolicy(username, password string, allowedServers [
 
 	if err := s.db.withWriteTx(func() error {
 		if err := s.db.execParams(
-			`INSERT INTO users (id, username, password, enabled, created_at, max_parental_rating, block_unrated_items) VALUES (?, ?, ?, 1, ?, ?, ?)`,
-			id, username, hashed, now, maxRating, boolToInt(blockUnrated),
+			`INSERT INTO users (id, username, password, enabled, created_at, max_parental_rating, block_unrated_items, allow_direct_playback) VALUES (?, ?, ?, 1, ?, ?, ?, ?)`,
+			id, username, hashed, now, maxRating, boolToInt(blockUnrated), boolToInt(allowDirectPlayback),
 		); err != nil {
 			return err
 		}
@@ -280,14 +318,15 @@ func (s *UserStore) CreateWithPolicy(username, password string, allowedServers [
 	}
 
 	user := &User{
-		ID:                id,
-		Username:          username,
-		Password:          hashed,
-		Enabled:           true,
-		AllowedServers:    slices.Clone(allowedServers),
-		CreatedAt:         now,
-		MaxParentalRating: maxRating,
-		BlockUnratedItems: blockUnrated,
+		ID:                  id,
+		Username:            username,
+		Password:            hashed,
+		Enabled:             true,
+		AllowedServers:      slices.Clone(allowedServers),
+		CreatedAt:           now,
+		MaxParentalRating:   maxRating,
+		BlockUnratedItems:   blockUnrated,
+		AllowDirectPlayback: allowDirectPlayback,
 	}
 	s.users[id] = user
 	s.byName[strings.ToLower(username)] = user
@@ -456,6 +495,14 @@ func (s *UserStore) UpdateWithPolicy(id string, username *string, password *stri
 // by the caller. The caller must hold no DB lock and must have validated that
 // the hidden-library store is available.
 func (s *UserStore) UpdateWithPolicyAndHidden(id string, username *string, password *string, enabled *bool, allowedServers *[]string, maxRating *int, blockUnrated *bool, hiddenLibraries map[string][]string) error {
+	return s.UpdateWithPolicyHiddenAndDirect(id, username, password, enabled, allowedServers, maxRating, blockUnrated, hiddenLibraries, nil)
+}
+
+// UpdateWithPolicyHiddenAndDirect also patches the direct-playback grant in the
+// same transaction. The mutual-exclusion check uses the final state obtained by
+// merging the patched fields with the stored row while holding the store lock,
+// so concurrent edits cannot combine into a forbidden state.
+func (s *UserStore) UpdateWithPolicyHiddenAndDirect(id string, username *string, password *string, enabled *bool, allowedServers *[]string, maxRating *int, blockUnrated *bool, hiddenLibraries map[string][]string, allowDirectPlayback *bool) error {
 	if maxRating != nil && !validParentalRating(*maxRating) {
 		return fmt.Errorf("invalid max parental rating: %d", *maxRating)
 	}
@@ -471,6 +518,22 @@ func (s *UserStore) UpdateWithPolicyAndHidden(id string, username *string, passw
 		if _, exists := s.byName[strings.ToLower(*username)]; exists {
 			return fmt.Errorf("username already exists")
 		}
+	}
+
+	finalMaxRating := user.MaxParentalRating
+	if maxRating != nil {
+		finalMaxRating = *maxRating
+	}
+	finalBlockUnrated := user.BlockUnratedItems
+	if blockUnrated != nil {
+		finalBlockUnrated = *blockUnrated
+	}
+	finalAllowDirect := user.AllowDirectPlayback
+	if allowDirectPlayback != nil {
+		finalAllowDirect = *allowDirectPlayback
+	}
+	if finalAllowDirect && parentalRestricted(finalMaxRating, finalBlockUnrated) {
+		return ErrDirectPlaybackParentalConflict
 	}
 
 	hashed := ""
@@ -519,6 +582,11 @@ func (s *UserStore) UpdateWithPolicyAndHidden(id string, username *string, passw
 				return err
 			}
 		}
+		if allowDirectPlayback != nil {
+			if err := s.db.execParams(`UPDATE users SET allow_direct_playback = ? WHERE id = ?`, boolToInt(*allowDirectPlayback), id); err != nil {
+				return err
+			}
+		}
 		if allowedServers != nil {
 			if err := s.replaceAllowedServersParams(id, *allowedServers); err != nil {
 				return err
@@ -555,6 +623,9 @@ func (s *UserStore) UpdateWithPolicyAndHidden(id string, username *string, passw
 	}
 	if blockUnrated != nil {
 		user.BlockUnratedItems = *blockUnrated
+	}
+	if allowDirectPlayback != nil {
+		user.AllowDirectPlayback = *allowDirectPlayback
 	}
 	if credentialChanged {
 		// The database bump committed; publish the same generation to readers so
@@ -647,14 +718,15 @@ func (s *UserStore) replaceAllowedServersParams(id string, servers []string) err
 
 func (s *UserStore) copyUser(user *User) *User {
 	return &User{
-		ID:                user.ID,
-		Username:          user.Username,
-		Password:          user.Password,
-		Enabled:           user.Enabled,
-		AllowedServers:    slices.Clone(user.AllowedServers),
-		CreatedAt:         user.CreatedAt,
-		MaxParentalRating: user.MaxParentalRating,
-		BlockUnratedItems: user.BlockUnratedItems,
-		CredentialVersion: user.CredentialVersion,
+		ID:                  user.ID,
+		Username:            user.Username,
+		Password:            user.Password,
+		Enabled:             user.Enabled,
+		AllowedServers:      slices.Clone(user.AllowedServers),
+		CreatedAt:           user.CreatedAt,
+		MaxParentalRating:   user.MaxParentalRating,
+		BlockUnratedItems:   user.BlockUnratedItems,
+		AllowDirectPlayback: user.AllowDirectPlayback,
+		CredentialVersion:   user.CredentialVersion,
 	}
 }
