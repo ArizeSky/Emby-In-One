@@ -55,7 +55,7 @@ Based on Go language, it implements a multi-server Emby aggregation proxy — me
 
 - **Multi-server aggregation** — Queries several Emby upstreams at once and merges libraries and search results, so a slow server does not hold up the rest; when an upstream goes offline, another online copy is used automatically.
 - **Smart deduplication** — The same movie or series appears once, keeps every source version, and shows metadata chosen by priority.
-- **Playback relay** — Media is relayed through this site by default, with HLS and Range support; `redirect` mode or handing STRM external links straight to the player are optional. See [Playback Mode Explained](#playback-mode-explained).
+- **Playback relay** — Media is relayed through this site by default, with HLS and Range support; STRM external links can be handed straight to the player, and direct playback can be enabled per upstream. See [Playback Mode Explained](#playback-mode-explained).
 - **Client identity** — Talks to upstreams with the identity of the admin's real client, or a custom identity per upstream; upstreams are not logged in before an identity is captured, so no phantom devices appear.
 - **Proxy pool** — Each upstream can use its own HTTP/HTTPS proxy, with a one-click connectivity test.
 - **Stable sessions** — Logins to this site do not expire from inactivity, and expired upstream tokens are renewed automatically.
@@ -349,7 +349,7 @@ admin:
   password: "your-strong-password"    # A plaintext password is hashed with scrypt at startup
 
 playback:
-  mode: "proxy"          # "proxy" or "redirect", global default
+  mode: "proxy"          # Only "proxy"; direct playback is set per upstream
   dualCache: false       # Web large cache (in testing): true enables the 300MB / 120-second large cache with active strict-MSE filling and replenishment; off keeps the mature default behaviour with only ~2s of buffering, which demands a stronger network; default off
   watchParty: false      # EIO web watch party: true enables room creation/joining and synchronized controls; default off
 
@@ -379,7 +379,7 @@ upstream:
   - name: "Server B"
     url: "https://emby-b.example.com"
     apiKey: "your-api-key"
-    playbackMode: "redirect"                   # Overrides global playback mode
+    playbackMode: "proxy"                      # "proxy" or "direct" (see Playback Mode Explained)
     spoofClient: "passthrough"                  # passthrough | custom | resident
     streamingUrls: ["https://cdn.example.com", "https://backup.example.com"]   # Streaming lines, ordered; the first is primary. A single line can use streamingUrl.
     followRedirects: true                      # Follow upstream redirects; on by default
@@ -399,7 +399,7 @@ upstream:
     customDeviceId: "your-custom-device-id"
 ```
 
-Settings saved in the admin panel (server name, playback switches and timeouts) apply immediately without a restart. The global "default playback mode" initializes newly added upstreams — see Playback Modes.
+Settings saved in the admin panel (server name, playback switches and timeouts) apply immediately without a restart. The playback mode is set on each upstream node — see Playback Mode Explained.
 
 The "Web large cache (in testing)" switch also lives in the admin panel's global settings; saving applies it to new playback sessions immediately (a session already playing keeps its original path until it ends). When off, the default behaviour is more mature but buffers only about 2 seconds, which demands a stronger network; when on, the large cache (300MB / 120 seconds) raises requirements on client-side device performance. The feature is under testing — if you hit problems, turn it back off. Accounting coverage is not fully closed yet.
 
@@ -505,7 +505,7 @@ Because all distributed users share the same upstream Emby account, upstream wat
 
 - `Filters=IsFavorite`, `IsPlayed` and `IsResumable` use **local records**. Ordinary root, `/Items`, and container queries first resolve the user's matching local IDs, fetch those IDs in bounded batches from authorized upstreams, then merge, sort and page locally. A favorite no longer disappears because it lies beyond the upstream's first 5000 library rows. `ParentId`, `Recursive`, `IncludeItemTypes`, search and other predicates remain upstream constraints combined with `Ids`; this requires the upstream to support their intersection. Parental controls still check which candidates are visible.
 - If a batch lookup fails, Continue Watching and Favorites try the user-specific endpoint and can fetch individual items within the request limit. Items whose filters cannot be verified are skipped and the results are marked incomplete.
-- Catalogs and locally filtered lists support `DateLastContentAdded` and `DateLastMediaAdded` sorting, using `DateCreated` when the requested date is missing. You can also sort by name, year, premiere date, runtime, community rating or critic rating, or choose random order.
+- Catalogs and locally filtered lists support `DateLastContentAdded` and `DateLastMediaAdded` sorting, using `DateCreated` when the requested date is missing. You can also sort by name, year, premiere date, runtime, community rating, critic rating, season and episode number, airing order, album, artist, favorites, last played or play count, or choose random order. Favorite and playback sorting uses each regular user's local records.
 - Unrecognized filter values (e.g. `IsFolder`) are forwarded upstream untouched, so the client's intent is never silently dropped.
 
 > **Known limitation**: `Filters=IsUnplayed` excludes the items this user has already played locally from the currently visible directory candidates. `Likes`, `Dislikes` and `IsFavoriteOrLiked` still use the shared upstream account's data; the response carries `X-Emby-In-One-Filter-Notice` and at most one WARN line per filter per minute is logged.
@@ -536,7 +536,7 @@ Admins can create and manage regular users through the following ways:
 
 ### Configuring Accessible Servers
 
-Each regular user can be assigned a set of accessible upstream servers (via server index list). After the user logs in, they can only see and play content on assigned servers. An empty `allowedServers` list means no restriction: the user can access every server. Unticking every server while editing a user clears an earlier restriction, and tokens already issued follow the new grants on their next request.
+Each regular user can be assigned a set of accessible upstream servers (via server index list). After the user logs in, they can only see and play content on assigned servers. When editing a user, choose either all servers or only selected servers; with only selected servers and none ticked, the user cannot access any server. Tokens already issued follow the new grants on their next request.
 
 ### Concurrent Playback Limits
 
@@ -573,11 +573,19 @@ Authentication decision and fault tolerance logic:
 | Mode | Working Principle | Applicable Scenarios |
 |------|-------------------|----------------------|
 | `proxy` | Traffic is forwarded via the proxy server. Fragment URLs in HLS manifests (`.m3u8`) are rewritten as relative proxy paths. Supports Range requests, subtitles, and attachments. | Upstream lacks public IP; Need to hide upstream address from clients; Requires reverse proxy/public domain compatibility |
-| `redirect` | The client receives a 302 that points at this site's controlled media route; the media is still relayed by this site. | Emby clients that need a 302 response |
+| `direct` | Video requests from administrators and authorized users get a 302 to the upstream, and the player downloads from it directly without passing through this site. Other users, the web player, audio, subtitles and images are still relayed. | Saving traffic on this site when the authorized users are trusted |
 
-**Priority**: Single server `playbackMode` > Global `playback.mode` > `"proxy"` (default)
+`proxy` is used when `playbackMode` is omitted. `direct` can only be set on an individual upstream; the global `playback.mode` supports only `proxy`.
 
-> **The global `playback.mode` initializes newly added upstreams.** In a hand-written config, an upstream that omits `playbackMode` inherits the global `playback.mode` at startup; the global default is `proxy`. To change an already configured node, pick the playback mode in that node's edit dialog.
+> **Before enabling direct playback**
+>
+> - The player receives the token of the shared upstream account and could use it to reach everything that account can see, bypassing this site.
+> - Revoking the permission or disabling the user does not invalidate a token already received. Revoke that token on the upstream or replace the API key.
+> - The upstream sees the user's own IP address and client, and may restrict or ban the account because of it.
+>
+> Only administrators play directly by default. To authorize a regular user, edit them under User Management and turn on "允许直连播放" (Allow direct playback). Users with a parental rating limit cannot be authorized.
+
+> **The old `redirect` mode has been removed.** Existing configurations are converted to `proxy` with "Playback 302 passthrough" and "Follow upstream redirects" enabled. They never become `direct`.
 
 > **Playback 302 passthrough (`directRedirect`, off by default)** — In proxy mode, an external media link that the upstream issued for this fetch and that passes validation (for example a STRM netdisk link) can be handed to the player, which then connects to the external target directly. Strict web playback and users under a parental rating cap are still relayed by this site; hops this site must follow stay governed by `followRedirects`.
 
@@ -606,7 +614,7 @@ An upstream can configure **multiple streaming lines** (`streamingUrls`, an orde
 >
 > Web follows each upstream's `spoofClient`: passthrough uses the existing capture resolution, custom uses configured values, and resident uses its assigned identity; no Hills version is hardcoded. DeviceProfile independently declares conservative Web playback capabilities, with transcoding dimensions in TranscodingProfile. Playing/Progress report actual playback state, and pause, resume, rate, volume, and track changes send prompt Progress updates. Unknown track indexes are omitted; Stopped uses its separate stop DTO.
 >
-> Strict Web playback is always relayed by this site, including when the upstream's Emby-client playback mode is `redirect`; native/legacy modes are unchanged. Registered resources use opaque URLs and retain original signed query bytes. Unknown ownership, or private credentials that cannot be removed without breaking a signature, fails explicitly. Stop and encoding cleanup each require their own upstream confirmation. Beginning cleanup closes admission to new playback operations; failures allow only bounded cleanup retries. Disabling aggregation still permits cleanup with a live server grant. Page unload is best-effort, not guaranteed delivery; bounded server capacity and TTL provide reclamation.
+> Strict Web playback is always relayed by this site, including when the upstream's playback mode is `direct`; native/legacy modes are unchanged. Registered resources use opaque URLs and retain original signed query bytes. Unknown ownership, or private credentials that cannot be removed without breaking a signature, fails explicitly. Stop and encoding cleanup each require their own upstream confirmation. Beginning cleanup closes admission to new playback operations; failures allow only bounded cleanup retries. Disabling aggregation still permits cleanup with a live server grant. Page unload is best-effort, not guaranteed delivery; bounded server capacity and TTL provide reclamation.
 
 > **Emby client versions and subtitles**: Video, subtitles and session events stay bound to the selected physical item, including multiple versions on the same server. Verified historical aliases are folded in Continue Watching / Next Up; season and episode reads retain available results when a copy times out. Conflicting source IDs are rejected. Reopen playback after updating to refresh cached URLs.
 
@@ -774,18 +782,20 @@ Access `http://your-ip:8096/admin`, logging in with the admin credentials from t
 
 | Page | Functions |
 |------|-----------|
-| **System Overview** | Online server count, ID mapping count, storage engine (SQLite) |
+| **System Overview** | Online and direct-playback node counts, ID mapping count, storage engine (SQLite), real-time performance and node status |
 | **Upstream Nodes** | Add / edit / delete / reconnect servers, ordered by dragging the handle on the left in the default view (or with the ↑ / ↓ keys while the handle is focused); Supports configuring maximum concurrent playback (`maxConcurrent`); each row has an aggregation toggle, shows last activity / qualified watching and the retention-reminder state, and opens its own retention settings dialog |
 | **Current Playback** | Read-only view of the playback units counted against the concurrency limit: per-server usage / limit, and for each unit the user, state (playing / reserved / switching / no session / external player), item ID, last heartbeat and remaining lifetime; refreshes every 10 seconds (can be turned off) |
-| **User Mgmt** | Create, edit, enable/disable, delete regular users, and configure accessible servers, the parental rating cap, blocking unrated items and hidden home libraries |
+| **User Mgmt** | Create, edit, enable/disable, delete regular users, and configure accessible servers, the parental rating cap, blocking unrated items, direct playback permission and hidden home libraries |
 | **Network Proxies** | HTTP/HTTPS proxy pool management, supports one-click connectivity testing; a proxy in use by an upstream cannot be deleted, and an upstream whose proxy is unusable stays offline instead of connecting directly |
-| **Global Settings** | System name, default playback mode, Web large cache, admin account, timeout & grace period configuration; changing the admin username or password requires the current password |
+| **Global Settings** | System name, resource profile, log level, Web large cache, admin account, timeout & grace period configuration, and series repair; changing the admin username or password requires the current password |
 | **Backup and Restore** | Manual and scheduled backups, destinations (local directory / S3 / WebDAV), encryption, download, upload and restore; see [Backup and Restore](#backup-and-restore) |
-| **Runtime Logs** | Real-time log viewing, supports level filtering (ERROR/WARN/INFO/DEBUG), keyword search, downloading raw log files, and clearing logs |
+| **Runtime Logs** | Real-time log viewing, supports level filtering (ERROR/WARN/INFO/DEBUG), keyword search, temporarily switching the log level (restored on restart), downloading raw log files, and clearing logs |
 
 > The admin panel sidebar displays the current running version number. For adding/editing `spoofClient: passthrough` upstreams (password or API key), if there is no captured client identity available, the admin API will still save the configuration but return a warning, keeping the upstream as offline until the admin logs in once with a real client and triggers automatic retry; a brand-new deployment can also switch to `custom` mode and define the identity explicitly.
 
 **Upstream aggregation switch**: each row in the upstream node list has an aggregation toggle (keyboard accessible). When off, the server keeps its configuration, online checks, manual reconnect, UA binding and history, but no longer participates in content aggregation for `/web` and Emby clients (libraries, search, latest, resume, next-up, cross-server copies, playback version lists, etc.), and admin content access is equally restricted; already-started playback progress/stop, `PlayingItems` delete and transcoding cleanup still work under authorization only. The switch takes effect immediately — no restart, no re-login, no full upstream reconnect. The persisted field is `aggregationDisabled` (default / `false` means aggregation is on), bound to the persistent server ID, unaffected by reordering or renaming.
+
+**Series repair**: when two different series are merged into one, or a series is missing its source from an upstream, open "全局设置 → 剧集修复" (Global Settings → Series repair), then search for and pick that series. The information is read again from every upstream involved: different series are split apart; otherwise the cache of that series is cleared and its sources are searched again. Favorites and watch progress stay on the original item. Every upstream involved must be online, or nothing is changed.
 
 **Viewing activity and retention reminders (local observation, off by default)**: the upstream node list gains "Viewing activity" and "Retention reminder" columns, and each row can open its own retention settings dialog. Recent activity only counts playback events this proxy observed and successfully reported upstream (2xx); qualified watching requires the same reliable session to accumulate at least the minimum duration (60 seconds by default). The two are displayed separately, the reference is labelled "manual calibration" or "automatic observation", and the second-precise tooltip shows both local time and UTC; missing records read "no record yet" instead of 1970.
 
@@ -829,6 +839,8 @@ All APIs require authentication (`X-Emby-Token` header or `api_key` query parame
 | GET | `/admin/api/logs?limit=500` | Get in-memory logs |
 | GET | `/admin/api/logs/download` | Download the persistent log file |
 | DELETE | `/admin/api/logs` | Clear logs |
+| GET / PUT | `/admin/api/logs/level` | Read or switch the log level; applies immediately, restored on restart |
+| POST | `/admin/api/series-repair` | Repair how one series is merged; body `{"itemId":"<series ID>"}` |
 | GET | `/admin/api/client-info` | Get captured client info |
 | GET | `/admin/api/users` | List all regular users |
 | POST | `/admin/api/users` | Create a regular user |
@@ -1026,6 +1038,9 @@ Emby-In-One/
 │   ├── admin-activity.js   Upstream viewing-activity management
 │   ├── admin-icons.js      Admin panel icons (generated)
 │   ├── admin-reorder.js    Upstream server ordering
+│   ├── admin-upstream.js   Upstream node form and actions
+│   ├── admin-logs.js       Runtime logs and log level
+│   ├── admin-series-repair.js Series repair
 │   ├── admin-theme.js      Theme management
 │   ├── admin-metrics.js    Real-time performance
 │   ├── admin-backup.js     Backup and restore
