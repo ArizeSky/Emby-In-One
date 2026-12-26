@@ -15,11 +15,11 @@
 <body>
 <div id="app" v-cloak class="shell">
   <!-- Login -->
-  <div v-if="!isLoggedIn && !checkingSession" class="fixed inset-0 bg-slate-50 flex items-center justify-center p-4 z-[1000]">
+  <div v-if="!isLoggedIn && !checkingSession" class="login-page">
     <div class="card reveal w-full max-w-sm p-6 sm:p-8 space-y-5">
       <div class="flex flex-col items-center gap-3">
         <span class="brand-mark"><ui-icon name="layers"></ui-icon></span>
-        <h1 class="text-xl font-bold">Emby-in-One</h1>
+        <h1 class="text-2xl font-bold">Emby-in-One</h1><p class="text-sm text-slate-500">登录管理面板</p>
       </div>
       <div v-if="loginError" role="alert" class="notice notice-bad">{{ loginError }}</div>
       <div><label for="login-user" class="field-label">用户名</label><input id="login-user" type="text" autocomplete="username" v-model="loginForm.user" @keyup.enter="doLogin" class="field"></div>
@@ -28,30 +28,48 @@
     </div>
   </div>
 
-  <!-- Navigation: full from 1280px, a labelled rail from 768px, a drawer below -->
+  <!-- Navigation: a fixed sidebar from 1024px, a drawer below -->
   <transition name="fade"><div v-if="isLoggedIn && showSidebar" @click="showSidebar = false" class="nav-backdrop"></div></transition>
   <aside v-if="isLoggedIn" :inert="backupDrawerOpen" ref="nav" id="nav" tabindex="-1" aria-label="导航" @keydown.esc="showSidebar = false" class="nav" :class="{ open: showSidebar }">
     <div class="nav-brand"><span class="brand-mark"><ui-icon name="layers"></ui-icon></span><span>Emby-in-One</span></div>
     <nav class="nav-list">
-      <span class="nav-mark" :style="{ '--index': pageIndex }"></span>
-      <a href="#" v-for="p in pages" :key="p.id" @click.prevent="navigateTo(p.id)" class="nav-link" :class="{ active: currentPage === p.id }" :aria-current="currentPage === p.id ? 'page' : null"><ui-icon :name="p.icon"></ui-icon><span>{{ p.name }}</span></a>
+      <span class="nav-mark" :style="{ '--index': pageIndex, '--groups': navGroups }"></span>
+      <template v-for="p in pages" :key="p.id"><div v-if="p.group" class="nav-group">{{ p.group }}</div><a href="#" @click.prevent="navigateTo(p.id)" class="nav-link" :class="{ active: currentPage === p.id }" :aria-current="currentPage === p.id ? 'page' : null"><ui-icon :name="p.icon"></ui-icon><span>{{ p.name }}</span></a></template>
     </nav>
     <div class="nav-foot">
-      <button type="button" @click="logout" class="nav-link"><ui-icon name="log-out"></ui-icon><span>退出登录</span></button>
-      <a href="https://github.com/ArizeSky/Emby-In-One" target="_blank" rel="noopener" class="nav-version" title="GitHub Repository">{{ stats.version || 'GitHub' }}</a>
+      <details class="client-box">
+        <summary><ui-icon name="smartphone"></ui-icon><span class="min-w-0"><span class="block text-xs text-slate-500">已捕获客户端</span><strong class="block truncate">{{ clientInfo?.client || clientInfo?.deviceName || (clientInfo?.userAgent ? '查看详情' : '等待客户端登录') }}</strong></span><ui-icon name="chevron-down" class="ml-auto"></ui-icon></summary>
+        <div class="client-pop">
+          <template v-if="clientInfo?.userAgent">
+            <div class="client-pop-head"><span class="client-pop-icon"><ui-icon name="smartphone"></ui-icon></span><div class="min-w-0"><strong>{{ clientInfo.client || clientInfo.deviceName || '未知客户端' }}</strong><p v-if="clientInfo.clientVersion">版本 {{ clientInfo.clientVersion }}</p></div></div>
+            <dl>
+              <div v-if="clientInfo.deviceName"><dt>设备</dt><dd>{{ clientInfo.deviceName }}</dd></div>
+              <div v-if="clientInfo.capturedAt"><dt>采集时间</dt><dd>{{ formatClientTime(clientInfo.capturedAt) }}</dd></div>
+              <div><dt>UA</dt><dd>{{ clientInfo.userAgent }}</dd></div>
+            </dl>
+            <div class="client-pop-foot"><button type="button" @click="copyClientUA"><ui-icon name="copy"></ui-icon>复制 UA</button><button type="button" @click="navigateTo('ua')">UA 管理<ui-icon name="arrow-right"></ui-icon></button></div>
+          </template>
+          <p v-else class="client-pop-empty">用真实客户端以管理员账号登录后，这里会显示它的信息。</p>
+        </div>
+      </details>
+      <div class="panel-footer">
+        <a href="https://github.com/ArizeSky/Emby-In-One" target="_blank" rel="noopener" title="GitHub"><ui-icon name="git-branch"></ui-icon>{{ stats.version || 'GitHub' }}</a>
+        <button type="button" @click="logout"><ui-icon name="log-out"></ui-icon>退出登录</button>
+      </div>
     </div>
   </aside>
 
   <div v-if="isLoggedIn" :inert="backupDrawerOpen" class="shell-body">
   <div class="topbar">
     <button type="button" @click="showSidebar = true" class="icon-btn" title="打开导航" aria-label="打开导航" aria-controls="nav" :aria-expanded="showSidebar ? 'true' : 'false'"><ui-icon name="menu"></ui-icon></button>
-    <span>Emby-in-One</span>
+    <span class="brand-mark"><ui-icon name="layers"></ui-icon></span><span>Emby-in-One</span>
   </div>
   <main class="shell-main">
   <div class="page">
     <header class="page-head">
-      <h2>{{ pageTitle }}</h2>
+      <div><h2>{{ pageTitle }}</h2><p class="page-note">{{ pageNote }}</p></div>
       <div class="flex flex-wrap gap-2">
+        <template v-if="currentPage === 'dashboard'"><button @click="refresh()" class="btn"><ui-icon name="refresh-cw"></ui-icon><span>刷新</span></button><a href="/web/" target="_blank" rel="noopener" class="btn btn-primary"><span>Web 客户端</span><ui-icon name="arrow-up-right"></ui-icon></a></template>
         <button v-if="currentPage === 'servers'" @click="openAddServer" class="btn btn-primary"><ui-icon name="plus"></ui-icon><span>添加服务器</span></button>
         <button v-if="currentPage === 'proxies'" @click="openAddProxy" class="btn btn-primary"><ui-icon name="plus"></ui-icon><span>添加代理</span></button>
         <button v-if="currentPage === 'users'" @click="openAddUser" class="btn btn-primary"><ui-icon name="plus"></ui-icon><span>添加用户</span></button>
@@ -72,9 +90,13 @@
     <render-zone>
     <div v-if="currentPage === 'dashboard'" class="page-stack">
       <div class="stat-grid">
+        <div class="card stat stat-hero">
+          <div class="min-w-0"><div class="stat-label">在线节点</div><div class="stat-value">{{ stats.upstreamOnline }}<small> / {{ stats.upstreamCount }}</small></div></div>
+          <svg class="gauge" viewBox="0 0 64 64" role="img" :aria-label="'在线 ' + onlinePercent + '%'"><circle class="gauge-track" cx="32" cy="32" r="27"></circle><circle class="gauge-value" cx="32" cy="32" r="27" pathLength="100" :stroke-dasharray="onlinePercent + ' 100'"></circle><text x="32" y="36.5" text-anchor="middle">{{ onlinePercent }}%</text></svg>
+        </div>
         <div v-for="s in dashStats" :key="s.label" class="card stat">
+          <div class="min-w-0"><div class="stat-label">{{ s.label }}</div><div class="stat-value">{{ typeof s.val === 'number' ? s.val.toLocaleString() : s.val }}</div></div>
           <span :class="s.bg" class="stat-icon"><ui-icon :name="s.icon"></ui-icon></span>
-          <div class="min-w-0"><div class="stat-value">{{ s.val }}</div><div class="stat-label">{{ s.label }}</div></div>
         </div>
       </div>
       <render-zone>
@@ -107,8 +129,8 @@
         <div v-if="metricsPanel.error" role="alert" class="notice notice-warn">{{ metricsPanel.error }}</div>
         <div v-if="!metricsView && !metricsPanel.error" class="text-sm text-slate-500" role="status">正在读取性能数据...</div>
         <template v-if="metricsView">
-          <div class="panel-grid">
-            <div v-for="c in metricsView.cards" :key="c.key" class="border border-slate-200 rounded-lg p-3" :title="c.hint">
+          <div class="panel-grid metric-grid">
+            <div v-for="c in metricsView.cards" :key="c.key" class="metric" :title="c.hint">
               <div class="text-sm text-slate-500">{{ c.title }}</div>
               <div class="flex flex-wrap items-baseline justify-between gap-x-2"><span class="text-xl font-bold">{{ c.value }}</span><span class="text-xs text-slate-500">{{ c.sub }}</span></div>
               <div class="metrics-top">{{ c.top }}</div>
@@ -134,17 +156,23 @@
         </template>
       </section>
       </render-zone>
-      <section class="card card-pad" aria-labelledby="overview-servers-title">
-        <h3 id="overview-servers-title" class="card-title mb-4">上游节点</h3>
-        <p v-if="!stats.upstream.length" class="empty">{{ stats.version ? '还没有添加上游节点。' : '正在加载…' }}</p>
-        <ul v-else class="panel-grid">
-          <li v-for="s in stats.upstream" :key="s.id || s.name" class="node-tile">
-            <div class="node-tile-head"><span class="record-name">{{ s.name }}</span><span class="badge badge-dot" :class="s.online ? 'badge-ok' : 'badge-bad'">{{ s.online ? '在线' : '离线' }}</span></div>
-            <div class="record-sub">{{ s.url }}</div>
-            <div v-if="!s.online && s.loginRetryFailures" class="mt-1 text-xs leading-5 text-red-700">{{ loginRetryText(s) }}</div>
-            <div class="node-tile-tags"><span class="tag" title="播放模式">{{ s.playbackMode }}</span><span v-if="s.aggregationEnabled === false" class="badge badge-warn">已暂停聚合</span></div>
-          </li>
-        </ul>
+      <section class="card" aria-labelledby="overview-servers-title">
+        <div class="list-tools">
+          <h3 id="overview-servers-title" class="card-title">节点状态 <span>{{ visibleTiles.length }}</span></h3>
+          <div class="list-filters"><label class="search"><ui-icon name="search"></ui-icon><input v-model="tileSearch" type="search" placeholder="搜索名称或地址" aria-label="搜索节点" class="field"></label><select v-model="tileState" aria-label="节点状态" class="field field-auto"><option value="all">全部状态</option><option value="on">在线</option><option value="off">离线</option></select></div>
+        </div>
+        <p v-if="!visibleTiles.length" class="empty border-t">{{ stats.upstream.length ? '没有匹配的节点。' : stats.version ? '还没有添加上游节点。' : '正在加载…' }}</p>
+        <div v-else class="node-list">
+          <div class="node-row node-row-head" aria-hidden="true"><span>服务器</span><span>地址</span><span>播放模式</span><span>状态</span></div>
+          <div v-for="s in visibleTiles" :key="s.id || s.name" class="node-row">
+            <span class="node-name"><span><ui-icon name="server"></ui-icon></span>{{ s.name }}</span>
+            <span class="node-url">{{ s.url }}</span>
+            <span class="node-mode"><span class="route-text">{{ playbackModeLabel(s.playbackMode) }}</span><span v-if="s.playbackMode !== 'direct' && s.directRedirect" class="route-badge route-direct" title="上游跳转到网盘或 CDN 时，播放器直接下载">302 直通</span></span>
+            <span class="node-state"><span class="status-badge" :class="{ offline: !s.online }">{{ s.online ? '在线' : '离线' }}</span><span v-if="s.aggregationEnabled === false" class="paused">已暂停聚合</span></span>
+            <span v-if="!s.online && s.loginRetryFailures" class="node-retry">{{ loginRetryText(s) }}</span>
+          </div>
+        </div>
+        <div class="list-footer"><button type="button" @click="navigateTo('servers')">管理上游节点 <ui-icon name="arrow-right"></ui-icon></button></div>
       </section>
     </div>
     </render-zone>
@@ -154,47 +182,52 @@
     <div v-if="currentPage === 'servers'" class="page-stack">
       <div v-if="listErrors.upstream" role="alert" class="notice notice-warn">服务器列表加载失败：{{ listErrors.upstream }} <button @click="refreshServers()" class="link">重试</button></div>
       <div v-if="listErrors.proxies" role="alert" class="notice notice-warn">代理列表加载失败：{{ listErrors.proxies }} <button @click="refreshServers()" class="link">重试</button></div>
-      <section class="card" aria-label="上游节点">
+      <section class="card upstream" aria-label="上游节点">
         <div class="card-head">
-          <div class="toolbar">
-            <label class="inline-field"><span class="text-slate-500">筛选</span><select v-model="activityFilter" class="field"><option v-for="opt in activityFilterOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option></select></label>
-            <label class="inline-field"><span class="text-slate-500">排序</span><select v-model="activitySort" class="field"><option v-for="opt in activitySortOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option></select></label>
+          <div class="tabs" role="group" aria-label="按状态筛选"><button v-for="t in nodeTabs" :key="t.id" type="button" :aria-pressed="nodeTab === t.id ? 'true' : 'false'" @click="nodeTab = t.id">{{ t.name }}<span>{{ t.n }}</span></button></div>
+          <div class="toolbar toolbar-end">
+            <label class="search"><ui-icon name="search"></ui-icon><input v-model="nodeSearch" type="search" placeholder="搜索名称或地址" aria-label="搜索名称或地址" class="field"></label>
+            <select v-model="activityFilter" aria-label="保活提醒" class="field field-auto"><option v-for="opt in activityFilterOptions" :key="opt.value" :value="opt.value">{{ opt.value === 'all' ? '全部提醒' : opt.label }}</option></select>
+            <select v-model="activitySort" aria-label="排序" class="field field-auto"><option v-for="opt in activitySortOptions" :key="opt.value" :value="opt.value">{{ opt.value === 'default' ? '默认顺序' : '按保活风险' }}</option></select>
           </div>
-          <p class="text-xs text-slate-500">提醒仅基于本代理观测到的播放，不代表上游保活成功。</p>
-          <p v-if="!activityReorderEnabled" class="w-full text-xs text-amber-700">当前为派生筛选/排序视图：拖动调序已禁用，编辑与保存仍按原服务器顺序，不会改写排序。</p>
+          <p v-if="!activityReorderEnabled" class="w-full text-xs text-amber-700">当前为筛选、搜索或派生排序视图：拖动调序已禁用，编辑与保存仍按原服务器顺序，不会改写排序。</p>
         </div>
         <p class="sr-only" role="status" aria-live="polite">{{ reorderPanel ? reorderPanel.message : '' }}</p>
-        <p v-if="activityRows.length === 0" class="empty border-t border-slate-200">{{ listEmptyText('upstream', upstreamList.length ? '没有符合当前筛选条件的上游节点。' : '还没有添加上游节点。') }}</p>
-        <ul v-else class="records">
-          <li v-for="row in activityRows" :key="row.server.id || row.server.index" class="record record-node">
-            <button type="button" class="handle" :disabled="!activityReorderEnabled" :title="activityReorderEnabled ? '拖动调整顺序，或选中后按 ↑ ↓ 键' : '仅在默认视图可调整顺序'" :aria-label="'调整顺序：' + row.server.name + '，第 ' + (row.index + 1) + ' 位。拖动，或按上下方向键'" @pointerdown="reorderStart($event, row)" @keydown="reorderKey($event, row)"><ui-icon name="grip-vertical"></ui-icon><span>{{ row.index + 1 }}</span></button>
-            <div class="record-main">
-              <div class="record-title">
-                <span class="record-name">{{ row.server.name }}</span>
-                <span class="badge badge-dot" :class="row.server.online ? 'badge-ok' : 'badge-bad'">{{ row.server.online ? '在线' : '离线' }}</span>
-                <span v-if="row.server.aggregationEnabled === false" class="badge badge-warn">已暂停聚合</span>
-                <span v-if="row.server.priorityMetadata" class="tag">元数据优先</span>
-                <span v-if="row.server.directRedirect" class="tag">302直通</span>
-                <span v-if="row.server.pagedScan" class="tag">分页扫描</span>
-                <span v-if="row.server.proxyId" class="tag">代理：{{ getProxyName(row.server.proxyId) }}</span>
-              </div>
-              <div class="record-sub">{{ row.server.url }}</div>
-              <div v-if="!row.server.online && row.server.loginRetryFailures" class="mt-1 text-xs leading-5 text-red-700">{{ loginRetryText(row.server) }}</div>
+        <p v-if="visibleRows.length === 0" class="empty border-t border-slate-200">{{ listEmptyText('upstream', upstreamList.length ? '没有符合当前筛选条件的上游节点。' : '还没有添加上游节点。') }}</p>
+        <div v-else class="records">
+        <div class="up-row up-head" aria-hidden="true"><span>序号</span><span>节点名称</span><span>地址</span><span>状态</span><span>播放</span><span>聚合</span><span>保活提醒</span><span>操作</span></div>
+        <ul>
+          <li v-for="row in visibleRows" :key="row.server.id || row.server.index" class="up-item">
+            <div class="up-row">
+              <button type="button" class="handle" :disabled="!activityReorderEnabled" :title="activityReorderEnabled ? '拖动调整顺序，或选中后按 ↑ ↓ 键' : '仅在默认视图可调整顺序'" :aria-label="'调整顺序：' + row.server.name + '，第 ' + (row.index + 1) + ' 位。拖动，或按上下方向键'" @pointerdown="reorderStart($event, row)" @keydown="reorderKey($event, row)"><ui-icon name="grip-vertical"></ui-icon><span>{{ row.index + 1 }}</span></button>
+              <span class="up-name">{{ row.server.name }}</span>
+              <span class="up-url">{{ row.server.url }}</span>
+              <span class="up-state"><span class="status-badge plain" :class="{ offline: !row.server.online }">{{ row.server.online ? '在线' : '离线' }}</span></span>
+              <span class="up-mode"><span class="route-text">{{ playbackModeLabel(row.server.playbackMode) }}</span><span v-if="row.server.playbackMode !== 'direct' && row.server.directRedirect" class="route-badge route-direct" title="上游跳转到网盘或 CDN 时，播放器直接下载">302 直通</span></span>
+              <span class="up-agg"><button type="button" class="switch" role="switch" :aria-checked="row.server.aggregationEnabled !== false" :aria-label="(row.server.aggregationEnabled === false ? '开启聚合：' : '关闭聚合：') + row.server.name" :title="aggregationPending[row.server.id] ? '保存中' : (row.server.aggregationEnabled === false ? '开启聚合' : '关闭聚合')" :disabled="!!aggregationPending[row.server.id]" @click="setServerAggregation(row.server)"><span class="switch-track"></span><span>{{ row.server.aggregationEnabled === false ? '已暂停' : '聚合' }}</span></button></span>
+              <button type="button" class="retention" :data-state="row.state" @click="openActivity(row.server)" title="保活提醒设置" :aria-label="'保活提醒设置：' + row.server.name"><ui-icon name="bell"></ui-icon>{{ activityBadge(row.server).label }}</button>
+              <span class="up-actions">
+                <button type="button" @click="editServer(row.server)" class="icon-btn accent" title="编辑" :aria-label="'编辑：' + row.server.name"><ui-icon name="edit-3"></ui-icon></button>
+                <button type="button" @click="reconnectServer(row.server.id || row.server.index)" class="icon-btn" title="重新连接" :aria-label="'重新连接：' + row.server.name"><ui-icon name="refresh-cw"></ui-icon></button>
+                <button type="button" class="icon-btn expand-node" title="节点详情" :aria-label="'节点详情：' + row.server.name" :aria-expanded="expandedNode === (row.server.id || row.server.index) ? 'true' : 'false'" @click="expandedNode = expandedNode === (row.server.id || row.server.index) ? null : (row.server.id || row.server.index)"><ui-icon name="chevron-down"></ui-icon></button>
+              </span>
+              <span v-if="!row.server.online && row.server.loginRetryFailures" class="up-retry">{{ loginRetryText(row.server) }}</span>
             </div>
-            <dl class="record-fields">
-              <div><dt title="有效观看=同一可靠会话累计达到门槛且上游确认上报；不是保活成功保证">有效观看</dt><dd :title="activityObservedTitle(row.server, 'lastQualifiedAt')">{{ activityObservedText(row.server, 'lastQualifiedAt') }}</dd></div>
-              <div><dt title="最近活动（上游确认上报）">最近活动</dt><dd :title="activityObservedTitle(row.server, 'lastActivityAt')">{{ activityObservedText(row.server, 'lastActivityAt') }}</dd></div>
-              <div :title="activityServerTitle(row.server)"><dt>保活提醒</dt><dd><span class="badge" :class="activityBadge(row.server).className">{{ activityBadge(row.server).label }}</span><span v-if="activitySourceText(row.server)" class="ml-1 text-slate-500">{{ activitySourceText(row.server) }}</span> <span class="text-slate-500">{{ activityRemainingText(row.server) }}</span></dd></div>
-            </dl>
-            <div class="record-actions">
-              <button type="button" class="switch" role="switch" :aria-checked="row.server.aggregationEnabled !== false" :aria-label="(row.server.aggregationEnabled === false ? '开启聚合：' : '关闭聚合：') + row.server.name" :title="aggregationPending[row.server.id] ? '保存中' : (row.server.aggregationEnabled === false ? '开启聚合' : '关闭聚合')" :disabled="!!aggregationPending[row.server.id]" @click="setServerAggregation(row.server)"><span class="switch-track"></span><span>聚合</span></button>
-              <button type="button" @click="openActivity(row.server)" class="icon-btn" title="保活提醒设置" :aria-label="'保活提醒设置：' + row.server.name"><ui-icon name="bell"></ui-icon></button>
-              <button type="button" @click="editServer(row.server)" class="icon-btn" title="编辑" :aria-label="'编辑：' + row.server.name"><ui-icon name="edit-3"></ui-icon></button>
-              <button type="button" @click="reconnectServer(row.server.id || row.server.index)" class="icon-btn" title="重新连接" :aria-label="'重新连接：' + row.server.name"><ui-icon name="refresh-cw"></ui-icon></button>
-              <button type="button" @click="deleteServer(row.server.id || row.server.index)" class="icon-btn icon-btn-danger" title="删除" :aria-label="'删除：' + row.server.name"><ui-icon name="trash-2"></ui-icon></button>
+            <div v-if="expandedNode === (row.server.id || row.server.index)" class="up-details">
+              <p class="up-details-url">{{ row.server.url }}</p>
+              <dl>
+                <div><dt>网络代理</dt><dd>{{ row.server.proxyId ? getProxyName(row.server.proxyId) : '不使用' }}</dd></div>
+                <div><dt>节点选项</dt><dd>{{ [row.server.priorityMetadata && '元数据优先', row.server.playbackMode !== 'direct' && row.server.directRedirect && '302 直通', row.server.pagedScan && '分页扫描'].filter(Boolean).join(' · ') || '默认' }}</dd></div>
+                <div><dt>并发上限</dt><dd>{{ row.server.maxConcurrent || '不限' }}</dd></div>
+                <div><dt>有效观看</dt><dd>{{ activityObservedText(row.server, 'lastQualifiedAt').replace(/:\d\d$/, '') }}</dd></div>
+                <div><dt>最近活动</dt><dd>{{ activityObservedText(row.server, 'lastActivityAt').replace(/:\d\d$/, '') }}</dd></div>
+                <div><dt>保活提醒</dt><dd>{{ activityBadge(row.server).label }} · {{ activityRemainingText(row.server) }}</dd></div>
+              </dl>
+              <div class="up-details-foot"><span>提醒仅基于本代理观测到的播放，不代表上游保活成功。</span><button type="button" @click="deleteServer(row.server.id || row.server.index)" class="btn btn-sm btn-danger"><ui-icon name="trash-2"></ui-icon>删除节点</button></div>
             </div>
           </li>
         </ul>
+        </div>
       </section>
     </div>
     </render-zone>
@@ -328,10 +361,10 @@
     <render-zone>
     <div v-if="currentPage === 'settings'" class="page-stack">
       <div v-if="settingsLoadState === 'error'" role="alert" class="notice notice-warn">设置加载失败：{{ settingsError }} <button @click="refreshSettings()" class="link">重试</button></div>
-      <div class="form-columns">
+      <div class="two-col">
         <section class="card card-pad space-y-4">
           <div>
-            <h3 class="card-title">基本</h3>
+            <h3 class="card-title title-icon"><ui-icon name="sliders-horizontal"></ui-icon><span>基本</span></h3>
             <p class="card-note">显示名称与资源占用</p>
           </div>
           <div>
@@ -346,26 +379,19 @@
             </select>
             <p class="hint">低配模式减少内存和并发，大库可能只显示部分结果。修改后需重启，保存后可在「系统概览」点击「立即重启」。</p>
           </div>
-        </section>
-        <section class="card card-pad space-y-4">
           <div>
-            <h3 class="card-title">播放</h3>
-            <p class="card-note">播放线路与网页播放器缓存</p>
-          </div>
-          <div>
-            <label for="setting-playback-mode" class="field-label">默认播放模式</label>
-            <select id="setting-playback-mode" v-model="settings.playbackMode" class="field"><option value="proxy">代理模式 (Proxy)</option><option value="redirect">直连模式 (302)</option></select>
-            <p v-if="settings.playbackMode === 'redirect'" class="notice notice-warn mt-2 text-xs">⚠ <b>直连播放模式的安全风险：</b>直连播放模式会把上游账号凭据写入 302 跳转链接，<b>任何能播放的用户都可从中提取凭据</b>并绕过本代理直连上游（相当于上游管理员权限）。请为该上游使用<b>专用的受限账号</b>（仅授予必要的媒体库播放权限、不授予管理权限，不要复用上游管理员账号），或改用代理模式。</p>
-          </div>
-          <div>
-            <label for="setting-dual-cache" class="field-label">Web 大缓存（测试中）</label>
-            <select id="setting-dual-cache" v-model="settings.dualCache" class="field"><option :value="false">关闭（默认，缓存约 2 秒）</option><option :value="true">开启（300MB / 120 秒）</option></select>
-            <p class="hint">关闭时较成熟，但对网络要求较高；开启后可缓冲更久，对观看设备的性能要求较高。遇到问题请关闭。</p>
+            <label for="log-level" class="field-label">日志级别</label>
+            <select id="log-level" :value="logLevelPanel ? logLevelPanel.level : 'info'" @change="changeLogLevel($event)" :disabled="!logLevelPanel || logLevelPanel.saving || !logLevelPanel.loaded" class="field">
+              <option v-for="opt in logLevelOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+            </select>
+            <p class="hint">选择后立即生效，无需点保存；重启后恢复默认。调试日志较多。</p>
+            <p v-if="logLevelPanel && logLevelPanel.error" role="alert" class="hint text-red-600">{{ logLevelPanel.error }}</p>
+            <p v-else-if="logLevelPanel && logLevelPanel.notice" role="status" class="hint text-green-700">{{ logLevelPanel.notice }}</p>
           </div>
         </section>
         <section class="card card-pad space-y-4">
           <div>
-            <h3 class="card-title">管理员账户</h3>
+            <h3 class="card-title title-icon"><ui-icon name="user"></ui-icon><span>管理员账户</span></h3>
             <p class="card-note">修改用户名或密码需要验证当前密码</p>
           </div>
           <div class="form-stack">
@@ -384,9 +410,27 @@
           </div>
         </section>
       </div>
+        <section class="card card-pad space-y-4">
+          <div>
+            <h3 class="card-title title-icon"><ui-icon name="circle-play"></ui-icon><span>播放</span></h3>
+            <p class="card-note">播放线路与网页播放器缓存</p>
+          </div>
+          <div class="two-col">
+          <div>
+            <p class="field-label">播放模式</p>
+            <p class="hint">固定为 EIO 中转：视频由 EIO 从上游取回，再发给播放器，流量经过本机。上游跳转到网盘或 CDN 时，可在节点中开启「302 直通」，让播放器直接下载。</p>
+            <p class="hint">直连模式只能在单个上游节点中开启。</p>
+          </div>
+          <div>
+            <label for="setting-dual-cache" class="field-label">Web 大缓存（测试中）</label>
+            <select id="setting-dual-cache" v-model="settings.dualCache" class="field"><option :value="false">关闭（默认，缓存约 2 秒）</option><option :value="true">开启（300MB / 120 秒）</option></select>
+            <p class="hint">关闭时较成熟，但对网络要求较高；开启后可缓冲更久，对观看设备的性能要求较高。遇到问题请关闭。</p>
+          </div>
+          </div>
+        </section>
       <section class="card card-pad space-y-4">
         <div>
-            <h3 class="card-title">超时与重试</h3>
+            <h3 class="card-title title-icon"><ui-icon name="clock"></ui-icon><span>超时与重试</span></h3>
             <p class="card-note">上游网络较慢时可适当调大；清空某一项再保存，会保留它原来的值</p>
           </div>
         <div class="form-columns">
@@ -446,10 +490,16 @@
           </div>
         </div>
       </section>
-      <div class="card sticky bottom-3 z-10 px-4 py-3 flex flex-wrap items-center gap-x-4 gap-y-2 shadow-lg">
+      <section class="card card-pad flex flex-wrap items-center justify-between gap-4">
+        <div class="min-w-0">
+          <h3 class="card-title title-icon"><ui-icon name="link"></ui-icon><span>剧集修复</span></h3>
+          <p class="card-note">两部不同的剧被合并成一部，或缺少某个上游的来源时使用</p>
+        </div>
+        <button type="button" @click="seriesRepairOpen" class="btn">选择剧集</button>
+      </section>
+      <div class="save-bar">
+        <span v-if="saveSuccess" role="status" class="text-green-700">保存成功！</span><span v-else class="text-slate-500">{{ settingsLoadState === 'loading' ? '正在加载…' : '保存本页所有设置' }}</span>
         <button @click="saveSettings" :disabled="!settingsLoadedOnce || settingsLoadState === 'loading'" class="btn btn-primary">保存修改</button>
-        <span v-if="settingsLoadState === 'loading'" role="status" class="text-sm text-slate-500">正在加载…</span>
-        <span v-if="saveSuccess" role="status" class="text-green-700 text-sm flex items-center gap-1"><ui-icon name="check-circle"></ui-icon><span>保存成功！</span></span>
       </div>
     </div>
     </render-zone>
@@ -631,11 +681,24 @@
     <render-zone>
     <div v-if="currentPage === 'logs'" class="page-stack">
       <div v-if="listErrors.logs" role="alert" class="notice notice-warn">日志加载失败：{{ listErrors.logs }} <button @click="refreshLogs()" class="link">重试</button></div>
-      <div class="toolbar">
-        <div class="segmented log-levels"><button type="button" v-for="lv in ['ALL','ERROR','WARN','INFO','DEBUG']" :key="lv" @click="logLevelFilter = lv" :aria-pressed="logLevelFilter === lv ? 'true' : 'false'">{{ lv }}</button></div>
-        <input type="text" v-model="logSearch" placeholder="搜索日志..." aria-label="搜索日志" class="field sm:max-w-xs">
+      <div class="toolbar log-level-bar">
+        <label for="logs-level" class="inline-field"><span class="text-slate-500">日志级别</span>
+          <select id="logs-level" :value="logLevelPanel ? logLevelPanel.level : 'info'" @change="changeLogLevel($event)" :disabled="!logLevelPanel || logLevelPanel.saving || !logLevelPanel.loaded" class="field field-auto">
+            <option v-for="opt in logLevelOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+          </select>
+        </label>
+        <span class="hint log-level-hint">选择后立即生效，重启后恢复默认。</span>
+        <span v-if="logLevelPanel && logLevelPanel.notice" role="status" class="text-sm text-green-700">{{ logLevelPanel.notice }}</span>
+        <span v-if="logLevelPanel && logLevelPanel.error" role="alert" class="text-sm text-red-600">{{ logLevelPanel.error }}</span>
       </div>
-      <div class="log-container" ref="logBox"><div v-for="(l, idx) in filteredLogs" :key="idx" class="mb-1"><span class="opacity-40">[{{ l.timestamp }}]</span><span :class="'level-' + l.level.toUpperCase()" class="mx-2">[{{ l.level.toUpperCase() }}]</span><span>{{ l.message }}</span></div></div>
+      <section class="card overflow-hidden">
+        <div class="list-tools">
+          <div class="tabs log-levels" role="group" aria-label="按级别筛选"><button type="button" v-for="(n, lv) in logCounts" :key="lv" @click="logLevelFilter = lv" :aria-pressed="logLevelFilter === lv ? 'true' : 'false'">{{ lv === 'ALL' ? '全部' : lv }} <span>{{ n }}</span></button></div>
+          <label class="search"><ui-icon name="search"></ui-icon><input type="search" v-model="logSearch" placeholder="搜索日志" aria-label="搜索日志" class="field"></label>
+        </div>
+        <div class="log-container" ref="logBox"><div v-for="(l, idx) in filteredLogs" :key="idx" class="log-line"><time>{{ l.timestamp }}</time><span :class="'level-' + l.level.toUpperCase()">{{ l.level.toUpperCase() }}</span><span>{{ l.message }}</span></div></div>
+        <div class="list-footer"><span>显示 {{ filteredLogs.length }} / {{ logs.length }} 条</span></div>
+      </section>
     </div>
     </render-zone>
   </div>
@@ -784,6 +847,30 @@
   </div>
   </transition></render-zone>
 
+  <!-- Series repair -->
+  <render-zone><transition name="dialog">
+  <div v-if="seriesRepair && seriesRepair.open" class="overlay">
+    <div role="dialog" aria-modal="true" aria-labelledby="series-repair-title" class="dialog dialog-md" @keydown.esc="seriesRepairClose">
+      <div class="dialog-head"><h3 id="series-repair-title">剧集修复</h3><button type="button" @click="seriesRepairClose" class="icon-btn" title="关闭" aria-label="关闭"><ui-icon name="x"></ui-icon></button></div>
+      <div class="dialog-body">
+        <form class="flex gap-2" @submit.prevent="seriesRepairSearch">
+          <input ref="repairSearch" type="search" v-model="seriesRepair.term" :disabled="seriesRepair.running" placeholder="输入剧名" aria-label="剧名" class="field">
+          <button type="submit" :disabled="!seriesRepair.term.trim() || seriesRepair.searching || seriesRepair.running" class="btn flex-none">{{ seriesRepair.searching ? '搜索中' : '搜索' }}</button>
+        </form>
+        <p v-if="seriesRepair.searched && !seriesRepair.rows.length" class="text-sm text-slate-500">没有找到这部剧。</p>
+        <div v-if="seriesRepair.rows.length" role="group" aria-label="搜索结果" class="max-h-60 overflow-y-auto rounded-lg border border-slate-200 divide-y divide-slate-100">
+          <button v-for="row in seriesRepair.rows" :key="row.id" type="button" @click="seriesRepairPick(row)" :disabled="seriesRepair.running" :aria-pressed="seriesRepair.picked === row ? 'true' : 'false'" class="flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-sm" :class="seriesRepair.picked === row ? 'bg-blue-50 text-blue-700 font-medium' : 'hover:bg-slate-50'"><span class="min-w-0 break-words">{{ row.name }}</span><span class="flex-none text-slate-500">{{ row.year }}</span></button>
+        </div>
+        <p v-if="seriesRepair.truncated" class="hint">只显示前 30 个结果，可输入更完整的剧名。</p>
+        <div v-if="seriesRepair.error" role="alert" class="notice notice-bad">{{ seriesRepair.error }}<span v-if="seriesRepair.servers.length">（{{ seriesRepair.servers.join('、') }}）</span></div>
+        <div v-else-if="seriesRepair.result" role="status" class="notice notice-ok">{{ seriesRepair.result }}</div>
+        <p v-else class="hint">会重新读取各上游的信息：确认是不同的剧就拆开，否则清除这部剧的缓存并重新查找来源。拆开后不会再自动合并。需要相关上游全部在线。</p>
+      </div>
+      <div class="dialog-foot"><button type="button" @click="seriesRepairClose" class="btn">关闭</button><button type="button" @click="seriesRepairRun" :disabled="!seriesRepair.picked || seriesRepair.running" class="btn btn-primary">{{ seriesRepair.running ? '修复中' : '修复这部剧' }}</button></div>
+    </div>
+  </div>
+  </transition></render-zone>
+
   <!-- Theme Preview (fixed, generated, scriptless document) -->
   <render-zone><transition name="dialog">
   <div v-if="themeAdmin && themeAdmin.preview" class="overlay">
@@ -812,9 +899,9 @@
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div class="sm:col-span-2"><label class="field-label" for="server-dialog-name">服务器名称</label><input type="text" v-model="serverForm.name" id="server-dialog-name" class="field"></div>
           <div class="sm:col-span-2"><label class="field-label" for="server-dialog-url">地址 (URL)</label><input type="text" v-model="serverForm.url" id="server-dialog-url" class="field"></div>
-          <div class="sm:col-span-2"><label class="field-label" for="server-dialog-streaming-urls-text">推流地址（每行一个，可留空）</label><textarea v-model="serverForm.streamingUrlsText" id="server-dialog-streaming-urls-text" rows="2" placeholder="https://stream.example.com&#10;https://backup.example.com（备用线路）" class="field font-mono"></textarea><p class="hint">第 1 个为主线路，其余为备用线路；留空 = 与地址相同。所有线路必须指向同一台 Emby 服务器。代理模式会在主线路连接失败时自动切换备用线路；直连模式按线路健康状态选择。</p></div>
+          <div class="sm:col-span-2"><label class="field-label" for="server-dialog-streaming-urls-text">推流地址（每行一个，可留空）</label><textarea v-model="serverForm.streamingUrlsText" id="server-dialog-streaming-urls-text" rows="2" placeholder="https://stream.example.com&#10;https://backup.example.com（备用线路）" class="field font-mono"></textarea><p class="hint">第 1 个为主线路，其余为备用线路；留空 = 与地址相同。所有线路必须指向同一台 Emby 服务器。EIO 中转模式会在主线路连接失败时自动切换备用线路。</p></div>
           <div><label class="field-label" for="server-dialog-auth-type">认证方式</label><select v-model="serverForm.authType" id="server-dialog-auth-type" class="field"><option value="password">用户名/密码</option><option value="apiKey">API Key</option></select></div>
-          <div><label class="field-label" for="server-dialog-playback-mode">播放模式</label><select v-model="serverForm.playbackMode" id="server-dialog-playback-mode" class="field"><option v-if="editID === null || !serverForm.playbackMode" value="">继承全局设置</option><option value="proxy">代理模式</option><option value="redirect">直连模式</option></select><p v-if="(serverForm.playbackMode || settings.playbackMode) === 'redirect'" class="notice notice-warn mt-2 text-xs">⚠ <b>直连播放模式的安全风险：</b>直连播放模式会把上游账号凭据写入 302 跳转链接，<b>任何能播放的用户都可从中提取凭据</b>并绕过本代理直连上游（相当于上游管理员权限）。请为该上游使用<b>专用的受限账号</b>（仅授予必要的媒体库播放权限、不授予管理权限，不要复用上游管理员账号），或改用代理模式。</p></div>
+          <div><label class="field-label" for="server-dialog-playback-mode">播放模式</label><select :value="serverForm.playbackMode" @change="requestPlaybackMode($event.target.value)" id="server-dialog-playback-mode" class="field"><option value="proxy">EIO 中转</option><option value="direct">直连</option></select><p class="hint">{{ playbackModeHint(serverForm.playbackMode) }}</p></div>
           <div><label class="field-label" for="server-dialog-spoof-client">客户端身份</label><select v-model="serverForm.spoofClient" id="server-dialog-spoof-client" class="field"><option value="passthrough">透传真实客户端</option><option value="custom">自定义</option><option value="resident">常驻 UA</option></select><p class="hint">透传模式使用管理员用真实客户端登录本代理时捕获的身份；尚未捕获时会延迟登录，直到真实客户端登录一次。常驻 UA 使用 UA 管理页保存的固定身份。</p></div>
           <div v-if="serverForm.spoofClient === 'resident'" class="sm:col-span-2 border border-slate-200 rounded-xl p-4 bg-slate-50">
             <label class="field-label" for="server-dialog-ua-profile-id">选择常驻 UA</label>
@@ -825,10 +912,10 @@
             <p v-if="!uaResident.length" class="mt-1 text-xs text-red-500">还没有常驻 UA。请先到「<a href="#" class="underline" @click.prevent="navigateTo('ua'); showModal = false">UA 管理</a>」保存一条。</p>
             <p v-else-if="selectedResidentMissing()" class="mt-1 text-xs text-red-500">当前绑定的常驻 UA 已不存在，请重新选择。</p>
             <p v-else-if="selectedResidentIsOld()" class="mt-1 text-xs text-amber-600">该常驻 UA 采集已超过 30 天，版本可能较旧，建议采集最新客户端 UA。</p>
-            <p v-if="(serverForm.playbackMode || settings.playbackMode) === 'redirect'" class="mt-1 text-xs text-amber-600">直连模式会把播放地址交给客户端，最终媒体请求由客户端自身发起，代理无法替它强制使用常驻 UA；常驻身份仅作用于代理侧的登录与 API 请求。</p>
+            <p v-if="serverForm.playbackMode === 'direct'" class="mt-1 text-xs text-amber-600">直连模式下，管理员和已授权用户的播放器会直接连接上游（网页播放器除外），EIO 无法替它们使用常驻 UA；常驻身份只用于 EIO 自己的登录、接口和中转请求。</p>
           </div>
           <div><label class="field-label" for="server-dialog-follow-redirects">跟随上游重定向</label><select v-model="serverForm.followRedirects" id="server-dialog-follow-redirects" class="field"><option :value="true">跟随（默认）</option><option :value="false">不跟随</option></select><p class="hint">上游返回 301/302/303/307/308 时是否自动跟到新地址。选择「不跟随」后按上游错误处理，不会把上游的重定向地址交给客户端。</p></div>
-          <div><label class="field-label" for="server-dialog-direct-redirect">播放 302 直通</label><select v-model="serverForm.directRedirect" id="server-dialog-direct-redirect" class="field"><option :value="false">关闭（默认）</option><option :value="true">开启</option></select><p class="hint">代理模式下，上游对播放流返回 302 跳转（STRM 网盘直链）时把跳转地址交给播放器直连，媒体流量不经本代理。开启后「跟随上游重定向」对流请求不再生效。</p></div>
+          <div v-if="serverForm.playbackMode !== 'direct'"><label class="field-label" for="server-dialog-direct-redirect">播放 302 直通</label><select v-model="serverForm.directRedirect" id="server-dialog-direct-redirect" class="field"><option :value="false">关闭（默认）</option><option :value="true">开启</option></select><p class="hint">中转模式下，上游对播放流返回 302 跳转（STRM 网盘直链）时把跳转地址交给播放器直连，媒体流量不经本代理。开启后「跟随上游重定向」对流请求不再生效。</p></div>
           <div><label class="field-label" for="server-dialog-paged-scan">合并查询分页扫描</label><select v-model="serverForm.pagedScan" id="server-dialog-paged-scan" class="field"><option :value="false">单次拉取（默认）</option><option :value="true">200 分页</option></select><p class="hint">跨服合并条目查询的拉取方式。默认单次 Limit=5000；「200 分页」改为每次 Limit=200 翻页拉满 5000，适合拒绝大 Limit 请求的上游（如魔改 Emby）。</p></div>
           <div><label class="field-label" for="server-dialog-proxy-id">使用网络代理</label><select v-model="serverForm.proxyId" id="server-dialog-proxy-id" class="field"><option :value="null">不使用</option><option v-for="p in proxyList" :key="p.id" :value="p.id">{{ p.name }}</option><option v-if="serverForm.proxyId && !proxyList.some(p => p.id === serverForm.proxyId)" :value="serverForm.proxyId">已删除的代理，请重新选择</option></select><p class="hint">代理不可用时会停止连接该上游，不会改为直连。</p></div>
           <label class="check"><input type="checkbox" v-model="serverForm.priorityMetadata"><span>元数据优先</span></label>
@@ -854,6 +941,25 @@
   </div>
   </transition></render-zone>
 
+  <!-- Direct playback confirmation -->
+  <render-zone><transition name="dialog">
+  <div v-if="serverDirectConfirm" class="overlay">
+    <div ref="directDialog" tabindex="-1" role="dialog" aria-modal="true" aria-labelledby="direct-dialog-title" class="dialog dialog-md outline-none" @keydown.esc="cancelDirectPlayback">
+      <div class="dialog-head"><h3 id="direct-dialog-title">开启直连模式？</h3><button type="button" @click="cancelDirectPlayback" class="icon-btn" title="关闭" aria-label="关闭"><ui-icon name="x"></ui-icon></button></div>
+      <div class="dialog-body">
+        <p class="text-sm">视频将由播放器直接从上游下载，不经过 EIO，可以节省服务器流量。但请先了解风险：</p>
+        <ul class="list-disc pl-5 space-y-1 text-sm">
+          <li>获得授权的用户能拿到上游共享账号的令牌，可以绕过 EIO 访问该账号的全部内容。</li>
+          <li>关闭授权或禁用用户后，已拿到的令牌仍然有效，需要在上游注销令牌或更换 API Key。</li>
+          <li>上游会看到用户本人的 IP 和客户端，可能因此限制或封禁账号。</li>
+        </ul>
+        <p class="text-sm"><b>开启后仅管理员直连，普通用户仍由 EIO 中转。</b> 如需授权：用户管理 → 编辑用户 → 打开「允许直连播放」。</p>
+      </div>
+      <div class="dialog-foot"><button type="button" @click="cancelDirectPlayback" class="btn">取消</button><button type="button" @click="confirmDirectPlayback" class="btn btn-primary">我了解风险，开启</button></div>
+    </div>
+  </div>
+  </transition></render-zone>
+
   <!-- User Modal -->
   <render-zone><transition name="dialog">
   <div v-if="showUserModal" class="overlay">
@@ -865,7 +971,7 @@
         <div><label class="field-label" for="user-dialog-password">密码</label><input type="password" v-model="userForm.password" id="user-dialog-password" minlength="8" maxlength="128" :placeholder="editUserId ? '留空不修改' : '8–128 字符'" class="field"><p class="hint">长度需为 8–128 字符{{ editUserId ? '；留空表示不修改' : '' }}。</p></div>
         <div>
           <label class="field-label" for="user-dialog-max-parental-rating">内容分级上限</label>
-          <select v-model.number="userForm.maxParentalRating" id="user-dialog-max-parental-rating" class="field">
+          <select v-model.number="userForm.maxParentalRating" id="user-dialog-max-parental-rating" :disabled="userForm.allowDirectPlayback" class="field">
             <option :value="0">不限制</option>
             <option :value="1">1 · 幼儿（G / TV-Y）</option>
             <option :value="3">3 · 儿童（TV-Y7）</option>
@@ -879,7 +985,13 @@
           </select>
           <p class="hint">超过该分级的影片和剧集不会显示给此用户（0 = 不限制）。</p>
         </div>
-        <label class="check"><input type="checkbox" v-model="userForm.blockUnratedItems"><span>拦截未分级内容</span></label>
+        <label class="check"><input type="checkbox" v-model="userForm.blockUnratedItems" :disabled="userForm.allowDirectPlayback"><span>拦截未分级内容</span></label>
+        <div>
+          <label class="check"><input type="checkbox" :checked="userForm.allowDirectPlayback" :disabled="userDirectLocked" @change="onUserDirectChange($event)"><span>允许直连播放</span></label>
+          <p class="hint">开启后，该用户可直接从上游下载视频；与分级限制不能同时启用。</p>
+          <p v-if="userDirectLocked" class="hint text-amber-700">已设置分级限制，不能同时开启直连播放。</p>
+          <p v-else-if="userForm.allowDirectPlayback" class="hint text-amber-700">已开启直连播放，不能同时启用分级限制。</p>
+        </div>
         <label v-if="editUserId" class="check"><input type="checkbox" v-model="userForm.enabled"><span>启用</span></label>
         <div><label class="field-label">允许访问的服务器</label>
           <div class="flex flex-wrap gap-3 mb-2">
@@ -1125,6 +1237,9 @@
 <script src="admin-playback.js"></script>
 <script src="admin-metrics.js"></script>
 <script src="admin-backup.js"></script>
+<script src="admin-upstream.js"></script>
+<script src="admin-logs.js"></script>
+<script src="admin-series-repair.js"></script>
 <script src="admin.js"></script>
 </body>
 </html>
