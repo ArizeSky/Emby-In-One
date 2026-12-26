@@ -12,6 +12,8 @@ PROJECT_DIR="/opt/emby-in-one"
 SERVICE_NAME="emby-in-one"
 DEFAULT_PORT=8096
 SERVICE_USER="eio"
+# 写入账户备注（GECOS）。卸载时只删除带此备注的账户，须与 emby-in-one-cli.sh 一致。
+SERVICE_USER_MARK="Emby In One service"
 
 # ── 颜色 ──
 RED='\033[0;31m'
@@ -1053,6 +1055,11 @@ if [[ -f "$0" && "${_SCRIPT_SELF}" != "${_SCRIPT_DEST}" ]]; then
 fi
 
 # ── 创建专用运行用户（服务不以 root 运行） ──
+# 同名组原本就存在时不写备注：userdel 会连带删除同名主组，卸载不能碰它。
+USERADD_ARGS=(-r)
+if ! getent group "${SERVICE_USER}" &>/dev/null; then
+  USERADD_ARGS+=(-c "${SERVICE_USER_MARK}")
+fi
 if ! getent group "${SERVICE_USER}" &>/dev/null && command -v groupadd &>/dev/null; then
   if groupadd -r "${SERVICE_USER}" 2>/dev/null; then
     _GROUP_CREATED=true
@@ -1062,12 +1069,11 @@ if ! id -u "${SERVICE_USER}" &>/dev/null; then
   if command -v useradd &>/dev/null; then
     # 同名组已存在时必须显式 -g 指定，否则 useradd 会尝试再建同名组而失败
     # （"group eio exists - if you want to add this user to that group, use -g."）
-    USERADD_GROUP_ARGS=()
     if getent group "${SERVICE_USER}" &>/dev/null; then
-      USERADD_GROUP_ARGS=(-g "${SERVICE_USER}")
+      USERADD_ARGS+=(-g "${SERVICE_USER}")
     fi
-    if useradd -r ${USERADD_GROUP_ARGS[@]+"${USERADD_GROUP_ARGS[@]}"} -s /usr/sbin/nologin "${SERVICE_USER}" 2>/dev/null \
-      || useradd -r ${USERADD_GROUP_ARGS[@]+"${USERADD_GROUP_ARGS[@]}"} -s /sbin/nologin "${SERVICE_USER}" 2>/dev/null; then
+    if useradd "${USERADD_ARGS[@]}" -s /usr/sbin/nologin "${SERVICE_USER}" 2>/dev/null \
+      || useradd "${USERADD_ARGS[@]}" -s /sbin/nologin "${SERVICE_USER}" 2>/dev/null; then
       _USER_CREATED=true
       info "已创建专用运行用户: ${SERVICE_USER}"
     else

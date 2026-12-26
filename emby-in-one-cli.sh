@@ -840,6 +840,25 @@ safe_project_dir() {
   [[ -e "${resolved}/emby-in-one" || -e "${resolved}/config/config.yaml" ]]
 }
 
+# 只删除 release-install.sh 创建并写了备注的运行账户。没有备注的可能是用户自己的，
+# 也可能是 V1.4.4 及更早版本创建的，无法区分，保留并给出命令。
+# unit 的 User= 可能被改成别的系统账户，不能据此删除。
+remove_service_account() {
+  local entry
+  entry=$(getent passwd eio) || return 0
+  if [[ "$(cut -d: -f5 <<< "$entry")" != "Emby In One service" ]]; then
+    echo -e "${YELLOW}▶ 保留系统账户 eio：无法确认它由本程序创建。确认不再使用后可执行: userdel eio${NC}"
+    return 0
+  fi
+  echo -e "${YELLOW}▶ 正在删除专用运行用户 eio...${NC}"
+  if ! userdel eio 2>/dev/null; then
+    echo -e "${YELLOW}  未能删除，可稍后手动执行: userdel eio${NC}"
+    return 0
+  fi
+  # 多数系统的 userdel 已连带删除同名组
+  if getent group eio &>/dev/null; then groupdel eio 2>/dev/null || true; fi
+}
+
 do_uninstall() {
   echo -e "${RED}${BOLD}⚠  即将卸载 Emby In One${NC}"
   echo ""
@@ -866,15 +885,7 @@ do_uninstall() {
   systemctl disable "${SERVICE_NAME}" 2>/dev/null || true
   rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
   systemctl daemon-reload 2>/dev/null || true
-  # 清理 release-install.sh 创建的专用运行用户 eio。只删这个固定名字：
-  # unit 的 User= 可能被改成别的系统账户，不能据此删除。
-  if id -u eio &>/dev/null; then
-    echo -e "${YELLOW}▶ 正在删除专用运行用户 eio...${NC}"
-    userdel eio 2>/dev/null || true
-  fi
-  if getent group eio &>/dev/null; then
-    groupdel eio 2>/dev/null || true
-  fi
+  remove_service_account
 
   if [[ "$del_data" =~ ^[yY] ]]; then
     echo -e "${YELLOW}▶ 正在删除所有数据和配置...${NC}"
