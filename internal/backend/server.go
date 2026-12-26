@@ -119,6 +119,9 @@ type App struct {
 	// persists the config or the UA library, so two admin writes cannot each
 	// base their change on a stale snapshot and overwrite one another.
 	adminMutationMu sync.Mutex
+	// seriesRepairMu allows one per-series repair at a time; a busy request
+	// answers 409 instead of queueing behind the running repair.
+	seriesRepairMu sync.Mutex
 	// uaJobs* own the lifecycle of the targeted login jobs UA changes start:
 	// jobs derive from uaJobsCtx so Close cancels them, and uaJobsWG lets
 	// Close wait for the in-flight ones instead of leaving background logins

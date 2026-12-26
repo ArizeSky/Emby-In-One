@@ -43,6 +43,7 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("GET /admin/api/client-info", a.withContext(a.requireAdmin(a.handleAdminClientInfo)))
 	mux.HandleFunc("GET /admin/api/status", a.withContext(a.requireAdmin(a.handleAdminStatus)))
 	mux.HandleFunc("POST /admin/api/restart", a.withContext(a.requireAdmin(a.withAdminMutation(a.handleAdminRestart))))
+	mux.HandleFunc("POST /admin/api/series-repair", a.withContext(a.requireAdmin(a.handleAdminSeriesRepair)))
 	mux.HandleFunc("GET "+adminMetricsPath, a.withContext(a.requireAdmin(a.handleAdminMetrics)))
 	mux.HandleFunc("GET /admin/api/upstream", a.withContext(a.requireAdmin(a.handleAdminUpstreamList)))
 	mux.HandleFunc("POST /admin/api/upstream", a.withContext(a.requireAdmin(a.handleAdminUpstreamCreate)))
