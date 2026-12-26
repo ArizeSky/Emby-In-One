@@ -69,6 +69,7 @@ func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 			"url":                sanitizeUpstreamURL(client.BaseURL),
 			"online":             client.Online,
 			"playbackMode":       client.Config.PlaybackMode,
+			"directRedirect":     client.Config.DirectRedirect,
 			"aggregationEnabled": aggregationByID[client.ID],
 		})
 	}

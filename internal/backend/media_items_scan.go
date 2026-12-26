@@ -43,12 +43,17 @@ func (a *App) fetchMergedItemsFromUpstream(ctx context.Context, reqCtx *RequestC
 	path := strings.Replace(pathTemplate, "%s", c.clientUserID(), 1)
 	paged := c.Config.PagedScan
 
+	// The snapshot key must describe the order the upstream is really asked for:
+	// a regular user's user-state sort is replaced, an administrator's is not, and
+	// their truncated prefixes hold different rows.
+	scanQuery := cloneValues(query)
+	if reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role != "admin" {
+		prepareUpstreamCatalogUserStateSort(scanQuery)
+	}
+
 	buildQuery := func(startIndex, window int) (url.Values, error) {
-		pageQuery := cloneValues(query)
+		pageQuery := cloneValues(scanQuery)
 		prepareUpstreamCatalogRandom(pageQuery)
-		if reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role != "admin" {
-			prepareUpstreamCatalogUserStateSort(pageQuery)
-		}
 		setQueryValue(pageQuery, "EnableTotalRecordCount", "true")
 		setQueryValue(pageQuery, "UserId", c.clientUserID())
 		if hasBatchIDQuery(pageQuery) {
@@ -111,7 +116,7 @@ func (a *App) fetchMergedItemsFromUpstream(ctx context.Context, reqCtx *RequestC
 		return catalogSnapshotPage{Items: page, TransferItems: true, Total: total, HasTotal: hasTotal && !invalidTotal, InvalidTotal: invalidTotal}, nil
 	}
 
-	key, keyErr := catalogSnapshotKey(a, reqCtx, c, pathTemplate, query, body)
+	key, keyErr := catalogSnapshotKey(a, reqCtx, c, pathTemplate, scanQuery, body)
 	if keyErr != nil {
 		return nil, false, true, keyErr
 	}

@@ -299,14 +299,13 @@ func normalizeUpstream(upstream *UpstreamConfig, index int, cfg *Config) {
 	}
 	switch upstream.PlaybackMode {
 	case "redirect":
-		upstream.DirectRedirect = true
-		upstream.PlaybackMode = "proxy"
+		upstream.convertRedirectMode()
 	case "":
-		if cfg.Playback.Mode == "redirect" {
-			upstream.DirectRedirect = true
-		}
 		// Only proxy is allowed globally; a legacy global value never becomes direct.
 		upstream.PlaybackMode = "proxy"
+		if cfg.Playback.Mode == "redirect" {
+			upstream.convertRedirectMode()
+		}
 	}
 	if upstream.SpoofClient == "" {
 		upstream.SpoofClient = "passthrough"

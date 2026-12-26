@@ -37,6 +37,10 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 	// Years are ordered locally by numeric year, so a single server needs the
 	// whole set too, not just the client window.
 	needAll := kind.entityType == "Year" && strings.TrimSpace(queryValue(query, "SortBy")) == ""
+	// A regular user's user-state sort is hidden from the upstream and answered
+	// from local records, so its window is not the requested one either.
+	userStateOrder := isRegularProxyUser(r) && catalogHasUserStateSort(query)
+	needAll = needAll || userStateOrder
 	fan := newLibraryFanOut(r)
 	filterPartial := a.filterResultPartial(reqCtx, query, requestFilterKey)
 	fanOutR, cancel := a.fanOutRequest(r)
@@ -113,7 +117,7 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 			participants++
 		}
 	}
-	ordered := a.taxonomyListGroups(r, kind, clients, groups, batch, query, fan, participants > 1)
+	ordered := a.taxonomyListGroups(r, kind, clients, groups, batch, query, fan, participants > 1 || userStateOrder)
 	visible := ordered
 	if restricted {
 		visible = a.proveTaxonomyList(fanOutR, kind, ordered, window, fan)
