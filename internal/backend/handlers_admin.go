@@ -432,7 +432,10 @@ func (a *App) handleAdminSettingsUpdate(w http.ResponseWriter, r *http.Request) 
 	}
 	if body.PlaybackMode != nil && strings.TrimSpace(*body.PlaybackMode) != "" {
 		mode := strings.TrimSpace(*body.PlaybackMode)
-		if err := validatePlaybackMode(mode); err != nil {
+		if mode == "redirect" {
+			mode = "proxy"
+		}
+		if err := validateSettingsPlaybackMode(mode); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}

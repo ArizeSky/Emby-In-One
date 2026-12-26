@@ -161,26 +161,6 @@ type upstreamValidationResult struct {
 
 const passthroughDeferredWarning = "透传模式上游已保存，但当前没有可用的客户端身份信息，登录将稍后自动重试"
 
-// redirectCredentialWarning flags the direct-playback mode: the 302 the proxy returns
-// carries the shared upstream account's access token in its query string, so every user
-// who can start playback can read it and reach the upstream directly, outside the access
-// rules, concurrency limit and identity mapping this proxy exists to apply.
-const redirectCredentialWarning = "直连播放模式会把上游账号凭据写入跳转链接，任何能播放的用户都可从中提取凭据并绕过本代理直连上游（相当于上游管理员权限）。请为该上游使用专用的受限账号，或改用代理模式"
-
-// withRedirectWarning attaches the direct-playback warning to a validation result, keeping
-// any warning already there.
-func withRedirectWarning(draft UpstreamConfig, result upstreamValidationResult) upstreamValidationResult {
-	if draft.PlaybackMode != "redirect" {
-		return result
-	}
-	if result.Warning == "" {
-		result.Warning = redirectCredentialWarning
-		return result
-	}
-	result.Warning += "；" + redirectCredentialWarning
-	return result
-}
-
 func (a *App) validateUpstreamConnectivity(cfg Config, draft UpstreamConfig, index int, reqCtx *RequestContext) (upstreamValidationResult, error) {
 	client := newUpstreamClient(cfg, draft, index, a.Logger)
 	// An explicit test bypasses the window, but still counts as a login attempt
@@ -194,7 +174,7 @@ func (a *App) validateUpstreamConnectivity(cfg Config, draft UpstreamConfig, ind
 			if a.Logger != nil {
 				a.Logger.Infof("[%s] Passthrough admin validation deferred — no captured client identity yet", draft.Name)
 			}
-			return withRedirectWarning(draft, upstreamValidationResult{Online: false, Warning: passthroughDeferredWarning}), nil
+			return upstreamValidationResult{Online: false, Warning: passthroughDeferredWarning}, nil
 		}
 	}
 	// 管理端的「测试连接」是用户主动触发的验证：走手动 admission，退避窗口内
@@ -202,7 +182,7 @@ func (a *App) validateUpstreamConnectivity(cfg Config, draft UpstreamConfig, ind
 	client.loginManual(context.Background(), reqCtx, a.Identity)
 	snapshot := client.snapshot()
 	if snapshot.Online && snapshot.AccessToken != "" && snapshot.UserID != "" {
-		return withRedirectWarning(draft, upstreamValidationResult{Online: true}), nil
+		return upstreamValidationResult{Online: true}, nil
 	}
 	if draft.SpoofClient == "passthrough" && isUpstreamAuthenticationRejection(snapshot.LastError) {
 		return upstreamValidationResult{}, fmt.Errorf("已使用客户端身份，但上游拒绝认证或访问（%s），请检查上游凭据、账号权限及客户端限制", redactURLInError(errors.New(snapshot.LastError)))
@@ -433,11 +413,20 @@ func normaliseUpstreamURLForCompare(raw string) string {
 
 func validatePlaybackMode(mode string) error {
 	switch strings.TrimSpace(mode) {
-	case "proxy", "redirect":
+	case "proxy", "direct":
 		return nil
 	default:
-		return &httpError{message: "playbackMode 必须为 proxy 或 redirect"}
+		return &httpError{message: "playbackMode 必须为 proxy 或 direct"}
 	}
+}
+
+// validateSettingsPlaybackMode accepts only the single global mode. A legacy
+// cached panel still sending redirect is treated as proxy by the caller.
+func validateSettingsPlaybackMode(mode string) error {
+	if strings.TrimSpace(mode) != "proxy" {
+		return &httpError{message: "playbackMode 只能为 proxy"}
+	}
+	return nil
 }
 
 func validateSpoofClient(mode string) error {

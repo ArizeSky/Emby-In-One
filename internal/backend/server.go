@@ -159,6 +159,9 @@ func NewApp() (*App, error) {
 	}
 	cfg := configStore.Snapshot()
 	logger := NewLogger(LogConfig{DataDir: cfg.DataDir})
+	if cfg.globalPlaybackDirectIgnored {
+		logger.Warnf("playback.mode \"direct\" is not supported globally; using proxy")
+	}
 	logTimeoutNotice(logger, cfg.Timeouts)
 	profile := profileFor(cfg.Server.ResourceProfile)
 	if cfg.Server.ResourceProfile == lowProfile {

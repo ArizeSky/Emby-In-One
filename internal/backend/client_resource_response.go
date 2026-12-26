@@ -329,16 +329,15 @@ func clientResourceHasTargetSignature(target *url.URL) bool {
 }
 
 // registeredResourceAnswer reports whether this provenance bound the exact URL as
-// an authoritative registration — a validated PlaybackInfo answer, a manifest
-// this proxy fetched itself, or a resource this proxy minted — rather than by
-// merely deriving one redirect hop. A derived hop is not independent evidence
+// an authoritative registration — a validated PlaybackInfo answer or a manifest
+// this proxy fetched itself — rather than by merely deriving one redirect hop. A derived hop is not independent evidence
 // that an unsigned external target may be delivered.
 func (p *resourceQueryProvenance) registeredResourceAnswer() bool {
 	if !p.attested() {
 		return false
 	}
 	switch p.source {
-	case resourceQueryProvenancePlaybackInfo, resourceQueryProvenanceManifest, resourceQueryProvenanceStreamRedirect:
+	case resourceQueryProvenancePlaybackInfo, resourceQueryProvenanceManifest:
 		return true
 	default:
 		return false
@@ -540,46 +539,6 @@ func (a *App) decideStreamRedirect(r *http.Request, client *UpstreamClient, reqC
 		PrivateValues:     resourceQueryPrivateTokens(reqCtx, client.authSnapshot().AccessToken),
 		AllowServerFollow: true,
 	})
-}
-
-// mintStreamRedirectMediaURL registers the exact target a legacy redirect-mode
-// response would have handed to the client and returns this proxy's same-origin
-// media route for it. The upstream URL (with the shared account credential) then
-// never leaves the server; the client's follow is served by serveStreamResource
-// with the normal per-request re-authorization. A failed registration is a
-// capacity failure the caller reports explicitly.
-func (a *App) mintStreamRedirectMediaURL(reqCtx *RequestContext, client *UpstreamClient, redirectURL, virtualItemID, originalID, routeRoot, timelineSession, container string, playbackMedia bool) (string, bool) {
-	if a == nil || a.StreamResources == nil || client == nil || redirectURL == "" || virtualItemID == "" {
-		return "", false
-	}
-	userID := streamResourceUserID(reqCtx)
-	if userID == "" {
-		return "", false
-	}
-	authToken := client.authSnapshot().AccessToken
-	provenance := newResourceQueryProvenance(resourceQueryProvenanceStreamRedirect, redirectURL,
-		resourceQueryPrivateTokens(reqCtx, authToken)...)
-	if !provenance.attested() {
-		return "", false
-	}
-	ids, ok := a.StreamResources.registerAll([]streamResourceEntry{{
-		UserID:          userID,
-		VirtualItemID:   virtualItemID,
-		ServerID:        client.ID,
-		OriginalID:      originalID,
-		PlaybackMedia:   playbackMedia,
-		ResourceURL:     redirectURL,
-		Provenance:      provenance,
-		TimelineSession: timelineSession,
-	}})
-	if !ok {
-		return "", false
-	}
-	proxyToken := ""
-	if reqCtx != nil {
-		proxyToken = reqCtx.ProxyToken
-	}
-	return streamResourceClientURL(routeRoot, virtualItemID, ids[0], container, proxyToken), true
 }
 
 // --- Client DTO exits -------------------------------------------------------

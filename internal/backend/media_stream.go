@@ -62,7 +62,7 @@ func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, route streamRo
 	// Let that handler validate the bound user/server directly rather than first
 	// routing the parent item through an unrelated global primary.
 	if strings.HasPrefix(rest, "eio-resource/") {
-		a.serveStreamResource(w, r, virtualItemID, strings.TrimPrefix(rest, "eio-resource/"))
+		a.serveStreamResource(w, r, virtualItemID, strings.TrimPrefix(rest, "eio-resource/"), route)
 		return
 	}
 	if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.Playback != nil {
@@ -128,7 +128,6 @@ func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, route streamRo
 		}
 	}
 	upstreamPath := route.pathPrefix + "/" + originalID + "/" + escapeStreamRest(rest)
-	reqCtx := requestContextFrom(r.Context())
 	if a.Logger != nil {
 		a.Logger.Infof("%s: %s/%s/%s -> [%s] %s",
 			route.label, route.pathPrefix, virtualItemID, rest, client.Name, upstreamPath)
@@ -137,52 +136,11 @@ func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, route streamRo
 		}
 	}
 
-	// Redirect mode used to hand the client a direct upstream stream URL. That URL
-	// carries the shared account's access token, so the response boundary now
-	// collapses it to a same-origin controlled media route (see the decision
-	// below). A restricted user is always forced through the proxy (plan §8.6):
-	// the client must never receive an upstream Location, so redirect mode is
-	// bypassed for them entirely.
-	redirectMax, redirectBlock := a.parentalPolicyFor(r)
-	restrictedPlayback := redirectMax > 0 || redirectBlock
-	if a.streamPlaybackMode(client) == "redirect" && !restrictedPlayback {
-		timelineSession := streamRedirectTimelineSession(client, virtualItemID, query)
-		redirectURL, err := client.BuildURL(upstreamPath, query, true, reqCtx)
-		if err != nil {
-			if !writePreparationError(w, err) {
-				writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Failed to prepare upstream stream URL"})
-			}
-			return
-		}
-		// Redirect mode used to hand the client an upstream URL carrying the
-		// shared account's access token. The Location now goes through the single
-		// client-URL decision: a target on one of the fixed upstream's origins is
-		// collapsed to this proxy's same-origin controlled media route (a
-		// registered resource handle), so the credential and the upstream address
-		// never reach the client. Redirect mode has no proven external target, so
-		// anything else fails explicitly instead of being guessed.
-		routeRoot := strings.TrimPrefix(route.pathPrefix, "/")
-		decision := decideClientResource(clientResourceRequest{
-			Purpose:       clientResourceForMediaRedirect,
-			Client:        client,
-			Authorized:    true,
-			ProxyHost:     r.Host,
-			ResourceURI:   redirectURL,
-			Target:        parseClientResourceTarget(redirectURL),
-			PrivateValues: resourceQueryPrivateTokens(reqCtx, client.authSnapshot().AccessToken),
-			MintLocalMedia: func() (string, bool) {
-				return a.mintStreamRedirectMediaURL(reqCtx, client, redirectURL, virtualItemID, originalID, routeRoot,
-					timelineSession, directStreamContainer(redirectURL, nil), isMediaStreamRest(rest))
-			},
-		})
-		a.logClientResourceDecision(r, "stream-redirect", decision)
-		if decision.Outcome != clientResourceLocalMedia {
-			a.writeClientResourceFailure(w, decision)
-			return
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Location", decision.URL)
-		w.WriteHeader(http.StatusFound)
+	// Direct mode answers qualifying media requests with a 302 to the real
+	// upstream URL. Every authorization check and the playback slot switch above
+	// have already passed.
+	if a.directPlaybackEligible(r, client, route, isMediaStreamRest(rest)) {
+		a.serveDirectPlayback(w, r, client, upstreamPath, query, virtualItemID)
 		return
 	}
 
@@ -261,12 +219,7 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 	// the client never receives an upstream Location, so an external CDN link can
 	// only be relayed here. For an unrestricted user the configured switches
 	// decide whether a safe external redirect is handed to the player.
-	maxR, blockUnrated := a.parentalPolicyFor(r)
-	restricted := maxR > 0 || blockUnrated
-	directEffective := client.Config.DirectRedirect && !restricted
-	if reqCtx != nil && reqCtx.Playback != nil {
-		directEffective = false
-	}
+	directEffective := a.streamDirectRedirectEffective(r, client)
 	followEffective := client.Config.FollowRedirects
 	if isRedirectStatus(resp.StatusCode) {
 		// Every Location goes through the single client-URL decision. A proven
@@ -403,8 +356,7 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 		var manifest string
 		if reqCtx != nil && reqCtx.ProxyUser != nil {
 			// Every authenticated proxied playlist uses bound local resource handles,
-			// not just parental-restricted playlists. Redirect mode still preserves
-			// its existing direct-delivery behavior before this manifest path.
+			// not just parental-restricted playlists.
 			rewritten, rerr := a.RewriteM3U8ForItemWithResources(string(body), baseURL, proxyToken, resourceRewriteContext{
 				UserID:          streamResourceUserID(reqCtx),
 				VirtualItemID:   virtualItemID,
@@ -626,13 +578,13 @@ func (a *App) ensurePlaybackSlot(reqCtx *RequestContext, targetID, previousID, v
 	return true
 }
 
-// streamPlaybackMode returns the effective playback mode for an upstream, falling
-// back to the global setting.
+// streamPlaybackMode returns the effective playback mode for an upstream. The
+// global mode is always proxy; only an upstream's own direct setting changes it.
 func (a *App) streamPlaybackMode(client *UpstreamClient) string {
-	if mode := client.Config.PlaybackMode; mode != "" {
-		return mode
+	if client != nil && client.Config.PlaybackMode == playbackModeDirect {
+		return playbackModeDirect
 	}
-	return a.ConfigStore.Snapshot().Playback.Mode
+	return playbackModeProxy
 }
 
 // resolvePlaySessionID rewrites a virtual PlaySessionId in place and reports the
@@ -667,24 +619,15 @@ func streamRequestHeaders(r *http.Request) http.Header {
 	return headers
 }
 
-// streamRedirectTimelineSession keeps the same server/item/upstream-session scope
-// forwardStream uses, so an HLS segment fetched through the controlled redirect
-// resource still restores its fMP4 timeline position.
-func streamRedirectTimelineSession(client *UpstreamClient, virtualItemID string, query url.Values) string {
-	session := queryValue(query, "PlaySessionId")
-	if client == nil || virtualItemID == "" || session == "" {
-		return ""
-	}
-	return client.ID + "\x00" + virtualItemID + "\x00" + session
-}
-
 // isMediaStreamRest reports whether a /Videos|/Audio sub-path is the media body
 // itself rather than a subtitle or attachment side resource: only the body may
 // count as the playback-start observation.
 func isMediaStreamRest(rest string) bool {
 	lower := strings.ToLower(rest)
 	return !strings.HasPrefix(lower, "subtitles/") && !strings.HasPrefix(lower, "attachments/") &&
-		!strings.Contains(lower, "/subtitles/") && !strings.Contains(lower, "/attachments/")
+		!strings.HasPrefix(lower, "images/") &&
+		!strings.Contains(lower, "/subtitles/") && !strings.Contains(lower, "/attachments/") &&
+		!strings.Contains(lower, "/images/")
 }
 
 // isPlaylistResponse accepts a route or a full URL as rest. Media types are

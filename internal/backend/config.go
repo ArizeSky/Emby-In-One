@@ -22,6 +22,9 @@ type Config struct {
 	// dataDirSetting is dataDir as written in the file, or empty when the file
 	// leaves it out. DataDir always holds the directory in use.
 	dataDirSetting string
+	// globalPlaybackDirectIgnored records that the config file asked for the
+	// removed global direct mode. LoadConfigStore reports it once at startup.
+	globalPlaybackDirectIgnored bool
 }
 
 type ServerConfig struct {
@@ -165,8 +168,12 @@ func LoadConfigStore() (*ConfigStore, error) {
 		cfg.Server.ID = randomHex(16)
 		dirty = true
 	}
-	if cfg.Playback.Mode == "" {
-		cfg.Playback.Mode = "proxy"
+	migratedPlayback, ignoredGlobalDirect := migratePlaybackConfig(cfg)
+	if migratedPlayback {
+		dirty = true
+	}
+	if ignoredGlobalDirect {
+		cfg.globalPlaybackDirectIgnored = true
 	}
 	if cfg.Timeouts.API == 0 {
 		cfg.Timeouts.API = 30000
@@ -221,6 +228,54 @@ func LoadConfigStore() (*ConfigStore, error) {
 	return store, nil
 }
 
+// migratePlaybackConfig converts the removed redirect playback mode when loading
+// a config file. An upstream that wrote redirect, or inherited a global redirect,
+// becomes proxy with directRedirect enabled. The global value only ever becomes
+// proxy: a global direct is ignored with a startup warning and never inherited.
+func migratePlaybackConfig(cfg *Config) (migrated, ignoredGlobalDirect bool) {
+	global := strings.TrimSpace(cfg.Playback.Mode)
+	switch global {
+	case "", "proxy":
+		cfg.Playback.Mode = "proxy"
+	case "redirect":
+		cfg.Playback.Mode = "proxy"
+		migrated = true
+	case "direct":
+		cfg.Playback.Mode = "proxy"
+		migrated, ignoredGlobalDirect = true, true
+	default:
+		cfg.Playback.Mode = "proxy"
+		migrated = true
+	}
+	for i := range cfg.Upstream {
+		u := &cfg.Upstream[i]
+		mode := strings.TrimSpace(u.PlaybackMode)
+		if mode != u.PlaybackMode {
+			u.PlaybackMode = mode
+			migrated = true
+		}
+		switch mode {
+		case "redirect":
+			u.convertRedirectMode()
+			migrated = true
+		case "":
+			if global == "redirect" {
+				u.convertRedirectMode()
+				migrated = true
+			}
+		}
+	}
+	return migrated, ignoredGlobalDirect
+}
+
+// convertRedirectMode keeps old playback working after the conversion. The
+// removed mode always followed upstream redirects, whatever followRedirects said.
+func (u *UpstreamConfig) convertRedirectMode() {
+	u.PlaybackMode = "proxy"
+	u.DirectRedirect = true
+	u.FollowRedirects = true
+}
+
 func normalizeUpstream(upstream *UpstreamConfig, index int, cfg *Config) {
 	if upstream.ID == "" {
 		taken := make(map[string]bool)
@@ -242,8 +297,16 @@ func normalizeUpstream(upstream *UpstreamConfig, index int, cfg *Config) {
 	if upstream.Name == "" {
 		upstream.Name = fmt.Sprintf("Server %d", index+1)
 	}
-	if upstream.PlaybackMode == "" {
-		upstream.PlaybackMode = cfg.Playback.Mode
+	switch upstream.PlaybackMode {
+	case "redirect":
+		upstream.DirectRedirect = true
+		upstream.PlaybackMode = "proxy"
+	case "":
+		if cfg.Playback.Mode == "redirect" {
+			upstream.DirectRedirect = true
+		}
+		// Only proxy is allowed globally; a legacy global value never becomes direct.
+		upstream.PlaybackMode = "proxy"
 	}
 	if upstream.SpoofClient == "" {
 		upstream.SpoofClient = "passthrough"

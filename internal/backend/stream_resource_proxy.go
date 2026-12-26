@@ -184,7 +184,7 @@ func writeStreamResourceRewriteError(w http.ResponseWriter, err error) {
 
 // serveStreamResource re-checks the bound user, live server grant and actual
 // instance rating for every authenticated resource request.
-func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtualItemID, opaqueID string) {
+func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtualItemID, opaqueID string, route streamRoute) {
 	opaqueID = streamResourceHandleID(opaqueID)
 	reqCtx := requestContextFrom(r.Context())
 	entry, ok := a.StreamResources.peek(opaqueID)
@@ -250,13 +250,47 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 	if reqCtx != nil {
 		reqCtx.ResourceQueryProvenance = entry.Provenance.withKnownPrivate(reqCtx.ProxyToken, reqCtx.PlaybackCredential)
 	}
+	// Direct mode answers a qualifying media resource with a 302 to the real
+	// upstream URL. Every authorization check and the resource observation above
+	// have already passed.
+	if a.directPlaybackEligible(r, client, route, isMediaResourceURL(entry.ResourceURL)) {
+		if target, ok, err := directResourceTarget(client, entry.ResourceURL, reqCtx); ok {
+			if err != nil {
+				if !writePreparationError(w, err) {
+					writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Failed to prepare upstream stream URL"})
+				}
+				return
+			}
+			a.writeDirectPlaybackRedirect(w, r, client, virtualItemID, target)
+			return
+		}
+	}
+	// With directRedirect on, a hop to a proven external URL goes to the player.
+	// Everyone else keeps the unconditional server-side follow of this route.
+	var handOff *clientResourceDecision
+	var stop func(*http.Response, *resourceQueryProvenance) bool
+	if isMediaResourceURL(entry.ResourceURL) && a.streamDirectRedirectEffective(r, client) {
+		stop = func(hop *http.Response, provenance *resourceQueryProvenance) bool {
+			hopCtx := &RequestContext{}
+			if reqCtx != nil {
+				*hopCtx = *reqCtx
+			}
+			hopCtx.ResourceQueryProvenance = provenance
+			decision := a.decideStreamRedirect(r, client, hopCtx, hop)
+			a.logClientResourceDecision(r, "stream-resource-redirect", decision)
+			if decision.Outcome == clientResourceExactURL {
+				handOff = &decision
+			}
+			return handOff != nil
+		}
+	}
 	// The controlled resource fetch gets the same cancelable child context as the
 	// native stream exit: the parent request cancels the upstream body, and the
 	// copy layer's per-read idle guard can abort one blocked read through the
 	// shared cancel func.
 	resourceCtx, cancelResource := context.WithCancel(r.Context())
 	defer cancelResource()
-	resp, err := a.fetchResourceFollowingRedirects(r.WithContext(resourceCtx), client, entry.ResourceURL)
+	resp, err := a.fetchResourceRedirectsUntil(r.WithContext(resourceCtx), client, entry.ResourceURL, stop)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return
@@ -273,6 +307,10 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 		}
 	}
 	defer resp.Body.Close()
+	if handOff != nil {
+		writeClientResourceRedirect(w, resp, handOff.URL, resp.StatusCode)
+		return
+	}
 	if isRedirectStatus(resp.StatusCode) {
 		// fetchResourceFollowingRedirects already used the approved server-side
 		// follow for every hop; a still-unresolved redirect is a protocol failure.
@@ -391,6 +429,13 @@ func (c *UpstreamClient) fetchResourceRedirectTargetWithProvenance(ctx context.C
 // upstream credential headers on trusted hops. Explicit media URL delegation
 // remains single-hop. Range headers are preserved.
 func (a *App) fetchResourceFollowingRedirects(r *http.Request, client *UpstreamClient, rawURL string) (*http.Response, error) {
+	return a.fetchResourceRedirectsUntil(r, client, rawURL, nil)
+}
+
+// fetchResourceRedirectsUntil is fetchResourceFollowingRedirects with an
+// optional check before each hop. When stop reports true, the redirect answer
+// itself is returned unfollowed.
+func (a *App) fetchResourceRedirectsUntil(r *http.Request, client *UpstreamClient, rawURL string, stop func(*http.Response, *resourceQueryProvenance) bool) (*http.Response, error) {
 	headers := client.identityHeaders(requestContextFrom(r.Context()), a.Identity)
 	mergePublicOutboundHeaders(headers, streamRequestHeaders(r))
 	method := http.MethodGet
@@ -408,6 +453,9 @@ func (a *App) fetchResourceFollowingRedirects(r *http.Request, client *UpstreamC
 	for hop := 0; isRedirectStatus(resp.StatusCode) && hop < maxStreamRedirectHops; hop++ {
 		location := resp.Header.Get("Location")
 		if location == "" {
+			break
+		}
+		if stop != nil && stop(resp, provenance) {
 			break
 		}
 		var base *url.URL
