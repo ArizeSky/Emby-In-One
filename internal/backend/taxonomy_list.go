@@ -5,12 +5,19 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
 
 func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endpoint string) {
+	// These lists used to reach the fallback proxy, where a restricted user got
+	// an explicit refusal. They keep it instead of filtering silently.
+	if taxonomyListRestrictedDenied(endpoint) && a.parentalSessionFor(r).restricted() {
+		writeParentalRouteNotSupported(w)
+		return
+	}
 	reqCtx := requestContextFrom(r.Context())
 	if hasBatchIDQuery(r.URL.Query()) && validateBatchIDQuery(r.URL.Query()) != nil {
 		invalidBatchIDResponse(w)
@@ -26,6 +33,10 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 		window = start + limit
 	}
 	restricted := a.parentalSessionFor(r).restricted()
+	kind := taxonomyListKind(endpoint)
+	// Years are ordered locally by numeric year, so a single server needs the
+	// whole set too, not just the client window.
+	needAll := kind.entityType == "Year" && strings.TrimSpace(queryValue(query, "SortBy")) == ""
 	fan := newLibraryFanOut(r)
 	filterPartial := a.filterResultPartial(reqCtx, query, requestFilterKey)
 	fanOutR, cancel := a.fanOutRequest(r)
@@ -84,7 +95,7 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 		}
 		return fetch(c, query, window)
 	})
-	groups, singleTotal, lowerBound := a.completeTaxonomyPrefixes(fanOutR.Context(), clients, prefixes, restricted, fan, fetch)
+	groups, singleTotal, lowerBound := a.completeTaxonomyPrefixes(fanOutR.Context(), clients, prefixes, restricted, fan, fetch, needAll)
 	if requestAbandoned(r.Context()) {
 		return
 	}
@@ -92,7 +103,6 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 	if filterPartial {
 		fan.incomplete.Store(true)
 	}
-	kind := taxonomyListKind(endpoint)
 	batch := a.IDStore.beginWriteBatch()
 	participants := 0
 	for _, prefix := range prefixes {
@@ -141,7 +151,7 @@ type taxonomyPrefix struct {
 
 // A single participating server can count its own unseen rows. With multiple
 // servers, exact counts require deduplicating the unseen suffixes as well.
-func (a *App) completeTaxonomyPrefixes(ctx context.Context, clients []*UpstreamClient, prefixes []taxonomyPrefix, restricted bool, fan *libraryFanOut, fetch func(*UpstreamClient, url.Values, int) taxonomyPrefix) ([][]map[string]any, int, int) {
+func (a *App) completeTaxonomyPrefixes(ctx context.Context, clients []*UpstreamClient, prefixes []taxonomyPrefix, restricted bool, fan *libraryFanOut, fetch func(*UpstreamClient, url.Values, int) taxonomyPrefix, needAll bool) ([][]map[string]any, int, int) {
 	const maxRefill = 1000
 	groups := make([][]map[string]any, len(prefixes))
 	participants, largest := 0, 0
@@ -166,7 +176,7 @@ func (a *App) completeTaxonomyPrefixes(ctx context.Context, clients []*UpstreamC
 		fan.incomplete.Store(true)
 		return groups, -1, largest
 	}
-	if participants == 1 {
+	if participants == 1 && !needAll {
 		return groups, largest, largest
 	}
 	if largest > min(maxRefill, a.limits().scan) {
@@ -189,12 +199,58 @@ func (a *App) completeTaxonomyPrefixes(ctx context.Context, clients []*UpstreamC
 }
 
 func taxonomyListKind(endpoint string) taxonomyDetailKind {
+	if kind, ok := taxonomyListOnlyKinds[endpoint]; ok {
+		return kind
+	}
 	for _, route := range taxonomyDetailRoutes {
 		if route.pattern == endpoint+"/{name}" {
 			return route.kind
 		}
 	}
 	return taxonomyDetailKind{}
+}
+
+// List-only kinds have no name-addressed detail route. They only carry the
+// grouping contract used by the list handler.
+var taxonomyListOnlyKinds = map[string]taxonomyDetailKind{
+	"Years":           {route: "Years", entityType: "Year", upstreamTypes: []string{"Year"}, upstreamNamePath: "/Years/"},
+	"Tags":            {route: "Tags", entityType: "Tag", upstreamTypes: []string{"Tag"}, upstreamNamePath: "/Tags/"},
+	"OfficialRatings": {route: "OfficialRatings", entityType: "OfficialRating", upstreamTypes: []string{"OfficialRating"}, upstreamNamePath: "/OfficialRatings/"},
+}
+
+// taxonomyListRestrictedDenied reports list routes that refuse a restricted
+// user outright, preserving the refusal the fallback proxy gave them before
+// they had dedicated handlers.
+func taxonomyListRestrictedDenied(endpoint string) bool {
+	switch endpoint {
+	case "Years", "Tags", "OfficialRatings":
+		return true
+	}
+	return false
+}
+
+// taxonomyKindMergesByName reports entity kinds whose identity across servers
+// is the display name itself.
+func taxonomyKindMergesByName(kind taxonomyDetailKind) bool {
+	switch kind.entityType {
+	case "Genre", "MusicGenre", "Studio", "Year", "Tag", "OfficialRating":
+		return true
+	}
+	return false
+}
+
+// taxonomyYearSortValue extracts the numeric year of one /Years row.
+func taxonomyYearSortValue(dto map[string]any) (int, bool) {
+	for _, key := range []string{"ProductionYear", "Year"} {
+		if value, ok := numericInt(dto[key]); ok && value != 0 {
+			return value, true
+		}
+	}
+	value, err := strconv.Atoi(strings.TrimSpace(itemText(dto, "Name")))
+	if err != nil {
+		return 0, false
+	}
+	return value, true
 }
 
 // Lists can contain thousands of candidates. Index identity evidence so
@@ -205,7 +261,8 @@ func (a *App) taxonomyListGroups(kind taxonomyDetailKind, clients []*UpstreamCli
 	for i, items := range rows {
 		for _, dto := range items {
 			id := itemID(dto)
-			if id == "" {
+			// Emby's official ratings carry only a name, which is their identity.
+			if id == "" && (!taxonomyKindMergesByName(kind) || strings.TrimSpace(itemText(dto, "Name")) == "") {
 				fan.incomplete.Store(true)
 				continue
 			}
@@ -215,12 +272,14 @@ func (a *App) taxonomyListGroups(kind taxonomyDetailKind, clients []*UpstreamCli
 	groups := partitionTaxonomyCandidates(candidates, func(union func(int, int)) {
 		owners := map[string]int{}
 		for i, c := range candidates {
-			id := batch.GetOrCreateVirtualID(c.OriginalID, c.ServerID)
 			keys := taxonomyDetailProviderKeys(kind, c.DTO)
-			for _, alias := range a.IDStore.AliasVirtualIDs(id) {
-				keys = append(keys, "id:"+alias)
+			if c.OriginalID != "" {
+				id := batch.GetOrCreateVirtualID(c.OriginalID, c.ServerID)
+				for _, alias := range a.IDStore.AliasVirtualIDs(id) {
+					keys = append(keys, "id:"+alias)
+				}
 			}
-			if name := strings.TrimSpace(c.Name); name != "" && (kind.entityType == "Genre" || kind.entityType == "MusicGenre" || kind.entityType == "Studio") {
+			if name := strings.TrimSpace(c.Name); name != "" && taxonomyKindMergesByName(kind) {
 				keys = append(keys, "name:"+strings.ToLower(name))
 			}
 			for _, key := range keys {
@@ -232,6 +291,21 @@ func (a *App) taxonomyListGroups(kind taxonomyDetailKind, clients []*UpstreamCli
 			}
 		}
 	})
+	// Years default to numeric order even for a single server.
+	if kind.entityType == "Year" && strings.TrimSpace(queryValue(query, "SortBy")) == "" {
+		sort.SliceStable(groups, func(i, j int) bool {
+			left, leftOK := taxonomyYearSortValue(groups[i][0].DTO)
+			right, rightOK := taxonomyYearSortValue(groups[j][0].DTO)
+			if leftOK != rightOK {
+				return leftOK
+			}
+			if left != right {
+				return left < right
+			}
+			return compareCatalogText(groups[i][0].Name, groups[j][0].Name) < 0
+		})
+		return groups
+	}
 	// Growing prefixes are only stable in the order chosen by their server.
 	if !mergeOrder {
 		return groups
@@ -241,7 +315,10 @@ func (a *App) taxonomyListGroups(kind taxonomyDetailKind, clients []*UpstreamCli
 	byID := make(map[string][]*taxonomyDetailCandidate, len(groups))
 	for _, group := range groups {
 		first := group[0]
-		id := batch.GetOrCreateVirtualID(first.OriginalID, first.ServerID)
+		id := "name:" + strings.ToLower(strings.TrimSpace(first.Name))
+		if first.OriginalID != "" {
+			id = batch.GetOrCreateVirtualID(first.OriginalID, first.ServerID)
+		}
 		key := maps.Clone(first.DTO)
 		key["Id"] = id
 		byID[id] = group
@@ -312,7 +389,7 @@ func (a *App) taxonomyListPage(r *http.Request, groups [][]*taxonomyDetailCandid
 		rewriteResponseIDsInto(dto, display.ServerID, a.IDStore, cfg.Server.ID, uid, batch)
 		id := itemID(dto)
 		for _, c := range group {
-			if c != display {
+			if c != display && id != "" && c.OriginalID != "" {
 				batch.AssociateAdditionalInstance(id, c.OriginalID, c.ServerID)
 			}
 		}

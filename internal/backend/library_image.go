@@ -56,12 +56,13 @@ func (a *App) registerLibraryAndImageRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /Library/SelectableRemoteLibraries", a.withContext(a.requireAuth(a.handleLibrarySelectableRemoteLibraries)))
 	mux.HandleFunc("GET /Library/MediaFolders", a.withContext(a.requireAuth(a.handleLibraryMediaFolders)))
 	mux.HandleFunc("GET /Items/Prefixes", a.withContext(a.requireAuth(a.handleItemsPrefixes)))
-	for _, endpoint := range []string{"Genres", "MusicGenres", "Studios", "Persons", "Artists", "Artists/AlbumArtists"} {
+	for _, endpoint := range []string{"Genres", "MusicGenres", "Studios", "Persons", "Artists", "Artists/AlbumArtists", "Years", "Tags", "OfficialRatings"} {
 		current := endpoint
 		mux.HandleFunc("GET /"+current, a.withContext(a.requireAuth(func(w http.ResponseWriter, r *http.Request) {
 			a.handleLibraryTaxonomy(w, r, current)
 		})))
 	}
+	mux.HandleFunc("GET /Shows/Upcoming", gzipResponse(a.withContext(a.requireAuth(a.handleShowsUpcoming))))
 	mux.HandleFunc("GET /Shows/{seriesId}/Seasons", gzipResponse(a.withContext(a.requireAuth(a.handleShowsSeasons))))
 	mux.HandleFunc("GET /Shows/{seriesId}/Episodes", gzipResponse(a.withContext(a.requireAuth(a.handleShowsEpisodes))))
 	mux.HandleFunc("GET /Search/Hints", gzipResponse(a.withContext(a.requireAuth(a.handleSearchHints))))

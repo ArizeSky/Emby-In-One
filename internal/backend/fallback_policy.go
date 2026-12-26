@@ -106,6 +106,8 @@ var userFallbackReadRoutes = []*regexp.Regexp{
 	regexp.MustCompile(`^/displaypreferences(?:/.*)?$`),
 	regexp.MustCompile(`^/videos/[^/]+(?:/.*)?$`),
 	regexp.MustCompile(`^/audio/[^/]+(?:/.*)?$`),
+	// Read-only danmaku lookup by one virtual item ID; no sub-paths.
+	regexp.MustCompile(`^/api/danmu/[a-f0-9]{32}$`),
 }
 
 // userFallbackPostRoutes are the playback event and capability reports Emby
