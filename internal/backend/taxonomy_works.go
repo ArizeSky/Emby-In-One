@@ -279,8 +279,8 @@ func (a *App) taxonomyWorksBuild(w http.ResponseWriter, r *http.Request, kind ta
 		if _, unconfirmed := a.parentalReadCounts(r); unconfirmed > 0 {
 			incompleteOut = true
 		}
-		if err := sortCatalogItems(items, query); err != nil {
-			writeCatalogSortError(w, err)
+		if err := a.sortCatalogItemsForRequest(r, items, query); err != nil {
+			a.writeCatalogSortFailure(w, err)
 			return nil, false, false
 		}
 		if incompleteOut {

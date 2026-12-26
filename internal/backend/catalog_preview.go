@@ -53,6 +53,11 @@ func (a *App) containerPreviewItems(r *http.Request, parentID string, query url.
 	if reqCtx == nil || reqCtx.ProxyUser == nil || catalogHasRandomSort(query) || validateCatalogSort(query) != nil {
 		return nil, false
 	}
+	// A user-state order cannot be previewed from an upstream-sorted window:
+	// the shared account would choose which rows are shown.
+	if catalogHasUserStateSort(query) {
+		return nil, false
+	}
 	for key := range query {
 		if !catalogPreviewParams[strings.ToLower(key)] {
 			return nil, false
@@ -92,5 +97,5 @@ func (a *App) containerPreviewItems(r *http.Request, parentID string, query url.
 	}
 	results := []upstreamItemsResult{{ServerID: client.ID, Items: rows}}
 	items := a.mergeRoundRobinItemsWithOptions(results, a.clientFacingUserIDFor(r), mergeOptions{deferPersist: true})
-	return items, sortCatalogItems(items, query) == nil
+	return items, a.sortCatalogItemsForRequest(r, items, query) == nil
 }

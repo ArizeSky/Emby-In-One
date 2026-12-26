@@ -46,6 +46,9 @@ func (a *App) fetchMergedItemsFromUpstream(ctx context.Context, reqCtx *RequestC
 	buildQuery := func(startIndex, window int) (url.Values, error) {
 		pageQuery := cloneValues(query)
 		prepareUpstreamCatalogRandom(pageQuery)
+		if reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role != "admin" {
+			prepareUpstreamCatalogUserStateSort(pageQuery)
+		}
 		setQueryValue(pageQuery, "EnableTotalRecordCount", "true")
 		setQueryValue(pageQuery, "UserId", c.clientUserID())
 		if hasBatchIDQuery(pageQuery) {

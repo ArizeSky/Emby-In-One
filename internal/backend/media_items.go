@@ -175,6 +175,9 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 			// a locally-answered filter is applied to the closed set afterwards.
 			scanQuery := cloneValues(query)
 			prepareUpstreamCatalogRandom(scanQuery)
+			if isRegularProxyUser(r) {
+				prepareUpstreamCatalogUserStateSort(scanQuery)
+			}
 			setQueryValue(scanQuery, "StartIndex", "0")
 			setQueryValue(scanQuery, "Limit", strconv.Itoa(maxBatchIDCount))
 			tasks := make([]upstreamTask, len(clients))
@@ -246,16 +249,16 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 		}
 		incomplete = incomplete || w.Header().Get("X-EIO-Results-Incomplete") == "true"
 		if localFilter {
-			kept, recency, err := a.filterCatalogItemsByLocalState(r, items, filter)
+			kept, states, err := a.filterCatalogItemsByLocalState(r, items, filter)
 			if err != nil {
 				a.writeLocalWatchReadError(w, err)
 				return nil, false, false
 			}
-			localItemSort(kept, query, recency)
+			localItemSort(kept, query, states)
 			return kept, incomplete, true
 		}
-		if err := sortCatalogItems(items, query); err != nil {
-			writeCatalogSortError(w, err)
+		if err := a.sortCatalogItemsForRequest(r, items, query); err != nil {
+			a.writeCatalogSortFailure(w, err)
 			return nil, false, false
 		}
 		return items, incomplete, true
@@ -353,7 +356,11 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 		window := a.latestCandidateLimit(r)
 		setQueryValue(query, "Limit", strconv.Itoa(window))
 		prepareUpstreamCatalogRandom(query)
-		raw, capped, err := a.fetchLibraryLatest(r, resolved.Client, query, window)
+		upstreamQuery := cloneValues(query)
+		if isRegularProxyUser(r) {
+			prepareUpstreamCatalogUserStateSort(upstreamQuery)
+		}
+		raw, capped, err := a.fetchLibraryLatest(r, resolved.Client, upstreamQuery, window)
 		if requestAbandoned(r.Context()) {
 			return
 		}
@@ -373,8 +380,12 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 		// Order and page on upstream data first: only the emitted page is
 		// rewritten (registering virtual IDs) and overlaid with local state, so a
 		// home-screen row no longer maps and sanitizes the whole candidate scan.
-		if err := sortLatestItems(items, r.URL.Query()); err != nil {
-			writeCatalogSortError(w, err)
+		serverHint := resolved.ServerID
+		if randomOrder {
+			serverHint = ""
+		}
+		if err := a.sortLatestItemsForRequest(r, items, r.URL.Query(), serverHint); err != nil {
+			a.writeCatalogSortFailure(w, err)
 			return
 		}
 		paged := pageItemsArray(items, r.URL.Query())
@@ -406,8 +417,8 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 		incomplete = true
 	}
 	allItems := a.mergeRoundRobinItemsWithOptions(results, a.clientFacingUserIDFor(r), mergeOptions{deferPersist: true})
-	if err := sortLatestItems(allItems, r.URL.Query()); err != nil {
-		writeCatalogSortError(w, err)
+	if err := a.sortLatestItemsForRequest(r, allItems, r.URL.Query(), ""); err != nil {
+		a.writeCatalogSortFailure(w, err)
 		return
 	}
 	if !a.parentalResponseReady(w, r, nil) {
@@ -458,11 +469,11 @@ func latestDefaultOrder(query url.Values) bool {
 	return strings.EqualFold(sortBy, "DateCreated") && strings.EqualFold(order, "Descending")
 }
 
-func sortLatestItems(items []map[string]any, query url.Values) error {
+func (a *App) sortLatestItemsForRequest(r *http.Request, items []map[string]any, query url.Values, physicalServerID string) error {
 	if strings.TrimSpace(firstQueryValue(query, "SortBy", "sortBy")) == "" {
-		return sortCatalogItems(items, url.Values{"SortBy": {"DateCreated"}, "SortOrder": {"Descending"}})
+		return a.sortCatalogItemsWithServer(r, items, url.Values{"SortBy": {"DateCreated"}, "SortOrder": {"Descending"}}, physicalServerID)
 	}
-	return sortCatalogItems(items, query)
+	return a.sortCatalogItemsWithServer(r, items, query, physicalServerID)
 }
 
 func pageItemsArray(items []map[string]any, query url.Values) []any {

@@ -16,8 +16,8 @@ func (a *App) writeMergedParentalResponse(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if strings.TrimSpace(firstQueryValue(r.URL.Query(), "SortBy", "sortBy")) != "" {
-		if err := sortCatalogItems(items, r.URL.Query()); err != nil {
-			writeCatalogSortError(w, err)
+		if err := a.sortCatalogItemsForRequest(r, items, r.URL.Query()); err != nil {
+			a.writeCatalogSortFailure(w, err)
 			return
 		}
 	} else if strings.Contains(strings.ToLower(r.URL.Path), "/resume") {

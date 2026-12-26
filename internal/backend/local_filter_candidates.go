@@ -343,6 +343,7 @@ func localFilterClientIDPredicates(values url.Values) []map[string]struct{} {
 func (a *App) localFilterServerQuery(base url.Values, client *UpstreamClient) (url.Values, bool) {
 	query := cloneValues(base)
 	prepareUpstreamCatalogRandom(query)
+	prepareUpstreamCatalogUserStateSort(query)
 	setQueryValue(query, "UserId", client.clientUserID())
 	if parent := firstQueryValue(query, "ParentId", "parentId", "parentid"); parent != "" && parent != "0" && parent != "root" {
 		if a.IDStore.ResolveVirtualID(parent) != nil {

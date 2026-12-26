@@ -334,7 +334,7 @@ func (a *App) handleShowsEpisodes(w http.ResponseWriter, r *http.Request) {
 	a.serveShowBrowse(w, r, a.collectShowEpisodes)
 }
 
-func (a *App) collectShowEpisodes(r *http.Request, resolved *routeResolution) ([]map[string]any, showListAvailability) {
+func (a *App) collectShowEpisodesFor(r *http.Request, resolved *routeResolution) ([]map[string]any, showListAvailability) {
 	reqCtx := requestContextFrom(r.Context())
 	// Complete the route series' identity before the candidate server set is
 	// collected: a copy only provider ids reveal would otherwise be missing from
@@ -356,6 +356,7 @@ func (a *App) collectShowEpisodes(r *http.Request, resolved *routeResolution) ([
 		setQueryValue(query, "Fields", strings.Join(append(fields, "ProviderIds"), ","))
 	}
 	pages, availability := a.collectShowPages(r, instances, "Episodes", query)
+	availability.routeIsSeries = seriesResolution.ParentFactsComplete
 	availability.incomplete = availability.incomplete || seriesResolution.showListIncomplete()
 	byID := a.registerEpisodePages(pages, batch, &availability)
 	if availability.persistErr != nil {

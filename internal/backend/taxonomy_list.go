@@ -62,6 +62,9 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 		deleteQueryValues(query, "StartIndex", "Limit")
 		query.Set("StartIndex", "0")
 		addCatalogSortFields(query, url.Values{"SortBy": {"SortName"}})
+		if isRegularProxyUser(r) {
+			prepareUpstreamCatalogUserStateSort(query)
+		}
 		query.Set("UserId", c.clientUserID())
 		// Taxonomies scoped to a library arrive with a *virtual* ParentId. Translate it
 		// per upstream and skip servers that do not own that library, otherwise the
@@ -110,7 +113,7 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 			participants++
 		}
 	}
-	ordered := a.taxonomyListGroups(kind, clients, groups, batch, query, fan, participants > 1)
+	ordered := a.taxonomyListGroups(r, kind, clients, groups, batch, query, fan, participants > 1)
 	visible := ordered
 	if restricted {
 		visible = a.proveTaxonomyList(fanOutR, kind, ordered, window, fan)
@@ -256,7 +259,7 @@ func taxonomyYearSortValue(dto map[string]any) (int, bool) {
 // Lists can contain thousands of candidates. Index identity evidence so
 // grouping does not need pairwise comparisons. Same-name people and artists
 // remain distinct unless their providers or existing aliases prove a match.
-func (a *App) taxonomyListGroups(kind taxonomyDetailKind, clients []*UpstreamClient, rows [][]map[string]any, batch *idWriteBatch, query url.Values, fan *libraryFanOut, mergeOrder bool) [][]*taxonomyDetailCandidate {
+func (a *App) taxonomyListGroups(r *http.Request, kind taxonomyDetailKind, clients []*UpstreamClient, rows [][]map[string]any, batch *idWriteBatch, query url.Values, fan *libraryFanOut, mergeOrder bool) [][]*taxonomyDetailCandidate {
 	var candidates []*taxonomyDetailCandidate
 	for i, items := range rows {
 		for _, dto := range items {
@@ -328,7 +331,7 @@ func (a *App) taxonomyListGroups(kind taxonomyDetailKind, clients []*UpstreamCli
 	if queryValue(order, "SortBy") == "" {
 		setQueryValue(order, "SortBy", "SortName")
 	}
-	if err := sortCatalogItems(keys, order); err != nil {
+	if err := a.sortCatalogItemsForRequest(r, keys, order); err != nil {
 		_ = sortCatalogItems(keys, url.Values{"SortBy": {"SortName"}})
 	}
 	for i, key := range keys {

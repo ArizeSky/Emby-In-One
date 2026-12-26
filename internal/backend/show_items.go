@@ -98,6 +98,9 @@ type showListAvailability struct {
 	persistErr      error
 	confirmed       bool
 	incomplete      bool
+	// routeIsSeries records that the upstream series-identity lookup confirmed
+	// the path ID is a Series, so an empty episode list needs no season probe.
+	routeIsSeries bool
 	// episodeSources records, per physical series scanned for episodes, whether
 	// this request's unfiltered whole-series scan published a complete shared
 	// episode inventory. A scan that could not prove completeness keeps its

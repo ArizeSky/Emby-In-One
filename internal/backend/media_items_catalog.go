@@ -244,18 +244,18 @@ func (a *App) buildItemsContainerBrowse(w http.ResponseWriter, r *http.Request, 
 		}
 		incompleteOut = incompleteOut || incompleteResultsMarked(w) || payloadMarksIncomplete(merged)
 		if localFilter {
-			kept, recency, err := a.filterCatalogItemsByLocalState(r, items, filter)
+			kept, states, err := a.filterCatalogItemsByLocalState(r, items, filter)
 			if err != nil {
 				a.writeLocalWatchReadError(w, err)
 				return nil, false, false
 			}
-			localItemSort(kept, requested, recency)
+			localItemSort(kept, requested, states)
 			return kept, incompleteOut, true
 		}
 		// The client's order belongs to the frozen members, never to one upstream
 		// page: the scan window is not the page window.
-		if err := sortCatalogItems(items, requested); err != nil {
-			writeCatalogSortError(w, err)
+		if err := a.sortCatalogItemsForRequest(r, items, requested); err != nil {
+			a.writeCatalogSortFailure(w, err)
 			return nil, false, false
 		}
 		return items, incompleteOut, true

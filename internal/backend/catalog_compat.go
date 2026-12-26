@@ -181,12 +181,12 @@ func (a *App) serveCatalogRootListing(w http.ResponseWriter, r *http.Request, li
 		}
 		incompleteOut = incompleteOut || incompleteResultsMarked(w) || payloadMarksIncomplete(merged)
 		if localFilter {
-			kept, recency, err := a.filterCatalogItemsByLocalState(r, items, filter)
+			kept, states, err := a.filterCatalogItemsByLocalState(r, items, filter)
 			if err != nil {
 				a.writeLocalWatchReadError(w, err)
 				return nil, false, false
 			}
-			localItemSort(kept, query, recency)
+			localItemSort(kept, query, states)
 			return kept, incompleteOut, true
 		}
 		// 本地列表/合集没有上游物理容器，只能在这里并入候选集：卡片随本轮快照一起冻结，
@@ -198,8 +198,8 @@ func (a *App) serveCatalogRootListing(w http.ResponseWriter, r *http.Request, li
 		if incompleteOut {
 			a.warnTruncatedMerge(len(items))
 		}
-		if err := sortCatalogItems(items, query); err != nil {
-			writeCatalogSortError(w, err)
+		if err := a.sortCatalogItemsForRequest(r, items, query); err != nil {
+			a.writeCatalogSortFailure(w, err)
 			return nil, false, false
 		}
 		return items, incompleteOut, true

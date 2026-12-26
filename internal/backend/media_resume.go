@@ -280,8 +280,8 @@ func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *
 	if fullOrder && !a.sanitizeLocalResumeItems(w, r, enriched, sources) {
 		return
 	}
-	if err := sortCatalogItems(enriched, query); err != nil {
-		writeCatalogSortError(w, err)
+	if err := a.sortCatalogItemsForRequest(r, enriched, query); err != nil {
+		a.writeCatalogSortFailure(w, err)
 		return
 	}
 	payload := paginateItems(enriched, pageQuery)

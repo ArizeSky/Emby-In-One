@@ -268,12 +268,11 @@ func satisfiesUserState(p WatchProgress, f userStateFilter) bool {
 }
 
 // filterCatalogItemsByLocalState keeps the merged candidates the local record
-// matches and returns each survivor's last-played stamp for the local sort.
-// Positive predicates are intersected with the local positive rows; IsUnplayed
-// is the complement and is answered by excluding every candidate whose local
-// alias family is played. Both passes run after deduplication/ID rewriting and
-// before the final sort/page cut.
-func (a *App) filterCatalogItemsByLocalState(r *http.Request, items []map[string]any, f userStateFilter) ([]map[string]any, map[string]int64, error) {
+// matches and returns each survivor's local sort state. Positive predicates are
+// intersected with the local positive rows; IsUnplayed is the complement and is
+// answered by excluding every candidate whose local alias family is played. Both
+// passes run after deduplication/ID rewriting and before the final sort/page cut.
+func (a *App) filterCatalogItemsByLocalState(r *http.Request, items []map[string]any, f userStateFilter) ([]map[string]any, map[string]catalogUserSortState, error) {
 	reqCtx := requestContextFrom(r.Context())
 	if reqCtx == nil || reqCtx.ProxyUser == nil || a.WatchStore == nil {
 		return items, nil, nil
@@ -283,7 +282,7 @@ func (a *App) filterCatalogItemsByLocalState(r *http.Request, items []map[string
 		// proven empty set, never an upstream answer.
 		return []map[string]any{}, nil, nil
 	}
-	recency := map[string]int64{}
+	states := map[string]catalogUserSortState{}
 	kept := items
 	if f.positive() {
 		if len(items) >= a.limits().localScan && a.Logger != nil {
@@ -302,23 +301,23 @@ func (a *App) filterCatalogItemsByLocalState(r *http.Request, items []map[string
 			if !ok {
 				continue
 			}
-			recency[id] = row.LastPlayed
+			states[id] = catalogUserSortState{favorite: row.IsFavorite, played: row.Played, lastPlayed: row.LastPlayed}
 			kept = append(kept, item)
 		}
 	}
 	if !f.unplayed {
-		return kept, recency, nil
+		return kept, states, nil
 	}
-	return a.excludePlayedItems(reqCtx.ProxyUser.UserID, kept, recency)
+	return a.excludePlayedItems(reqCtx.ProxyUser.UserID, kept, states)
 }
 
 // excludePlayedItems removes the candidates whose local alias family is played.
 // The candidates are already merged to virtual IDs, so the local record keyed by
 // any alias of the item applies. A read failure is returned, never treated as
 // "nothing was played": that would turn an unknown state into a wrong list.
-func (a *App) excludePlayedItems(proxyUserID string, items []map[string]any, recency map[string]int64) ([]map[string]any, map[string]int64, error) {
+func (a *App) excludePlayedItems(proxyUserID string, items []map[string]any, states map[string]catalogUserSortState) ([]map[string]any, map[string]catalogUserSortState, error) {
 	if len(items) == 0 {
-		return items, recency, nil
+		return items, states, nil
 	}
 	families := make([][]string, len(items))
 	ids := make([]string, 0, len(items))
@@ -342,46 +341,50 @@ func (a *App) excludePlayedItems(proxyUserID string, items []map[string]any, rec
 	if err != nil {
 		return nil, nil, err
 	}
+	if states == nil {
+		states = make(map[string]catalogUserSortState, len(items))
+	}
 	kept := make([]map[string]any, 0, len(items))
 	for i, item := range items {
 		merged := mergeWatchProgress(families[i], table)
+		state := catalogUserSortState{}
+		if merged != nil {
+			state = catalogUserSortState{favorite: merged.IsFavorite, played: merged.Played, lastPlayed: merged.LastPlayed}
+		}
+		states[itemID(item)] = state
 		if merged != nil && merged.Played {
 			continue
 		}
-		if recency != nil {
-			if row, ok := table[itemID(item)]; ok {
-				recency[itemID(item)] = row.LastPlayed
-			}
-		}
 		kept = append(kept, item)
 	}
-	return kept, recency, nil
+	return kept, states, nil
 }
 
 // A local list defaults to recent activity. Keep that order for ties and
 // for unsupported local sorts, without consulting shared upstream UserData.
-func localItemSort(items []map[string]any, query url.Values, recency map[string]int64) {
+func localItemSort(items []map[string]any, query url.Values, states map[string]catalogUserSortState) {
 	if catalogHasRandomSort(query) {
-		_ = sortCatalogItems(items, query)
+		_ = sortCatalogItemsWithStates(items, query, states)
 		return
 	}
 	order := strings.TrimSpace(queryValue(query, "SortOrder"))
-	sortItemsByRecency(items, recency, strings.EqualFold(order, "Ascending"))
+	sortItemsByRecency(items, states, strings.EqualFold(order, "Ascending"))
 	fields := localSortFieldPrefix(query)
 	if len(fields) == 0 {
 		return
 	}
-	sort.SliceStable(items, func(i, j int) bool {
+	entries := localCatalogSortEntriesFromStates(items, states)
+	sort.SliceStable(entries, func(i, j int) bool {
 		for _, field := range fields {
 			var cmp int
 			// Preserve the local list's case-sensitive name ordering.
 			switch field.name {
 			case "name":
-				cmp = strings.Compare(itemText(items[i], "Name"), itemText(items[j], "Name"))
+				cmp = strings.Compare(itemText(entries[i].item, "Name"), itemText(entries[j].item, "Name"))
 			case "sortname":
-				cmp = strings.Compare(itemSortName(items[i]), itemSortName(items[j]))
+				cmp = strings.Compare(itemSortName(entries[i].item), itemSortName(entries[j].item))
 			default:
-				cmp = compareCatalogField(items[i], items[j], field.name)
+				cmp = compareCatalogEntryField(entries[i], entries[j], field.name)
 			}
 			if cmp != 0 {
 				if field.descending {
@@ -392,11 +395,14 @@ func localItemSort(items []map[string]any, query url.Values, recency map[string]
 		}
 		return false
 	})
+	for i := range entries {
+		items[i] = entries[i].item
+	}
 }
 
 // localSortFieldPrefix keeps the leading SortBy keys the catalog comparator
 // supports. A local list is the user's own state, so an unsupported later key
-// (e.g. SortName,DatePlayed) still sorts by its supported primary key with
+// (e.g. SortName,DefinitelyUnknown) still sorts by its supported primary key with
 // recency as the tiebreaker instead of discarding the whole client order.
 func localSortFieldPrefix(query url.Values) []catalogSortField {
 	if fields, err := catalogSortFields(query); err == nil {
@@ -427,10 +433,10 @@ func localSortFieldPrefix(query url.Values) []catalogSortField {
 	return fields
 }
 
-func sortItemsByRecency(items []map[string]any, recency map[string]int64, ascending bool) {
+func sortItemsByRecency(items []map[string]any, states map[string]catalogUserSortState, ascending bool) {
 	sort.SliceStable(items, func(x, y int) bool {
-		left := recency[itemID(items[x])]
-		right := recency[itemID(items[y])]
+		left := states[itemID(items[x])].lastPlayed
+		right := states[itemID(items[y])].lastPlayed
 		if left == right {
 			return false
 		}

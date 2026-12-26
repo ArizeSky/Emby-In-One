@@ -75,8 +75,8 @@ func (a *App) handleShowsNextUp(w http.ResponseWriter, r *http.Request) {
 			filtered = a.parentalFilterServerItems(r, inst.Client, filtered)
 			if len(filtered) > 0 {
 				a.rewriteItems(filtered, inst.ServerID, a.clientFacingUserIDFor(r))
-				if err := sortCatalogItems(filtered, r.URL.Query()); err != nil {
-					writeCatalogSortError(w, err)
+				if err := a.sortCatalogItemsForRequest(r, filtered, r.URL.Query()); err != nil {
+					a.writeCatalogSortFailure(w, err)
 					return
 				}
 				if !a.strictSanitizedUserDataItems(w, r, filtered) {
@@ -250,8 +250,8 @@ func (a *App) handleLocalNextUp(w http.ResponseWriter, r *http.Request, reqCtx *
 }
 
 func (a *App) writeLocalNextUpPage(w http.ResponseWriter, r *http.Request, items []map[string]any, incomplete bool) {
-	if err := sortCatalogItems(items, r.URL.Query()); err != nil {
-		writeCatalogSortError(w, err)
+	if err := a.sortCatalogItemsForRequest(r, items, r.URL.Query()); err != nil {
+		a.writeCatalogSortFailure(w, err)
 		return
 	}
 	pageQuery := cloneValues(r.URL.Query())
