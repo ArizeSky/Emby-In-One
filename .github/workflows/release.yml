@@ -275,7 +275,7 @@ jobs:
             gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber dist/*
           else
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --title "$TAG" \
+              --title "Emby-In-One $TAG" \
               --notes-file release-notes.md \
               "${PRERELEASE_ARGS[@]}" \
               dist/*
