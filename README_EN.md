@@ -9,7 +9,7 @@
 [![GitHub Release](https://img.shields.io/github/v/release/ArizeSky/Emby-In-One?color=green)](https://github.com/ArizeSky/Emby-In-One/releases)
 [![GitHub Stars](https://img.shields.io/github/stars/ArizeSky/Emby-In-One?style=social)](https://github.com/ArizeSky/Emby-In-One)
 
-[Docker operations](DOCKER_EN.md) | [Release policy](RELEASING.md) | [Changelog](Update.md) | [中文文档](README.md) | [Security Policy](SECURITY.md) | [V1.2.1 Legacy Docs](README_V1.2.1.md) | [GitHub](https://github.com/ArizeSky/Emby-In-One)
+[Docker operations](DOCKER_EN.md) | [Changelog](Update.md) | [中文文档](README.md) | [Security Policy](SECURITY.md) | [V1.2.1 Legacy Docs](README_V1.2.1.md) | [GitHub](https://github.com/ArizeSky/Emby-In-One)
 
 Based on Go language, it implements a multi-server Emby aggregation proxy — merges media libraries from multiple upstream Emby servers into a single unified endpoint accessible by any standard Emby client. Supports multi-user management, independent watch history, UA spoofing, concurrent playback limits, and role-based access control.
 
@@ -49,7 +49,7 @@ Based on Go language, it implements a multi-server Emby aggregation proxy — me
 
 ## Features Overview
 
-> Describes V1.4.4; see the [changelog](Update.md) for per-version changes.
+> Current stable is V1.4.4; this guide also covers the latest V1.4.5-rc1 changes. See the [changelog](Update.md) for per-version differences.
 
 **Aggregation and proxying**
 
@@ -57,7 +57,7 @@ Based on Go language, it implements a multi-server Emby aggregation proxy — me
 - **Smart deduplication** — The same movie or series appears once, keeps every source version, and shows metadata chosen by priority.
 - **Playback relay** — Media is relayed through this site by default, with HLS and Range support; STRM external links can be handed straight to the player, and direct playback can be enabled per upstream. See [Playback Mode Explained](#playback-mode-explained).
 - **Client identity** — Talks to upstreams with the identity of the admin's real client, or a custom identity per upstream; upstreams are not logged in before an identity is captured, so no phantom devices appear.
-- **Proxy pool** — Each upstream can use its own HTTP/HTTPS proxy, with a one-click connectivity test.
+- **Proxy pool** — Each upstream can use its own HTTP/HTTPS proxy, with a one-click connectivity test; when its proxy is unusable, that upstream stays offline instead of connecting directly.
 - **Stable sessions** — Logins to this site do not expire from inactivity, and expired upstream tokens are renewed automatically.
 
 **Multiple users**
@@ -77,6 +77,9 @@ Based on Go language, it implements a multi-server Emby aggregation proxy — me
 **Operations**
 
 - **Admin panel and SSH menu** — Manage upstreams, users and settings from the Web admin panel or the SSH menu, for binary and Docker deployments; the Release installer backs up before upgrading and restores automatically if the new version fails to start.
+- **Real-time performance and low-resource mode** — The overview page tracks CPU, memory, active requests and forwarded media traffic over the last 5 minutes; a low-resource mode for 1–2 core, 1–2 GB RAM hosts can be enabled and restarted from the panel.
+- **Series repair and ID reset** — Re-resolve individual mis-merged or missing-source series, or back up and reset all ID mappings while migrating favorites, watch progress and local lists.
+- **Dynamic log level** — Switch the log level live in the admin panel (takes effect immediately, restored on restart), with filtering, download and clearing.
 - **Backup and restore** — Back up configuration, users and watch history from the admin panel, manually or on a schedule, to a local directory, S3-compatible storage and WebDAV, with encryption and one-click restore. See [Backup and Restore](#backup-and-restore).
 
 ---
@@ -144,7 +147,7 @@ sudo cat /opt/emby-in-one/.eio-initial-password
 sudo bash /opt/emby-in-one/eio-docker.sh status
 ```
 
-> Use the installation tools from the current main branch; the old rc3 Release source assets do not include the new Docker installer and manager changes. `latest` points to the current stable release; pin a version or digest when deploying. See [Docker deployment and operations](DOCKER_EN.md) for manual Compose, digest pinning, updates and recovery.
+> `latest` points to the current stable release; pin a version or digest when deploying. See [Docker deployment and operations](DOCKER_EN.md) for manual Compose, digest pinning, updates and recovery.
 
 ### Method 3: Docker Source Build (For Developers)
 
@@ -197,6 +200,13 @@ For regular use, expose the service through an [HTTPS reverse proxy](#reverse-pr
 > For legacy Node.js V1.2.1 installation and usage, see the [legacy documentation](README_V1.2.1.md). The repository's `legacy/` directory is reference-only and is not part of Go builds or installation.
 
 ---
+
+### URL Credential Policy
+
+- **API requests** prefer the `X-Emby-Token` header; the `api_key` query parameter is kept only for Emby client compatibility and is never echoed in server logs, error responses, or redirects.
+- **Direct browser element URLs (images, subtitles, etc.)** use the `api_key` query parameter because browser elements cannot attach custom headers; they grant access only to resources visible to that account.
+- **Playback credentials**: Web playback capabilities are bound to the negotiated stream URL and work via either `api_key` or an auth header. External-player links activate on the first successful fetch and remain valid for that file until they expire or are revoked.
+- Reverse proxies, CDNs and access logs sit outside this boundary: sanitize query strings as described under "Credentials in access logs" below.
 
 ## Reverse Proxy (Nginx)
 
@@ -309,6 +319,7 @@ Then visit `https://media.example.com/web` (Web client) and `https://media.examp
 - **WebSocket**: the backend currently does not implement WebSocket, so real-time push / remote-control features degrade for Emby clients through this proxy; no extra Upgrade configuration is needed on the Nginx side.
 - **HTTP only (no TLS)**: if you really want no TLS, remove the 80→443 redirect, change the `listen 443 ssl...` server block to `listen 80;` and drop the `ssl_*` directives; but you lose WASM multi-threading (see above).
 - **HSTS**: once the domain and certificate can serve HTTPS long term, uncomment the HSTS directive in the example. Validate with `max-age=300` first.
+- **Credentials in access logs**: ordinary API tokens use request headers; image/subtitle/playback element URLs use Emby-compatible `api_key` query parameters, and external-player tickets / strict playback capabilities are short-lived URL credentials. If your reverse proxy logs full query strings, redact `api_key`, `X-Emby-Token`, and playback ticket parameters (for example by omitting query parameters from Nginx's `log_format`).
 
 ---
 
@@ -387,6 +398,8 @@ upstream:
     directImages: false                        # In direct mode, 302-redirect images for admins and authorized users to the upstream; off by default
     proxyId: null                              # Associate with proxy ID from proxy pool
     priorityMetadata: false                    # Prefer using this server's metadata when merging
+    aggregationDisabled: false                 # Set true to exclude from content aggregation while keeping config and health checks
+    pagedScan: false                           # Use narrow-window paged scans for modified upstreams that reject Limit=5000; off by default
     maxConcurrent: 3                           # Max concurrent playbacks, 0 means unlimited (affects regular users only)
 
   - name: "Server C (custom spoof example)"
@@ -402,9 +415,7 @@ upstream:
 
 Settings saved in the admin panel (server name, playback switches and timeouts) apply immediately without a restart. The playback mode is set on each upstream node — see Playback Mode Explained.
 
-The "Web large cache (in testing)" switch also lives in the admin panel's global settings; saving applies it to new playback sessions immediately (a session already playing keeps its original path until it ends). When off, the default behaviour is more mature but buffers only about 2 seconds, which demands a stronger network; when on, the large cache (300MB / 120 seconds) raises requirements on client-side device performance. The feature is under testing — if you hit problems, turn it back off. Accounting coverage is not fully closed yet.
-
-The strict path now propagates MSE startup/replay failures to the playback call; a startup wait exceeding 30 seconds reports failure, never assumed success. Pausing no longer cancels in-flight seek admission. MP4 HEVC/AV1/Opus/VVC/VP9/FLAC/ESDS native extradata, Matroska track CodecPrivate and non-image attachments now use slot admission/final-release accounting (FLAC selects its final payload before native allocation). Matroska image attachments use pre-allocation admission and real AVBuffer last-reference release, not an extradata slot. This does not establish strict MSE playback support for every codec, nor complete header/side-data coverage; synthetic AV1/Opus samples still fail explicitly on unsupported mux-planner capabilities.
+The "Web large cache (in testing)" switch also lives in the admin panel's global settings; saving applies it to new playback sessions immediately (a session already playing keeps its original path until it ends). When off, the default behaviour is more mature but buffers only about 2 seconds, which demands a stronger network; when on, the large cache (300MB / 120 seconds) raises requirements on client-side device performance. It covers eligible MSE on-demand playback; unsupported media falls back to ordinary playback or reports an explicit error. The feature is still under testing — if you hit problems, turn it back off.
 
 ### Real-time performance
 
@@ -537,7 +548,7 @@ Admins can create and manage regular users through the following ways:
 
 ### Configuring Accessible Servers
 
-Each regular user can be assigned a set of accessible upstream servers (via server index list). After the user logs in, they can only see and play content on assigned servers. When editing a user, choose either all servers or only selected servers; with only selected servers and none ticked, the user cannot access any server. Tokens already issued follow the new grants on their next request.
+Each regular user can be assigned a set of accessible upstream servers (bound by persistent server ID, unaffected by reordering or removing other servers). After the user logs in, they can only see and play content on assigned servers. When editing a user, choose either all servers or only selected servers; with only selected servers and none ticked, the user cannot access any server. Tokens already issued follow the new grants on their next request.
 
 ### Concurrent Playback Limits
 
@@ -683,9 +694,9 @@ Cross-server entries are initially interleaved (Round-Robin) before duplicated m
 Each upstream Item ID is mapped globally to a lone virtual ID — 16 random bytes (128 bits) from `crypto/rand`, rendered as a 32-character lowercase hex string with no dashes. Any IDs visible to clients are virtual.
 
 - **Storage**: SQLite (WAL pattern) persistence tied with memory cache aiding lookup speeds
-- **Mapping**: `virtualId <-> { originalId, serverIndex }`, saving additionally persisted `otherInstances` mapping interactions
+- **Mapping**: `virtualId <-> { originalId, serverId }`, saving additionally persisted `otherInstances` mapping interactions
 - **Persistence**: Re-mapping unnecessary post-restart; chief and appendage instance relationships are retrieved
-- **Cleanup**: Purging upstream servers automatically clears mappings belonging to that server and recalibrates later indices
+- **Cleanup**: Purging an upstream server automatically clears that server's mappings without affecting other servers' mappings or order
 
 ---
 
@@ -726,7 +737,8 @@ sudo ./emby-in-one --reset-password '<new-password>'
 - **`trustProxy` only behind a trusted reverse proxy**: login rate limiting counts by IP, and with `server.trustProxy: true` the server takes the first entry of `X-Real-IP` / `X-Forwarded-For` **without checking where it came from**. Enabling it with no trusted reverse proxy in front hands the rate-limit key to the client — an attacker can rotate forged IPs to bypass the 5-failure lockout, or aim one at a victim to lock that IP out. See [Reverse Proxy Trust](#reverse-proxy-trust-trustproxy) for the configuration details
 - **Unauthenticated image endpoint (a known trade-off, not an oversight)**: `GET /Items/{itemId}/Images/{imageType}` **does not require a token**. Clients embed image URLs in their UI and cache them for a long time, so requiring auth would leave posters broken across the board once a token rotates or a cache entry expires. Its safety rests on the **virtual ID being a capability URL**: the `itemId` in the path is a 128-bit `crypto/rand` value that only a user who actually fetched that item's metadata can know. Two consequences worth stating plainly: (1) **anyone who obtains that URL can fetch that image**, even without a token — so an unauthenticated request skips the `AllowedServers` check (authenticated requests are still checked as usual); (2) the fetch goes upstream under that upstream's shared identity. If per-user, revocable image access is needed, this can move to short-lived signed URLs
 - **Graceful shutdown**: On receiving `SIGINT` / `SIGTERM`, drains active connections (up to 10 seconds) before closing the HTTP server and health check timers
-- **Admin panel CSP**: the admin panel returns a strict `Content-Security-Policy` - `default-src 'self'`, with no third-party origin and no `'unsafe-inline'` in `script-src` / `style-src` / `font-src` / `connect-src`. Vue, lucide, the compiled Tailwind CSS and the Inter font are all self-hosted under `public/vendor/`, so the panel loads nothing from and connects to nothing on an external origin. Only `'unsafe-eval'` remains, which Vue needs to compile its in-DOM template at runtime
+- **Admin panel CSP**: the admin panel returns a strict `Content-Security-Policy` - `default-src 'self'`, with no third-party origin and no `'unsafe-inline'` in `script-src` / `style-src` / `font-src` / `connect-src`. Vue, the compiled Tailwind CSS and the Inter font are self-hosted under `public/vendor/`, and admin panel icons render as precompiled inline SVGs (`admin-icons.js`, while `lucide.min.js` is self-hosted for `/web/`), so the panel loads nothing from and connects to nothing on an external origin. Only `'unsafe-eval'` remains, which Vue needs to compile its in-DOM template at runtime
+- **Upstream TLS baseline**: HTTPS upstream connections reject SHA-1 signatures in TLS 1.2 handshakes and RSA certificate keys shorter than 1024 bits; upstreams with legacy TLS configurations will fail login until their certificate or TLS settings are upgraded
 - **Stream URL cache auto-eviction**: `IDStore` stream URL cache entries expire after 4 hours, cleaned every 30 minutes, preventing unbounded memory growth during long-running operation
 - **Proxy connectivity test SSRF protection**: The admin panel's proxy test endpoint includes DNS rebinding protection, blocking connections to private/reserved IP addresses (`127.x`, `10.x`, `172.16-31.x`, `192.168.x`, etc.); the pre-check DNS lookup is bounded by the request context plus a 5-second cap, so a stuck resolver fails open quickly (the connect-time check remains the enforcement point) instead of hanging the admin request
 - **Log file permissions**: `data/emby-in-one.log` and its rotated backups are written `0600` (same class as `tokens.json`); files left world-readable by older builds are tightened on open and rotation. Windows keeps its default
@@ -786,11 +798,13 @@ Access `http://your-ip:8096/admin`, logging in with the admin credentials from t
 | Page | Functions |
 |------|-----------|
 | **System Overview** | Online and direct-playback node counts, ID mapping count, storage engine (SQLite), real-time performance and node status |
-| **Upstream Nodes** | Add / edit / delete / reconnect servers, ordered by dragging the handle on the left in the default view (or with the ↑ / ↓ keys while the handle is focused); Supports configuring maximum concurrent playback (`maxConcurrent`); each row has an aggregation toggle, shows last activity / qualified watching and the retention-reminder state, and opens its own retention settings dialog |
+| **Upstream Nodes** | Add / edit / delete / reconnect servers, filter by status, search by name/URL and expand details (including login failure reasons and next retry time); drag the handle on the left in the default view (or use ↑ / ↓ while focused) to reorder; configure `maxConcurrent`, toggle aggregation, view activity/retention status and open per-node retention settings |
 | **Current Playback** | Read-only view of the playback units counted against the concurrency limit: per-server usage / limit, and for each unit the user, state (playing / reserved / switching / no session / external player), item ID, last heartbeat and remaining lifetime; refreshes every 10 seconds (can be turned off) |
 | **User Mgmt** | Create, edit, enable/disable, delete regular users, and configure accessible servers, the parental rating cap, blocking unrated items, direct playback permission and hidden home libraries |
+| **UA Management** | View recently captured administrator client identities, save, rename, update or delete resident identities, and assign them to upstream servers |
 | **Network Proxies** | HTTP/HTTPS proxy pool management, supports one-click connectivity testing; a proxy in use by an upstream cannot be deleted, and an upstream whose proxy is unusable stays offline instead of connecting directly |
 | **Global Settings** | System name, resource profile, log level, Web large cache, admin account, timeout & grace period configuration, series repair, and ID mapping reset; changing the admin username or password requires the current password |
+| **Theme Management** | Upload, update, enable/disable, set default and preview Web client theme packages (v1 / v2 formats) |
 | **Backup and Restore** | Manual and scheduled backups, destinations (local directory / S3 / WebDAV), encryption, download, upload and restore; see [Backup and Restore](#backup-and-restore) |
 | **Runtime Logs** | Real-time log viewing, supports level filtering (ERROR/WARN/INFO/DEBUG), keyword search, temporarily switching the log level (restored on restart), downloading raw log files, and clearing logs |
 
@@ -819,15 +833,23 @@ All APIs require authentication (`X-Emby-Token` header or `api_key` query parame
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/admin/api/status` | System status |
+| GET | `/admin/api/metrics` | Real-time performance metrics |
+| POST | `/admin/api/restart` | Gracefully restart the server (manual restart required on Windows) |
 | GET | `/admin/api/playback/active` | Read-only list of playback units counted against the concurrency limit |
 | GET | `/admin/api/upstream` | List upstream servers |
 | POST | `/admin/api/upstream` | Add upstream server |
-| PUT | `/admin/api/upstream/:index` | Modify upstream server |
-| DELETE | `/admin/api/upstream/:index` | Delete upstream server (auto-cleans ID mappings) |
-| POST | `/admin/api/upstream/:index/reconnect` | Reconnect upstream server |
+| PUT | `/admin/api/upstream/:id` | Modify upstream server (persistent server ID; legacy index accepted) |
+| DELETE | `/admin/api/upstream/:id` | Delete upstream server (auto-cleans ID mappings) |
+| POST | `/admin/api/upstream/:id/reconnect` | Reconnect upstream server |
 | PATCH | `/admin/api/upstream/:id/aggregation` | Toggle upstream aggregation for that server |
+| GET | `/admin/api/upstream/:id/libraries` | List libraries on an upstream server |
 | GET | `/admin/api/upstream/:id/activity` | Read a node's viewing activity, retention policy and server-computed state |
 | PUT | `/admin/api/upstream/:id/activity` | Save a node's retention policy (complete fields + `expectedRevision`, 409 on conflict) |
+| GET / PUT | `/admin/api/home-libraries` | Read or save home-page library visibility settings |
+| GET / POST | `/admin/api/themes` | List or install Web theme packages (ZIP) |
+| PUT | `/admin/api/themes/:id/package` | Update an installed theme package (`If-Match` required) |
+| PATCH / DELETE | `/admin/api/themes/:id` | Enable/disable or delete a theme package |
+| PUT | `/admin/api/theme-site` | Set the site-wide default theme |
 | GET | `/admin/api/ua` | List recent captures, resident UAs, and server bindings |
 | POST | `/admin/api/ua/resident` | Save a recent capture as a resident UA |
 | PATCH | `/admin/api/ua/resident/:id` | Rename a resident UA |
@@ -1042,6 +1064,7 @@ Emby-In-One/
 │   ├── admin.html          Admin panel page
 │   ├── admin.js            Main admin module
 │   ├── admin-activity.js   Upstream viewing-activity management
+│   ├── admin-playback.js   Read-only active playback panel
 │   ├── admin-icons.js      Admin panel icons (generated)
 │   ├── admin-reorder.js    Upstream server ordering
 │   ├── admin-upstream.js   Upstream node form and actions
@@ -1072,7 +1095,7 @@ Emby-In-One/
 └── release-install.sh      Release binary installer
 ```
 
-- See [DOCKER_EN.md](DOCKER_EN.md) for containers and [RELEASING.md](RELEASING.md) for release procedures.
+- See [DOCKER_EN.md](DOCKER_EN.md) for container deployment and operations.
 
 ---
 

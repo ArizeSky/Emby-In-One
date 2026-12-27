@@ -1,69 +1,85 @@
-# Docker deployment and operations
+# Docker Deployment and Operations
 
-[README](README_EN.md) · [中文](DOCKER.md) · [Maintainer release policy (Chinese)](RELEASING.md)
+[README](README_EN.md) · [中文](DOCKER.md)
 
-This guide distinguishes source features, Releases and images. **V1.4.4 shipped on 2026-12-13; its multi-platform index digest is `sha256:6463b960fa27b0f407b1a626a0bf81121324cafb4be0a324f15e4ff135e30dd1`, and the examples below pin that digest.** A GitHub Release does not guarantee a matching GHCR image; verify the intended version, platforms and digest before upgrading. Parental controls still require large-library, upstream-rate-limit and client-compatibility testing; see the [changelog](Update.md).
+The current published stable image is **`ghcr.io/arizesky/emby-in-one:v1.4.4`** (`linux/amd64` and `linux/arm64`, multi-platform index digest `sha256:6463b960fa27b0f407b1a626a0bf81121324cafb4be0a324f15e4ff135e30dd1`). The examples below pin that digest; see the [changelog](Update.md) for per-version changes and upgrade notes.
 
-## Managed installation and current release protection
+## 1. Choose One Deployment Route
 
-The current main branch supports `install.sh --mode source|image`; existing rc3 Release source assets do not contain the new manager. No mode still means source. Image mode requires `--image <published-tag-or-digest>`, pins the resolved digest, and never falls back to a source build. Source builds default to `dev` unless an exact trusted Git release identity is verified. For the published rc6 image, obtain the current tools and select image mode:
+Pick one route per instance and **never let two containers — or systemd and a container — share the same writable `config/` and `data/` directories**.
 
-```bash
-git clone https://github.com/ArizeSky/Emby-In-One.git
-cd Emby-In-One
-sudo bash install.sh --mode image --image ghcr.io/arizesky/emby-in-one@sha256:6463b960fa27b0f407b1a626a0bf81121324cafb4be0a324f15e4ff135e30dd1
-sudo bash /opt/emby-in-one/eio-docker.sh status
-sudo bash /opt/emby-in-one/eio-docker.sh update --image ghcr.io/arizesky/emby-in-one@sha256:6463b960fa27b0f407b1a626a0bf81121324cafb4be0a324f15e4ff135e30dd1
-```
+| Route | Entry point | Updates | Use case |
+| --- | --- | --- | --- |
+| **Managed install (recommended)** | `install.sh --mode image --image REF` | `eio-docker.sh update` or `sudo emby-in-one` | Linux hosts wanting automatic backups, rollback and the SSH menu |
+| **Manual Compose (prebuilt image)** | `docker-compose.image.yml` | Update `.env.image`, then `pull` + `up -d --no-build` | Users who prefer managing Docker Compose directly |
+| **Local source build** | `docker-compose.yml` or `install.sh --mode source` | Update source, rebuild, then `up -d` | Custom code changes or local test builds |
+| **Release binary** | `release-install.sh` + systemd | `sudo emby-in-one` or rerun installer | Non-container Linux installs; see [README](README_EN.md#quick-installation) |
 
-Requires Linux root, Docker/Compose, Python 3, curl, flock and tar. New installs bind loopback by default and use UID 1000. The random initial password is written only to root-only `.eio-initial-password`. State is non-executable JSON, cross-checked with Compose and the actual container; all lifecycle commands use a project/file/service context, not a fixed container name. `--project-dir` supports isolated deployments. The binary/systemd CLI remains independent.
+> `Emby-In-One-docker-v*.tar.gz` is a source archive, not a `docker load` image.
 
-The update command above illustrates explicit image updates; replace its reference with the published digest of the intended version when upgrading. The SSH menu supports new managed source/image deployments. A hand-written Compose project is not silently adopted: explicit `adopt --compose-file <absolute-path>` allows lifecycle operations for a recognized standard project, but automatic legacy/custom migration is refused. Do not mix manager and manual Compose operations or share writable config/data with another instance. Source updates accept a verified `--source-dir`, never an image; image updates only pull. Stable updates require the exact stable Release image/source asset to exist and pass verification; no latest fallback or silent downgrade.
+## 2. Official Image and Tags
 
-**Managed Docker** supports only the standard `config/` and `data/` mounts. For NAS backups, use WebDAV or S3 directly, or have the host copy completed backups from `data/backups/` to a NAS outside the project. Do not add container mounts or mount a NAS under `data/`. Update snapshots include all of `data/`, including local backups. Rollback moves that directory and can fail with nested mounts.
-
-Updates prefetch/build before stopping, verify stop, snapshot complete config/data (including existing WAL/SHM), then validate health plus actual version/image/UID/mounts. Failure restores the paired old data/config snapshot and image, retaining failed-stage evidence in `.eio-recovery-*`. A failed rollback returns nonzero and retains evidence. Only managed standard mounts qualify; external databases/shared writers/custom layouts require manual work. Post-backup failed-stage writes may be lost; this is not zero-downtime or a cross-version database compatibility guarantee. Password reset uses stdin, verified stop and prior-running-state restoration, never automatic force. Uninstall retains data/backups/images.
-
-The Docker workflow is manual-only and defaults to validation. Publication requires an exact tag/full SHA, immutable version tags and a separate package-write job; branches do not auto-write latest. Explicit latest promotion requires the exact current published stable Release, never a prerelease. Successful builds or isolated registry tests do not prove that a public GHCR version exists. The manual sections below describe unmanaged Compose; use them only for that route.
-
-## 1. Choose one deployment route
-
-| Route | Entry point | Updates |
-| --- | --- | --- |
-| Published image | `docker-compose.image.yml`, `image:` only | Pin a new reference, then `pull` + `up -d --no-build` |
-| Local source build | Repository `docker-compose.yml`, with `build:` | Verify/update source, build locally, recreate container |
-| Managed installer / SSH menu | `install.sh --mode source` or `--mode image --image REF` | Preserves source/image mode; bounded health and paired recovery |
-| Release binary | `release-install.sh` + systemd | No container; see README |
-
-`Emby-In-One-docker-v*.tar.gz` is source, not a `docker load` image. GitHub's automatically generated Source code archives, the project's Docker source asset, and GHCR images are different artifacts.
-
-
-## 2. Image names, versions and platforms
-
-- Official image: `ghcr.io/arizesky/emby-in-one`. The published public stable `v1.4.4` image supports anonymous pulls for `linux/amd64` and `linux/arm64`; Docker selects the matching architecture. This is not the six-architecture Release binary matrix. ARMv7/MIPS/RISC-V users need a matching binary or a separately verified local build.
-- Version is derived from the exact release tag and verified full SHA; arbitrary version overrides are not supported. Validation does not publish.
-- `latest` currently points to V1.4.4 (the same multi-platform index as `v1.4.4`). Deployments should still use the `v1.4.4` tag or the fixed digest below so a later `latest` move does not upgrade them unexpectedly. Other versions must be checked independently; a Release or successful build does not guarantee a published image. Although the workflow refuses conflicting version-tag overwrites, a digest pins the exact manifest bytes.
-- An image ID, index digest, source commit SHA and Release asset checksum are different identifiers. Record them separately. Base images/packages/toolchains are not fully pinned, so rebuilding the same source does not promise byte-for-byte reproduction.
-
-The current V1.4.4 multi-platform index digest is `sha256:6463b960fa27b0f407b1a626a0bf81121324cafb4be0a324f15e4ff135e30dd1` (the previous rc6 index is `sha256:33ac6b1c6cb4af1841963fd4e1b0cba8fa8ee3219e7bdcfa24b9e736a659b634`). Inspect it on a machine with Docker/Buildx:
+- **Registry**: `ghcr.io/arizesky/emby-in-one`, publicly pullable without logging in to GHCR.
+- **Architectures**: `linux/amd64` and `linux/arm64` (Docker picks the matching platform automatically). For ARMv7 / MIPS / RISC-V hosts, use the Release binary or build locally.
+- **Pinning versions**: `latest` points to the current stable release (`v1.4.4`). In production, pin a version tag (`:v1.4.4`) or the full `@sha256:...` digest so future pulls do not upgrade unexpectedly.
+- **Inspect the multi-platform digest** (requires Docker Buildx):
 
 ```bash
 IMAGE_REFERENCE='ghcr.io/arizesky/emby-in-one@sha256:6463b960fa27b0f407b1a626a0bf81121324cafb4be0a324f15e4ff135e30dd1'
 docker buildx imagetools inspect "$IMAGE_REFERENCE"
 ```
 
-Image examples in this guide pin that published V1.4.4 index, not a single-platform manifest. Verify the intended version's digest when changing releases. No GHCR login is needed for this image. For other private packages, use appropriate `read:packages` access with `docker login ghcr.io --password-stdin`; never put registry tokens in Compose, build arguments or Git. A 403/denied response may indicate package permissions rather than a network problem.
+## 3. Option A: Managed Installation (Recommended)
 
-## 3. First installation using a published image
+Designed for Linux hosts with root access plus Docker, Docker Compose v2, Python 3, `curl`, `flock` and `tar`. The installer creates initial config, pins the resolved image digest, and installs the management helper **without compiling source locally**.
 
-The following assumes Linux, Docker Engine and Compose v2, in a new deployment directory. Use sudo/root where directory ownership requires it. Docker Desktop, rootless Docker, user namespace remapping and SELinux require environment-specific validation.
+```bash
+git clone https://github.com/ArizeSky/Emby-In-One.git
+cd Emby-In-One
+
+sudo bash install.sh \
+  --mode image \
+  --image ghcr.io/arizesky/emby-in-one@sha256:6463b960fa27b0f407b1a626a0bf81121324cafb4be0a324f15e4ff135e30dd1
+```
+
+Defaults and common commands:
+
+- Default directory: `/opt/emby-in-one` (override with `--project-dir`)
+- Default listener: `127.0.0.1:8096` (loopback only; adjust with `--bind` / `--port`, and prefer a reverse proxy for remote access)
+- Initial random admin password: saved in `/opt/emby-in-one/.eio-initial-password` (root-only)
+
+```bash
+# Read the initial password and check status
+sudo cat /opt/emby-in-one/.eio-initial-password
+sudo bash /opt/emby-in-one/eio-docker.sh status
+
+# Open the interactive SSH menu
+sudo env EIO_PROJECT_DIR=/opt/emby-in-one emby-in-one
+
+# Upgrade to another published image (replace with the target tag or digest)
+sudo bash /opt/emby-in-one/eio-docker.sh update \
+  --image ghcr.io/arizesky/emby-in-one@sha256:6463b960fa27b0f407b1a626a0bf81121324cafb4be0a324f15e4ff135e30dd1
+```
+
+**Notes for managed deployments:**
+
+- **Automatic backup and rollback**: `update` pulls the new image first, verifies the container stopped, and snapshots `config/` and `data/` (including SQLite WAL/SHM). If health or version checks fail, it automatically restores the previous image and paired data snapshot.
+- **Mount layout**: managed Docker supports only the standard `config/` and `data/` mounts. For NAS backups, configure WebDAV or S3 in the admin panel, or copy completed files from `data/backups/` on the host — do not mount a NAS inside `data/`, as rollback moves that directory.
+- **Password reset and uninstall**: use `eio-docker.sh reset-password` (stops the container, reads the new password from stdin, and restores the prior state) and `eio-docker.sh uninstall` (removes the container/service while keeping `config/` and `data/`).
+- **Do not mix with manual Compose**: keep managed installations separate from Option B below.
+
+## 4. Option B: Manual Docker Compose (Prebuilt Image)
+
+The steps below target Linux with Docker Engine and Compose v2 (Docker Desktop on macOS/Windows is mainly for development and testing).
+
+### 4.1 Prepare Directories and Configuration
 
 ```bash
 sudo mkdir -p /opt/emby-in-one/config /opt/emby-in-one/data
 cd /opt/emby-in-one
 ```
 
-Copy the reviewed [docker-compose.image.yml](docker-compose.image.yml) here. Do not layer the source-build Compose file onto it. Create `config/config.yaml`, for example with `sudoedit`, replacing the password placeholder:
+Copy [docker-compose.image.yml](docker-compose.image.yml) from the repository into `/opt/emby-in-one/` (do not combine it with the source-build `docker-compose.yml`), then create `config/config.yaml` and **replace the password placeholder with a strong random password**:
 
 ```yaml
 server:
@@ -79,7 +95,7 @@ proxies: []
 upstream: []
 ```
 
-The application requires this file and valid admin credentials; the image does not generate them. The admin password is hashed after startup, while upstream secrets must still be protected.
+Set directory ownership and permissions (the container runs as UID/GID `1000:1000`):
 
 ```bash
 sudo chown -R 1000:1000 config data
@@ -87,9 +103,11 @@ sudo chmod 700 config data
 sudo chmod 600 config/config.yaml
 ```
 
-Mount the **whole writable config directory**, not just a read-only config file: atomic config updates, server ID creation and password hashing require it. Mount data at `/app/data`; a custom `dataDir` must use a container path with its own persistent mount, not an unmounted host path. Do not work around permission problems using root, privileged mode, a Docker socket mount or chmod 777. Docker-group access is effectively host-root access.
+> Keep the whole `config/` directory writable: the server atomically updates `config.yaml` to store its generated server ID, password hash and panel settings. Do not mount `config.yaml` read-only. If you set a custom `dataDir`, it must be a **container path** backed by a persistent mount.
 
-Create `.env.image` (the example pins the published V1.4.4 image):
+### 4.2 Create `.env.image` and Start
+
+Create `/opt/emby-in-one/.env.image`:
 
 ```dotenv
 EIO_IMAGE=ghcr.io/arizesky/emby-in-one@sha256:6463b960fa27b0f407b1a626a0bf81121324cafb4be0a324f15e4ff135e30dd1
@@ -97,29 +115,28 @@ EIO_BIND_ADDRESS=127.0.0.1
 EIO_HTTP_PORT=8096
 ```
 
-These variables configure Compose, not application credentials. Shell-exported variables can override this file; inspect the effective image. All remaining commands assume the deployment directory and the same Bash session; redefine the helper in new sessions:
+Start and verify from the deployment directory (redefine the `dc` helper in new shell sessions):
 
 ```bash
 dc() { docker compose --env-file .env.image -f docker-compose.image.yml "$@"; }
+
 dc config --quiet
-dc config --images
 dc pull
 dc up -d --no-build
 dc ps
 dc exec -T emby-in-one /app/emby-in-one --version
-dc logs --tail=100 emby-in-one
 curl -fsS http://127.0.0.1:8096/System/Info/Public
 ```
 
-Use sudo inside the helper if needed. Stop on command failures rather than running subsequent steps.
+**Networking and ports:**
 
-The sample binds only to host loopback. Remote access requires an explicit `EIO_BIND_ADDRESS=0.0.0.0` and suitable firewall/TLS, or a reverse proxy. A proxy in another container must use a shared Docker network/service name; its localhost does not refer to EIO. See [reverse proxy configuration](README_EN.md#reverse-proxy-nginx), including deliberate `trustProxy` use.
+- The example binds only to host loopback (`127.0.0.1`). Keep this default behind a host reverse proxy (see [Reverse Proxy (Nginx)](README_EN.md#reverse-proxy-nginx)); if the proxy runs in another container, connect over a shared Docker network using the service name. For direct remote access, set `EIO_BIND_ADDRESS=0.0.0.0` with a firewall and TLS.
+- Changing only `EIO_HTTP_PORT` (for example `18096`) keeps the container listening on `8096`. If you change `server.port` in `config.yaml`, also update the port mapping and `HEALTHCHECK`.
+- Once healthy, open `/admin/` to add upstreams and regular users, then sign in to `/web/` as a regular user. `passthrough` upstreams stay offline until an admin logs in once with a real Emby client to capture its identity — this is normal.
 
-Changing only `EIO_HTTP_PORT`, e.g. to 18096, leaves the internal port at 8096; adjust host check URLs accordingly. Changing `server.port` also requires adjusting port mapping and HEALTHCHECK.
+## 5. Routine Operations, Password Reset, Backup and Rollback
 
-Open `/admin/`, add upstreams and create a regular user for `/web/`. Passthrough upstreams wait for identity capture from an administrator logging in with a real Emby client; that wait is not container failure.
-
-## 4. Operations and acceptance checks
+### Common Commands
 
 ```bash
 dc restart emby-in-one
@@ -130,22 +147,19 @@ cid=$(dc ps -q emby-in-one)
 docker inspect --format '{{.Config.Image}} {{.Image}} {{.State.Health.Status}}' "$cid"
 ```
 
-- `pull` only downloads; `restart` does not apply a new image or changed mounts/ports. Use `up -d --no-build` to recreate.
-- Check the image reference/digest, `--version`, and authenticated `/admin/api/status`. Version strings/labels are configurable and do not replace provenance.
-- A healthy public endpoint does not establish upstream availability, playback, subtitles, or parental-policy acceptance. `unless-stopped` does not restart a container merely because it becomes unhealthy.
-- Persist both config and data. SQLite includes users, history and virtual IDs; `tokens.json`, `captured-headers.json`, `ua-library.json` and other state also matter. Deleting mappings is not harmless cache cleanup.
-- Docker log rotation covers stdout, not the application's own data-directory logs. Redact tokens, credentials and private user/upstream details before sharing logs.
-- Do not mount stale `public/` files over bundled UI assets. EIO is not a local video-transcoding service, but proxy playback still consumes host bandwidth. Capacity depends on workload and concurrency, not just upstream count.
+- `pull` only downloads images and `restart` reuses the existing container; always run `dc up -d --no-build` to apply a new image, port or mount change.
+- UI assets are bundled inside the image; do not mount an older `public/` directory over them.
+- Docker log rotation covers stdout only; application log rotation under `data/emby-in-one.log` is configured as described in [Logging System](README_EN.md#logging-system).
 
-### Resetting the administrator password
+### Resetting a Forgotten Admin Password (Manual Compose)
 
-Prefer normal password changes in the admin panel. If locked out, back up first, stop all writers, then use the same version's CLI in a one-off container. Do not manually edit hashes or delete token files:
+For normal changes, use the admin panel. If locked out, stop the container first and run `--reset-password -` via stdin using the same image (this revokes existing proxy tokens, so clients must sign in again):
 
 ```bash
 cid=$(dc ps --all -q emby-in-one) || exit 1
 dc stop -t 60 emby-in-one || exit 1
 test "$(docker inspect --format '{{.State.Status}}' "$cid")" = exited || { echo 'Container is not stopped' >&2; exit 1; }
-# Confirm that it stopped and no other instance writes the same data.
+
 read -r -s -p 'New administrator password: ' new_password; printf '\n'
 if printf '%s\n' "$new_password" | dc run --rm --no-deps -T emby-in-one /app/emby-in-one --reset-password -; then
   unset new_password
@@ -156,55 +170,32 @@ else
 fi
 ```
 
-This avoids password arguments/history; keep shell xtrace disabled. Resetting revokes proxy tokens, so clients must log in again. Do not use `--force` to bypass protection against a live writer.
+### Backup, Upgrade and Rollback (Manual Compose)
 
-## 5. Backup, upgrade and rollback
-
-### Backup before changing versions
-
-Record the old reference/digest and version; retain the old image. Stop **all writers** before copying SQLite. Do not copy only the live main DB or delete WAL/SHM files. The example assumes this is the only EIO instance:
+For routine backups, use "Backup and Restore" in the admin panel (local / S3 / WebDAV schedules and one-click restore). Before a manual image upgrade, stop the container to take a clean snapshot and tag the current image for rollback (**never copy a live `mappings.db` or delete `-wal`/`-shm` files**):
 
 ```bash
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 cid=$(dc ps -q emby-in-one)
 old_id=$(docker inspect --format '{{.Image}}' "$cid")
 docker image tag "$old_id" "emby-in-one-rollback:$stamp"
+
 sudo install -d -m 700 /opt/emby-in-one-backups
 dc stop -t 60 emby-in-one || exit 1
-# If stopping failed, do not continue.
 test "$(docker inspect --format '{{.State.Status}}' "$cid")" = exited || { echo 'Container is not stopped' >&2; exit 1; }
 sudo sh -c 'umask 077; tar -C /opt/emby-in-one -czf "$1" config data docker-compose.image.yml .env.image' \
   sh "/opt/emby-in-one-backups/$stamp.tar.gz"
 dc up -d --no-build
 ```
 
-Verify that the backup can be read/restored, and keep a secure independent copy. It contains secrets; never attach it to an Issue. Keep the Compose project identity stable, since changing directories/project names may create another deployment.
+- **Upgrade**: review the [changelog](Update.md) → back up → update `EIO_IMAGE` in `.env.image` → run `dc pull && dc up -d --no-build` → verify version, login and playback before pruning old images.
+- **Rollback**: manual Compose has no automatic rollback. Save redacted logs, stop the container, switch `EIO_IMAGE` back to the previous digest or `emby-in-one-rollback:<timestamp>`, restore the matching pre-upgrade `config/` and `data/` backup if database schema changed, and start with `dc up -d --no-build`.
 
-### Upgrade
+## 6. Option C: Local Source Build
 
-1. Read the target changelog, prerelease warning, architecture and migration requirements.
-2. Make the above backup; do not prune rollback images yet.
-3. Change only the intended settings, including a verified target digest in `.env.image`.
-4. Run `dc config --quiet`, `dc config --images`, `dc pull`; stop if any fails.
-5. Run `dc up -d --no-build`; verify version, health, login, library loading and regular-user authorization. Test playback only on authorized sources and with bounded requests.
-6. Observe before deleting old images/backups.
+When modifying code or building a specific commit, use [docker-compose.yml](docker-compose.yml) (or `sudo bash install.sh --mode source`). Go and C compilation happens inside the builder image, so Go does not need to be installed on the host, though sufficient build resources and access to base images/Debian repositories are required.
 
-### Rollback
-
-There is no project-specific automatic Compose rollback. Save sanitized failure logs, stop the service, restore the previous reference or local `emby-in-one-rollback:<timestamp>` tag, then `dc up -d --no-build`. A local rollback tag needs no pull.
-
-**Image rollback is not data rollback.** Older versions are not guaranteed to understand newer databases. If migration compatibility is unknown, preserve the failed state separately and restore the matching pre-upgrade config/data/deployment files before starting the old image. Verify the backup in an isolated directory, stop every instance, and never overlay old data onto a running new service.
-
-## 6. Local source builds and the installer
-
-The hand-built `docker-compose.yml` publishes 8096 on the host loopback by default
-(`${EIO_BIND_ADDRESS:-127.0.0.1}`), matching the image template and the README
-default. For direct remote access set `EIO_BIND_ADDRESS=0.0.0.0
-EIO_HTTP_PORT=<port>` explicitly and configure firewall/TLS. The template carries
-`stop_grace_period: 60s` so the application's 10-second drain window fits inside
-Docker's stop timeout.
-
-For a local build, the context needs `go.mod`, `go.sum`, `cmd/`, `internal/`, `third_party/`, `public/` and Dockerfile. Go/C compilation runs inside the builder, but needs host build resources and access to base images/Debian packages. Prepare config/data as above in a reviewed clean checkout:
+With `config/` and `data/` ready in a clean checkout:
 
 ```bash
 VERSION="local-$(git rev-parse --short=12 HEAD)"
@@ -214,19 +205,14 @@ docker compose up -d --no-build
 docker compose exec -T emby-in-one /app/emby-in-one --version
 ```
 
-A release-tag checkout can use its matching lowercase-v version explicitly. The build Compose template uses `${EIO_VERSION:-dev}`; an unverified checkout must not inherit an old release identity. Record local modifications instead of labeling arbitrary source as an official release.
+`docker-compose.yml` also binds `127.0.0.1:8096` by default (`EIO_BIND_ADDRESS` and `EIO_HTTP_PORT` can override it). Managed source installs upgrade with `eio-docker.sh update --source-dir <source-dir>`.
 
-The new manager keeps the selected source/image route, prefetches before stop, snapshots stopped data, and validates health/identity before success. Legacy custom templates are preserved and automatic migration is refused. Manual source Compose still needs explicit source/version review; the manager does not silently rewrite it. See the managed-installation section above.
+## 7. Migration, Removal and Troubleshooting
 
-`install.sh` runs as Linux root and may install Docker/Compose, write `/opt/emby-in-one` and install the management command. Review a fixed source before running it. Remote source downloads require a matching `SOURCE_SHA256`; do not default to `ALLOW_UNVERIFIED_SOURCE=true`. Installer fixes described here apply to current main, not old tags or already-published archives. Prefer the explicit local-build route when validating an older release.
-
-## 7. Migration, removal and troubleshooting
-
-- **Source build to image:** back up actual config/data paths, stop the old container, copy and verify state/ownership in a separate deployment directory, and start the pinned image. Do not run two instances against one DB even on different ports. Remove the old deployment only after acceptance; reverse migration follows the same rules.
-- **Removal:** `dc down` removes project containers/networks but leaves these bind-mounted directories. Data and image deletion require separate confirmation. Do not treat `down -v` as a backup or DB cleanup; custom named volumes may be deleted.
-- **Manifest missing / denied:** verify tag and package visibility; a Release alone does not prove image availability. Do not silently switch to latest.
-- **No matching manifest / exec format error:** check host architecture and published platforms; forced amd64 emulation is not native ARM support.
-- **Permissions/restart loops:** check UID ownership, writable directories, rootless mappings and SELinux labels. Apply appropriate `:Z` labels where required rather than disabling SELinux.
-- **Unhealthy but running:** inspect config, port/health URL, startup initialization and logs; do not blindly extend timeouts.
-- **Upstream network failure:** localhost means the current container; host VPN/proxy rules may not include Docker traffic. Check routing/DNS without disabling TLS verification.
-- **Parental-control slowness/failures:** record policy, client, endpoint, duration and redacted error. Existing candidate-scan/metadata costs and compatibility limits are not solved by disabling access checks or globally enabling `pagedScan`.
+- **Switching between source build and prebuilt image**: stop the old container, back up `config/` and `data/`, copy them to the new directory with `1000:1000` ownership, start the new deployment and verify before removing the old one. Never run two instances against the same database.
+- **Removal**: `dc down` removes the container and network while keeping bind-mounted `config/` and `data/` directories (avoid `down -v`).
+- **`manifest unknown` / `not found`**: verify the tag or digest spelling and confirm that the target version has a published GHCR image.
+- **`no matching manifest` / `exec format error`**: the host architecture is outside the published `amd64` / `arm64` images; use the matching Release binary or build locally.
+- **`permission denied` / restart loops**: verify `config/` and `data/` are owned by UID `1000` and writable; on SELinux hosts add `:Z` mount labels as needed instead of using `chmod 777` or `--privileged`.
+- **Running but `unhealthy`**: check that `server.port` matches the health check, allow time for initial database setup, and inspect `dc logs`.
+- **Cannot reach upstream from container**: `localhost` / `127.0.0.1` inside a container refers to the container itself; use the host IP, domain name, or `host.docker.internal`, and verify Docker traffic is routed properly if the host uses a VPN or proxy.

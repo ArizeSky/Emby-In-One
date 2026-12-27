@@ -9,7 +9,7 @@
 [![GitHub Release](https://img.shields.io/github/v/release/ArizeSky/Emby-In-One?color=green)](https://github.com/ArizeSky/Emby-In-One/releases)
 [![GitHub Stars](https://img.shields.io/github/stars/ArizeSky/Emby-In-One?style=social)](https://github.com/ArizeSky/Emby-In-One)
 
-[Docker 部署与运维](DOCKER.md) | [发布规范](RELEASING.md) | [更新日志](Update.md) | [English README](README_EN.md) | [安全策略](SECURITY.md) | [V1.2.1 旧版文档](README_V1.2.1.md) | [GitHub](https://github.com/ArizeSky/Emby-In-One)
+[Docker 部署与运维](DOCKER.md) | [更新日志](Update.md) | [English README](README_EN.md) | [安全策略](SECURITY.md) | [V1.2.1 旧版文档](README_V1.2.1.md) | [GitHub](https://github.com/ArizeSky/Emby-In-One)
 
 基于Go语言实现的多台 Emby 服务器聚合代理，将多个上游 Emby 服务器的媒体库合并为一个统一入口，支持任何标准 Emby 客户端访问。支持多用户管理、独立观看历史、UA伪装、并发播放数限制和角色权限隔离。
 
@@ -49,7 +49,7 @@
 
 ## 功能概览
 
-> 按 V1.4.4 说明，各版本改动见[更新日志](Update.md)。
+> 当前稳定版为 V1.4.4；本文档同步涵盖 V1.4.5-rc1 的最新功能与改动，各版本差异见[更新日志](Update.md)。
 
 **聚合与代理**
 
@@ -77,6 +77,9 @@
 **运维**
 
 - **管理面板与 SSH 菜单** — 在 Web 管理面板或 SSH 菜单中管理上游、用户与设置，支持二进制与 Docker 部署；Release 安装器升级前自动备份，新版本启动失败时自动恢复。
+- **实时性能与低配模式** — 面板展示近 5 分钟 CPU、内存、在途请求与转发流量；面向 1–2 核、1–2 GB 内存主机提供低配模式，可在面板中一键重启生效。
+- **剧集修复与 ID 重置** — 支持对单部串剧或缺失来源的剧集重新整理，也支持备份后重置全部 ID 映射并迁移收藏与观看进度。
+- **动态日志级别** — 可在管理面板实时切换日志级别（立即生效，重启后恢复默认），支持在线筛选、下载与清空。
 - **备份与恢复** — 在管理面板手动或定时备份配置、用户与观看记录，可保存到本机目录、S3 兼容存储和 WebDAV，支持加密，并可在面板中一键恢复，详见[备份与恢复](#备份与恢复)。
 
 ---
@@ -144,7 +147,7 @@ sudo cat /opt/emby-in-one/.eio-initial-password
 sudo bash /opt/emby-in-one/eio-docker.sh status
 ```
 
-> 请使用当前主分支的安装工具；旧 rc3 Release 源码附件不包含新版 Docker 安装与管理改动。`latest` 指向当前稳定版，部署时建议明确指定版本或固定 digest。手动 Compose、固定 digest、更新与恢复操作见 [Docker 部署与运维](DOCKER.md)。
+> `latest` 指向当前稳定版，部署时建议明确指定版本或固定 digest。手动 Compose、固定 digest、更新与恢复操作见 [Docker 部署与运维](DOCKER.md)。
 
 ### 方式三：Docker 源码构建（适合开发者）
 
@@ -395,6 +398,8 @@ upstream:
     directImages: false                        # 直连模式下允许管理员和已授权用户的图片请求 302 到上游，默认关闭
     proxyId: null                              # 关联代理池中的代理 ID
     priorityMetadata: false                    # 合并时优先使用此服务器的元数据
+    aggregationDisabled: false                 # 设为 true 时暂停参与内容聚合，但保留配置与在线检测
+    pagedScan: false                           # 针对拒绝大查询窗口的魔改上游启用窄窗口分页扫描，默认关闭
     maxConcurrent: 3                           # 最大并发播放数，0表示不限制（仅影响普通用户）
 
   - name: "服务器C（custom 伪装示例）"
@@ -410,9 +415,7 @@ upstream:
 
 管理面板保存系统名称、播放开关和超时设置后会热生效。播放模式在各上游节点中设置，详见「播放模式详解」。
 
-「Web 大缓存（测试中）」开关同样在管理面板的全局设置中，保存后立即对新的播放会话生效（正在播放的会话保持原路径直到结束）。关闭时为默认行为，较成熟，但缓存仅有 2 秒，对网络环境要求较高；开启后启用大缓存（300MB / 120 秒），对用户侧设备性能要求较高。该功能处于测试中，遇到问题请回退关闭；计账覆盖尚未全部闭合。
-
-严格路径现在会把 MSE 初始化／重播失败传回播放调用；启动等待超过 30 秒时报告失败，而不是假定成功。暂停不再取消在途 seek 的准入等待。MP4 HEVC／AV1／Opus／VVC／VP9／FLAC／ESDS native extradata、Matroska track CodecPrivate 及非图片附件已接入槽位准入与最终释放计账（FLAC 在 native 分配前选定最终 payload）。Matroska 图片附件采用分配前准入与真实 AVBuffer 最后引用释放，不走 extradata 槽位。这不代表每种 codec 均支持严格 MSE 播放，也不代表 header／side-data 已全部覆盖；AV1／Opus 合成素材仍会因 mux planner 能力不足明确失败。
+「Web 大缓存（测试中）」开关同样在管理面板的全局设置中，保存后立即对新的播放会话生效（正在播放的会话保持原路径直到结束）。关闭时为默认行为，较成熟，但缓存仅有约 2 秒，对网络环境要求较高；开启后启用大缓存（300MB / 120 秒），对用户侧设备性能要求较高。当前仅覆盖符合条件的 MSE 点播，不支持的媒体会自动回退普通播放或明确提示失败；该功能仍处于测试中，遇到问题请回退关闭。
 
 ### 实时性能
 
@@ -545,7 +548,7 @@ V1.4 新增多用户支持，允许管理员创建多个普通用户，每个用
 
 ### 配置可访问服务器
 
-每个普通用户可被分配一组可访问的上游服务器（通过服务器索引列表）。用户登录后，只能看到和播放被分配服务器上的内容。编辑用户时可选择「全部服务器」或「仅指定服务器」；选择「仅指定服务器」但未勾选任何服务器时，该用户无法访问任何服务器。已签发的令牌在下一次请求时按新权限生效。
+每个普通用户可被分配一组可访问的上游服务器（按持久服务器 ID 绑定，调整上游顺序或删除其他节点不受影响）。用户登录后，只能看到和播放被分配服务器上的内容。编辑用户时可选择「全部服务器」或「仅指定服务器」；选择「仅指定服务器」但未勾选任何服务器时，该用户无法访问任何服务器。已签发的令牌在下一次请求时按新权限生效。
 
 ### 并发播放数限制
 
@@ -691,9 +694,9 @@ upstream:
 每个上游 Item ID 被映射为全局唯一的虚拟 ID——由 `crypto/rand` 生成的 16 字节（128 位）随机数构成，对外表现为 32 位小写十六进制字符串（不带连字符）。客户端看到的所有 ID 都是虚拟的。
 
 - **存储**：SQLite（WAL 模式）持久化，配合内存缓存加速访问
-- **映射关系**：`virtualId <-> { originalId, serverIndex }`，并额外持久化附加实例关系 `otherInstances`
+- **映射关系**：`virtualId <-> { originalId, serverId }`，并额外持久化附加实例关系 `otherInstances`
 - **持久化**：重启后无需重新建立映射；主实例与附加实例关系都会恢复
-- **清理**：删除上游服务器时自动清理该服务器的所有映射并修正后续索引
+- **清理**：删除上游服务器时自动清理该服务器的映射，不影响其他服务器的映射与顺序
 
 ---
 
@@ -734,7 +737,8 @@ sudo ./emby-in-one --reset-password '<新密码>'
 - **`trustProxy` 只在可信反代之后开启**：登录限流按 IP 计数，而 `server.trustProxy: true` 时服务端对来源**不做任何校验**就采信 `X-Real-IP` / `X-Forwarded-For` 的第一段。前面没有可信反向代理却开启它，等于把限流的键交给客户端——攻击者可以不断伪造 IP 绕过 5 次失败锁定，也可以定向锁死他人 IP。配置细节见[反向代理信任](#反向代理信任-trustproxy)
 - **图片端点免认证（已知取舍，非疏漏）**：`GET /Items/{itemId}/Images/{imageType}` **不要求 token**。原因是客户端会把图片 URL 内嵌进界面并长期缓存，若强制鉴权，token 轮换或缓存失效后客户端会大面积刷不出海报。它的安全性建立在**虚拟 ID 本身就是能力 URL** 之上：URL 里的 `itemId` 是 `crypto/rand` 生成的 128 位随机数，只有真正取到过该媒体元数据的用户才知道它，猜不出来。两点明确含义：(1) **任何拿到该 URL 的人都能取到那张图**，即使他没有 token——因此未认证请求不会经过 `AllowedServers` 白名单校验（已认证请求仍会正常校验）；(2) 取图时使用该上游的共享身份向上游请求。如需按用户签发、可撤销的图片访问控制，可改为短时效签名 URL
 - **优雅关机**：收到 `SIGINT` / `SIGTERM` 信号后，先排空当前活动连接（最多等待 10 秒），再关闭 HTTP 服务器和健康检查定时器
-- **管理面板 CSP**：Admin 面板返回严格的 `Content-Security-Policy`——`default-src 'self'`，且 `script-src` / `style-src` / `font-src` / `connect-src` 中不含任何第三方源、不含 `'unsafe-inline'`。Vue、lucide、Tailwind CSS 产物与 Inter 字体全部自托管于 `public/vendor/`，面板既不加载也不外连任何外部地址。仅保留 `'unsafe-eval'`（Vue 运行时编译 DOM 内模板所需）
+- **管理面板 CSP**：Admin 面板返回严格的 `Content-Security-Policy`——`default-src 'self'`，且 `script-src` / `style-src` / `font-src` / `connect-src` 中不含任何第三方源、不含 `'unsafe-inline'`。Vue、Tailwind CSS 产物与 Inter 字体自托管于 `public/vendor/`，管理面板图标通过预编译的内联 SVG（`admin-icons.js`）渲染（`lucide.min.js` 自托管供 `/web/` 使用），面板既不加载也不外连任何外部地址。仅保留 `'unsafe-eval'`（Vue 运行时编译 DOM 内模板所需）
+- **上游 TLS 安全基线**：与 HTTPS 上游建立连接时，拒绝 TLS 1.2 握手中的 SHA-1 签名以及短于 1024 位的 RSA 证书密钥；使用过旧 TLS 配置的上游会登录失败，需升级其证书或 TLS 配置
 - **流媒体 URL 缓存自动淘汰**：`IDStore` 中的 `streamURLs` 缓存条目 4 小时后自动过期，每 30 分钟清理一次，防止长期运行后内存无限增长
 - **代理连通性测试 SSRF 防护**：管理面板的代理测试接口内置 DNS 重绑定防护，阻止请求连接到私有/保留 IP 地址（`127.x`、`10.x`、`172.16-31.x`、`192.168.x` 等）；预检 DNS 解析带请求上下文与 5 秒上限，解析器无响应时快速放行（连接时检查仍是执法点），不会挂起管理请求
 - **日志文件权限**：`data/emby-in-one.log` 与轮转备份按 `0600` 写入（与 `tokens.json` 同级），旧版本遗留的 0644 文件在打开与轮转时自动收紧；Windows 保持系统默认
@@ -794,11 +798,13 @@ environment:
 | 页面 | 功能 |
 |------|------|
 | **系统概览** | 在线与直连节点数、ID 映射数、存储引擎（SQLite）、实时性能与各节点状态 |
-| **上游节点** | 添加/编辑/删除/重连服务器，在默认视图中拖动左侧手柄调整顺序（也可选中手柄后按 ↑ / ↓ 键）；支持配置最大并发数 `maxConcurrent`；每行可切换「聚合开关」，并显示最近活动/有效观看与保活提醒状态，可打开独立「保活提醒」设置 |
+| **上游节点** | 添加/编辑/删除/重连服务器，支持按状态筛选、按名称/地址搜索和展开详情（含登录失败原因与下次重试时间）；默认视图中可拖动左侧手柄调序（也可用 ↑ / ↓ 键）；支持配置 `maxConcurrent`、切换「聚合开关」，查看观看活动与保活提醒并打开独立保活设置 |
 | **当前播放** | 只读查看当前计入并发限制的播放名额：每台服务器的占用/上限，以及每个名额的用户、状态（播放中/已预留/切换中/无会话/外部播放器）、条目 ID、最后心跳与剩余有效期；每 10 秒自动刷新，可关闭 |
 | **用户管理** | 创建、编辑、启用/禁用、删除普通用户，配置可访问服务器、内容分级上限、拦截未分级内容、允许直连播放和首页隐藏库 |
-| **网络代理** | HTTP/HTTPS 代理池管理，支持一键连通性测试；正在被上游使用的代理不能删除 |
+| **UA 管理** | 查看最近采集的管理员客户端身份，保存、重命名、更新或删除常驻身份，并批量分配给上游服务器 |
+| **网络代理** | HTTP/HTTPS 代理池管理，支持一键连通性测试；正在被上游使用的代理不能删除，代理不可用时对应上游保持离线，不会改为直连 |
 | **全局设置** | 系统名称、资源模式、日志级别、Web 大缓存、管理员账号、超时与宽恕期配置，以及「剧集修复」和「重置全部 ID 映射」；修改管理员用户名或密码时需验证当前密码 |
+| **主题管理** | 上传、更新、启停、设置默认及预览 Web 客户端主题包（支持 v1 / v2 格式） |
 | **备份与恢复** | 手动与定时备份、保存位置（本机目录 / S3 / WebDAV）、加密、下载、上传与恢复，见[备份与恢复](#备份与恢复) |
 | **运行日志** | 实时日志查看，支持级别筛选（ERROR/WARN/INFO/DEBUG）、关键词搜索、临时切换日志级别（重启后恢复）、下载原始日志文件、清空日志 |
 
@@ -827,15 +833,23 @@ environment:
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/admin/api/status` | 系统状态 |
+| GET | `/admin/api/metrics` | 实时性能监控数据 |
+| POST | `/admin/api/restart` | 优雅重启程序（Windows 需手动重启） |
 | GET | `/admin/api/playback/active` | 只读查看当前计入并发限制的播放名额 |
 | GET | `/admin/api/upstream` | 列出上游服务器 |
 | POST | `/admin/api/upstream` | 添加上游服务器 |
-| PUT | `/admin/api/upstream/:index` | 修改上游服务器 |
-| DELETE | `/admin/api/upstream/:index` | 删除上游服务器（自动清理 ID 映射） |
-| POST | `/admin/api/upstream/:index/reconnect` | 重连上游服务器 |
+| PUT | `/admin/api/upstream/:id` | 修改上游服务器（持久服务器 ID，兼容旧索引） |
+| DELETE | `/admin/api/upstream/:id` | 删除上游服务器（自动清理 ID 映射） |
+| POST | `/admin/api/upstream/:id/reconnect` | 重连上游服务器 |
 | PATCH | `/admin/api/upstream/:id/aggregation` | 切换该服务器的上游聚合开关 |
+| GET | `/admin/api/upstream/:id/libraries` | 读取该上游的媒体库列表 |
 | GET | `/admin/api/upstream/:id/activity` | 读取该节点的观看活动、保活设置与服务端计算的状态 |
 | PUT | `/admin/api/upstream/:id/activity` | 保存该节点保活设置（完整字段 + `expectedRevision`，冲突返回 409） |
+| GET / PUT | `/admin/api/home-libraries` | 读取或保存首页媒体库显示配置 |
+| GET / POST | `/admin/api/themes` | 列出或上传安装主题包（ZIP） |
+| PUT | `/admin/api/themes/:id/package` | 更新已安装主题包（需 `If-Match`） |
+| PATCH / DELETE | `/admin/api/themes/:id` | 启停或删除主题包 |
+| PUT | `/admin/api/theme-site` | 设置站点默认主题 |
 | GET | `/admin/api/ua` | 列出最近采集、常驻 UA 及服务器绑定 |
 | POST | `/admin/api/ua/resident` | 将最近采集保存为常驻 UA |
 | PATCH | `/admin/api/ua/resident/:id` | 重命名常驻 UA |
@@ -1050,6 +1064,7 @@ Emby-In-One/
 │   ├── admin.html          管理面板页面
 │   ├── admin.js            管理面板主模块
 │   ├── admin-activity.js   上游观看活动管理
+│   ├── admin-playback.js   当前播放只读面板
 │   ├── admin-icons.js      管理面板图标（生成文件）
 │   ├── admin-reorder.js    上游节点调序
 │   ├── admin-upstream.js   上游节点表单与操作
@@ -1080,7 +1095,7 @@ Emby-In-One/
 └── release-install.sh      Release 二进制安装入口
 ```
 
-- 容器部署见 [DOCKER.md](DOCKER.md)，发行流程见 [RELEASING.md](RELEASING.md)。
+- 容器部署与运维见 [DOCKER.md](DOCKER.md)。
 
 ---
 
