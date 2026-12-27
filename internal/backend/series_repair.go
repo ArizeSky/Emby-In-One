@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -158,31 +159,18 @@ func (a *App) repairSeries(ctx context.Context, reqCtx *RequestContext, itemID s
 	}
 	liveGroups := nextGroup
 
-	aliasPrimaries := make(map[AdditionalInstance]bool, len(snapshot.PrimaryByAlias))
+	gonePrimaries := map[AdditionalInstance]bool{}
 	for _, primary := range snapshot.PrimaryByAlias {
-		aliasPrimaries[primary] = true
+		if gone[primary] {
+			gonePrimaries[primary] = true
+		}
 	}
-	dropCopies := map[AdditionalInstance]bool{}
-	for _, pair := range snapshot.Copies {
-		if !gone[pair] {
-			continue
-		}
-		if pair == snapshot.Primary {
-			// Keep the selected virtual ID attached to the first live group so
-			// its watch state stays intact while confirmed-gone copies are cleaned.
-			groups[pair] = groups[liveCopies[0]]
-			continue
-		}
-		if aliasPrimaries[pair] {
-			nextGroup++
-			groups[pair] = nextGroup
-			continue
-		}
-		dropCopies[pair] = true
+	if gone[snapshot.Primary] {
+		gonePrimaries[snapshot.Primary] = true
 	}
 
 	scopes := a.seriesRepairCacheScopes(ctx, reqCtx, snapshot, liveCopies[0], fresh)
-	if nextGroup <= 1 && len(dropCopies) == 0 {
+	if liveGroups <= 1 && len(gone) == 0 {
 		a.forgetSeriesRepairCaches(snapshot, scopes)
 		if err := a.rediscoverSeriesRepairCopies(ctx, reqCtx, snapshot, liveCopies[0], fresh); err != nil {
 			return nil, &seriesRepairError{Status: http.StatusInternalServerError, Message: "清除缓存后重新查找副本失败"}
@@ -193,11 +181,13 @@ func (a *App) repairSeries(ctx context.Context, reqCtx *RequestContext, itemID s
 		}, nil
 	}
 
-	seasonOwners := map[AdditionalInstance]AdditionalInstance{}
-	episodeOwners := map[AdditionalInstance]AdditionalInstance{}
+	seasonOwners := map[AdditionalInstance][]AdditionalInstance{}
+	episodeOwners := map[AdditionalInstance][]AdditionalInstance{}
 	if liveGroups > 1 {
 		listingFailed := []string{}
 		conflict := false
+		provenAliases := map[[2]AdditionalInstance]bool{}
+		var overlapPairs [][2]AdditionalInstance
 		for _, pair := range liveCopies {
 			client := clients[pair.ServerID]
 			inst := seriesInstance{OriginalID: pair.OriginalID, ServerID: pair.ServerID, Client: client}
@@ -218,15 +208,28 @@ func (a *App) repairSeries(ctx context.Context, reqCtx *RequestContext, itemID s
 						continue
 					}
 					itemPair := AdditionalInstance{OriginalID: id, ServerID: pair.ServerID}
-					if existing, ok := target[itemPair]; ok {
-						if existing != pair && groups[existing] != groups[pair] {
-							if !mergeMatchingSeriesRepairGroups(groups, fresh, existing, pair) {
+					existingList := target[itemPair]
+					if len(existingList) > 0 {
+						if !slices.Contains(existingList, pair) {
+							target[itemPair] = append(existingList, pair)
+						}
+						for _, existing := range existingList {
+							if existing == pair {
+								continue
+							}
+							if !sameServerMatchingSeriesFacts(fresh, existing, pair) {
 								conflict = true
+								continue
+							}
+							key := orderedRepairPair(existing, pair)
+							if !provenAliases[key] {
+								provenAliases[key] = true
+								overlapPairs = append(overlapPairs, key)
 							}
 						}
 						continue
 					}
-					target[itemPair] = pair
+					target[itemPair] = []AdditionalInstance{pair}
 				}
 			}
 		}
@@ -238,13 +241,24 @@ func (a *App) repairSeries(ctx context.Context, reqCtx *RequestContext, itemID s
 				Servers: listingFailed,
 			}
 		}
+		if !conflict {
+			if !reuniteProvenSameServerRepairGroups(groups, fresh, provenAliases, overlapPairs) {
+				conflict = true
+			}
+		}
 		if conflict {
 			return nil, &seriesRepairError{Status: http.StatusConflict, Message: "上游季或剧集列表归属冲突，未做任何改动"}
 		}
 	}
 
-	distinctGroups := countDistinctRepairGroups(groups)
-	if distinctGroups <= 1 && len(dropCopies) == 0 {
+	distinctLiveGroups := countDistinctRepairGroups(groups)
+	if len(gonePrimaries) > 0 && distinctLiveGroups > 1 {
+		return nil, &seriesRepairError{
+			Status:  http.StatusConflict,
+			Message: "有别名主来源已在上游不存在且剩余来源属于不同剧集，无法自动确定归属，未做任何改动",
+		}
+	}
+	if distinctLiveGroups <= 1 && len(gone) == 0 {
 		a.forgetSeriesRepairCaches(snapshot, scopes)
 		if err := a.rediscoverSeriesRepairCopies(ctx, reqCtx, snapshot, liveCopies[0], fresh); err != nil {
 			return nil, &seriesRepairError{Status: http.StatusInternalServerError, Message: "清除缓存后重新查找副本失败"}
@@ -254,7 +268,13 @@ func (a *App) repairSeries(ctx context.Context, reqCtx *RequestContext, itemID s
 			Copies:   len(a.IDStore.PhysicalInstances(itemID)),
 		}, nil
 	}
-	if distinctGroups <= 1 {
+
+	var rebindGoneTo *AdditionalInstance
+	if len(gonePrimaries) > 0 {
+		chosen := liveCopies[0]
+		rebindGoneTo = &chosen
+	}
+	if distinctLiveGroups <= 1 {
 		seasonOwners = nil
 		episodeOwners = nil
 	}
@@ -262,7 +282,8 @@ func (a *App) repairSeries(ctx context.Context, reqCtx *RequestContext, itemID s
 	result, err := a.IDStore.ApplySeriesRepair(&seriesRepairApplyInput{
 		Snapshot:      snapshot,
 		Groups:        groups,
-		DropCopies:    dropCopies,
+		DropCopies:    gone,
+		RebindGoneTo:  rebindGoneTo,
 		SeasonOwners:  seasonOwners,
 		EpisodeOwners: episodeOwners,
 	})
@@ -273,7 +294,7 @@ func (a *App) repairSeries(ctx context.Context, reqCtx *RequestContext, itemID s
 		return nil, &seriesRepairError{Status: http.StatusInternalServerError, Message: "保存修复结果失败"}
 	}
 	a.forgetSeriesRepairCaches(snapshot, scopes)
-	if distinctGroups <= 1 {
+	if distinctLiveGroups <= 1 {
 		if err := a.rediscoverSeriesRepairCopies(ctx, reqCtx, snapshot, liveCopies[0], fresh); err != nil {
 			return nil, &seriesRepairError{Status: http.StatusInternalServerError, Message: "清除缓存后重新查找副本失败"}
 		}
@@ -321,51 +342,59 @@ func appendUniqueString(values []string, value string) []string {
 	return append(values, value)
 }
 
-// mergeMatchingSeriesRepairGroups reunites two repair groups when two IDs on
-// the same upstream return the same season or episode ID and their fresh series
-// facts agree (for example numeric vs GUID aliases on one upstream). Distinct
-// or conflicting series still report an ownership conflict.
-func mergeMatchingSeriesRepairGroups(groups map[AdditionalInstance]int, fresh map[AdditionalInstance]dedupFacts, left, right AdditionalInstance) bool {
+func orderedRepairPair(a, b AdditionalInstance) [2]AdditionalInstance {
+	if seriesRepairPairLess(b, a) {
+		return [2]AdditionalInstance{b, a}
+	}
+	return [2]AdditionalInstance{a, b}
+}
+
+func sameServerMatchingSeriesFacts(fresh map[AdditionalInstance]dedupFacts, left, right AdditionalInstance) bool {
 	if left.ServerID != right.ServerID {
 		return false
 	}
 	leftFacts, okL := fresh[left]
 	rightFacts, okR := fresh[right]
-	if !okL || !okR || !movieSeriesMatch(leftFacts, rightFacts) || seriesProviderConflict(leftFacts, rightFacts) {
-		return false
-	}
-	leftGroup, rightGroup := groups[left], groups[right]
-	if leftGroup == rightGroup {
-		return true
-	}
-	for pairA, groupA := range groups {
-		if groupA != leftGroup {
+	return okL && okR && movieSeriesMatch(leftFacts, rightFacts) && !seriesProviderConflict(leftFacts, rightFacts)
+}
+
+// reuniteProvenSameServerRepairGroups merges two groups only when two IDs on
+// the same upstream share season/episode listings with matching series facts
+// AND every server present on both sides is backed by proven shared-listing
+// alias evidence without provider conflicts.
+func reuniteProvenSameServerRepairGroups(groups map[AdditionalInstance]int, fresh map[AdditionalInstance]dedupFacts, proven map[[2]AdditionalInstance]bool, overlaps [][2]AdditionalInstance) bool {
+	for _, pair := range overlaps {
+		left, right := pair[0], pair[1]
+		leftGroup, rightGroup := groups[left], groups[right]
+		if leftGroup == rightGroup {
 			continue
 		}
-		factsA, okA := fresh[pairA]
-		if !okA {
-			continue
-		}
-		for pairB, groupB := range groups {
-			if groupB != rightGroup {
+		for pairA, groupA := range groups {
+			if groupA != leftGroup {
 				continue
 			}
-			factsB, okB := fresh[pairB]
-			if !okB {
-				continue
-			}
-			if seriesProviderConflict(factsA, factsB) {
-				return false
+			factsA, okA := fresh[pairA]
+			for pairB, groupB := range groups {
+				if groupB != rightGroup {
+					continue
+				}
+				if pairA.ServerID == pairB.ServerID && !proven[orderedRepairPair(pairA, pairB)] {
+					return false
+				}
+				factsB, okB := fresh[pairB]
+				if okA && okB && seriesProviderConflict(factsA, factsB) {
+					return false
+				}
 			}
 		}
-	}
-	keep, drop := leftGroup, rightGroup
-	if rightGroup < leftGroup {
-		keep, drop = rightGroup, leftGroup
-	}
-	for pair, group := range groups {
-		if group == drop {
-			groups[pair] = keep
+		keep, drop := leftGroup, rightGroup
+		if rightGroup < leftGroup {
+			keep, drop = rightGroup, leftGroup
+		}
+		for p, g := range groups {
+			if g == drop {
+				groups[p] = keep
+			}
 		}
 	}
 	return true
@@ -390,22 +419,30 @@ func upstreamUserItemsPath(client *UpstreamClient) string {
 
 // fetchUpstreamUserItemsBatch prefers the standard user-scoped /Users/{uid}/Items
 // route and falls back to /Items when an upstream rejects the user-scoped path.
-func (a *App) fetchUpstreamUserItemsBatch(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, query url.Values) (any, error) {
+// It uses getListJSON so X-EIO-Results-Incomplete headers stay observable.
+func (a *App) fetchUpstreamUserItemsBatch(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, query url.Values) (any, string, error) {
 	primary := upstreamUserItemsPath(client)
-	payload, err := client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, primary, query, nil)
-	if err != nil && primary != "/Items" && canFallbackMetadataBatch(ctx, err) {
-		return client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, "/Items", query, nil)
+	payload, err := client.getListJSON(ctx, reqCtx, a.Identity, primary, query)
+	if err == nil {
+		return payload, primary, nil
 	}
-	return payload, err
+	if primary != "/Items" && canFallbackMetadataBatch(ctx, err) {
+		payload, fallbackErr := client.getListJSON(ctx, reqCtx, a.Identity, "/Items", query)
+		if fallbackErr == nil {
+			return payload, "/Items", nil
+		}
+		return nil, "", fallbackErr
+	}
+	return nil, "", err
 }
 
 // fetchUpstreamItemsBatchWithFallback preserves the historical /Items batch path
 // and falls back to /Users/{uid}/Items when an upstream does not serve /Items.
 func (a *App) fetchUpstreamItemsBatchWithFallback(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, query url.Values) (any, error) {
-	payload, err := client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, "/Items", query, nil)
+	payload, err := client.getListJSON(ctx, reqCtx, a.Identity, "/Items", query)
 	if err != nil && canFallbackMetadataBatch(ctx, err) {
 		if userPath := upstreamUserItemsPath(client); userPath != "/Items" {
-			return client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, userPath, query, nil)
+			return client.getListJSON(ctx, reqCtx, a.Identity, userPath, query)
 		}
 	}
 	return payload, err
@@ -416,10 +453,26 @@ func isUpstreamItemGoneError(err error) bool {
 	return ok && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone)
 }
 
+func seriesRepairDetailBases(client *UpstreamClient, batchUsedPath string) []string {
+	userPath := upstreamUserItemsPath(client)
+	var bases []string
+	add := func(p string) {
+		if p != "" && !slices.Contains(bases, p) {
+			bases = append(bases, p)
+		}
+	}
+	if batchUsedPath != "" {
+		add(batchUsedPath)
+	}
+	add(userPath)
+	add("/Items")
+	return bases
+}
+
 // fetchSeriesRepairFacts reads the requested series DTOs straight from the
 // upstream, without consulting or writing the parent-facts cache. Missing IDs
-// are verified individually so confirmed 404/410 deletions can be distinguished
-// from incomplete answers or server errors.
+// are verified individually across compatible detail paths so an unsupported
+// endpoint is never mistaken for a deleted series.
 func (a *App) fetchSeriesRepairFacts(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, ids []string) (map[string]dedupFacts, map[string]string, map[string]bool, error) {
 	query := url.Values{}
 	query.Set("Ids", strings.Join(ids, ","))
@@ -429,7 +482,7 @@ func (a *App) fetchSeriesRepairFacts(ctx context.Context, reqCtx *RequestContext
 	types := map[string]string{}
 	gone := map[string]bool{}
 
-	payload, err := a.fetchUpstreamUserItemsBatch(ctx, reqCtx, client, query)
+	payload, batchUsedPath, err := a.fetchUpstreamUserItemsBatch(ctx, reqCtx, client, query)
 	if err != nil {
 		if !canFallbackMetadataBatch(ctx, err) {
 			return nil, nil, nil, err
@@ -453,11 +506,15 @@ func (a *App) fetchSeriesRepairFacts(ctx context.Context, reqCtx *RequestContext
 				return nil, nil, nil, errSeriesRepairIncomplete
 			}
 		}
+		parsedRows := asItems(raw)
+		if len(parsedRows) != len(raw) {
+			return nil, nil, nil, errSeriesRepairIncomplete
+		}
 		requested := make(map[string]bool, len(ids))
 		for _, id := range ids {
 			requested[id] = true
 		}
-		for _, item := range asItems(raw) {
+		for _, item := range parsedRows {
 			id := strings.TrimSpace(itemText(item, "Id"))
 			if id == "" {
 				return nil, nil, nil, errSeriesRepairIncomplete
@@ -483,25 +540,37 @@ func (a *App) fetchSeriesRepairFacts(ctx context.Context, reqCtx *RequestContext
 
 	detailQuery := url.Values{}
 	detailQuery.Set("Fields", "ProviderIds,ProductionYear,Name,Type")
-	detailBase := upstreamUserItemsPath(client)
+	detailBases := seriesRepairDetailBases(client, batchUsedPath)
+	routeProven := batchUsedPath != ""
 	for _, id := range ids {
 		if _, found := types[id]; found {
 			continue
 		}
-		raw, derr := client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, detailBase+"/"+url.PathEscape(id), detailQuery, nil)
-		if derr != nil {
-			if isUpstreamItemGoneError(derr) {
-				gone[id] = true
-				continue
+		var item map[string]any
+		allGone := true
+		for _, base := range detailBases {
+			raw, derr := client.getListJSON(ctx, reqCtx, a.Identity, base+"/"+url.PathEscape(id), detailQuery)
+			if derr != nil {
+				if isUpstreamItemGoneError(derr) {
+					continue
+				}
+				return nil, nil, nil, derr
 			}
-			return nil, nil, nil, derr
+			obj, ok := raw.(map[string]any)
+			if !ok || payloadMarksIncomplete(obj) {
+				return nil, nil, nil, errSeriesRepairIncomplete
+			}
+			if gotID := strings.TrimSpace(itemText(obj, "Id")); gotID != id {
+				return nil, nil, nil, errSeriesRepairIncomplete
+			}
+			item = obj
+			allGone = false
+			routeProven = true
+			break
 		}
-		item, ok := raw.(map[string]any)
-		if !ok {
-			return nil, nil, nil, errSeriesRepairIncomplete
-		}
-		if gotID := strings.TrimSpace(itemText(item, "Id")); gotID != "" && gotID != id {
-			return nil, nil, nil, errSeriesRepairIncomplete
+		if allGone {
+			gone[id] = true
+			continue
 		}
 		typ := strings.TrimSpace(itemText(item, "Type"))
 		types[id] = typ
@@ -513,6 +582,12 @@ func (a *App) fetchSeriesRepairFacts(ctx context.Context, reqCtx *RequestContext
 			return nil, nil, nil, errSeriesRepairIncomplete
 		}
 		facts[id] = value
+	}
+	if len(gone) > 0 && !routeProven {
+		// Neither batch path succeeded and no detail read ever returned 200 on
+		// this upstream: we cannot distinguish an unsupported endpoint from
+		// deleted items.
+		return nil, nil, nil, errSeriesRepairIncomplete
 	}
 	return facts, types, gone, nil
 }

@@ -382,6 +382,30 @@ func parseClientResourceTarget(raw string) *url.URL {
 
 // clientResourceBounces reports whether the target points back at this proxy's
 // own client-visible origin.
+func normalizeHostPort(host, scheme string) string {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return ""
+	}
+	h, port, err := net.SplitHostPort(host)
+	if err != nil {
+		h = strings.Trim(host, "[]")
+		port = ""
+	}
+	if port == "" {
+		switch strings.ToLower(scheme) {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
+	}
+	if port == "" {
+		return strings.ToLower(h)
+	}
+	return strings.ToLower(net.JoinHostPort(h, port))
+}
+
 func clientResourceBounces(proxyHost string, target *url.URL) bool {
 	if target == nil || target.Host == "" {
 		return false
@@ -389,7 +413,10 @@ func clientResourceBounces(proxyHost string, target *url.URL) bool {
 	if proxyHost == "" {
 		return false
 	}
-	return strings.EqualFold(target.Host, proxyHost)
+	if strings.EqualFold(target.Host, proxyHost) {
+		return true
+	}
+	return normalizeHostPort(proxyHost, target.Scheme) == normalizeHostPort(target.Host, target.Scheme)
 }
 
 // clientResourceIssuedBytes preserves the target's original URI bytes when the

@@ -140,8 +140,9 @@ func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, route streamRo
 	// upstream URL. Every authorization check and the playback slot switch above
 	// have already passed.
 	if a.directPlaybackEligible(r, client, route, isDirectStreamRest(rest)) {
-		a.serveDirectPlayback(w, r, client, upstreamPath, query, virtualItemID)
-		return
+		if a.serveDirectPlayback(w, r, client, upstreamPath, query, virtualItemID) {
+			return
+		}
 	}
 
 	a.forwardStream(w, r, client, upstreamPath, query, rest, virtualItemID, originalID)
@@ -219,7 +220,7 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 	// the client never receives an upstream Location, so an external CDN link can
 	// only be relayed here. For an unrestricted user the configured switches
 	// decide whether a safe external redirect is handed to the player.
-	directEffective := a.streamDirectRedirectEffective(r, client)
+	directEffective := isMediaStreamRest(rest) && a.streamDirectRedirectEffective(r, client)
 	followEffective := client.Config.FollowRedirects
 	if isRedirectStatus(resp.StatusCode) {
 		// Every Location goes through the single client-URL decision. A proven

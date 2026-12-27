@@ -52,9 +52,9 @@ func (a *App) directPlaybackAllowed(r *http.Request, client *UpstreamClient) boo
 }
 
 // streamDirectRedirectEffective reports whether a safe external upstream
-// redirect may be handed to the player under the directRedirect switch.
+// redirect may be handed to the player under the proxy-mode directRedirect switch.
 func (a *App) streamDirectRedirectEffective(r *http.Request, client *UpstreamClient) bool {
-	if client == nil || !client.Config.DirectRedirect {
+	if client == nil || !client.Config.DirectRedirect || a.streamPlaybackMode(client) != playbackModeProxy {
 		return false
 	}
 	if maxR, blockUnrated := a.parentalPolicyFor(r); maxR > 0 || blockUnrated {
@@ -64,17 +64,36 @@ func (a *App) streamDirectRedirectEffective(r *http.Request, client *UpstreamCli
 	return reqCtx == nil || reqCtx.Playback == nil
 }
 
+func directRedirectTargetSafe(r *http.Request, client *UpstreamClient, target string) bool {
+	if client == nil || target == "" {
+		return false
+	}
+	parsed, err := url.Parse(target)
+	if err != nil || parsed == nil || parsed.Host == "" || parsed.User != nil {
+		return false
+	}
+	if client.classifyOutboundTarget(parsed) != outboundTargetTrusted {
+		return false
+	}
+	return r == nil || !clientResourceBounces(r.Host, parsed)
+}
+
 // serveDirectPlayback answers a direct-mode stream request with a 302 to the
-// upstream URL built by the regular BuildURL rules.
-func (a *App) serveDirectPlayback(w http.ResponseWriter, r *http.Request, client *UpstreamClient, upstreamPath string, query url.Values, virtualItemID string) {
+// upstream URL built by the regular BuildURL rules. Returns false when the
+// target fails final safety checks so the caller can fall back to proxying.
+func (a *App) serveDirectPlayback(w http.ResponseWriter, r *http.Request, client *UpstreamClient, upstreamPath string, query url.Values, virtualItemID string) bool {
 	target, err := client.BuildURL(upstreamPath, query, true, requestContextFrom(r.Context()))
 	if err != nil {
 		if !writePreparationError(w, err) {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Failed to prepare upstream stream URL"})
 		}
-		return
+		return true
+	}
+	if !directRedirectTargetSafe(r, client, target) {
+		return false
 	}
 	a.writeDirectRedirect(w, r, "direct_playback", client, virtualItemID, target)
+	return true
 }
 
 func (a *App) writeDirectRedirect(w http.ResponseWriter, r *http.Request, kind string, client *UpstreamClient, virtualItemID, target string) {
@@ -136,8 +155,7 @@ func (a *App) serveDirectImage(w http.ResponseWriter, r *http.Request, client *U
 	if err != nil {
 		return writePreparationError(w, err)
 	}
-	parsed, err := url.Parse(target)
-	if err != nil || parsed.Host == "" || parsed.User != nil || client.classifyOutboundTarget(parsed) != outboundTargetTrusted || clientResourceBounces(r.Host, parsed) {
+	if !directRedirectTargetSafe(r, client, target) {
 		return false
 	}
 	a.writeDirectRedirect(w, r, "direct_image", client, itemID, target)

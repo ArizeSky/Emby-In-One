@@ -30,8 +30,9 @@ type seriesRepairApplyInput struct {
 	Snapshot      *seriesRepairSnapshot
 	Groups        map[AdditionalInstance]int
 	DropCopies    map[AdditionalInstance]bool
-	SeasonOwners  map[AdditionalInstance]AdditionalInstance
-	EpisodeOwners map[AdditionalInstance]AdditionalInstance
+	RebindGoneTo  *AdditionalInstance
+	SeasonOwners  map[AdditionalInstance][]AdditionalInstance
+	EpisodeOwners map[AdditionalInstance][]AdditionalInstance
 }
 
 type seriesRepairApplyResult struct {
@@ -43,7 +44,7 @@ type seriesRepairApplyResult struct {
 type seriesRepairPlan struct {
 	entries        map[string]*idEntry
 	episodeOwners  map[AdditionalInstance]string
-	episodeSeries  map[AdditionalInstance]string
+	episodeSeries  map[AdditionalInstance][]string
 	separations    []episodeSeparation
 	separationSeen map[episodeSeparation]bool
 	result         seriesRepairApplyResult
@@ -149,7 +150,14 @@ func (s *IDStore) ApplySeriesRepair(input *seriesRepairApplyInput) (seriesRepair
 	if len(activeCopies) == 0 {
 		return seriesRepairApplyResult{}, errSeriesRepairConflict
 	}
-	retainedGroup, ok := input.Groups[snapshot.Primary]
+	retainedPair := snapshot.Primary
+	if input.DropCopies[retainedPair] {
+		if input.RebindGoneTo == nil || input.DropCopies[*input.RebindGoneTo] {
+			return seriesRepairApplyResult{}, errSeriesRepairConflict
+		}
+		retainedPair = *input.RebindGoneTo
+	}
+	retainedGroup, ok := input.Groups[retainedPair]
 	if !ok {
 		return seriesRepairApplyResult{}, errSeriesRepairConflict
 	}
@@ -170,9 +178,9 @@ func (s *IDStore) ApplySeriesRepair(input *seriesRepairApplyInput) (seriesRepair
 	plan := &seriesRepairPlan{
 		entries:       map[string]*idEntry{},
 		episodeOwners: map[AdditionalInstance]string{},
-		episodeSeries: map[AdditionalInstance]string{},
+		episodeSeries: map[AdditionalInstance][]string{},
 	}
-	if _, _, err := s.stageSeriesRepairFamilyLocked(plan, aliases, activeCopies, input.Groups); err != nil {
+	if _, _, err := s.stageSeriesRepairFamilyLocked(plan, aliases, activeCopies, input.Groups, input.DropCopies, input.RebindGoneTo); err != nil {
 		return seriesRepairApplyResult{}, err
 	}
 	if err := s.stageSeriesRepairListingsLocked(plan, input.SeasonOwners, input.Groups, retainedGroup, false, nil); err != nil {
@@ -204,10 +212,11 @@ func (s *IDStore) ApplySeriesRepair(input *seriesRepairApplyInput) (seriesRepair
 }
 
 // Stage detached entries for one alias family split into the given groups.
-// Existing alias IDs stay with the group of their primary copy; a group with
-// no existing ID mints one. Every entry of a group owns all copies of that
-// group once the plan is published.
-func (s *IDStore) stageSeriesRepairFamilyLocked(plan *seriesRepairPlan, aliases []string, copies []AdditionalInstance, groups map[AdditionalInstance]int) (map[int]string, map[int][]string, error) {
+// Existing alias IDs stay with the group of their primary copy (or rebind to
+// rebindGoneTo when that primary was confirmed deleted); a group with no
+// existing ID mints one. Every entry of a group owns all copies of that group
+// once the plan is published.
+func (s *IDStore) stageSeriesRepairFamilyLocked(plan *seriesRepairPlan, aliases []string, copies []AdditionalInstance, groups map[AdditionalInstance]int, dropCopies map[AdditionalInstance]bool, rebindGoneTo *AdditionalInstance) (map[int]string, map[int][]string, error) {
 	aliases = slices.Clone(aliases)
 	sort.Strings(aliases)
 	copies = slices.Clone(copies)
@@ -224,11 +233,19 @@ func (s *IDStore) stageSeriesRepairFamilyLocked(plan *seriesRepairPlan, aliases 
 			return nil, nil, errSeriesRepairChanged
 		}
 		primary := AdditionalInstance{OriginalID: entry.OriginalID, ServerID: s.serverIDLocked(entry.server)}
+		clone := *entry
+		if dropCopies[primary] {
+			if rebindGoneTo == nil || dropCopies[*rebindGoneTo] {
+				return nil, nil, errSeriesRepairConflict
+			}
+			primary = *rebindGoneTo
+			clone.OriginalID = primary.OriginalID
+			clone.server = s.internServerLocked(primary.ServerID)
+		}
 		group, ok := groups[primary]
 		if !ok {
 			return nil, nil, errSeriesRepairConflict
 		}
-		clone := *entry
 		clone.others = nil
 		clone.durableCount = 0
 		clone.persisted = false
@@ -302,15 +319,23 @@ func (s *IDStore) recordedSeriesOwnerLocked(copy AdditionalInstance, groups map[
 
 // Split listed season or episode families using only the physical IDs the
 // upstreams returned or recorded. A copy is never attributed by its number.
-func (s *IDStore) stageSeriesRepairListingsLocked(plan *seriesRepairPlan, owners map[AdditionalInstance]AdditionalInstance, groups map[AdditionalInstance]int, retainedGroup int, episodes bool, separated map[string]bool) error {
+func (s *IDStore) stageSeriesRepairListingsLocked(plan *seriesRepairPlan, owners map[AdditionalInstance][]AdditionalInstance, groups map[AdditionalInstance]int, retainedGroup int, episodes bool, separated map[string]bool) error {
 	if len(owners) == 0 {
 		return nil
 	}
 	touched := map[string][]string{}
-	for pair := range owners {
-		ownerPair := owners[pair]
-		if _, ok := groups[ownerPair]; !ok {
+	for pair, ownerList := range owners {
+		if len(ownerList) == 0 {
 			return errSeriesRepairConflict
+		}
+		group, ok := groups[ownerList[0]]
+		if !ok {
+			return errSeriesRepairConflict
+		}
+		for _, ownerPair := range ownerList[1:] {
+			if otherGroup, ok := groups[ownerPair]; !ok || otherGroup != group {
+				return errSeriesRepairConflict
+			}
 		}
 		id := s.originalToVirtual[compositeKey(pair.OriginalID, pair.ServerID)]
 		if id == "" {
@@ -335,19 +360,29 @@ func (s *IDStore) stageSeriesRepairListingsLocked(plan *seriesRepairPlan, owners
 		sort.Slice(copies, func(i, j int) bool { return seriesRepairPairLess(copies[i], copies[j]) })
 		copyGroups := make(map[AdditionalInstance]int, len(copies))
 		groupSet := map[int]bool{}
-		copySeries := make(map[AdditionalInstance]string, len(copies))
+		copySeries := make(map[AdditionalInstance][]string, len(copies))
 		var unlisted []AdditionalInstance
 		for _, copy := range copies {
-			ownerPair, ok := owners[copy]
-			if !ok {
-				if ownerPair, ok = s.recordedSeriesOwnerLocked(copy, groups, episodes); !ok {
+			ownerList := owners[copy]
+			if len(ownerList) == 0 {
+				if ownerPair, ok := s.recordedSeriesOwnerLocked(copy, groups, episodes); ok {
+					ownerList = []AdditionalInstance{ownerPair}
+				} else {
 					unlisted = append(unlisted, copy)
 					continue
 				}
 			}
-			copyGroups[copy] = groups[ownerPair]
-			copySeries[copy] = ownerPair.OriginalID
-			groupSet[groups[ownerPair]] = true
+			group := groups[ownerList[0]]
+			copyGroups[copy] = group
+			seriesIDs := make([]string, 0, len(ownerList))
+			for _, ownerPair := range ownerList {
+				if ownerPair.OriginalID != "" && !slices.Contains(seriesIDs, ownerPair.OriginalID) {
+					seriesIDs = append(seriesIDs, ownerPair.OriginalID)
+				}
+			}
+			sort.Strings(seriesIDs)
+			copySeries[copy] = seriesIDs
+			groupSet[group] = true
 		}
 		if len(groupSet) < 2 {
 			continue
@@ -361,7 +396,7 @@ func (s *IDStore) stageSeriesRepairListingsLocked(plan *seriesRepairPlan, owners
 		for _, copy := range unlisted {
 			copyGroups[copy] = fallback
 		}
-		canonical, _, err := s.stageSeriesRepairFamilyLocked(plan, aliases, copies, copyGroups)
+		canonical, _, err := s.stageSeriesRepairFamilyLocked(plan, aliases, copies, copyGroups, nil, nil)
 		if err != nil {
 			return err
 		}
@@ -428,13 +463,14 @@ func (s *IDStore) writeSeriesRepairLocked(plan *seriesRepairPlan) error {
 	}
 	sort.Slice(pairs, func(i, j int) bool { return seriesRepairPairLess(pairs[i], pairs[j]) })
 	for _, pair := range pairs {
-		series := plan.episodeSeries[pair]
-		if series == "" {
-			continue
-		}
-		// The series column keeps this on the table's key prefix.
-		if err := s.db.execParams(`UPDATE episode_inventory_entries SET virtual_item_id=? WHERE server_id=? AND series_original_id=? AND episode_original_id=?`, plan.episodeOwners[pair], pair.ServerID, series, pair.OriginalID); err != nil {
-			return err
+		for _, series := range plan.episodeSeries[pair] {
+			if series == "" {
+				continue
+			}
+			// The series column keeps this on the table's key prefix.
+			if err := s.db.execParams(`UPDATE episode_inventory_entries SET virtual_item_id=? WHERE server_id=? AND series_original_id=? AND episode_original_id=?`, plan.episodeOwners[pair], pair.ServerID, series, pair.OriginalID); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

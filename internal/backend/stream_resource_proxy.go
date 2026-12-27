@@ -261,8 +261,10 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 				}
 				return
 			}
-			a.writeDirectRedirect(w, r, "direct_playback", client, virtualItemID, target)
-			return
+			if directRedirectTargetSafe(r, client, target) {
+				a.writeDirectRedirect(w, r, "direct_playback", client, virtualItemID, target)
+				return
+			}
 		}
 	}
 	// With directRedirect on, a hop to a proven external URL goes to the player.
