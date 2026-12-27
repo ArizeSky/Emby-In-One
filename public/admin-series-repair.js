@@ -31,7 +31,7 @@
     Object.assign(panel, { searching: true, searched: false, rows: [], picked: null, result: '', error: '', servers: [] });
     try {
       var query = new URLSearchParams({ SearchTerm: term, IncludeItemTypes: 'Series', Recursive: 'true', Fields: 'ProductionYear', Limit: '30' });
-      var body = await ctx.api('/Items?' + query);
+      var body = await ctx.api('/Users/Me/Items?' + query);
       if (serial !== panel.serial) return;
       var items = body && Array.isArray(body.Items) ? body.Items : [];
       panel.rows = items.filter(function (item) { return item && item.Id && item.Type === 'Series'; }).map(function (item) {

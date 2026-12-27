@@ -2,7 +2,6 @@ package backend
 
 import (
 	"context"
-	"net/http"
 	"net/url"
 	"slices"
 	"sort"
@@ -404,7 +403,7 @@ func (r *seriesIdentityResolver) fetchParentFactsChunk(client *UpstreamClient, i
 	query.Set("Ids", strings.Join(ids, ","))
 	query.Set("Fields", "ProviderIds,ProductionYear,Name,Type")
 	query.Set("EnableTotalRecordCount", "false")
-	payload, err := client.RequestJSON(r.ctx, r.reqCtx, r.app.Identity, http.MethodGet, "/Items", query, nil)
+	payload, err := r.app.fetchUpstreamItemsBatchWithFallback(r.ctx, r.reqCtx, client, query)
 	if err != nil {
 		// Tolerated for this chunk: the facts stay unknown, so this is never
 		// counted as a successful lookup.

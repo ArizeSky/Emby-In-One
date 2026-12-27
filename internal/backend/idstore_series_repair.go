@@ -29,6 +29,7 @@ type seriesRepairSnapshot struct {
 type seriesRepairApplyInput struct {
 	Snapshot      *seriesRepairSnapshot
 	Groups        map[AdditionalInstance]int
+	DropCopies    map[AdditionalInstance]bool
 	SeasonOwners  map[AdditionalInstance]AdditionalInstance
 	EpisodeOwners map[AdditionalInstance]AdditionalInstance
 }
@@ -135,10 +136,18 @@ func (s *IDStore) ApplySeriesRepair(input *seriesRepairApplyInput) (seriesRepair
 	if s.seriesRepairSignatureLocked(aliases) != snapshot.Signature {
 		return seriesRepairApplyResult{}, errSeriesRepairChanged
 	}
+	activeCopies := make([]AdditionalInstance, 0, len(snapshot.Copies))
 	for _, pair := range snapshot.Copies {
+		if input.DropCopies[pair] {
+			continue
+		}
 		if _, ok := input.Groups[pair]; !ok {
 			return seriesRepairApplyResult{}, errSeriesRepairConflict
 		}
+		activeCopies = append(activeCopies, pair)
+	}
+	if len(activeCopies) == 0 {
+		return seriesRepairApplyResult{}, errSeriesRepairConflict
 	}
 	retainedGroup, ok := input.Groups[snapshot.Primary]
 	if !ok {
@@ -146,15 +155,16 @@ func (s *IDStore) ApplySeriesRepair(input *seriesRepairApplyInput) (seriesRepair
 	}
 	groups := map[int]bool{}
 	retainedCopies := 0
-	for _, pair := range snapshot.Copies {
+	for _, pair := range activeCopies {
 		group := input.Groups[pair]
 		groups[group] = true
 		if group == retainedGroup {
 			retainedCopies++
 		}
 	}
-	if len(groups) < 2 {
-		return seriesRepairApplyResult{Copies: len(snapshot.Copies)}, nil
+	dropped := len(snapshot.Copies) - len(activeCopies)
+	if len(groups) < 2 && dropped == 0 {
+		return seriesRepairApplyResult{Copies: len(activeCopies)}, nil
 	}
 
 	plan := &seriesRepairPlan{
@@ -162,7 +172,7 @@ func (s *IDStore) ApplySeriesRepair(input *seriesRepairApplyInput) (seriesRepair
 		episodeOwners: map[AdditionalInstance]string{},
 		episodeSeries: map[AdditionalInstance]string{},
 	}
-	if _, _, err := s.stageSeriesRepairFamilyLocked(plan, aliases, snapshot.Copies, input.Groups); err != nil {
+	if _, _, err := s.stageSeriesRepairFamilyLocked(plan, aliases, activeCopies, input.Groups); err != nil {
 		return seriesRepairApplyResult{}, err
 	}
 	if err := s.stageSeriesRepairListingsLocked(plan, input.SeasonOwners, input.Groups, retainedGroup, false, nil); err != nil {

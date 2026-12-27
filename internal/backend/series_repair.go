@@ -73,11 +73,12 @@ func (a *App) repairSeries(ctx context.Context, reqCtx *RequestContext, itemID s
 	}
 
 	fresh := map[AdditionalInstance]dedupFacts{}
+	gone := map[AdditionalInstance]bool{}
 	failed := []string{}
 	for _, serverID := range serverIDs {
 		ids := byServer[serverID]
 		sort.Strings(ids)
-		facts, types, err := a.fetchSeriesRepairFacts(ctx, reqCtx, clients[serverID], ids)
+		facts, types, missing, err := a.fetchSeriesRepairFacts(ctx, reqCtx, clients[serverID], ids)
 		if err != nil {
 			failed = appendUniqueString(failed, a.seriesRepairServerName(serverID))
 			continue
@@ -85,6 +86,10 @@ func (a *App) repairSeries(ctx context.Context, reqCtx *RequestContext, itemID s
 		serverFailed := false
 		for _, id := range ids {
 			pair := AdditionalInstance{OriginalID: id, ServerID: serverID}
+			if missing[id] {
+				gone[pair] = true
+				continue
+			}
 			typ, found := types[id]
 			if pair == snapshot.Primary && found && typ != "" && typ != "Series" {
 				return nil, &seriesRepairError{Status: http.StatusBadRequest, Message: "该条目不是剧集"}
@@ -113,8 +118,21 @@ func (a *App) repairSeries(ctx context.Context, reqCtx *RequestContext, itemID s
 		}
 	}
 
-	members := make([]*seriesIdentityMember, 0, len(snapshot.Copies))
+	liveCopies := make([]AdditionalInstance, 0, len(snapshot.Copies))
 	for _, pair := range snapshot.Copies {
+		if !gone[pair] {
+			liveCopies = append(liveCopies, pair)
+		}
+	}
+	if len(liveCopies) == 0 {
+		return nil, &seriesRepairError{
+			Status:  http.StatusConflict,
+			Message: "所有副本在上游均已不存在，未做任何改动",
+		}
+	}
+
+	members := make([]*seriesIdentityMember, 0, len(liveCopies))
+	for _, pair := range liveCopies {
 		members = append(members, &seriesIdentityMember{
 			key:   seriesIdentityKey{serverID: pair.ServerID, originalID: pair.OriginalID},
 			facts: fresh[pair],
@@ -131,18 +149,42 @@ func (a *App) repairSeries(ctx context.Context, reqCtx *RequestContext, itemID s
 			groups[AdditionalInstance{OriginalID: member.key.originalID, ServerID: member.key.serverID}] = nextGroup
 		}
 	}
-	for _, pair := range snapshot.Copies {
+	for _, pair := range liveCopies {
 		if _, ok := groups[pair]; ok {
 			continue
 		}
 		nextGroup++
 		groups[pair] = nextGroup
 	}
+	liveGroups := nextGroup
 
-	scopes := a.seriesRepairCacheScopes(ctx, reqCtx, snapshot, fresh)
-	if nextGroup <= 1 {
+	aliasPrimaries := make(map[AdditionalInstance]bool, len(snapshot.PrimaryByAlias))
+	for _, primary := range snapshot.PrimaryByAlias {
+		aliasPrimaries[primary] = true
+	}
+	dropCopies := map[AdditionalInstance]bool{}
+	for _, pair := range snapshot.Copies {
+		if !gone[pair] {
+			continue
+		}
+		if pair == snapshot.Primary {
+			// Keep the selected virtual ID attached to the first live group so
+			// its watch state stays intact while confirmed-gone copies are cleaned.
+			groups[pair] = groups[liveCopies[0]]
+			continue
+		}
+		if aliasPrimaries[pair] {
+			nextGroup++
+			groups[pair] = nextGroup
+			continue
+		}
+		dropCopies[pair] = true
+	}
+
+	scopes := a.seriesRepairCacheScopes(ctx, reqCtx, snapshot, liveCopies[0], fresh)
+	if nextGroup <= 1 && len(dropCopies) == 0 {
 		a.forgetSeriesRepairCaches(snapshot, scopes)
-		if err := a.rediscoverSeriesRepairCopies(ctx, reqCtx, snapshot, fresh); err != nil {
+		if err := a.rediscoverSeriesRepairCopies(ctx, reqCtx, snapshot, liveCopies[0], fresh); err != nil {
 			return nil, &seriesRepairError{Status: http.StatusInternalServerError, Message: "清除缓存后重新查找副本失败"}
 		}
 		return &seriesRepairResponse{
@@ -153,53 +195,56 @@ func (a *App) repairSeries(ctx context.Context, reqCtx *RequestContext, itemID s
 
 	seasonOwners := map[AdditionalInstance]AdditionalInstance{}
 	episodeOwners := map[AdditionalInstance]AdditionalInstance{}
-	listingFailed := []string{}
-	conflict := false
-	for _, pair := range snapshot.Copies {
-		client := clients[pair.ServerID]
-		inst := seriesInstance{OriginalID: pair.OriginalID, ServerID: pair.ServerID, Client: client}
-		for _, suffix := range []string{"Seasons", "Episodes"} {
-			rows, err := a.fetchSeriesRepairListing(ctx, reqCtx, inst, suffix)
-			if err != nil {
-				listingFailed = appendUniqueString(listingFailed, a.seriesRepairServerName(pair.ServerID))
-				continue
-			}
-			target := seasonOwners
-			if suffix == "Episodes" {
-				target = episodeOwners
-			}
-			for _, row := range rows {
-				id := strings.TrimSpace(itemText(row, "Id"))
-				if id == "" {
+	if liveGroups > 1 {
+		listingFailed := []string{}
+		conflict := false
+		for _, pair := range liveCopies {
+			client := clients[pair.ServerID]
+			inst := seriesInstance{OriginalID: pair.OriginalID, ServerID: pair.ServerID, Client: client}
+			for _, suffix := range []string{"Seasons", "Episodes"} {
+				rows, err := a.fetchSeriesRepairListing(ctx, reqCtx, inst, suffix)
+				if err != nil {
 					listingFailed = appendUniqueString(listingFailed, a.seriesRepairServerName(pair.ServerID))
 					continue
 				}
-				itemPair := AdditionalInstance{OriginalID: id, ServerID: pair.ServerID}
-				if existing, ok := target[itemPair]; ok {
-					if existing != pair && groups[existing] != groups[pair] {
-						conflict = true
-					}
-					continue
+				target := seasonOwners
+				if suffix == "Episodes" {
+					target = episodeOwners
 				}
-				target[itemPair] = pair
+				for _, row := range rows {
+					id := strings.TrimSpace(itemText(row, "Id"))
+					if id == "" {
+						listingFailed = appendUniqueString(listingFailed, a.seriesRepairServerName(pair.ServerID))
+						continue
+					}
+					itemPair := AdditionalInstance{OriginalID: id, ServerID: pair.ServerID}
+					if existing, ok := target[itemPair]; ok {
+						if existing != pair && groups[existing] != groups[pair] {
+							conflict = true
+						}
+						continue
+					}
+					target[itemPair] = pair
+				}
 			}
 		}
-	}
-	if len(listingFailed) > 0 {
-		sort.Strings(listingFailed)
-		return nil, &seriesRepairError{
-			Status:  http.StatusConflict,
-			Message: "读取季或剧集列表失败，未做任何改动",
-			Servers: listingFailed,
+		if len(listingFailed) > 0 {
+			sort.Strings(listingFailed)
+			return nil, &seriesRepairError{
+				Status:  http.StatusConflict,
+				Message: "读取季或剧集列表失败，未做任何改动",
+				Servers: listingFailed,
+			}
 		}
-	}
-	if conflict {
-		return nil, &seriesRepairError{Status: http.StatusConflict, Message: "上游季或剧集列表归属冲突，未做任何改动"}
+		if conflict {
+			return nil, &seriesRepairError{Status: http.StatusConflict, Message: "上游季或剧集列表归属冲突，未做任何改动"}
+		}
 	}
 
 	result, err := a.IDStore.ApplySeriesRepair(&seriesRepairApplyInput{
 		Snapshot:      snapshot,
 		Groups:        groups,
+		DropCopies:    dropCopies,
 		SeasonOwners:  seasonOwners,
 		EpisodeOwners: episodeOwners,
 	})
@@ -210,6 +255,12 @@ func (a *App) repairSeries(ctx context.Context, reqCtx *RequestContext, itemID s
 		return nil, &seriesRepairError{Status: http.StatusInternalServerError, Message: "保存修复结果失败"}
 	}
 	a.forgetSeriesRepairCaches(snapshot, scopes)
+	if nextGroup <= 1 {
+		if err := a.rediscoverSeriesRepairCopies(ctx, reqCtx, snapshot, liveCopies[0], fresh); err != nil {
+			return nil, &seriesRepairError{Status: http.StatusInternalServerError, Message: "清除缓存后重新查找副本失败"}
+		}
+		result.Copies = len(a.IDStore.PhysicalInstances(itemID))
+	}
 	return &seriesRepairResponse{
 		SeriesID:          itemID,
 		Copies:            result.Copies,
@@ -252,52 +303,129 @@ func appendUniqueString(values []string, value string) []string {
 	return append(values, value)
 }
 
+func upstreamUserItemsPath(client *UpstreamClient) string {
+	if client != nil {
+		if uid := strings.TrimSpace(client.clientUserID()); uid != "" {
+			return "/Users/" + url.PathEscape(uid) + "/Items"
+		}
+	}
+	return "/Items"
+}
+
+// fetchUpstreamUserItemsBatch prefers the standard user-scoped /Users/{uid}/Items
+// route and falls back to /Items when an upstream rejects the user-scoped path.
+func (a *App) fetchUpstreamUserItemsBatch(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, query url.Values) (any, error) {
+	primary := upstreamUserItemsPath(client)
+	payload, err := client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, primary, query, nil)
+	if err != nil && primary != "/Items" && canFallbackMetadataBatch(ctx, err) {
+		return client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, "/Items", query, nil)
+	}
+	return payload, err
+}
+
+// fetchUpstreamItemsBatchWithFallback preserves the historical /Items batch path
+// and falls back to /Users/{uid}/Items when an upstream does not serve /Items.
+func (a *App) fetchUpstreamItemsBatchWithFallback(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, query url.Values) (any, error) {
+	payload, err := client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, "/Items", query, nil)
+	if err != nil && canFallbackMetadataBatch(ctx, err) {
+		if userPath := upstreamUserItemsPath(client); userPath != "/Items" {
+			return client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, userPath, query, nil)
+		}
+	}
+	return payload, err
+}
+
+func isUpstreamItemGoneError(err error) bool {
+	resp, ok := asUpstreamResponseError(err)
+	return ok && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone)
+}
+
 // fetchSeriesRepairFacts reads the requested series DTOs straight from the
-// upstream, without consulting or writing the parent-facts cache. Every row is
-// validated so a partial or malformed answer is reported as an incomplete read.
-func (a *App) fetchSeriesRepairFacts(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, ids []string) (map[string]dedupFacts, map[string]string, error) {
+// upstream, without consulting or writing the parent-facts cache. Missing IDs
+// are verified individually so confirmed 404/410 deletions can be distinguished
+// from incomplete answers or server errors.
+func (a *App) fetchSeriesRepairFacts(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, ids []string) (map[string]dedupFacts, map[string]string, map[string]bool, error) {
 	query := url.Values{}
 	query.Set("Ids", strings.Join(ids, ","))
 	query.Set("Fields", "ProviderIds,ProductionYear,Name,Type")
 	query.Set("EnableTotalRecordCount", "false")
-	payload, err := client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, "/Items", query, nil)
-	if err != nil {
-		return nil, nil, err
-	}
-	block, ok := payload.(map[string]any)
-	if !ok || payloadMarksIncomplete(block) {
-		return nil, nil, errSeriesRepairIncomplete
-	}
-	var raw []any
-	if items, ok := block["Items"].([]any); ok {
-		raw = items
-	} else if items, ok := block["items"].([]any); ok {
-		raw = items
-	} else {
-		return nil, nil, errSeriesRepairIncomplete
-	}
-	if total, ok := block["TotalRecordCount"]; ok {
-		n, ok := numericInt(total)
-		if !ok || n > len(raw) {
-			return nil, nil, errSeriesRepairIncomplete
-		}
-	}
-	requested := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		requested[id] = true
-	}
 	facts := map[string]dedupFacts{}
 	types := map[string]string{}
-	for _, item := range asItems(raw) {
-		id := strings.TrimSpace(itemText(item, "Id"))
-		if id == "" {
-			return nil, nil, errSeriesRepairIncomplete
+	gone := map[string]bool{}
+
+	payload, err := a.fetchUpstreamUserItemsBatch(ctx, reqCtx, client, query)
+	if err != nil {
+		if !canFallbackMetadataBatch(ctx, err) {
+			return nil, nil, nil, err
 		}
-		if !requested[id] {
+	} else {
+		block, ok := payload.(map[string]any)
+		if !ok || payloadMarksIncomplete(block) {
+			return nil, nil, nil, errSeriesRepairIncomplete
+		}
+		var raw []any
+		if items, ok := block["Items"].([]any); ok {
+			raw = items
+		} else if items, ok := block["items"].([]any); ok {
+			raw = items
+		} else {
+			return nil, nil, nil, errSeriesRepairIncomplete
+		}
+		if total, ok := block["TotalRecordCount"]; ok {
+			n, ok := numericInt(total)
+			if !ok || n > len(raw) {
+				return nil, nil, nil, errSeriesRepairIncomplete
+			}
+		}
+		requested := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			requested[id] = true
+		}
+		for _, item := range asItems(raw) {
+			id := strings.TrimSpace(itemText(item, "Id"))
+			if id == "" {
+				return nil, nil, nil, errSeriesRepairIncomplete
+			}
+			if !requested[id] {
+				continue
+			}
+			if _, duplicate := types[id]; duplicate {
+				return nil, nil, nil, errSeriesRepairIncomplete
+			}
+			typ := strings.TrimSpace(itemText(item, "Type"))
+			types[id] = typ
+			if typ != "Series" {
+				continue
+			}
+			value := dedupFactsOf(item)
+			if value.name == "" && len(value.providers) == 0 {
+				return nil, nil, nil, errSeriesRepairIncomplete
+			}
+			facts[id] = value
+		}
+	}
+
+	detailQuery := url.Values{}
+	detailQuery.Set("Fields", "ProviderIds,ProductionYear,Name,Type")
+	detailBase := upstreamUserItemsPath(client)
+	for _, id := range ids {
+		if _, found := types[id]; found {
 			continue
 		}
-		if _, duplicate := types[id]; duplicate {
-			return nil, nil, errSeriesRepairIncomplete
+		raw, derr := client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, detailBase+"/"+url.PathEscape(id), detailQuery, nil)
+		if derr != nil {
+			if isUpstreamItemGoneError(derr) {
+				gone[id] = true
+				continue
+			}
+			return nil, nil, nil, derr
+		}
+		item, ok := raw.(map[string]any)
+		if !ok {
+			return nil, nil, nil, errSeriesRepairIncomplete
+		}
+		if gotID := strings.TrimSpace(itemText(item, "Id")); gotID != "" && gotID != id {
+			return nil, nil, nil, errSeriesRepairIncomplete
 		}
 		typ := strings.TrimSpace(itemText(item, "Type"))
 		types[id] = typ
@@ -306,11 +434,11 @@ func (a *App) fetchSeriesRepairFacts(ctx context.Context, reqCtx *RequestContext
 		}
 		value := dedupFactsOf(item)
 		if value.name == "" && len(value.providers) == 0 {
-			return nil, nil, errSeriesRepairIncomplete
+			return nil, nil, nil, errSeriesRepairIncomplete
 		}
 		facts[id] = value
 	}
-	return facts, types, nil
+	return facts, types, gone, nil
 }
 
 func (a *App) fetchSeriesRepairListing(ctx context.Context, reqCtx *RequestContext, inst seriesInstance, suffix string) ([]map[string]any, error) {
@@ -337,14 +465,16 @@ func (a *App) fetchSeriesRepairListing(ctx context.Context, reqCtx *RequestConte
 
 // seriesRepairCacheScopes computes the discovery evidence scopes that describe
 // the pre-repair family, so only this family's evidence is cleared.
-func (a *App) seriesRepairCacheScopes(ctx context.Context, reqCtx *RequestContext, snapshot *seriesRepairSnapshot, fresh map[AdditionalInstance]dedupFacts) []string {
+func (a *App) seriesRepairCacheScopes(ctx context.Context, reqCtx *RequestContext, snapshot *seriesRepairSnapshot, anchor AdditionalInstance, fresh map[AdditionalInstance]dedupFacts) []string {
 	primaryFacts, ok := fresh[snapshot.Primary]
-	if !ok {
+	if ok {
+		anchor = snapshot.Primary
+	} else if primaryFacts, ok = fresh[anchor]; !ok {
 		return nil
 	}
 	resolver := newSeriesIdentityResolver(a, ctx, reqCtx, nil)
 	target := &seriesIdentityMember{
-		key:       seriesIdentityKey{serverID: snapshot.Primary.ServerID, originalID: snapshot.Primary.OriginalID},
+		key:       seriesIdentityKey{serverID: anchor.ServerID, originalID: anchor.OriginalID},
 		facts:     primaryFacts,
 		virtualID: snapshot.ItemID,
 	}
@@ -375,7 +505,7 @@ func (a *App) forgetSeriesRepairCaches(snapshot *seriesRepairSnapshot, scopes []
 	}
 }
 
-func (a *App) rediscoverSeriesRepairCopies(ctx context.Context, reqCtx *RequestContext, snapshot *seriesRepairSnapshot, fresh map[AdditionalInstance]dedupFacts) error {
+func (a *App) rediscoverSeriesRepairCopies(ctx context.Context, reqCtx *RequestContext, snapshot *seriesRepairSnapshot, anchor AdditionalInstance, fresh map[AdditionalInstance]dedupFacts) error {
 	resolver := newSeriesIdentityResolver(a, ctx, reqCtx, nil)
 	resolver.batch = a.IDStore.beginWriteBatch()
 	resolver.knownFacts = make(map[seriesIdentityKey]dedupFacts, len(fresh))
@@ -383,11 +513,13 @@ func (a *App) rediscoverSeriesRepairCopies(ctx context.Context, reqCtx *RequestC
 		resolver.knownFacts[seriesIdentityKey{serverID: pair.ServerID, originalID: pair.OriginalID}] = facts
 	}
 	primaryFacts, ok := fresh[snapshot.Primary]
-	if !ok {
+	if ok {
+		anchor = snapshot.Primary
+	} else if primaryFacts, ok = fresh[anchor]; !ok {
 		return fmt.Errorf("primary series facts missing")
 	}
 	target := &seriesIdentityMember{
-		key:       seriesIdentityKey{serverID: snapshot.Primary.ServerID, originalID: snapshot.Primary.OriginalID},
+		key:       seriesIdentityKey{serverID: anchor.ServerID, originalID: anchor.OriginalID},
 		facts:     primaryFacts,
 		virtualID: snapshot.ItemID,
 	}
