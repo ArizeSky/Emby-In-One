@@ -220,7 +220,9 @@ func (a *App) repairSeries(ctx context.Context, reqCtx *RequestContext, itemID s
 					itemPair := AdditionalInstance{OriginalID: id, ServerID: pair.ServerID}
 					if existing, ok := target[itemPair]; ok {
 						if existing != pair && groups[existing] != groups[pair] {
-							conflict = true
+							if !mergeMatchingSeriesRepairGroups(groups, fresh, existing, pair) {
+								conflict = true
+							}
 						}
 						continue
 					}
@@ -241,6 +243,22 @@ func (a *App) repairSeries(ctx context.Context, reqCtx *RequestContext, itemID s
 		}
 	}
 
+	distinctGroups := countDistinctRepairGroups(groups)
+	if distinctGroups <= 1 && len(dropCopies) == 0 {
+		a.forgetSeriesRepairCaches(snapshot, scopes)
+		if err := a.rediscoverSeriesRepairCopies(ctx, reqCtx, snapshot, liveCopies[0], fresh); err != nil {
+			return nil, &seriesRepairError{Status: http.StatusInternalServerError, Message: "清除缓存后重新查找副本失败"}
+		}
+		return &seriesRepairResponse{
+			SeriesID: itemID,
+			Copies:   len(a.IDStore.PhysicalInstances(itemID)),
+		}, nil
+	}
+	if distinctGroups <= 1 {
+		seasonOwners = nil
+		episodeOwners = nil
+	}
+
 	result, err := a.IDStore.ApplySeriesRepair(&seriesRepairApplyInput{
 		Snapshot:      snapshot,
 		Groups:        groups,
@@ -255,7 +273,7 @@ func (a *App) repairSeries(ctx context.Context, reqCtx *RequestContext, itemID s
 		return nil, &seriesRepairError{Status: http.StatusInternalServerError, Message: "保存修复结果失败"}
 	}
 	a.forgetSeriesRepairCaches(snapshot, scopes)
-	if nextGroup <= 1 {
+	if distinctGroups <= 1 {
 		if err := a.rediscoverSeriesRepairCopies(ctx, reqCtx, snapshot, liveCopies[0], fresh); err != nil {
 			return nil, &seriesRepairError{Status: http.StatusInternalServerError, Message: "清除缓存后重新查找副本失败"}
 		}
@@ -301,6 +319,64 @@ func appendUniqueString(values []string, value string) []string {
 		}
 	}
 	return append(values, value)
+}
+
+// mergeMatchingSeriesRepairGroups reunites two repair groups when two IDs on
+// the same upstream return the same season or episode ID and their fresh series
+// facts agree (for example numeric vs GUID aliases on one upstream). Distinct
+// or conflicting series still report an ownership conflict.
+func mergeMatchingSeriesRepairGroups(groups map[AdditionalInstance]int, fresh map[AdditionalInstance]dedupFacts, left, right AdditionalInstance) bool {
+	if left.ServerID != right.ServerID {
+		return false
+	}
+	leftFacts, okL := fresh[left]
+	rightFacts, okR := fresh[right]
+	if !okL || !okR || !movieSeriesMatch(leftFacts, rightFacts) || seriesProviderConflict(leftFacts, rightFacts) {
+		return false
+	}
+	leftGroup, rightGroup := groups[left], groups[right]
+	if leftGroup == rightGroup {
+		return true
+	}
+	for pairA, groupA := range groups {
+		if groupA != leftGroup {
+			continue
+		}
+		factsA, okA := fresh[pairA]
+		if !okA {
+			continue
+		}
+		for pairB, groupB := range groups {
+			if groupB != rightGroup {
+				continue
+			}
+			factsB, okB := fresh[pairB]
+			if !okB {
+				continue
+			}
+			if seriesProviderConflict(factsA, factsB) {
+				return false
+			}
+		}
+	}
+	keep, drop := leftGroup, rightGroup
+	if rightGroup < leftGroup {
+		keep, drop = rightGroup, leftGroup
+	}
+	for pair, group := range groups {
+		if group == drop {
+			groups[pair] = keep
+		}
+	}
+	return true
+}
+
+func countDistinctRepairGroups(groups map[AdditionalInstance]int) int {
+	seen := make(map[int]bool, len(groups))
+	for _, group := range groups {
+		seen[group] = true
+	}
+	return len(seen)
 }
 
 func upstreamUserItemsPath(client *UpstreamClient) string {
