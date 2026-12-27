@@ -988,7 +988,7 @@
         <label class="check"><input type="checkbox" v-model="userForm.blockUnratedItems" :disabled="userForm.allowDirectPlayback"><span>拦截未分级内容</span></label>
         <div>
           <label class="check"><input type="checkbox" :checked="userForm.allowDirectPlayback" :disabled="userDirectLocked" @change="onUserDirectChange($event)"><span>允许直连播放</span></label>
-          <p class="hint">开启后，该用户可直接从上游下载视频；与分级限制不能同时启用。</p>
+          <p class="hint">仅对播放模式为「直连」的上游生效。开启后，该用户的播放器直接连接上游取视频，上游会看到其 IP 和 UA，播放地址中含上游账号令牌；关闭时由 EIO 中转，不影响观看。不能与分级限制同时启用。</p>
           <p v-if="userDirectLocked" class="hint text-amber-700">已设置分级限制，不能同时开启直连播放。</p>
           <p v-else-if="userForm.allowDirectPlayback" class="hint text-amber-700">已开启直连播放，不能同时启用分级限制。</p>
         </div>
