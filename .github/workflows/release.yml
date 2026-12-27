@@ -129,7 +129,7 @@ jobs:
       - name: Stage panel and script assets
         run: |
           cp public/admin.html public/admin.js dist/
-          cp emby-in-one-cli.sh release-install.sh dist/
+          cp emby-in-one-cli.sh release-install.sh THIRD_PARTY_NOTICES.md public/vendor/web/JASSUB-COPYRIGHT.txt dist/
 
       - name: Build Docker source archive
         env:
@@ -141,15 +141,15 @@ jobs:
           # （go build 的 VCS 戳记就是栽在这个属主差异上，见上一步注释）。
           git config --global --add safe.directory "${GITHUB_WORKSPACE}"
           # eio-docker.sh 的 update-stable 与源码模式部署按此清单解包
-          # （cmd / internal / third_party / public / go.mod + Dockerfile 等）。
+          # （cmd / internal / third_party / public / go.mod / go.sum + Dockerfile 等）。
           # git archive 只含已提交文件，并按 .gitattributes 统一为 LF 行尾。
           git archive --format=tar.gz --prefix="emby-in-one/" \
             -o "dist/Emby-In-One-docker-${VERSION}.tar.gz" HEAD \
-            cmd internal third_party public go.mod \
+            cmd internal third_party public go.mod go.sum \
             Dockerfile .dockerignore docker-compose.yml \
-            install.sh eio-docker.sh docker-compose.image.yml DOCKER.md DOCKER_EN.md RELEASING.md \
+            install.sh eio-docker.sh docker-compose.image.yml DOCKER.md DOCKER_EN.md \
             emby-in-one-cli.sh \
-            README.md README_EN.md Update.md LICENSE
+            README.md README_EN.md Update.md LICENSE THIRD_PARTY_NOTICES.md
 
       - name: Generate .sha256 for every asset
         run: |
@@ -220,7 +220,7 @@ jobs:
             echo '```'
             echo
             if [[ "$PRERELEASE" == true ]]; then
-              echo "SSH 菜单的在线更新只会升级到最新稳定版；安装本预发布需用上面的命令显式指定版本，Docker 模式可用菜单 [15] 指定 ${TAG} 重建。"
+              echo "SSH 菜单的在线更新只会升级到最新稳定版；安装本预发布需用上面的命令显式指定版本，Docker 菜单 [15] 在镜像模式下需输入已发布的完整镜像引用（如 ghcr.io/arizesky/emby-in-one:${VERSION} 或仓库名@sha256:摘要），在源码模式下需输入校验并解压后的源码目录。"
             else
               echo "已安装用户可在 SSH 菜单（\`emby-in-one\` 命令）中选择在线更新；Docker 部署的在线更新使用本页的 Emby-In-One-docker-${VERSION}.tar.gz。"
             fi
