@@ -234,7 +234,7 @@ func (a *App) handleMergedItemDetail(w http.ResponseWriter, r *http.Request, ins
 			for _, raw := range asItems(map[string]any{"Items": data["MediaSources"]}) {
 				ms := cloneCatalogRawMap(raw)
 				if originalID, _ := ms["Id"].(string); originalID != "" {
-					virtualSource := batch.GetOrCreateVirtualID(originalID, si.ServerID)
+					virtualSource := a.IDStore.virtualSourceID(originalID, si.OriginalID, si.ServerID, batch)
 					ms["Id"] = virtualSource
 					token := ""
 					if rc := requestContextFrom(r.Context()); rc != nil {

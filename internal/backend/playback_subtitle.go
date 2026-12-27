@@ -25,7 +25,7 @@ func (a *App) prepareDetailSubtitleURLs(r *http.Request, payload any, server, or
 	for _, source := range asItems(map[string]any{"Items": item["MediaSources"]}) {
 		id, _ := source["Id"].(string)
 		if id != "" {
-			rewriteMediaSourceSubtitles(source, original, r.PathValue("itemId"), id, a.IDStore.GetOrCreateVirtualID(id, server), token)
+			rewriteMediaSourceSubtitles(source, original, r.PathValue("itemId"), id, a.IDStore.virtualSourceID(id, original, server, nil), token)
 		}
 	}
 }

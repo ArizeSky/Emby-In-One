@@ -214,7 +214,7 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 			}
 			virtualMSID := originalMSID
 			if originalMSID != "" {
-				virtualMSID = batch.GetOrCreateVirtualID(originalMSID, inst.ServerID)
+				virtualMSID = a.IDStore.virtualSourceID(originalMSID, inst.OriginalID, inst.ServerID, batch)
 				mediaSource["Id"] = virtualMSID
 			}
 			if directURL, ok := mediaSource["DirectStreamUrl"].(string); ok && directURL != "" {

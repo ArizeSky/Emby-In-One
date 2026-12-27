@@ -763,7 +763,7 @@ func (s *IDStore) ResolveVirtualID(virtualID string) *ResolvedID {
 		entry.times.lastSeen.Store(time.Now().Unix())
 	}
 	return &ResolvedID{
-		OriginalID:     entry.OriginalID,
+		OriginalID:     unmarkedSourceID(entry.OriginalID),
 		ServerID:       s.serverIDLocked(entry.server),
 		OtherInstances: s.appendAdditionalLocked(nil, entry),
 	}

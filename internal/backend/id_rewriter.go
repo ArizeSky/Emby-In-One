@@ -57,6 +57,7 @@ func rewriteResponseIDsInto(value any, serverID string, idStore *IDStore, proxyS
 		return typed
 	case map[string]any:
 		registerResponseRelations(typed, serverID, idStore, batch)
+		restoreSourceIDs := virtualizeSourceIDs(typed, serverID, idStore, batch)
 		for key, raw := range typed {
 			switch key {
 			case "ServerId":
@@ -93,6 +94,13 @@ func rewriteResponseIDsInto(value any, serverID string, idStore *IDStore, proxyS
 				continue
 			}
 
+			if key == "MediaSourceId" {
+				if text, ok := raw.(string); ok && text != "" && text != "0" {
+					typed[key] = idStore.virtualSourceID(text, "", serverID, batch)
+				}
+				continue
+			}
+
 			if _, ok := simpleIDFields[key]; ok {
 				if text, ok := raw.(string); ok && text != "" && text != "0" {
 					typed[key] = batch.GetOrCreateVirtualID(text, serverID)
@@ -104,7 +112,7 @@ func rewriteResponseIDsInto(value any, serverID string, idStore *IDStore, proxyS
 				if block, ok := raw.(map[string]any); ok {
 					rewritten := map[string]any{}
 					for oldKey, blockValue := range block {
-						rewritten[batch.GetOrCreateVirtualID(oldKey, serverID)] = blockValue
+						rewritten[idStore.virtualSourceID(oldKey, "", serverID, batch)] = blockValue
 					}
 					typed[key] = rewritten
 				}
@@ -113,6 +121,7 @@ func rewriteResponseIDsInto(value any, serverID string, idStore *IDStore, proxyS
 
 			typed[key] = rewriteResponseIDsInto(raw, serverID, idStore, proxyServerID, proxyUserID, batch)
 		}
+		restoreSourceIDs()
 		return typed
 	default:
 		return value

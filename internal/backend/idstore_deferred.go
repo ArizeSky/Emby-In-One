@@ -107,7 +107,7 @@ func (s *IDStore) persistEmitted(value any) error {
 			}
 			delete(holders, key)
 		}
-		batch.collectPageRelations(s.serverIDLocked(server), original)
+		batch.collectPageRelations(s.serverIDLocked(server), unmarkedSourceID(original))
 	}
 	for i := 0; i < len(queue); i++ {
 		id := queue[i]

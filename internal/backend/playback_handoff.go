@@ -479,7 +479,7 @@ func (a *App) negotiateHandoffStream(r *http.Request, reqCtx *RequestContext, ta
 	if chosen.OriginalSourceID != "" {
 		a.IDStore.registerVersion(target.ServerID, target.OriginalItemID, mediaSourceVersion{sourceID: chosen.OriginalSourceID, itemID: chosen.DeclaredItemID}, nil)
 	}
-	chosen.VirtualSourceID = a.IDStore.GetOrCreateVirtualID(chosen.OriginalSourceID, target.ServerID)
+	chosen.VirtualSourceID = a.IDStore.virtualSourceID(chosen.OriginalSourceID, target.OriginalItemID, target.ServerID, nil)
 	if chosen.VirtualSourceID == "" {
 		return handoffStream{}, &handoffFailure{Status: http.StatusBadGateway, Kind: "handoff-upstream-failed", Message: "the upstream media source could not be identified", Retryable: true}
 	}
