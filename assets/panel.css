@@ -74,8 +74,9 @@ body {
   .client-pop-foot button:hover { background: var(--tint); }
   .client-pop-foot .icon { width: 15px; height: 15px; }
   .client-pop-empty { color: var(--muted); line-height: 20px; }
-  .panel-footer { display: flex; justify-content: space-between; margin-top: 4px; padding: 4px 14px 10px; font-size: 12px; color: var(--muted); }
-  .panel-footer > * { display: flex; align-items: center; gap: 7px; min-height: 32px; }
+  .panel-footer { display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: 12px; margin-top: 4px; padding: 4px 14px 10px; font-size: 12px; color: var(--muted); }
+  .panel-footer > * { display: flex; align-items: center; gap: 7px; min-width: 0; min-height: 32px; white-space: nowrap; }
+  .panel-footer a span { overflow-wrap: anywhere; white-space: normal; }
   .panel-footer .icon { width: 16px; height: 16px; }
   .panel-footer a:hover { color: var(--blue); }
   .panel-footer button:hover { color: #c93636; }
@@ -131,6 +132,15 @@ body {
   .field { display: block; width: 100%; min-width: 0; min-height: 40px; padding: 8px 12px; border: 1px solid #d6deeb; border-radius: 9px; background-color: #fff; font-size: 14px; line-height: 20px; color: var(--ink); outline: none; transition: border-color .15s, box-shadow .15s; }
   .field:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(37, 99, 235, .15); }
   .field::placeholder { color: #94a3b8; }
+  /* The transparent input covers the box, so clicks, drops and focus are native. */
+  .file-pick { position: relative; display: flex; align-items: center; gap: 12px; padding: 14px 16px; border: 1px dashed #b6c4dd; border-radius: 9px; background: #f8fafc; color: #33425e; transition: border-color .15s, background-color .15s; }
+  .file-pick:hover { border-color: var(--blue); background: var(--tint); }
+  .file-pick:has(input:focus-visible) { outline: 2px solid var(--blue); outline-offset: 2px; }
+  .file-pick.picked { border-style: solid; }
+  .file-pick .icon { flex: none; width: 22px; height: 22px; color: var(--blue); }
+  .file-pick b { display: block; font-size: 14px; line-height: 20px; font-weight: 600; overflow-wrap: anywhere; }
+  .file-pick span { display: block; font-size: 12px; line-height: 18px; color: var(--muted); }
+  .file-pick input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
   .field-auto { display: inline-block; width: auto; max-width: 100%; }
   .field-label { display: block; margin-bottom: 6px; font-size: 14px; line-height: 20px; font-weight: 500; color: #33425e; }
   .hint { margin-top: 6px; font-size: 12px; line-height: 18px; color: var(--muted); }

@@ -53,7 +53,7 @@
         </div>
       </details>
       <div class="panel-footer">
-        <a href="https://github.com/ArizeSky/Emby-In-One" target="_blank" rel="noopener" title="GitHub"><ui-icon name="git-branch"></ui-icon>{{ stats.version || 'GitHub' }}</a>
+        <a href="https://github.com/ArizeSky/Emby-In-One" target="_blank" rel="noopener" title="GitHub"><ui-icon name="git-branch"></ui-icon><span>{{ stats.version || 'GitHub' }}</span></a>
         <button type="button" @click="logout"><ui-icon name="log-out"></ui-icon>退出登录</button>
       </div>
     </div>
@@ -101,9 +101,12 @@
       </div>
       <render-zone>
       <section v-if="metricsPanel" class="card card-pad space-y-4" aria-labelledby="metrics-title">
-        <div class="flex flex-wrap items-baseline justify-between gap-2">
-          <h3 id="metrics-title" class="card-title">实时性能</h3>
-          <span class="text-xs text-slate-500">{{ metricsView && metricsView.moment ? '指针处：' + metricsView.moment : '最近 5 分钟，每 2 秒更新，仅在打开本页时采集' }}</span>
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="min-w-0">
+            <h3 id="metrics-title" class="card-title">实时性能</h3>
+            <p class="card-note">{{ metricsView && metricsView.moment ? '指针处：' + metricsView.moment : '最近 5 分钟，每 2 秒更新，仅在打开本页时采集' }}</p>
+          </div>
+          <button v-if="metricsView && metricsView.canRestart && !metricsView.pendingRestart && !metricsPanel.restartingFrom" type="button" @click="metricsRestart" :disabled="metricsPanel.saving" class="btn"><ui-icon name="rotate-cw"></ui-icon>重启程序</button>
         </div>
         <div v-if="metricsPanel.restartingFrom" role="status" class="notice notice-info">正在重启，通常需要十几秒。完成后本页会自动恢复。</div>
         <template v-else>
@@ -493,7 +496,7 @@
       <section class="card card-pad flex flex-wrap items-center justify-between gap-4">
         <div class="min-w-0">
           <h3 class="card-title title-icon"><ui-icon name="link"></ui-icon><span>剧集修复</span></h3>
-          <p class="card-note">两部不同的剧被合并成一部，或缺少某个上游的来源时使用</p>
+          <p class="card-note">两部不同的剧被合并成一部，或缺少某个上游的来源时，重新建立这部剧的 ID 映射</p>
         </div>
         <button type="button" @click="seriesRepairOpen" class="btn">选择剧集</button>
       </section>
@@ -833,9 +836,12 @@
       <p v-else class="text-sm text-slate-500">首次安装请上传单一 ZIP（≤ 1.5 MiB）。同一 ID 已安装时请使用列表中对应主题的「更新」，不要重复首装。</p>
       <div class="notice notice-warn">主题包内的 CSS、图片与预览页安装后都是公开资源，请勿放入私密照片、个人信息或凭据。</div>
       <div>
-        <label class="field-label">主题包 ZIP</label>
-        <input type="file" accept=".zip,application/zip" @change="themeSelectFile" class="field">
-        <p v-if="themeAdmin.dialog.fileName" class="hint">已选择：{{ themeAdmin.dialog.fileName }}（{{ themeFormatBytes(themeAdmin.dialog.fileSize) }}）</p>
+        <label class="field-label" for="theme-dialog-file">主题包 ZIP</label>
+        <div class="file-pick" :class="{ picked: themeAdmin.dialog.fileName }">
+          <ui-icon :name="themeAdmin.dialog.fileName ? 'file-archive' : 'upload'"></ui-icon>
+          <div class="min-w-0"><b>{{ themeAdmin.dialog.fileName || '选择文件，或拖到这里' }}</b><span>{{ themeAdmin.dialog.fileName ? themeFormatBytes(themeAdmin.dialog.fileSize) + ' · 点击可更换' : 'ZIP 格式，不超过 1.5 MiB' }}</span></div>
+          <input id="theme-dialog-file" type="file" accept=".zip,application/zip" @change="themeSelectFile">
+        </div>
       </div>
       <div v-if="themeAdmin.dialog.error" role="alert" class="notice notice-bad">{{ themeAdmin.dialog.error }}</div>
       </div>

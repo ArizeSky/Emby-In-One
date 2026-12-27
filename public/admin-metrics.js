@@ -415,8 +415,10 @@
     });
   }
 
+  // The button is always on the page, so it asks even when nothing is playing.
   function restart(state, options) {
     if (!state || state.saving || !state.sample || !confirmRestart(state, options)) return Promise.resolve();
+    if (!(state.sample.playing > 0) && options.confirm && !options.confirm('确定重启程序？通常需要十几秒，期间无法访问。')) return Promise.resolve();
     return run(state, function () { return requestRestart(state, options, '重启失败：'); });
   }
 
