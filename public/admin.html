@@ -500,6 +500,13 @@
         </div>
         <button type="button" @click="seriesRepairOpen" class="btn">选择剧集</button>
       </section>
+      <section class="card card-pad flex flex-wrap items-center justify-between gap-4">
+        <div class="min-w-0">
+          <h3 class="card-title title-icon"><ui-icon name="link"></ui-icon><span>重置全部 ID 映射</span></h3>
+          <p class="card-note">丢弃全部 ID 映射并重新建立，适用于大量条目合并错误；只有个别剧集有问题时请用剧集修复</p>
+        </div>
+        <button type="button" @click="idResetOpen" class="btn">重置</button>
+      </section>
       <div class="save-bar">
         <span v-if="saveSuccess" role="status" class="text-green-700">保存成功！</span><span v-else class="text-slate-500">{{ settingsLoadState === 'loading' ? '正在加载…' : '保存本页所有设置' }}</span>
         <button @click="saveSettings" :disabled="!settingsLoadedOnce || settingsLoadState === 'loading'" class="btn btn-primary">保存修改</button>
@@ -877,6 +884,30 @@
   </div>
   </transition></render-zone>
 
+  <render-zone><transition name="dialog">
+  <div v-if="idReset && idReset.open" class="overlay">
+    <div role="dialog" aria-modal="true" aria-labelledby="id-reset-title" class="dialog dialog-md" @keydown.esc="idResetClose">
+      <div class="dialog-head"><h3 id="id-reset-title">重置全部 ID 映射</h3><button type="button" @click="idResetClose" :disabled="idReset.running" class="icon-btn" title="关闭" aria-label="关闭"><ui-icon name="x"></ui-icon></button></div>
+      <div class="dialog-body">
+        <p>收藏、观看进度和本地列表会迁移到新 ID</p>
+        <p v-if="idReset.records" class="hint">当前映射 {{ idReset.mappings }} 条，收藏与进度 {{ idReset.records.watch }} 条，条目偏好 {{ idReset.records.preferences }} 条，列表项 {{ idReset.records.listEntries }} 条，客户端偏好 {{ idReset.records.clientPreferences }} 条</p>
+        <p v-else-if="!idReset.error" class="hint">正在统计…</p>
+        <p v-if="idReset.unmatched">有 {{ idReset.unmatched }} 条记录已找不到对应的条目，会原样保留</p>
+        <p>重置前自动在本机备份，完成后程序会重启，播放会中断</p>
+        <p>所有客户端需要刷新或重新登录后才能看到新条目</p>
+        <p v-if="idReset.phase" role="status" class="hint">{{ idReset.phase }}</p>
+        <div v-if="idReset.error" role="alert" class="notice notice-bad">{{ idReset.error }}</div>
+        <div v-if="idReset.result" role="status" class="notice notice-ok">{{ idReset.result }}</div>
+      </div>
+      <div class="dialog-foot">
+        <button type="button" @click="idResetClose" :disabled="idReset.running" class="btn">关闭</button>
+        <button v-if="idReset.last && !idReset.running" type="button" @click="idResetSubmit(true)" class="btn">{{ idReset.pending ? '取消重置' : '清除结果' }}</button>
+        <button v-if="!idReset.pending" type="button" @click="idResetSubmit(false)" :disabled="!idReset.records || idReset.running" class="btn btn-danger">备份并重置</button>
+      </div>
+    </div>
+  </div>
+  </transition></render-zone>
+
   <!-- Theme Preview (fixed, generated, scriptless document) -->
   <render-zone><transition name="dialog">
   <div v-if="themeAdmin && themeAdmin.preview" class="overlay">
@@ -1246,6 +1277,7 @@
 <script src="admin-upstream.js"></script>
 <script src="admin-logs.js"></script>
 <script src="admin-series-repair.js"></script>
+<script src="admin-id-reset.js"></script>
 <script src="admin.js"></script>
 </body>
 </html>

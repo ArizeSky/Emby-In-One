@@ -376,6 +376,7 @@ func StartApp() (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	area.resetMappings(applied)
 	app, err := NewApp()
 	if !applied {
 		return app, err

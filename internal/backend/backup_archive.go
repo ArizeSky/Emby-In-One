@@ -63,10 +63,11 @@ const (
 	backupKindAuto       = "auto"
 	backupKindManual     = "manual"
 	backupKindPreRestore = "prerestore"
+	backupKindPreReset   = "prereset"
 	backupTimeLayout     = "20060102T150405Z"
 )
 
-var backupNamePattern = regexp.MustCompile(`^eio-backup-([0-9a-f]{8})-(\d{8}T\d{6}Z)-(auto|manual|prerestore)\.tar\.gz(\.enc)?$`)
+var backupNamePattern = regexp.MustCompile(`^eio-backup-([0-9a-f]{8})-(\d{8}T\d{6}Z)-(auto|manual|prerestore|prereset)\.tar\.gz(\.enc)?$`)
 
 type backupNameInfo struct {
 	Instance  string

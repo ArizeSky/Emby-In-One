@@ -108,6 +108,9 @@ func (s *backupService) start(kind string, fn func(ctx context.Context) error) (
 	if s.job != nil && s.job.Running {
 		return "", errBackupBusy
 	}
+	if err := s.checkPending(kind); err != nil {
+		return "", err
+	}
 	job := &backupJob{ID: randomHex(8), Kind: kind, Running: true, StartedAt: time.Now()}
 	s.job = job
 	s.wg.Go(func() {

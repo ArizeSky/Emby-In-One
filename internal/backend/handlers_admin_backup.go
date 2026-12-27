@@ -52,6 +52,9 @@ func (a *App) registerBackupRoutes(mux *http.ServeMux) {
 	admin := func(pattern string, handler func(*backupService, http.ResponseWriter, *http.Request)) {
 		mux.HandleFunc(pattern, a.withContext(a.requireAdmin(a.withBackup(handler))))
 	}
+	for _, method := range []string{"GET", "POST", "DELETE"} {
+		admin(method+" /admin/api/id-reset", (*backupService).handleIDReset)
+	}
 	admin("GET "+adminBackupPath, (*backupService).handleOverview)
 	admin("PUT "+adminBackupPath+"/settings", (*backupService).handleSettings)
 	admin("POST "+adminBackupPath+"/test", (*backupService).handleTest)
@@ -85,7 +88,7 @@ func backupError(w http.ResponseWriter, status int, err error) {
 
 func backupStarted(w http.ResponseWriter, job string, err error) {
 	switch {
-	case errors.Is(err, errBackupBusy):
+	case errors.Is(err, errBackupBusy), errors.Is(err, errRestartPending):
 		backupError(w, http.StatusConflict, err)
 	case err != nil:
 		backupError(w, http.StatusServiceUnavailable, err)

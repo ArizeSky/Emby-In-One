@@ -18,6 +18,8 @@ const upstreamModule = typeof EIOAdminUpstream === 'undefined' ? null : EIOAdmin
 const logsModule = typeof EIOAdminLogs === 'undefined' ? null : EIOAdminLogs;
 // 剧集修复：搜索、选择、执行与结果都在 admin-series-repair.js。
 const repairModule = typeof EIOAdminSeriesRepair === 'undefined' ? null : EIOAdminSeriesRepair;
+// 重置全部 ID 映射：统计、确认、等待重启与结果都在 admin-id-reset.js。
+const resetModule = typeof EIOAdminIdReset === 'undefined' ? null : EIOAdminIdReset;
 // 图标按名称渲染成内联 SVG，随状态正常更新；不再整页扫描替换 <i>。
 const UiIcon = {
   props: { name: { type: String, required: true } },
@@ -73,6 +75,7 @@ createApp({
       logs: [], isLoadingLogs: false, saveSuccess: false,
       logLevelFilter: 'ALL', logSearch: '',
       logLevelPanel: logsModule ? logsModule.newLevelState() : null,
+      idReset: resetModule ? resetModule.newState() : null,
       seriesRepair: repairModule ? repairModule.newState() : null,
       showModal: false, editIndex: null, serverForm: {},
       serverDirectConfirm: null, serverModePrev: 'proxy',
@@ -290,6 +293,7 @@ createApp({
       this.upstreamList = []; this.proxyList = []; this.userList = []; this.logs = []; this.isLoadingLogs = false;
       this.clientInfo = null; this.serverDirectConfirm = null; this.serverModePrev = 'proxy';
       if (logsModule) logsModule.resetLevel(this.logLevelPanel);
+      if (resetModule) resetModule.reset(this.idReset);
       if (repairModule) repairModule.reset(this.seriesRepair);
       this.stats = emptyStats();
       this.listErrors = { upstream: '', proxies: '', users: '', logs: '' }; this.listLoaded = {};
@@ -475,6 +479,9 @@ createApp({
         return ok;
       });
     },
+    idResetOpen() { return resetModule.open(this.idReset, this.metricsOptions()); },
+    idResetClose() { if (!this.idReset.running) resetModule.reset(this.idReset); },
+    idResetSubmit(cancel) { return resetModule.submit(this.idReset, this.metricsOptions(), cancel); },
     seriesRepairOpen() { if (repairModule) { repairModule.open(this.seriesRepair); this.$nextTick(() => this.$refs.repairSearch?.focus()); } },
     seriesRepairClose() { if (repairModule) repairModule.reset(this.seriesRepair); },
     seriesRepairSearch() { return repairModule ? repairModule.search(this.seriesRepair, { api: (path, opts) => this.api(path, opts) }) : Promise.resolve(); },

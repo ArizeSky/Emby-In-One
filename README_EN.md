@@ -787,7 +787,7 @@ Access `http://your-ip:8096/admin`, logging in with the admin credentials from t
 | **Current Playback** | Read-only view of the playback units counted against the concurrency limit: per-server usage / limit, and for each unit the user, state (playing / reserved / switching / no session / external player), item ID, last heartbeat and remaining lifetime; refreshes every 10 seconds (can be turned off) |
 | **User Mgmt** | Create, edit, enable/disable, delete regular users, and configure accessible servers, the parental rating cap, blocking unrated items, direct playback permission and hidden home libraries |
 | **Network Proxies** | HTTP/HTTPS proxy pool management, supports one-click connectivity testing; a proxy in use by an upstream cannot be deleted, and an upstream whose proxy is unusable stays offline instead of connecting directly |
-| **Global Settings** | System name, resource profile, log level, Web large cache, admin account, timeout & grace period configuration, and series repair; changing the admin username or password requires the current password |
+| **Global Settings** | System name, resource profile, log level, Web large cache, admin account, timeout & grace period configuration, series repair, and ID mapping reset; changing the admin username or password requires the current password |
 | **Backup and Restore** | Manual and scheduled backups, destinations (local directory / S3 / WebDAV), encryption, download, upload and restore; see [Backup and Restore](#backup-and-restore) |
 | **Runtime Logs** | Real-time log viewing, supports level filtering (ERROR/WARN/INFO/DEBUG), keyword search, temporarily switching the log level (restored on restart), downloading raw log files, and clearing logs |
 
@@ -796,6 +796,8 @@ Access `http://your-ip:8096/admin`, logging in with the admin credentials from t
 **Upstream aggregation switch**: each row in the upstream node list has an aggregation toggle (keyboard accessible). When off, the server keeps its configuration, online checks, manual reconnect, UA binding and history, but no longer participates in content aggregation for `/web` and Emby clients (libraries, search, latest, resume, next-up, cross-server copies, playback version lists, etc.), and admin content access is equally restricted; already-started playback progress/stop, `PlayingItems` delete and transcoding cleanup still work under authorization only. The switch takes effect immediately — no restart, no re-login, no full upstream reconnect. The persisted field is `aggregationDisabled` (default / `false` means aggregation is on), bound to the persistent server ID, unaffected by reordering or renaming.
 
 **Series repair**: when two different series are merged into one, or a series is missing its source from an upstream, open "全局设置 → 剧集修复" (Global Settings → Series repair), then search for and pick that series. The information is read again from every upstream involved: different series are split apart; otherwise the cache of that series is cleared and its sources are searched again. Favorites and watch progress stay on the original item. Every upstream involved must be online, or nothing is changed.
+
+**Reset all ID mappings**: for widespread incorrect merges, choose “全局设置 → 重置全部 ID 映射” (Global Settings → Reset all ID mappings). The program creates a local backup and restarts, interrupting playback. Favorites, watch progress, preferences and local list entries are migrated; records that cannot be matched are kept as they are. Refresh or sign in again on every client.
 
 **Viewing activity and retention reminders (local observation, off by default)**: the upstream node list gains "Viewing activity" and "Retention reminder" columns, and each row can open its own retention settings dialog. Recent activity only counts playback events this proxy observed and successfully reported upstream (2xx); qualified watching requires the same reliable session to accumulate at least the minimum duration (60 seconds by default). The two are displayed separately, the reference is labelled "manual calibration" or "automatic observation", and the second-precise tooltip shows both local time and UTC; missing records read "no record yet" instead of 1970.
 
@@ -841,6 +843,7 @@ All APIs require authentication (`X-Emby-Token` header or `api_key` query parame
 | DELETE | `/admin/api/logs` | Clear logs |
 | GET / PUT | `/admin/api/logs/level` | Read or switch the log level; applies immediately, restored on restart |
 | POST | `/admin/api/series-repair` | Repair how one series is merged; body `{"itemId":"<series ID>"}` |
+| GET / POST / DELETE | `/admin/api/id-reset` | Preview or schedule a reset, cancel a pending reset, or clear the last result |
 | GET | `/admin/api/client-info` | Get captured client info |
 | GET | `/admin/api/users` | List all regular users |
 | POST | `/admin/api/users` | Create a regular user |
@@ -1041,6 +1044,7 @@ Emby-In-One/
 │   ├── admin-upstream.js   Upstream node form and actions
 │   ├── admin-logs.js       Runtime logs and log level
 │   ├── admin-series-repair.js Series repair
+│   ├── admin-id-reset.js Reset all ID mappings
 │   ├── admin-theme.js      Theme management
 │   ├── admin-metrics.js    Real-time performance
 │   ├── admin-backup.js     Backup and restore

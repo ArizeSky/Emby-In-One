@@ -22,7 +22,7 @@
   var TARGETS = [
     { id: 'local', name: '本机目录' }, { id: 's3', name: 'S3 对象存储' }, { id: 'webdav', name: 'WebDAV' }
   ];
-  var KINDS = { auto: '定时', manual: '手动', prerestore: '恢复前自动备份' };
+  var KINDS = { auto: '定时', manual: '手动', prerestore: '恢复前自动备份', prereset: '重置前自动备份' };
   var doc = root.document || (typeof document !== 'undefined' ? document : null);
 
   // Timers, controllers and files stay out of the (Vue-reactive) state.
