@@ -58,6 +58,7 @@ func rewriteResponseIDsInto(value any, serverID string, idStore *IDStore, proxyS
 	case map[string]any:
 		registerResponseRelations(typed, serverID, idStore, batch)
 		restoreSourceIDs := virtualizeSourceIDs(typed, serverID, idStore, batch)
+		itemID, _ := typed["Id"].(string) // the loop below replaces it
 		for key, raw := range typed {
 			switch key {
 			case "ServerId":
@@ -112,7 +113,7 @@ func rewriteResponseIDsInto(value any, serverID string, idStore *IDStore, proxyS
 				if block, ok := raw.(map[string]any); ok {
 					rewritten := map[string]any{}
 					for oldKey, blockValue := range block {
-						rewritten[idStore.virtualSourceID(oldKey, "", serverID, batch)] = blockValue
+						rewritten[idStore.virtualSourceID(oldKey, itemID, serverID, batch)] = blockValue
 					}
 					typed[key] = rewritten
 				}

@@ -195,11 +195,10 @@ func (p *resetPlan) count(m resetMatch, n *int) {
 	if m.changed || m.missing {
 		*n++
 	}
-	if m.changed {
-		p.migrated++
-	}
 	if m.missing {
 		p.unmatched++
+	} else if m.changed {
+		p.migrated++
 	}
 }
 
@@ -232,12 +231,13 @@ func (p *resetPlan) watch() error {
 	type group struct {
 		row     int64
 		series  string
+		runtime int64
 		aliases []string
 		rows    map[string]WatchProgress
 	}
 	groups := map[[2]string]*group{}
 	err := p.scan("user_watch_progress", `SELECT rowid,proxy_user_id,virtual_item_id,server_id,original_item_id,series_virtual_id,series_original_id,
- position_ticks,played,is_favorite,last_played,played_revision FROM user_watch_progress
+ position_ticks,played,is_favorite,last_played,played_revision,runtime_ticks FROM user_watch_progress
  ORDER BY (item_type<>'') DESC,last_played DESC,rowid DESC`, func(s *sqliteStmt) error {
 		var m resetMatch
 		old, server := s.columnText(2), s.columnText(3)
@@ -267,8 +267,15 @@ func (p *resetPlan) watch() error {
 		} else {
 			p.write("DELETE FROM user_watch_progress WHERE rowid=?", s.columnInt64(0))
 		}
+		// The kept row may be a bare favourite: take what it lacks from the others.
+		if g.series == "" {
+			g.series = series
+		}
+		if g.runtime == 0 {
+			g.runtime = s.columnInt64(12)
+		}
 		g.aliases = append(g.aliases, old)
-		g.rows[old] = WatchProgress{PositionTicks: s.columnInt64(7), Played: s.columnInt(8) != 0, IsFavorite: s.columnInt(9) != 0, LastPlayed: s.columnInt64(10), PlayedRevision: s.columnInt64(11)}
+		g.rows[old] = WatchProgress{PositionTicks: s.columnInt64(7), Played: s.columnInt(8) != 0, IsFavorite: s.columnInt(9) != 0, LastPlayed: s.columnInt64(10), PlayedRevision: s.columnInt64(11), RuntimeTicks: s.columnInt64(12)}
 		return nil
 	})
 	if err != nil {
@@ -280,7 +287,10 @@ func (p *resetPlan) watch() error {
 			continue
 		}
 		v := mergeWatchProgress(g.aliases, g.rows)
-		p.write(`UPDATE user_watch_progress SET virtual_item_id=?,series_virtual_id=?,position_ticks=?,played=?,is_favorite=?,last_played=?,played_revision=? WHERE rowid=?`, key[1], g.series, v.PositionTicks, boolToInt(v.Played), boolToInt(v.IsFavorite), v.LastPlayed, v.PlayedRevision, g.row)
+		if v.RuntimeTicks > 0 {
+			g.runtime = v.RuntimeTicks // belongs to the position
+		}
+		p.write(`UPDATE user_watch_progress SET virtual_item_id=?,series_virtual_id=?,position_ticks=?,runtime_ticks=?,played=?,is_favorite=?,last_played=?,played_revision=? WHERE rowid=?`, key[1], g.series, v.PositionTicks, g.runtime, boolToInt(v.Played), boolToInt(v.IsFavorite), v.LastPlayed, v.PlayedRevision, g.row)
 	}
 	return nil
 }

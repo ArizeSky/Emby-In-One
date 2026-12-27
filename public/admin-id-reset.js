@@ -42,7 +42,8 @@
       panel.records = data.records;
       panel.mappings = data.mappings;
       panel.unmatched = data.unmatched;
-      panel.last = last;
+      // A failed backup leaves only the job; it can be cleared like a result.
+      panel.last = last || (job && job.error ? { phase: 'failed' } : null);
       panel.pending = !!last && last.phase === 'pending';
       panel.running = !!job && job.running;
       panel.error = panel.result = panel.phase = '';
