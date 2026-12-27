@@ -70,6 +70,7 @@ func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 			"online":             client.Online,
 			"playbackMode":       client.Config.PlaybackMode,
 			"directRedirect":     client.Config.DirectRedirect,
+			"directImages":       client.Config.DirectImages,
 			"aggregationEnabled": aggregationByID[client.ID],
 		})
 	}
@@ -150,6 +151,7 @@ func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 			"proxyId":              valueOrNil(upstream.ProxyID),
 			"priorityMetadata":     upstream.PriorityMetadata,
 			"directRedirect":       upstream.DirectRedirect,
+			"directImages":         upstream.DirectImages,
 			"pagedScan":            upstream.PagedScan,
 			"customUserAgent":      upstream.CustomUserAgent,
 			"customClient":         upstream.CustomClient,

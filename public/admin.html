@@ -170,7 +170,7 @@
           <div v-for="s in visibleTiles" :key="s.id || s.name" class="node-row">
             <span class="node-name"><span><ui-icon name="server"></ui-icon></span>{{ s.name }}</span>
             <span class="node-url">{{ s.url }}</span>
-            <span class="node-mode"><span class="route-text">{{ playbackModeLabel(s.playbackMode) }}</span><span v-if="s.playbackMode !== 'direct' && s.directRedirect" class="route-badge route-direct" title="上游跳转到网盘或 CDN 时，播放器直接下载">302 直通</span></span>
+            <span class="node-mode"><span class="route-text">{{ playbackModeLabel(s.playbackMode) }}</span><span v-if="s.playbackMode !== 'direct' && s.directRedirect" class="route-badge route-direct" title="上游跳转到网盘或 CDN 时，播放器直接下载">302 直通</span><span v-if="s.playbackMode === 'direct' && s.directImages" class="route-badge route-direct" title="管理员和已授权用户的图片请求 302 到上游">图片直连</span></span>
             <span class="node-state"><span class="status-badge" :class="{ offline: !s.online }">{{ s.online ? '在线' : '离线' }}</span><span v-if="s.aggregationEnabled === false" class="paused">已暂停聚合</span></span>
             <span v-if="!s.online && s.loginRetryFailures" class="node-retry">{{ loginRetryText(s) }}</span>
           </div>
@@ -206,7 +206,7 @@
               <span class="up-name">{{ row.server.name }}</span>
               <span class="up-url">{{ row.server.url }}</span>
               <span class="up-state"><span class="status-badge plain" :class="{ offline: !row.server.online }">{{ row.server.online ? '在线' : '离线' }}</span></span>
-              <span class="up-mode"><span class="route-text">{{ playbackModeLabel(row.server.playbackMode) }}</span><span v-if="row.server.playbackMode !== 'direct' && row.server.directRedirect" class="route-badge route-direct" title="上游跳转到网盘或 CDN 时，播放器直接下载">302 直通</span></span>
+              <span class="up-mode"><span class="route-text">{{ playbackModeLabel(row.server.playbackMode) }}</span><span v-if="row.server.playbackMode !== 'direct' && row.server.directRedirect" class="route-badge route-direct" title="上游跳转到网盘或 CDN 时，播放器直接下载">302 直通</span><span v-if="row.server.playbackMode === 'direct' && row.server.directImages" class="route-badge route-direct" title="管理员和已授权用户的图片请求 302 到上游">图片直连</span></span>
               <span class="up-agg"><button type="button" class="switch" role="switch" :aria-checked="row.server.aggregationEnabled !== false" :aria-label="(row.server.aggregationEnabled === false ? '开启聚合：' : '关闭聚合：') + row.server.name" :title="aggregationPending[row.server.id] ? '保存中' : (row.server.aggregationEnabled === false ? '开启聚合' : '关闭聚合')" :disabled="!!aggregationPending[row.server.id]" @click="setServerAggregation(row.server)"><span class="switch-track"></span><span>{{ row.server.aggregationEnabled === false ? '已暂停' : '聚合' }}</span></button></span>
               <button type="button" class="retention" :data-state="row.state" @click="openActivity(row.server)" title="保活提醒设置" :aria-label="'保活提醒设置：' + row.server.name"><ui-icon name="bell"></ui-icon>{{ activityBadge(row.server).label }}</button>
               <span class="up-actions">
@@ -220,7 +220,7 @@
               <p class="up-details-url">{{ row.server.url }}</p>
               <dl>
                 <div><dt>网络代理</dt><dd>{{ row.server.proxyId ? getProxyName(row.server.proxyId) : '不使用' }}</dd></div>
-                <div><dt>节点选项</dt><dd>{{ [row.server.priorityMetadata && '元数据优先', row.server.playbackMode !== 'direct' && row.server.directRedirect && '302 直通', row.server.pagedScan && '分页扫描'].filter(Boolean).join(' · ') || '默认' }}</dd></div>
+                <div><dt>节点选项</dt><dd>{{ [row.server.priorityMetadata && '元数据优先', row.server.playbackMode !== 'direct' && row.server.directRedirect && '302 直通', row.server.playbackMode === 'direct' && row.server.directImages && '图片直连', row.server.pagedScan && '分页扫描'].filter(Boolean).join(' · ') || '默认' }}</dd></div>
                 <div><dt>并发上限</dt><dd>{{ row.server.maxConcurrent || '不限' }}</dd></div>
                 <div><dt>有效观看</dt><dd>{{ activityObservedText(row.server, 'lastQualifiedAt').replace(/:\d\d$/, '') }}</dd></div>
                 <div><dt>最近活动</dt><dd>{{ activityObservedText(row.server, 'lastActivityAt').replace(/:\d\d$/, '') }}</dd></div>
@@ -953,6 +953,11 @@
           </div>
           <div><label class="field-label" for="server-dialog-follow-redirects">跟随上游重定向</label><select v-model="serverForm.followRedirects" id="server-dialog-follow-redirects" class="field"><option :value="true">跟随（默认）</option><option :value="false">不跟随</option></select><p class="hint">上游返回 301/302/303/307/308 时是否自动跟到新地址。选择「不跟随」后按上游错误处理，不会把上游的重定向地址交给客户端。</p></div>
           <div v-if="serverForm.playbackMode !== 'direct'"><label class="field-label" for="server-dialog-direct-redirect">播放 302 直通</label><select v-model="serverForm.directRedirect" id="server-dialog-direct-redirect" class="field"><option :value="false">关闭（默认）</option><option :value="true">开启</option></select><p class="hint">中转模式下，上游对播放流返回 302 跳转（STRM 网盘直链）时把跳转地址交给播放器直连，媒体流量不经本代理。开启后「跟随上游重定向」对流请求不再生效。</p></div>
+          <div v-if="serverForm.playbackMode === 'direct'">
+            <label class="field-label" for="server-dialog-direct-images">图片直连</label>
+            <select v-model="serverForm.directImages" id="server-dialog-direct-images" class="field"><option :value="false">关闭（默认，EIO 中转）</option><option :value="true">开启（302 直连）</option></select>
+            <p class="hint">直连模式下，将管理员和已授权用户的海报、背景图等图片请求 302 到上游（含共享账号令牌），减少本机带宽；开启后不再走多上游缺图兜底，HTTPS 页面配 HTTP 上游可能无法加载。匿名与条件缓存请求仍由 EIO 中转。</p>
+          </div>
           <div><label class="field-label" for="server-dialog-paged-scan">合并查询分页扫描</label><select v-model="serverForm.pagedScan" id="server-dialog-paged-scan" class="field"><option :value="false">单次拉取（默认）</option><option :value="true">200 分页</option></select><p class="hint">跨服合并条目查询的拉取方式。默认单次 Limit=5000；「200 分页」改为每次 Limit=200 翻页拉满 5000，适合拒绝大 Limit 请求的上游（如魔改 Emby）。</p></div>
           <div><label class="field-label" for="server-dialog-proxy-id">使用网络代理</label><select v-model="serverForm.proxyId" id="server-dialog-proxy-id" class="field"><option :value="null">不使用</option><option v-for="p in proxyList" :key="p.id" :value="p.id">{{ p.name }}</option><option v-if="serverForm.proxyId && !proxyList.some(p => p.id === serverForm.proxyId)" :value="serverForm.proxyId">已删除的代理，请重新选择</option></select><p class="hint">代理不可用时会停止连接该上游，不会改为直连。</p></div>
           <label class="check"><input type="checkbox" v-model="serverForm.priorityMetadata"><span>元数据优先</span></label>
@@ -984,7 +989,7 @@
     <div ref="directDialog" tabindex="-1" role="dialog" aria-modal="true" aria-labelledby="direct-dialog-title" class="dialog dialog-md outline-none" @keydown.esc="cancelDirectPlayback">
       <div class="dialog-head"><h3 id="direct-dialog-title">开启直连模式？</h3><button type="button" @click="cancelDirectPlayback" class="icon-btn" title="关闭" aria-label="关闭"><ui-icon name="x"></ui-icon></button></div>
       <div class="dialog-body">
-        <p class="text-sm">视频将由播放器直接从上游下载，不经过 EIO，可以节省服务器流量。但请先了解风险：</p>
+        <p class="text-sm">视频、音频与字幕将由客户端直接从上游下载，不经过 EIO，可以节省服务器流量。但请先了解风险：</p>
         <ul class="list-disc pl-5 space-y-1 text-sm">
           <li>获得授权的用户能拿到上游共享账号的令牌，可以绕过 EIO 访问该账号的全部内容。</li>
           <li>关闭授权或禁用用户后，已拿到的令牌仍然有效，需要在上游注销令牌或更换 API Key。</li>

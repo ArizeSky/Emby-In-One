@@ -253,7 +253,7 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 	// Direct mode answers a qualifying media resource with a 302 to the real
 	// upstream URL. Every authorization check and the resource observation above
 	// have already passed.
-	if a.directPlaybackEligible(r, client, route, isMediaResourceURL(entry.ResourceURL)) {
+	if a.directPlaybackEligible(r, client, route, isDirectResourceURL(entry.ResourceURL)) {
 		if target, ok, err := directResourceTarget(client, entry.ResourceURL, reqCtx); ok {
 			if err != nil {
 				if !writePreparationError(w, err) {
@@ -261,7 +261,7 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 				}
 				return
 			}
-			a.writeDirectPlaybackRedirect(w, r, client, virtualItemID, target)
+			a.writeDirectRedirect(w, r, "direct_playback", client, virtualItemID, target)
 			return
 		}
 	}

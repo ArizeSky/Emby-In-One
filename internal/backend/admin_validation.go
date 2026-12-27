@@ -516,6 +516,9 @@ func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCre
 		if body.DirectRedirect != nil {
 			dst.DirectRedirect = *body.DirectRedirect
 		}
+		if body.DirectImages != nil {
+			dst.DirectImages = *body.DirectImages
+		}
 		if body.PagedScan != nil {
 			dst.PagedScan = *body.PagedScan
 		}
@@ -582,6 +585,9 @@ func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCre
 	}
 	if body.DirectRedirect != nil {
 		dst.DirectRedirect = *body.DirectRedirect
+	}
+	if body.DirectImages != nil {
+		dst.DirectImages = *body.DirectImages
 	}
 	if body.PagedScan != nil {
 		dst.PagedScan = *body.PagedScan

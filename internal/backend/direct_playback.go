@@ -11,22 +11,41 @@ const (
 	playbackModeDirect = "direct"
 )
 
-// directPlaybackEligible reports whether a media stream request has already
-// passed every authorization check and may be answered with a 302 to the real
-// upstream. Only the video media route qualifies; the built-in web player,
-// restricted users and ungranted users always stay proxied.
-func (a *App) directPlaybackEligible(r *http.Request, client *UpstreamClient, route streamRoute, media bool) bool {
-	if a == nil || client == nil || route.pathPrefix != videoStreamRoute.pathPrefix || !media {
+func isSubtitleStreamRest(rest string) bool {
+	lower := "/" + strings.ToLower(rest)
+	return strings.Contains(lower, "/subtitles/") && !strings.Contains(lower, "/attachments/") && !strings.Contains(lower, "/images/")
+}
+
+func isDirectStreamRest(rest string) bool {
+	return isMediaStreamRest(rest) || isSubtitleStreamRest(rest)
+}
+
+func isSubtitleResourceURL(rawURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	return err == nil && isSubtitleStreamRest(parsed.Path)
+}
+
+func isDirectResourceURL(rawURL string) bool {
+	return isMediaResourceURL(rawURL) || isSubtitleResourceURL(rawURL)
+}
+
+func (a *App) directPlaybackEligible(r *http.Request, client *UpstreamClient, route streamRoute, qualifying bool) bool {
+	return qualifying && (route.pathPrefix == videoStreamRoute.pathPrefix || route.pathPrefix == audioStreamRoute.pathPrefix) && a.directPlaybackAllowed(r, client)
+}
+
+// All redirects carrying the shared upstream token require the same grant.
+func (a *App) directPlaybackAllowed(r *http.Request, client *UpstreamClient) bool {
+	if a == nil || r == nil || client == nil {
 		return false
 	}
 	if a.streamPlaybackMode(client) != playbackModeDirect {
 		return false
 	}
 	reqCtx := requestContextFrom(r.Context())
-	if reqCtx == nil || reqCtx.Playback != nil {
+	if reqCtx == nil || reqCtx.ProxyUser == nil || reqCtx.Playback != nil {
 		return false
 	}
-	if maxR, blockUnrated := a.parentalPolicyFor(r); maxR > 0 || blockUnrated {
+	if maxR, blockUnrated := a.parentalPolicyFor(r); maxR != 0 || blockUnrated {
 		return false
 	}
 	return a.directPlaybackGranted(reqCtx)
@@ -55,12 +74,12 @@ func (a *App) serveDirectPlayback(w http.ResponseWriter, r *http.Request, client
 		}
 		return
 	}
-	a.writeDirectPlaybackRedirect(w, r, client, virtualItemID, target)
+	a.writeDirectRedirect(w, r, "direct_playback", client, virtualItemID, target)
 }
 
-func (a *App) writeDirectPlaybackRedirect(w http.ResponseWriter, r *http.Request, client *UpstreamClient, virtualItemID, target string) {
+func (a *App) writeDirectRedirect(w http.ResponseWriter, r *http.Request, kind string, client *UpstreamClient, virtualItemID, target string) {
 	if a.Logger != nil {
-		a.Logger.Infof("direct_playback trace=%s item=%s server=%s method=%s",
+		a.Logger.Infof("%s trace=%s item=%s server=%s method=%s", kind,
 			playbackTraceID(r), virtualItemID, client.ID, r.Method)
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -85,7 +104,8 @@ func directResourceTarget(client *UpstreamClient, rawURL string, reqCtx *Request
 		return "", false, nil
 	}
 	path := strings.Join(stripDirectStreamBasePath(segments, client), "/")
-	if !strings.HasPrefix(strings.ToLower(path), "/videos/") {
+	lower := strings.ToLower(path)
+	if !strings.HasPrefix(lower, "/videos/") && !strings.HasPrefix(lower, "/audio/") {
 		return "", false, nil
 	}
 	target, err := client.BuildURL(path, parsed.Query(), true, reqCtx)
@@ -105,4 +125,21 @@ func isMediaResourceURL(rawURL string) bool {
 	lower := strings.ToLower(parsed.Path)
 	return !strings.Contains(lower, "/subtitles/") && !strings.Contains(lower, "/attachments/") &&
 		!strings.Contains(lower, "/images/")
+}
+
+func (a *App) directImageEligible(r *http.Request, client *UpstreamClient) bool {
+	return a.directPlaybackAllowed(r, client) && client.Config.DirectImages
+}
+
+func (a *App) serveDirectImage(w http.ResponseWriter, r *http.Request, client *UpstreamClient, itemID, imagePath string, imageQuery url.Values) bool {
+	target, err := client.BuildURL(imagePath, imageQuery, true, requestContextFrom(r.Context()))
+	if err != nil {
+		return writePreparationError(w, err)
+	}
+	parsed, err := url.Parse(target)
+	if err != nil || parsed.Host == "" || parsed.User != nil || client.classifyOutboundTarget(parsed) != outboundTargetTrusted || clientResourceBounces(r.Host, parsed) {
+		return false
+	}
+	a.writeDirectRedirect(w, r, "direct_image", client, itemID, target)
+	return true
 }

@@ -21,6 +21,7 @@ type adminUpstreamInput struct {
 	ProxyID                   *string               `json:"proxyId"`
 	PriorityMetadata          *bool                 `json:"priorityMetadata"`
 	DirectRedirect            *bool                 `json:"directRedirect"`
+	DirectImages              *bool                 `json:"directImages"`
 	PagedScan                 *bool                 `json:"pagedScan"`
 	CustomUserAgent           *string               `json:"customUserAgent"`
 	CustomClient              *string               `json:"customClient"`

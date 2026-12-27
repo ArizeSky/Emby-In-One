@@ -114,6 +114,7 @@ type UpstreamConfig struct {
 	// external redirect target is handed to the client; targets that stay on the
 	// proxy itself or on the upstream's own hosts are fetched here instead.
 	DirectRedirect bool
+	DirectImages   bool
 }
 
 type ConfigStore struct {
@@ -764,6 +765,8 @@ func assignListField(cfg *Config, listName string, index int, key, value string)
 			upstream.PagedScan = parseBoolValue(value)
 		case "directRedirect":
 			upstream.DirectRedirect = parseBoolValue(value)
+		case "directImages":
+			upstream.DirectImages = parseBoolValue(value)
 		}
 	}
 }
@@ -906,6 +909,9 @@ func renderConfigYAML(cfg *Config) string {
 			}
 			if upstream.DirectRedirect {
 				fmt.Fprintf(&b, "    directRedirect: true\n")
+			}
+			if upstream.DirectImages {
+				fmt.Fprintf(&b, "    directImages: true\n")
 			}
 		}
 	}

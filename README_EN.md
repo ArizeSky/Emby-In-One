@@ -384,6 +384,7 @@ upstream:
     streamingUrls: ["https://cdn.example.com", "https://backup.example.com"]   # Streaming lines, ordered; the first is primary. A single line can use streamingUrl.
     followRedirects: true                      # Follow upstream redirects; on by default
     directRedirect: false                      # In proxy mode, hand eligible external playback redirects to the client; off by default
+    directImages: false                        # In direct mode, 302-redirect images for admins and authorized users to the upstream; off by default
     proxyId: null                              # Associate with proxy ID from proxy pool
     priorityMetadata: false                    # Prefer using this server's metadata when merging
     maxConcurrent: 3                           # Max concurrent playbacks, 0 means unlimited (affects regular users only)
@@ -573,7 +574,7 @@ Authentication decision and fault tolerance logic:
 | Mode | Working Principle | Applicable Scenarios |
 |------|-------------------|----------------------|
 | `proxy` | Traffic is forwarded via the proxy server. Fragment URLs in HLS manifests (`.m3u8`) are rewritten as relative proxy paths. Supports Range requests, subtitles, and attachments. | Upstream lacks public IP; Need to hide upstream address from clients; Requires reverse proxy/public domain compatibility |
-| `direct` | Video requests from administrators and authorized users get a 302 to the upstream, and the player downloads from it directly without passing through this site. Other users, the web player, audio, subtitles and images are still relayed. | Saving traffic on this site when the authorized users are trusted |
+| `direct` | Video, audio and subtitle requests from administrators and authorized users get a 302 to the upstream, and the client downloads from it directly without passing through this site; `directImages` can optionally be enabled for images (off by default). Other users, the built-in web player, attachments, and anonymous/conditional image requests are still relayed. | Saving traffic on this site when the authorized users are trusted |
 
 `proxy` is used when `playbackMode` is omitted. `direct` can only be set on an individual upstream; the global `playback.mode` supports only `proxy`.
 
@@ -588,6 +589,8 @@ Authentication decision and fault tolerance logic:
 > **The old `redirect` mode has been removed.** Existing configurations are converted to `proxy` with "Playback 302 passthrough" and "Follow upstream redirects" enabled. They never become `direct`.
 
 > **Playback 302 passthrough (`directRedirect`, off by default)** — In proxy mode, an external media link that the upstream issued for this fetch and that passes validation (for example a STRM netdisk link) can be handed to the player, which then connects to the external target directly. Strict web playback and users under a parental rating cap are still relayed by this site; hops this site must follow stay governed by `followRedirects`.
+
+> **Direct images (`directImages`, off by default)** — Effective only in direct mode. When enabled, image GET requests (posters, backdrops, etc.) from administrators and authorized users are also answered with a 302 to the upstream (carrying the shared account token), reducing host bandwidth. Anonymous, HEAD, and conditional cache requests remain relayed. Enabling this bypasses multi-upstream missing-image fallback, and HTTPS pages paired with HTTP upstreams may fail to load images due to browser mixed-content rules.
 
 An upstream can configure **multiple streaming lines** (`streamingUrls`, an ordered list): the first entry is the primary line, the rest are fallbacks. All lines must point to the same Emby server (multiple lines are multiple routes to one server, not mirrored servers — transcoding sessions live on the server itself, so switching lines across mirrors causes 404s).
 

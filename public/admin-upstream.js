@@ -21,7 +21,7 @@
 
   function playbackModeHint(mode) {
     if (normalizePlaybackMode(mode) === 'direct') {
-      return '管理员和已授权用户的视频请求会 302 跳转到上游，由播放器直接从上游下载，不经过 EIO；其他用户和网页播放器仍由 EIO 中转。';
+      return '管理员和已授权用户的视频、音频与字幕请求会 302 跳转到上游，由客户端直接从上游下载，不经过 EIO；可选开启下方「图片直连」；其他用户和内置网页播放仍由 EIO 中转。';
     }
     return '视频由 EIO 从上游取回，再发给播放器，流量经过本机。上游跳转到网盘或 CDN 时，可开启下方「播放 302 直通」，让播放器直接下载。';
   }
@@ -37,6 +37,7 @@
       streamingUrlsText: '', authType: 'password', playbackMode: 'proxy',
       spoofClient: 'passthrough', uaProfileId: '', expectedIdentityBinding: null,
       followRedirects: true, proxyId: null, priorityMetadata: false, directRedirect: false,
+      directImages: false,
       pagedScan: false, maxConcurrent: 0, clearPassword: false,
       customUserAgent: '', customClient: '', customClientVersion: '', customDeviceName: '', customDeviceId: ''
     };
@@ -61,6 +62,7 @@
       proxyId: s.proxyId || null,
       priorityMetadata: !!s.priorityMetadata,
       directRedirect: !!s.directRedirect,
+      directImages: !!s.directImages,
       pagedScan: !!s.pagedScan,
       maxConcurrent: s.maxConcurrent || 0,
       clearPassword: false,
@@ -92,6 +94,7 @@
       proxyId: form.proxyId || '',
       priorityMetadata: form.priorityMetadata === true,
       directRedirect: form.directRedirect === true,
+      directImages: form.directImages === true,
       pagedScan: form.pagedScan === true,
       customUserAgent: form.customUserAgent || '',
       customClient: form.customClient || '',

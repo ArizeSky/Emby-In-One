@@ -139,7 +139,7 @@ func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, route streamRo
 	// Direct mode answers qualifying media requests with a 302 to the real
 	// upstream URL. Every authorization check and the playback slot switch above
 	// have already passed.
-	if a.directPlaybackEligible(r, client, route, isMediaStreamRest(rest)) {
+	if a.directPlaybackEligible(r, client, route, isDirectStreamRest(rest)) {
 		a.serveDirectPlayback(w, r, client, upstreamPath, query, virtualItemID)
 		return
 	}

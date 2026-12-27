@@ -640,6 +640,11 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		} else {
 			transport = conditional
 		}
+		if authenticated && r.Method == http.MethodGet && len(conditional) == 0 && a.directImageEligible(r, client) {
+			if a.serveDirectImage(w, r, client, itemID, imagePath, imageQuery) {
+				return
+			}
+		}
 		var err error
 		// The image handler follows redirects itself, so it pins one identity for
 		// the first hop and every follow: a candidate fallback or a concurrent
