@@ -1,6 +1,6 @@
 # Emby-In-One
 
-> **Current stable: V1.4.4**
+> **Current stable: V1.4.4** | **Latest preview: V1.4.5-rc1**
 
 [![License: GPL v3](https://img.shields.io/github/license/ArizeSky/Emby-In-One?color=blue)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.27.5+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
