@@ -344,8 +344,12 @@ type PlaybackLimiter struct {
 	// handoffs holds the capacity units claimed by external-player (handoff)
 	// links. It is keyed like streams so both protocols share one capacity
 	// count; see playback_limiter_handoff.go for the slot lifecycle.
-	handoffs    map[streamKey]*handoffSlot
-	nextVersion uint64
+	handoffs map[streamKey]*handoffSlot
+	// mediaStreams holds actual media deliveries. It shares the same key and
+	// capacity count with session units and handoffs; see
+	// playback_limiter_media_stream.go.
+	mediaStreams map[streamKey]*mediaStreamSlot
+	nextVersion  uint64
 	// nowFn is the injectable clock. Production leaves it nil (clockNow falls
 	// back to time.Now); tests set it so liveness, pending and cleanup deadlines
 	// are deterministic instead of racing the wall clock.
@@ -354,8 +358,9 @@ type PlaybackLimiter struct {
 
 func NewPlaybackLimiter() *PlaybackLimiter {
 	return &PlaybackLimiter{
-		streams:  make(map[streamKey]*streamEntry),
-		handoffs: make(map[streamKey]*handoffSlot),
+		streams:      make(map[streamKey]*streamEntry),
+		handoffs:     make(map[streamKey]*handoffSlot),
+		mediaStreams: make(map[streamKey]*mediaStreamSlot),
 	}
 }
 
@@ -380,6 +385,18 @@ func (l *PlaybackLimiter) activeCountLocked(serverID string, now time.Time) int 
 		}
 		// The same key may also carry a live stream unit; count it once.
 		if entry, ok := l.streams[key]; ok && !entry.expired(now) {
+			continue
+		}
+		count++
+	}
+	for key, slot := range l.mediaStreams {
+		if key.ServerID != serverID || !slot.live(now) {
+			continue
+		}
+		if entry, ok := l.streams[key]; ok && !entry.expired(now) {
+			continue
+		}
+		if handoff, ok := l.handoffs[key]; ok && handoff.live(now) {
 			continue
 		}
 		count++
@@ -459,7 +476,7 @@ func (l *PlaybackLimiter) TryReserve(userID, serverID, itemID string, maxConcurr
 
 	// A live handoff slot on this exact key is already counted, so the same unit
 	// is reused instead of being refused as one unit over the limit.
-	if l.liveHandoffLocked(key, now) == nil && l.activeCountLocked(serverID, now) >= maxConcurrent {
+	if l.liveHandoffLocked(key, now) == nil && l.liveMediaStreamLocked(key, now) == nil && l.activeCountLocked(serverID, now) >= maxConcurrent {
 		return playbackSlotReservation{}, false
 	}
 	version := l.bumpVersionLocked()
@@ -615,7 +632,7 @@ func (l *PlaybackLimiter) EnsureStreamSlot(userID string, serverID string, itemI
 
 	// A live handoff slot on this exact key is already counted, so the same unit
 	// is reused instead of being refused as one unit over the limit.
-	if l.liveHandoffLocked(key, now) == nil && l.activeCountLocked(serverID, now) >= maxConcurrent {
+	if l.liveHandoffLocked(key, now) == nil && l.liveMediaStreamLocked(key, now) == nil && l.activeCountLocked(serverID, now) >= maxConcurrent {
 		return 0, false
 	}
 	version := l.bumpVersionLocked()
@@ -807,6 +824,12 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 	key := streamKey{UserID: userID, ServerID: serverID}
 	entry := l.dropExpiredLocked(key, now)
 	if entry == nil {
+		// A delivery-only unit has no session reservation behind it. A verified
+		// stop still explicitly ends its reconnect grace; an open response
+		// remains counted until its last read finishes.
+		if kind == playbackEventStopped && l.retireMediaStreamLocked(key, itemID) {
+			return playbackSessionVerdict{Tracked: true, Accepted: true, Release: true}
+		}
 		// No unit to protect (no limit, admins, or an expired unit). Nothing is
 		// released here; local progress is decided by the progress owner.
 		return untrackedVerdict()
@@ -817,6 +840,9 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 	// use. Refresh that liveness (never ownership) before the ownership rules
 	// below, which would otherwise return without touching any heartbeat (P1-1).
 	if handled, carryVerdict := l.carryEventLocked(entry, itemID, identity, kind, now); handled {
+		if kind == playbackEventStopped {
+			l.retireMediaStreamLocked(key, itemID)
+		}
 		return carryVerdict
 	}
 	itemMatches := entry.ItemID == "" || itemID == "" || entry.ItemID == itemID
@@ -926,6 +952,7 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 		if liveClaim {
 			if !identity.empty() && entry.Claim.matches(identity) {
 				delete(l.streams, key)
+				l.retireMediaStreamLocked(key, itemID)
 				verdict.Accepted = true
 				verdict.Release = true
 				return verdict
@@ -950,6 +977,7 @@ func (l *PlaybackLimiter) trackSessionEvent(userID, serverID, itemID string, ide
 			return verdict
 		}
 		delete(l.streams, key)
+		l.retireMediaStreamLocked(key, itemID)
 		verdict.Accepted = true
 		verdict.Release = true
 		return verdict
@@ -1094,4 +1122,5 @@ func (l *PlaybackLimiter) Cleanup() {
 	now := l.clockNow()
 	l.pruneExpiredStreamsLocked(now)
 	l.pruneHandoffsLocked(now)
+	l.pruneMediaStreamsLocked(now)
 }

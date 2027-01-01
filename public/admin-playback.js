@@ -116,6 +116,35 @@
     return handoff.confirmed ? '外部播放器（等待重连）' : '外部播放器（未确认）';
   }
 
+  // Human description of the actual media delivery part of a unit.
+  function mediaStreamLabel(mediaStream) {
+    if (!mediaStream) return '';
+    if (mediaStream.inFlight > 0) return '视频流读取中（' + mediaStream.inFlight + ' 个请求）';
+    return mediaStream.confirmed ? '视频流（等待重连）' : '视频流（未确认）';
+  }
+
+  // Capacity metadata prefers the proof that is closing the gap between
+  // requests: actual media writes first, then session heartbeats and handoffs.
+  function lastActivityAt(unit) {
+    if (!unit) return '';
+    if (unit.mediaStream) return unit.mediaStream.lastActivityAt || '';
+    if (unit.session) return unit.session.lastHeartbeatAt || '';
+    if (unit.handoff) return unit.handoff.lastActivityAt || '';
+    return '';
+  }
+
+  function expiresAt(unit) {
+    if (!unit) return '';
+    if (unit.mediaStream) return unit.mediaStream.expiresAt || '';
+    if (unit.session) return unit.session.expiresAt || '';
+    if (unit.handoff) return unit.handoff.expiresAt || '';
+    return '';
+  }
+
+  function reading(unit) {
+    return !!(unit && ((unit.mediaStream && unit.mediaStream.inFlight > 0) || (unit.handoff && unit.handoff.inFlight > 0)));
+  }
+
   function apply(state, payload) {
     state.serverNow = payload && payload.serverNow || '';
     state.heartbeatSeconds = Number(payload && payload.heartbeatSeconds) || 0;
@@ -245,6 +274,10 @@
     userLabel: userLabel,
     limitLabel: limitLabel,
     atLimit: atLimit,
-    handoffLabel: handoffLabel
+    handoffLabel: handoffLabel,
+    mediaStreamLabel: mediaStreamLabel,
+    lastActivityAt: lastActivityAt,
+    expiresAt: expiresAt,
+    reading: reading
   };
 })(typeof window !== 'undefined' ? window : globalThis);

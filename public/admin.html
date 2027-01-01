@@ -254,14 +254,15 @@
             <li v-if="playbackPanel.units.length === 0" class="empty">当前没有占用中的播放名额。</li>
             <li v-for="unit in playbackPanel.units" :key="unit.serverId + '/' + unit.userId" class="record record-facts">
               <div class="record-main">
-                <div class="record-title"><span class="record-name">{{ playbackFmt('userLabel', unit) }}</span><span v-if="unit.session" class="badge" :class="playbackFmt('stateMeta', unit.session.state).className" :title="playbackFmt('stateMeta', unit.session.state).hint">{{ playbackFmt('stateMeta', unit.session.state).label }}</span></div>
+                <div class="record-title"><span class="record-name">{{ playbackFmt('userLabel', unit) }}</span><span v-if="unit.session" class="badge" :class="playbackFmt('stateMeta', unit.session.state).className" :title="playbackFmt('stateMeta', unit.session.state).hint">{{ playbackFmt('stateMeta', unit.session.state).label }}</span><span v-else-if="unit.mediaStream" class="badge badge-mute" title="实际视频流请求持有该名额">视频流</span></div>
                 <div class="record-sub">{{ playbackFmt('serverLabel', unit) }}</div>
                 <div v-if="unit.handoff" class="hint">{{ playbackFmt('handoffLabel', unit.handoff) }}</div>
+                <div v-if="unit.mediaStream" class="hint">{{ playbackFmt('mediaStreamLabel', unit.mediaStream) }}</div>
               </div>
               <dl class="record-fields">
-                <div><dt>条目 ID</dt><dd>{{ unit.session && unit.session.itemId ? unit.session.itemId : '—' }}</dd></div>
-                <div><dt>最后心跳</dt><dd :title="unit.session ? playbackFmt('localTime', unit.session.lastHeartbeatAt) : (unit.handoff ? playbackFmt('localTime', unit.handoff.lastActivityAt) : '')">{{ unit.session ? playbackFmt('ago', unit.session.lastHeartbeatAt, playbackPanel.serverNow) : (unit.handoff ? playbackFmt('ago', unit.handoff.lastActivityAt, playbackPanel.serverNow) : '—') }}</dd></div>
-                <div><dt>剩余有效期</dt><dd><span v-if="unit.session">{{ playbackFmt('remaining', unit.session.expiresAt, playbackPanel.serverNow) }}</span><span v-else-if="unit.handoff && unit.handoff.expiresAt">{{ playbackFmt('remaining', unit.handoff.expiresAt, playbackPanel.serverNow) }}</span><span v-else-if="unit.handoff" class="text-slate-500">读取中</span></dd></div>
+                <div><dt>条目 ID</dt><dd>{{ unit.session && unit.session.itemId ? unit.session.itemId : (unit.mediaStream && unit.mediaStream.itemId ? unit.mediaStream.itemId : '—') }}</dd></div>
+                <div><dt>最后活动</dt><dd :title="playbackFmt('localTime', playbackFmt('lastActivityAt', unit))">{{ playbackFmt('ago', playbackFmt('lastActivityAt', unit), playbackPanel.serverNow) }}</dd></div>
+                <div><dt>剩余有效期</dt><dd><span v-if="playbackFmt('expiresAt', unit)">{{ playbackFmt('remaining', playbackFmt('expiresAt', unit), playbackPanel.serverNow) }}</span><span v-else-if="playbackFmt('reading', unit)" class="text-slate-500">读取中</span></dd></div>
               </dl>
             </li>
           </ul>

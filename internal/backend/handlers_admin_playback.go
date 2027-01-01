@@ -51,6 +51,7 @@ func (a *App) handleAdminPlaybackActive(w http.ResponseWriter, r *http.Request) 
 			"serverKnown": info.known,
 			"session":     nil,
 			"handoff":     nil,
+			"mediaStream": nil,
 		}
 		if session := unit.Session; session != nil {
 			entry["session"] = map[string]any{
@@ -66,6 +67,15 @@ func (a *App) handleAdminPlaybackActive(w http.ResponseWriter, r *http.Request) 
 				"inFlight":       handoff.InFlight,
 				"lastActivityAt": adminPlaybackTime(handoff.LastActivity),
 				"expiresAt":      adminPlaybackTime(handoff.ExpiresAt),
+			}
+		}
+		if mediaStream := unit.MediaStream; mediaStream != nil {
+			entry["mediaStream"] = map[string]any{
+				"itemId":         mediaStream.ItemID,
+				"confirmed":      mediaStream.Confirmed,
+				"inFlight":       mediaStream.InFlight,
+				"lastActivityAt": adminPlaybackTime(mediaStream.LastActivity),
+				"expiresAt":      adminPlaybackTime(mediaStream.ExpiresAt),
 			}
 		}
 		entries = append(entries, entry)

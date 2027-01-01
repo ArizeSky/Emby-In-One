@@ -127,6 +127,15 @@ func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, route streamRo
 			return
 		}
 	}
+	var mediaLease *mediaStreamReadLease
+	if r.Method == http.MethodGet && isMediaStreamRest(rest) {
+		var allowed bool
+		mediaLease, allowed = a.beginMediaStream(w, r, client.ID, virtualItemID)
+		if !allowed {
+			return
+		}
+		defer mediaLease.Release()
+	}
 	upstreamPath := route.pathPrefix + "/" + originalID + "/" + escapeStreamRest(rest)
 	if a.Logger != nil {
 		a.Logger.Infof("%s: %s/%s/%s -> [%s] %s",
@@ -140,17 +149,17 @@ func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, route streamRo
 	// upstream URL. Every authorization check and the playback slot switch above
 	// have already passed.
 	if a.directPlaybackEligible(r, client, route, isDirectStreamRest(rest)) {
-		if a.serveDirectPlayback(w, r, client, upstreamPath, query, virtualItemID) {
+		if a.serveDirectPlayback(w, r, client, upstreamPath, query, virtualItemID, mediaLease.Activity) {
 			return
 		}
 	}
 
-	a.forwardStream(w, r, client, upstreamPath, query, rest, virtualItemID, originalID)
+	a.forwardStream(w, r, client, upstreamPath, query, rest, virtualItemID, originalID, mediaLease.Activity)
 }
 
 // forwardStream performs the upstream request and copies the response back,
 // rewriting HLS manifests so their URLs keep pointing at this proxy.
-func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *UpstreamClient, upstreamPath string, query url.Values, rest, virtualItemID, originalID string) {
+func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *UpstreamClient, upstreamPath string, query url.Values, rest, virtualItemID, originalID string, activity func()) {
 	reqCtx := requestContextFrom(r.Context())
 	// One cancelable child context covers the upstream fetch and its body for the
 	// whole response. The parent request still cancels the upstream immediately;
@@ -263,6 +272,9 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 					// Proven target's own signature: keep the original URI bytes
 					// and never relay the upstream redirect's HTML body.
 					writeClientResourceRedirect(w, resp, decision.URL, resp.StatusCode)
+					if activity != nil {
+						activity()
+					}
 					return
 				}
 				if !followRedirect(decision.URL) {
@@ -392,7 +404,9 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 		storeHLSSegmentPositions(timelineSession, rest, manifest)
 		w.Header().Set("Content-Type", "application/x-mpegURL")
 		w.WriteHeader(resp.StatusCode)
-		_, _ = io.WriteString(w, manifest)
+		if written, _ := io.WriteString(w, manifest); written > 0 && activity != nil {
+			activity()
+		}
 		return
 	}
 
@@ -412,7 +426,9 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 	if rewritten {
 		copyStreamResponseHeaders(w, resp)
 		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(body)
+		if written, _ := w.Write(body); resp.StatusCode >= 200 && resp.StatusCode < 300 && written > 0 && activity != nil {
+			activity()
+		}
 		return
 	}
 	// 中文：启用读空闲时先探测首段可读性，未提交前超时回 504，已提交后由拷贝层
@@ -454,7 +470,10 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 	// The final media body goes through the shared copy entry so this exit gets
 	// the same bounded buffer, truncation/cancel attribution and safe accounting
 	// as the resource and handoff exits.
-	a.copyMediaStreamBodyWithCancel(w, r, resp, "stream", prefix, prefixErr, cancelUpstream)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		activity = nil
+	}
+	a.copyMediaStreamBodyWithCancelAndActivity(w, r, resp, "stream", prefix, prefixErr, cancelUpstream, activity)
 }
 
 // resolveStreamTarget returns the client and the original item id to stream from.

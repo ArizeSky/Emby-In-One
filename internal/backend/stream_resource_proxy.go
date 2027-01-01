@@ -236,6 +236,15 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 		}
 		return
 	}
+	var mediaLease *mediaStreamReadLease
+	if r.Method == http.MethodGet && isMediaResourceURL(entry.ResourceURL) {
+		var admitted bool
+		mediaLease, admitted = a.beginMediaStream(w, r, entry.ServerID, virtualItemID)
+		if !admitted {
+			return
+		}
+		defer mediaLease.Release()
+	}
 	if !a.StreamResources.touch(opaqueID) {
 		w.WriteHeader(http.StatusGone)
 		return
@@ -263,6 +272,7 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 			}
 			if directRedirectTargetSafe(r, client, target) {
 				a.writeDirectRedirect(w, r, "direct_playback", client, virtualItemID, target)
+				mediaLease.Activity()
 				return
 			}
 		}
@@ -311,6 +321,7 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 	defer resp.Body.Close()
 	if handOff != nil {
 		writeClientResourceRedirect(w, resp, handOff.URL, resp.StatusCode)
+		mediaLease.Activity()
 		return
 	}
 	if isRedirectStatus(resp.StatusCode) {
@@ -365,7 +376,9 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 		w.Header().Set("Content-Type", "application/x-mpegURL")
 		w.Header().Del("Content-Length")
 		w.WriteHeader(resp.StatusCode)
-		_, _ = io.WriteString(w, rewritten)
+		if written, _ := io.WriteString(w, rewritten); written > 0 {
+			mediaLease.Activity()
+		}
 		return
 	}
 	if r.Method == http.MethodHead {
@@ -389,11 +402,17 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 	copyStreamResponseHeaders(w, resp)
 	if rewritten {
 		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(body)
+		if written, _ := w.Write(body); resp.StatusCode >= 200 && resp.StatusCode < 300 && written > 0 {
+			mediaLease.Activity()
+		}
 		return
 	}
 	w.WriteHeader(resp.StatusCode)
-	a.copyMediaStreamBodyWithCancel(w, r, resp, "stream-resource", nil, nil, cancelResource)
+	var activity func()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		activity = mediaLease.Activity
+	}
+	a.copyMediaStreamBodyWithCancelAndActivity(w, r, resp, "stream-resource", nil, nil, cancelResource, activity)
 }
 
 // streamResourceHandleID strips the cosmetic extension suffix from a resource
