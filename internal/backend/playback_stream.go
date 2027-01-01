@@ -80,7 +80,16 @@ func (a *App) proxyStrictPlaybackStream(w http.ResponseWriter, r *http.Request, 
 	if !a.allowStreamVersion(w, r, client, original, versionSelection(query), rest) {
 		return
 	}
+	var mediaLease *mediaStreamReadLease
+	if r.Method == http.MethodGet && isMediaStreamRest(rest) {
+		var allowed bool
+		mediaLease, allowed = a.beginMediaStream(w, r, binding.ServerID, item)
+		if !allowed {
+			return
+		}
+		defer mediaLease.Release()
+	}
 	// Strict attempts stay proxied even when native requests use direct mode:
 	// browser-direct fetches cannot present the selected upstream identity.
-	a.forwardStream(w, r, client, route.pathPrefix+"/"+original+"/"+escapeStreamRest(rest), query, rest, item, original)
+	a.forwardStream(w, r, client, route.pathPrefix+"/"+original+"/"+escapeStreamRest(rest), query, rest, item, original, mediaLease.Activity)
 }

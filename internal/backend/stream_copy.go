@@ -343,12 +343,20 @@ func (a *App) copyMediaStreamBody(w http.ResponseWriter, r *http.Request, resp *
 // cancelRead when a blocked read exceeds timeouts.streamIdle, so the caller must
 // have created the upstream request from a cancelable child context.
 func (a *App) copyMediaStreamBodyWithCancel(w http.ResponseWriter, r *http.Request, resp *http.Response, exit string, prefix []byte, prefixErr error, cancelRead func()) streamCopyResult {
+	return a.copyMediaStreamBodyWithCancelAndActivity(w, r, resp, exit, prefix, prefixErr, cancelRead, nil)
+}
+
+// copyMediaStreamBodyWithCancelAndActivity is the same relay with a liveness
+// callback invoked after every successful media write. The stream exits use it
+// to keep a capacity unit alive for as long as bytes are actually delivered.
+func (a *App) copyMediaStreamBodyWithCancelAndActivity(w http.ResponseWriter, r *http.Request, resp *http.Response, exit string, prefix []byte, prefixErr error, cancelRead func(), activity func()) streamCopyResult {
 	result := copyStreamBody(w, streamCopyRequest{
 		Ctx:         r.Context(),
 		Body:        resp.Body,
 		Prefix:      prefix,
 		PrefixErr:   prefixErr,
 		ExpectedLen: streamCopyExpectedLength(resp),
+		Activity:    activity,
 		IdleTimeout: streamCopyIdleTimeout(a),
 		CancelRead:  cancelRead,
 	})

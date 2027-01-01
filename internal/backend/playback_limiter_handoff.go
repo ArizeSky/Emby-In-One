@@ -91,7 +91,8 @@ func (l *PlaybackLimiter) beginHandoffRead(key streamKey, handoffID string, maxC
 	// the handoff reuses that unit instead of adding one. Only a key with no unit
 	// at all has to pass the capacity check.
 	stream := l.dropExpiredLocked(key, now)
-	if stream == nil && l.activeCountLocked(key.ServerID, now) >= maxConcurrent {
+	mediaStream := l.liveMediaStreamLocked(key, now)
+	if stream == nil && mediaStream == nil && l.activeCountLocked(key.ServerID, now) >= maxConcurrent {
 		return nil, false
 	}
 	slot := &handoffSlot{HandoffID: handoffID, LastActivity: now, Refs: 1}

@@ -34,6 +34,9 @@ type playbackUnitSnapshot struct {
 	Session *playbackSessionUnitSnapshot
 	// Handoff is set when an external-player link holds a live slot for the key.
 	Handoff *playbackHandoffUnitSnapshot
+	// MediaStream is set when actual media delivery is in flight or within its
+	// reconnect grace for the key.
+	MediaStream *playbackMediaStreamUnitSnapshot
 }
 
 type playbackSessionUnitSnapshot struct {
@@ -49,6 +52,16 @@ type playbackHandoffUnitSnapshot struct {
 	LastActivity time.Time
 	// ExpiresAt is zero while reads are in flight: the slot stays counted until
 	// the last read ends, then gets the reconnect grace.
+	ExpiresAt time.Time
+}
+
+type playbackMediaStreamUnitSnapshot struct {
+	ItemID       string
+	Confirmed    bool
+	InFlight     int
+	LastActivity time.Time
+	// ExpiresAt is zero while reads are in flight: the slot stays counted until
+	// the last response ends, then gets the reconnect grace.
 	ExpiresAt time.Time
 }
 
@@ -94,6 +107,21 @@ func (l *PlaybackLimiter) Snapshot() ([]playbackUnitSnapshot, time.Time) {
 			handoff.ExpiresAt = slot.LastActivity.Add(handoffReconnectGrace)
 		}
 		unitFor(key).Handoff = handoff
+	}
+	for key, slot := range l.mediaStreams {
+		if !slot.live(now) {
+			continue
+		}
+		mediaStream := &playbackMediaStreamUnitSnapshot{
+			ItemID:       slot.ItemID,
+			Confirmed:    slot.Confirmed,
+			InFlight:     slot.Refs,
+			LastActivity: slot.LastActivity,
+		}
+		if slot.Refs == 0 {
+			mediaStream.ExpiresAt = slot.LastActivity.Add(mediaStreamReconnectGrace)
+		}
+		unitFor(key).MediaStream = mediaStream
 	}
 	result := make([]playbackUnitSnapshot, 0, len(units))
 	for _, unit := range units {

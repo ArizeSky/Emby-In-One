@@ -81,7 +81,7 @@ func directRedirectTargetSafe(r *http.Request, client *UpstreamClient, target st
 // serveDirectPlayback answers a direct-mode stream request with a 302 to the
 // upstream URL built by the regular BuildURL rules. Returns false when the
 // target fails final safety checks so the caller can fall back to proxying.
-func (a *App) serveDirectPlayback(w http.ResponseWriter, r *http.Request, client *UpstreamClient, upstreamPath string, query url.Values, virtualItemID string) bool {
+func (a *App) serveDirectPlayback(w http.ResponseWriter, r *http.Request, client *UpstreamClient, upstreamPath string, query url.Values, virtualItemID string, activity func()) bool {
 	target, err := client.BuildURL(upstreamPath, query, true, requestContextFrom(r.Context()))
 	if err != nil {
 		if !writePreparationError(w, err) {
@@ -93,6 +93,9 @@ func (a *App) serveDirectPlayback(w http.ResponseWriter, r *http.Request, client
 		return false
 	}
 	a.writeDirectRedirect(w, r, "direct_playback", client, virtualItemID, target)
+	if activity != nil {
+		activity()
+	}
 	return true
 }
 
