@@ -225,8 +225,11 @@ func (a *App) commitPlaybackNegotiation(r *http.Request, sources []map[string]an
 			}
 		}
 		// Http Path is not a media fallback; don't leak the upstream's address.
+		// Keep the key present with the same redacted value used by the
+		// restricted-viewer response rule so strict clients need not reject the
+		// PlaybackInfo DTO as malformed.
 		if source["Protocol"] == "Http" {
-			delete(source, "Path")
+			redactMediaSourcePath(source)
 		}
 	}
 	used := map[string]bool{}

@@ -13,8 +13,9 @@ import "net/http"
 // file layout or a DirectStreamUrl with an upstream api_key (review F-03).
 //
 // This file is the single media-address rule for those exits. It walks arrays
-// and known nested wrappers, removes the upstream media addresses, and leaves
-// IDs, Container, stream metadata and the per-user UserData rebuild untouched.
+// and known nested wrappers, removes the upstream media addresses, retains a
+// redacted MediaSource Path key for clients that require it, and leaves IDs,
+// Container, stream metadata and the per-user UserData rebuild untouched.
 // A locally routed playback/subtitle address is NOT kept here: these exits have
 // no registration proof for the item (the client negotiates controlled URLs
 // through PlaybackInfo / the dedicated detail routes), so the conservative rule
@@ -105,6 +106,17 @@ func sanitizeRestrictedMediaMap(node map[string]any) {
 	// carry no Path/MediaSources and are left to the per-user rebuild.
 	for _, child := range node {
 		sanitizeRestrictedMediaNode(child)
+	}
+	// A MediaSource carries an Id of its own, so the recursive item-DTO rule
+	// above also treats it as a DTO and removes its Path. Restore the redacted
+	// required key after the walk; the upstream address itself was already
+	// destroyed by scrubRestrictedMediaSource and is never restored.
+	if raw, present := node["MediaSources"]; present {
+		for _, source := range clientMediaSourceMaps(raw) {
+			if _, hasPath := source["Path"]; !hasPath {
+				redactMediaSourcePath(source)
+			}
+		}
 	}
 }
 
