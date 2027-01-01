@@ -658,6 +658,12 @@ func (a *App) sanitizeClientDTOMediaFields(r *http.Request, sourceClient *Upstre
 	sanitizeKeys(dto, clientMediaSourceFieldKeys...)
 	for _, source := range clientMediaSourceMaps(dto["MediaSources"]) {
 		sanitizeKeys(source, clientMediaSourceFieldKeys...)
+		// MediaSource.Path is a required non-null field for some clients even
+		// when they negotiate the actual stream through PlaybackInfo. Preserve a
+		// redacted key after an unproven upstream path was removed.
+		if _, present := source["Path"]; !present {
+			redactMediaSourcePath(source)
+		}
 		for _, stream := range clientMediaSourceMaps(source["MediaStreams"]) {
 			sanitizeKeys(stream, clientDeliveryStreamFieldKey)
 		}

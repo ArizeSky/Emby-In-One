@@ -81,13 +81,32 @@ func (a *App) writeLocalWatchReadError(w http.ResponseWriter, err error) {
 	writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Local user state is unavailable"})
 }
 
-// restrictedMediaSourceFields are the MediaSource keys a restricted viewer's
-// detail/list payloads must not carry: the local file layout of the upstream
-// node, plus the direct-stream / transcoding URLs that name it. Playback that
-// genuinely needs a source issues its own PlaybackInfo request, which answers
-// with locally routed URLs; removing these keys keeps the item's Container,
-// Ids and stream list intact without dropping the whole block.
-var restrictedMediaSourceFields = []string{"Path", "DirectStreamUrl", "TranscodingUrl"}
+// redactedMediaSourcePath is the value a restricted MediaSource keeps in its
+// required Path field after the upstream address has been withheld. Some
+// clients model Path as a non-null string even though they negotiate playback
+// through PlaybackInfo; omitting the key makes their response decoder reject
+// the whole item. An empty string preserves that wire contract without naming
+// an upstream filesystem path or offering an address the client could fetch.
+const redactedMediaSourcePath = ""
+
+// redactMediaSourcePath replaces one MediaSource's upstream address while
+// keeping the key present for clients that require it. A nil source is left
+// alone so malformed upstream entries cannot panic the response cleanup.
+func redactMediaSourcePath(source map[string]any) {
+	if source == nil {
+		return
+	}
+	delete(source, "Path")
+	source["Path"] = redactedMediaSourcePath
+}
+
+// restrictedMediaSourceFields are the MediaSource delivery URLs a restricted
+// viewer's detail/list payloads must not carry. Playback that genuinely needs a
+// source issues its own PlaybackInfo request, which answers with locally routed
+// URLs; removing these keys keeps the item's Container, Ids and stream list
+// intact without dropping the whole block. Path is handled separately by
+// redactMediaSourcePath because its key must remain present.
+var restrictedMediaSourceFields = []string{"DirectStreamUrl", "TranscodingUrl"}
 
 // restrictedMediaStreamFields are the MediaStreams keys a restricted viewer must
 // not receive: an external track's Path is a file on the upstream node.
@@ -107,6 +126,7 @@ func scrubRestrictedMediaSource(source map[string]any, localItemID string) {
 	for _, key := range restrictedMediaSourceFields {
 		delete(source, key)
 	}
+	redactMediaSourcePath(source)
 	for _, stream := range asItems(map[string]any{"Items": source["MediaStreams"]}) {
 		for _, key := range restrictedMediaStreamFields {
 			delete(stream, key)
@@ -187,7 +207,7 @@ func privacyPlaybackMediaSources(r *http.Request, sources []map[string]any, virt
 		return sources
 	}
 	for _, source := range sources {
-		delete(source, "Path")
+		redactMediaSourcePath(source)
 		for _, key := range []string{"DirectStreamUrl", "TranscodingUrl"} {
 			if raw, ok := source[key].(string); !ok || !isLocalPlaybackURL(raw, virtualItemID) {
 				delete(source, key)
